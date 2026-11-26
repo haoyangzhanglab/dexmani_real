@@ -699,7 +699,7 @@ index d4c6fd6..67d32a8 100644
 +
 +        return center.reshape(3)
 +
-+    def register(self, K, rgb, depth, ob_mask, glctx=None, iteration=5):
++    def register(self, K, rgb, depth, ob_mask, glctx=None, iteration=5, return_candidates=False):
 +        """Estimate object-to-camera pose from RGB-D and an object mask."""
 +        if self.glctx is None:
 +            if glctx is None:
@@ -742,10 +742,10 @@ index d4c6fd6..67d32a8 100644
 +            mesh_diameter=self.diameter,
 +        )
 +
-+        best_id = scores.argsort(descending=True)[0]
-+        self.pose_last = poses[best_id]
-+        best_pose = self.pose_last @ self.tf_to_centered_mesh
-+        return best_pose.detach().cpu().numpy()
++        ranked = poses[scores.argsort(descending=True)]
++        self.pose_last = ranked[0]
++        selected = ranked if return_candidates else ranked[0]
++        return (selected @ self.tf_to_centered_mesh).detach().cpu().numpy()
 +
 +    def track_one(self, rgb, depth, K, iteration):
 +        if self.pose_last is None:

@@ -42,10 +42,6 @@ class RealConfig:
     environment: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     hoi_tracking: HOITrackingConfig = field(default_factory=HOITrackingConfig)
 
-    def __post_init__(self) -> None:
-        if not isinstance(self.hoi_tracking, HOITrackingConfig):
-            raise TypeError("hoi_tracking must be HOITrackingConfig")
-
 
 def load_config(path: str | Path | None = None) -> RealConfig:
     """省略路径使用默认值；实验文件直接导出 CONFIG，不连接设备或读取标定。"""

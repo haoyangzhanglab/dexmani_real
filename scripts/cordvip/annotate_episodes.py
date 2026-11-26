@@ -76,12 +76,11 @@ def annotate_episodes(
             poses, quality, valid = track_episode(
                 reader, tracker, template, prompts, timing, camera=camera, depth=depth,
             )
-            source_fresh = np.fromiter(
-                (sample_is_fresh(stamp, hoi_max_age_s, now)
-                 for stamp, now in zip(timing["camera_ns"], timing["observation_ns"])),
-                dtype=bool, count=len(timing),
-            )
+            # read_timing 已校验相机时间为正，且不晚于观测时间。
+            source_fresh = timing["observation_ns"] - timing["camera_ns"] < int(hoi_max_age_s * 1e9)
             observed = valid.all(axis=1)
+            accepted = dict(zip(template["object_names"], valid.sum(axis=0).tolist(), strict=True))
+            print(f"{reader.path}：直接接受 {observed.sum()}/{len(valid)} 行完整场景；逐物体 {accepted}")
             settings = asdict(config)
             if repair_gaps:
                 repaired = repair_short_gaps(
@@ -154,10 +153,7 @@ def track_episode(
             source_sequence=sequences[index],
         )
         result = track_hoi_frame(tracker, frame, template, prompts, initialize=initialize)
-        initialize = initialize and not result.valid
-        if initialize:
-            reason = next(iter(result.failures.values()))
-            print(f"行 {index}，相机序列 {sequences[index]}: {reason}；继续重试")
+        initialize = False
         poses[index] = result.object_pose_camera
         valid[index] = result.object_valid
         quality.append(result.quality)

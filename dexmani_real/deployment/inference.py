@@ -2,6 +2,8 @@
 
 import logging
 import sys
+import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
@@ -21,7 +23,7 @@ class PolicyWorker:
     def __init__(self, factory, *, build_observation):
         self.factory = factory
         self.build_observation = build_observation
-        self.hoi_warmed_up = False
+        self.warmed_up = False
         self.model = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self.future: Future | None = None
@@ -89,3 +91,22 @@ class PolicyWorker:
         self.close_future = self.executor.submit(close_model)
         self.executor.shutdown(wait=False, cancel_futures=False)
         return self.close_future
+
+
+def wait_for_model(model: PolicyWorker, *, stage: str, service: Callable[[], None]):
+    """启动阶段等待模型任务，同时处理设备和操作员事件。"""
+    deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
+    while True:
+        service()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        future = model.poll()
+        if future is not None:
+            result = future.result()
+            service()
+            if time.monotonic() < deadline:
+                return result
+            break
+        time.sleep(min(0.005, remaining))
+    raise TimeoutError(f"{stage} timed out after {POLICY_STARTUP_TIMEOUT_S:g}s")

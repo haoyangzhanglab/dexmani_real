@@ -36,25 +36,16 @@ def track_hoi_frame(
     *,
     initialize: bool = False,
 ) -> HOIFrameResult:
-    """按模板顺序返回当前结果，初始化证据不足时返回整帧无效。"""
+    """按模板顺序返回逐物体结果；initialize 仅用于 episode 首帧。"""
     names = template["object_names"]
     poses = np.full((len(names), 4, 4), np.nan, dtype=np.float32)
-    if initialize:
-        from cordvip_geometry import TrackingFailure
-
-        try:
-            scene = tracker.initialize(frame, prompts)
-        except TrackingFailure as error:
-            return HOIFrameResult(
-                poses, np.zeros(len(names), dtype=bool),
-                tuple({} for _ in names), dict.fromkeys(names, str(error)),
-            )
-    else:
-        scene = tracker.track(frame)
-    valid = np.array([scene.valid[name] for name in names], dtype=bool)
+    scene = tracker.initialize(frame, prompts) if initialize else tracker.track(frame)
+    valid = np.zeros(len(names), dtype=bool)
     for index, name in enumerate(names):
-        if valid[index]:
-            poses[index] = scene.poses[name]
+        pose = scene.poses.get(name)
+        if pose is not None:
+            poses[index] = pose
+            valid[index] = True
     return HOIFrameResult(poses, valid, tuple(scene.quality[name] for name in names), scene.failures)
 
 

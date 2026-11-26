@@ -82,25 +82,30 @@ class FoundationPoseTracker:
             self.estimator.tf_to_centered_mesh.detach().cpu().numpy()
         )
 
-    def register(self, rgb, depth_m, intrinsics, mask, *, quick=False, iteration=10):
+    def register(self, rgb, depth_m, intrinsics, mask, *, hypothesis_count=None, iteration=10):
+        """返回按 scorer 降序排列的物体系到相机系候选，交由场景验证。"""
         import torch
 
         estimator = self.estimator
         estimator.pose_last = None
         rotations = estimator.rot_grid
-        if quick:
-            # 跨视角和面内旋转粗采样，快速恢复仍可找回大角度转动的物体。
-            estimator.rot_grid = rotations[::7]
+        if hypothesis_count is not None:
+            indices = torch.linspace(
+                0, len(rotations) - 1, min(hypothesis_count, len(rotations)),
+                device=rotations.device, dtype=torch.long,
+            )
+            estimator.rot_grid = rotations[indices]
         try:
             with torch.backends.cudnn.flags(
                 enabled=True, deterministic=True, benchmark=False
             ):
-                pose = estimator.register(
+                poses = estimator.register(
                     K=intrinsics,
                     rgb=rgb,
                     depth=depth_m,
                     ob_mask=mask,
-                    iteration=2 if quick else iteration,
+                    iteration=iteration,
+                    return_candidates=True,
                 )
         finally:
             estimator.rot_grid = rotations
@@ -110,7 +115,7 @@ class FoundationPoseTracker:
             )
         # 原生 pose_last 只用于判断注册是否成功；SceneTracker 持有已验证位姿。
         estimator.pose_last = None
-        return pose
+        return poses
 
 
 def track_objects(

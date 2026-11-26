@@ -3,7 +3,6 @@
 import sys
 import unicodedata
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
@@ -14,7 +13,7 @@ def normalize_prompt(text):
         char.isspace() or unicodedata.category(char).startswith("P") for char in text
     ):
         raise ValueError("Prompts must contain nonempty object descriptions")
-    return text.strip().lower().rstrip(". ") + "."
+    return text.strip().lower().rstrip(". ")
 
 
 class SAM2Segmenter:
@@ -38,17 +37,11 @@ class SAM2Segmenter:
             apply_postprocessing=False,
         )
         self.image_predictor = SAM2ImagePredictor(model)
-        self.dino_weights = Path(dino_weights).expanduser().resolve()
-        self.processor: Any = None
-        self.detector: Any = None
 
-    def load_grounding(self):
-        if self.detector is not None:
-            return
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
         from transformers.models.grounding_dino import modeling_grounding_dino
 
-        directory = str(self.dino_weights)
+        directory = str(Path(dino_weights).expanduser().resolve())
         self.processor = AutoProcessor.from_pretrained(
             directory, local_files_only=True, trust_remote_code=False
         )
@@ -70,22 +63,16 @@ class SAM2Segmenter:
         finally:
             modeling_grounding_dino.load_cuda_kernels = loader
 
-    def detect(self, rgb, text, box_threshold=0.3, text_threshold=0.25, *, upscale=True):
+    def detect(self, rgb, text, box_threshold=0.3, text_threshold=0.25):
         """返回同标签 NMS 去重后的检测框、分数和标签，按置信度降序排列。"""
-        text = normalize_prompt(text)
+        text = normalize_prompt(text) + "."
         import torch
         from PIL import Image
         from torchvision.ops import batched_nms
 
-        self.load_grounding()
         height, width = rgb.shape[:2]
-        size = self.processor.image_processor.size
-        resize = (
-            upscale or min(height, width) > size["shortest_edge"]
-            or max(height, width) > size["longest_edge"]
-        )
         inputs = self.processor(
-            images=Image.fromarray(rgb), text=text, return_tensors="pt", do_resize=resize
+            images=Image.fromarray(rgb), text=text, return_tensors="pt", do_resize=True
         ).to(self.device)
         with torch.inference_mode():
             outputs = self.detector(**inputs)

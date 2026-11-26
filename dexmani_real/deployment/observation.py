@@ -17,18 +17,10 @@ from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
 from dexmani_real.runtime.observation import ObservationNeeds
 
-FIELD_DEPENDENCIES = {
-    "object_pointcloud": ("hoi",),
-    "joint_state": ("arm", "hand"),
-    "eef_pose": ("arm", "arm_fk"),
-    "fingertip_xyz": ("arm", "hand", "arm_fk", "hand_fk", "fingertips"),
-    "hand_pointcloud": ("arm", "hand", "arm_fk", "hand_fk", "hand_cloud"),
-    "finger_tactile_force": ("aggregate",),
-    "taxel_tactile_force": ("dense",),
-    "point_cloud": ("cloud",),
-    "rgb": ("rgb",),
-    "camera_intrinsic": ("camera_static",),
-    "camera_extrinsic": ("camera_static",),
+OBSERVATION_FIELDS = {
+    "object_pointcloud", "joint_state", "eef_pose", "fingertip_xyz", "hand_pointcloud",
+    "finger_tactile_force", "taxel_tactile_force", "point_cloud", "rgb",
+    "camera_intrinsic", "camera_extrinsic",
 }
 
 
@@ -37,28 +29,31 @@ class ObservationBuilder:
     last_rgb: np.ndarray | None
 
     def __init__(self, info, runtime):
-        self.fields = tuple(info.observation_fields)
-        unknown = set(self.fields) - FIELD_DEPENDENCIES.keys()
+        fields = self.fields = tuple(info.observation_fields)
+        unknown = set(fields) - OBSERVATION_FIELDS
         if unknown:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
-        self.dependencies = frozenset(
-            source for name in self.fields for source in FIELD_DEPENDENCIES[name]
-        )
-        self.joint_devices = tuple(name for name in ("arm", "hand") if name in self.dependencies)
         self.needs = ObservationNeeds(
-            hoi="hoi" in self.dependencies,
-            camera_fields=("rgb",) if "rgb" in self.dependencies else (),
-            point_cloud="cloud" in self.dependencies,
-            required_tactile=tuple(c for c in ("aggregate", "dense") if c in self.dependencies),
+            hoi="object_pointcloud" in fields,
+            camera_fields=("rgb",) if "rgb" in fields else (),
+            point_cloud="point_cloud" in fields,
+            required_tactile=tuple(channel for name, channel in (
+                ("finger_tactile_force", "aggregate"), ("taxel_tactile_force", "dense"),
+            ) if name in fields),
         )
-        self.camera_static = "camera_static" in self.dependencies
+        self.camera_static = bool({"camera_intrinsic", "camera_extrinsic"}.intersection(fields))
         self.camera_parameters = {}
-        self.arm_fk = ArmFK() if "arm_fk" in self.dependencies else None
         self.hand_fk = self.hand_cloud = None
-        if "hand_fk" in self.dependencies:
+        if {"fingertip_xyz", "hand_pointcloud"}.intersection(fields):
             self.hand_fk = HandFK()
-            if "hand_cloud" in self.dependencies:
+            if "hand_pointcloud" in fields:
                 self.hand_cloud = HandPointCloud(self.hand_fk, runtime.hand_pointcloud.num_points)
+        self.arm_fk = ArmFK() if self.hand_fk is not None or "eef_pose" in fields else None
+        self.joint_devices = []
+        if self.arm_fk is not None or "joint_state" in fields:
+            self.joint_devices.append("arm")
+        if self.hand_fk is not None or "joint_state" in fields:
+            self.joint_devices.append("hand")
 
     def project(self, row):
         values = {}
@@ -104,33 +99,26 @@ class ObservationBuilder:
             self.camera_parameters[name] = values
 
     def build(self, rows):
-        fields, dependencies = self.fields, self.dependencies
-        # 同一批关节同时服务状态与 FK，不为每种派生模态重复拼接历史。
-        joints = {
-            device: np.array([row[f"{device}_qpos"] for row in rows])
-            for device in self.joint_devices
-        }
-        arrays = {}
+        fields = self.fields
+        # project 已选好所需载荷；每个字段只拼接一次，关节批次同时服务状态与 FK。
+        arrays = {name: np.stack([row[name] for row in rows]) for name in rows[0]}
         if "joint_state" in fields:
-            arrays["joint_state"] = np.concatenate((joints["arm"], joints["hand"]), axis=1, dtype=np.float32)
-        for name in fields:
-            sources = FIELD_DEPENDENCIES[name]
-            if "camera_static" in sources:
-                values = self.camera_parameters[name]
-                arrays[name] = np.broadcast_to(values, (len(rows), values.size)).copy()
-            elif name != "joint_state" and "arm_fk" not in sources:
-                arrays[name] = np.stack([r[name] for r in rows])
+            arrays["joint_state"] = np.concatenate(
+                (arrays["arm_qpos"], arrays["hand_qpos"]), axis=1, dtype=np.float32,
+            )
+        for name, values in self.camera_parameters.items():
+            arrays[name] = np.broadcast_to(values, (len(rows), values.size)).copy()
 
         if self.arm_fk is not None:
-            poses = eef_poses(joints["arm"], arm_fk=self.arm_fk)
+            poses = eef_poses(arrays["arm_qpos"], arm_fk=self.arm_fk)
             if "eef_pose" in fields:
                 arrays["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
             if self.hand_fk is not None:
                 arrays.update(hand_geometry(
-                    poses, joints["hand"],
+                    poses, arrays["hand_qpos"],
                     arm_fk=self.arm_fk, hand_fk=self.hand_fk,
                     hand_cloud=self.hand_cloud,
-                    include_fingertips="fingertips" in dependencies,
+                    include_fingertips="fingertip_xyz" in fields,
                 ))
 
         return {name: arrays[name] for name in fields}

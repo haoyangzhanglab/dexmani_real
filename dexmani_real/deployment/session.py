@@ -22,9 +22,9 @@ from dexmani_real.data.raw import camera_metadata, robot_recording_parameters
 from dexmani_real.data.recorder import format_recording_result
 from dexmani_real.deployment.inference import (
     MODEL_SHUTDOWN_TIMEOUT_S,
-    POLICY_STARTUP_TIMEOUT_S,
     ModelShutdownTimeout,
     PolicyWorker,
+    wait_for_model,
 )
 from dexmani_real.deployment.observation import ObservationBuilder
 from dexmani_real.deployment.preflight import (
@@ -54,13 +54,7 @@ from dexmani_real.runtime.lifecycle import (
     SensorWorkers,
     close_runtime,
 )
-from dexmani_real.runtime.observation import (
-    check_device_feedback,
-    check_observation,
-    read_observation,
-)
 from dexmani_real.runtime.state import (
-    INITIAL_STATE_TIMEOUT_S,
     RunEndReason,
     SessionState,
 )
@@ -222,7 +216,7 @@ class PolicySession:
             build_observation=lambda rows: self.observations.build(rows),
         )
         self.model.load()
-        self.info = self.wait_model(stage="policy model load")
+        self.info = wait_for_model(self.model, stage="policy model load", service=self.check_startup)
         declared_execution = self.runtime.execution
         self.runtime = resolve_deployment_config(self.info, self.runtime)
         self.observations = ObservationBuilder(self.info, self.runtime)
@@ -387,8 +381,6 @@ class PolicySession:
             )
         self.check_startup()
         self.save_run_config()
-        if not needs.hoi:
-            self.warmup_policy()
         self.check_startup()
 
     def close(self, *, failure=None):
@@ -468,52 +460,6 @@ class PolicySession:
             self.robot.service_feedback()
         if not self.startup_allowed():
             raise OperationCancelled("startup cancelled")
-
-    def wait_model(self, *, stage: str):
-        model = cast(PolicyWorker, self.model)
-        deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
-        while True:
-            self.check_startup()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            future = model.poll()
-            if future is not None:
-                result = future.result()
-                self.check_startup()
-                if time.monotonic() < deadline:
-                    return result
-                break
-            time.sleep(min(0.005, remaining))
-        raise TimeoutError(f"{stage} timed out after {POLICY_STARTUP_TIMEOUT_S:g}s")
-
-    def warmup_policy(self):
-        model = cast(PolicyWorker, self.model)
-        observation_deadline = time.monotonic() + INITIAL_STATE_TIMEOUT_S
-        while True:
-            self.check_startup()
-            row = read_observation(self.sensors.channels, self.robot, needs=self.observations.needs)
-            issues = check_device_feedback(row, self.runtime) + check_observation(
-                row, self.runtime, self.observations.needs,
-            )
-            if time.monotonic() >= observation_deadline:
-                if issues:
-                    raise ValueError("warmup observation: " + "; ".join(issues))
-                raise TimeoutError("warmup observation timed out")
-            if not issues:
-                break
-            time.sleep(0.005)
-        # 首帧填充与正式预测一致。
-        rows = (self.observations.project(row),) * self.info.n_obs_steps
-        kwargs = {}
-        if self.runtime.execution.mode == "rtc":
-            kwargs = {
-                "rtc_guidance_cap": self.runtime.execution.rtc_guidance_cap,
-                "rtc_delay": self.runtime.execution.prefetch_steps,
-            }
-        self.check_startup()
-        model.warmup(rows, **kwargs)
-        self.wait_model(stage="policy warmup")
 
     def poll_operator(self, *, timeout=0) -> int | None:
         return self.handle_command_batch(

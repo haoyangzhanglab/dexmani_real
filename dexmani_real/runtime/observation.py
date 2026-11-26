@@ -12,10 +12,9 @@ from dexmani_real.utils.timing import sample_is_fresh
 
 _RECOVERABLE_HOI_ISSUES = frozenset({
     "hoi_unavailable",
-    "hoi_pose_invalid",
     "hoi_stale",
 })
-_HOI_METADATA_FIELDS = ("episode_id", "timestamp_ns", "source_camera_sequence", "valid")
+_HOI_METADATA_FIELDS = ("episode_id", "timestamp_ns", "source_camera_sequence")
 
 
 @dataclass(frozen=True)
@@ -162,12 +161,9 @@ def _read_hoi(channels, *, fields=()):
 def _hoi_issues(hoi, runtime, now_ns):
     if hoi is None:
         return ["hoi_unavailable"]
-    issues = []
-    if not hoi["valid"]:
-        issues.append("hoi_pose_invalid")
     if not sample_is_fresh(hoi["timestamp_ns"], runtime.execution.hoi_max_age_s, now_ns):
-        issues.append("hoi_stale")
-    return issues
+        return ["hoi_stale"]
+    return []
 
 
 def check_hoi_status(channels, runtime) -> list[str]:

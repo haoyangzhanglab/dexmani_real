@@ -1,5 +1,6 @@
 """上游 6D Kalman 的时间戳、角度连续性和候选提交适配。"""
 
+from functools import cache
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
@@ -30,12 +31,17 @@ def pose_vector(pose, reference_angles=None):
     return np.r_[pose[:3, 3], angles]
 
 
+@cache
+def _load_kalman_class(path):
+    module = ModuleType("foundationpose_plus_plus_kalman")
+    SourceFileLoader(module.__name__, str(path)).exec_module(module)
+    return module.KalmanFilter6D
+
+
 class KalmanPose:
     def __init__(self, root, pose, timestamp_ns, noise_scale):
         path = Path(root) / "src/utils/kalman_filter_6d.py"
-        module = ModuleType("foundationpose_plus_plus_kalman")
-        SourceFileLoader(module.__name__, str(path)).exec_module(module)
-        self.filter = module.KalmanFilter6D(noise_scale)
+        self.filter = _load_kalman_class(path)(noise_scale)
         self.mean, self.covariance = self.filter.initiate(pose_vector(pose))
         self.timestamp_ns = timestamp_ns
 

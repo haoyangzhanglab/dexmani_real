@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.config.perception import HOI_NUM_POINTS
 from dexmani_real.geometry.hoi import transform_task_points
 from dexmani_real.perception.hoi import track_hoi_frame
 
@@ -43,7 +42,6 @@ def run_hoi_worker(
     tracker = SceneTracker(
         mesh_paths, workspace=Path(__file__).resolve().parents[2], config=tracking_config,
     )
-    invalid_points = np.zeros((HOI_NUM_POINTS, 3), np.float32)
     shared.hoi_ready.value = True
     while shared.is_running.value:
         request = shared.hoi_request.read()
@@ -65,30 +63,22 @@ def run_hoi_worker(
             continue
         frame = RGBDFrame.from_camera(camera, data, source_sequence=sequence)
         result = track_hoi_frame(tracker, frame, template, prompts, initialize=initialize)
-        valid = result.valid
-        if valid:
-            initialize = False
-            points = transform_task_points(
-                template, result.object_pose_camera, camera.T_xarm_base_from_color,
-            )
-        else:
-            logger.warning(
+        initialize = False
+        if not result.valid:
+            logger.debug(
                 "HOI Episode %d 当前帧无效：%s；继续处理后续帧。",
                 command["episode_id"], result.failures,
             )
             # 保留同一请求的有效发布，由读取端按其原始时间戳判断时效。
-            if not initialize:
-                continue
-            points = invalid_points
-        # 将请求序列检查和结果发布放在同一临界区。
-        with shared.hoi_request_lock:
-            if shared.hoi_request.latest_sequence != request_sequence:
-                continue
-            shared.hoi_ring.write(
-                episode_id=command["episode_id"],
-                timestamp_ns=data["timestamp_ns"],
-                source_camera_sequence=sequence,
-                valid=valid,
-                object_pointcloud=points,
-                **({"rgb": data["rgb"]} if publish_rgb else {}),
-            )
+            continue
+        points = transform_task_points(
+            template, result.object_pose_camera, camera.T_xarm_base_from_color,
+        )
+        # 在途旧结果保留原请求标记，由读取端统一隔离已结束的 episode。
+        shared.hoi_ring.write(
+            episode_id=command["episode_id"],
+            timestamp_ns=data["timestamp_ns"],
+            source_camera_sequence=sequence,
+            object_pointcloud=points,
+            **({"rgb": data["rgb"]} if publish_rgb else {}),
+        )

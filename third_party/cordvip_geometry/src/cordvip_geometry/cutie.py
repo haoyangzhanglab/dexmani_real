@@ -1,6 +1,7 @@
 """FoundationPose++ Cutie：共享网络和图像特征，逐物体独立记忆。"""
 
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -46,21 +47,24 @@ class CutieAdapter:
         self.cfg = cfg
         self.core_type = InferenceCore
         self.features = ImageFeatureStore(self.network)
-        self.frame_index = -1
-        self.clear()
-
-    def clear(self):
-        self.features.delete(self.frame_index)
         self.objects = {}
-        self.frame_index = -1
         self.image = None
 
-    def begin_frame(self, rgb, frame_index):
+    def clear(self):
+        self.objects.clear()
+
+    @contextmanager
+    def frame(self, rgb, frame_index):
+        """同一帧的对象共用图像特征，处理完成后释放。"""
         import torch
 
-        self.features.delete(self.frame_index)
         self.frame_index = frame_index
-        self.image = torch.as_tensor(rgb, device="cuda").permute(2, 0, 1).float() / 255
+        try:
+            self.image = torch.as_tensor(rgb, device="cuda").permute(2, 0, 1).float() / 255
+            yield
+        finally:
+            self.features.delete(frame_index)
+            self.image = None
 
     def initialize(self, name, mask):
         import torch
@@ -78,7 +82,6 @@ class CutieAdapter:
         self.objects[name] = core
 
     def track(self, name):
-        import cv2
         import torch
 
         core = self.objects[name]
@@ -92,5 +95,4 @@ class CutieAdapter:
                 .numpy()
                 == 1
             )
-        eroded = cv2.erode(mask.astype(np.uint8), np.ones((5, 5), np.uint8))
-        return mask, mask_to_xyxy(eroded)
+        return mask, mask_to_xyxy(mask)

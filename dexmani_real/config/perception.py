@@ -17,11 +17,11 @@ class HOITrackingConfig:
     cutie_checkpoint: str = "third_party/weights/cutie/cutie-base-mega.pth"
     kalman_enabled: bool = True
     kf_measurement_noise_scale: float = 0.05
-    est_refine_iter: int = 10
+    est_refine_iter: int = 3
     track_refine_iter: int = 3
-    lost_timeout_s: float = 0.1
-    recovery_retry_interval_frames: int = 2
-    recovery_crop: bool = True
+    mask_area_threshold_px: int = 40
+    max_center_l1_error_m: float = 0.1
+    recovery_hypotheses: int = 10
 
 
 @dataclass(frozen=True)

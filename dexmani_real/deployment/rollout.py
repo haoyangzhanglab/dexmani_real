@@ -15,7 +15,7 @@ import numpy as np
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import episode_recording_metadata
 from dexmani_real.data.recorder import EpisodeRecorder, RecordingError
-from dexmani_real.deployment.inference import POLICY_STARTUP_TIMEOUT_S
+from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.deployment.schedule import (
     ActionChunk,
     Prediction,
@@ -50,7 +50,6 @@ from dexmani_real.utils.log import error_detail
 logger = logging.getLogger(__name__)
 
 HOI_HOLD_REFRESH_S = 1.0
-HOI_REQUEST_LOCK_TIMEOUT_S = 0.10
 
 
 def utc_now():
@@ -86,7 +85,6 @@ class Rollout:
         self.observations = observations
         # 派生 Ring 只提供模型图像，Raw RGB-D 由相机 Ring 提供。
         self.read_raw_camera = record_raw and (model_needs.hoi or model_needs.point_cloud)
-        self.read_needs = RAW_RECORDING_NEEDS if record_raw and not self.read_raw_camera else model_needs
         self.action_mapper, self.model = action_mapper, model
         self.recorder: EpisodeRecorder | None = None
         self.output_dir, self.record_raw = output_dir, record_raw
@@ -125,17 +123,10 @@ class Rollout:
 
     def _request_hoi(self, episode_id: int) -> None:
         channels = self.sensors.channels
-        lock = channels.hoi_request_lock
-        # 子进程被强行终止时可能遗留发布锁，控制和收尾只能有界等待。
-        if not lock.acquire(timeout=HOI_REQUEST_LOCK_TIMEOUT_S):
-            raise TimeoutError("HOI request lock timed out")
-        try:
-            channels.hoi_request.write(
-                episode_id=episode_id, after_ns=time.monotonic_ns(),
-                after_sequence=channels.camera_ring.latest_sequence,
-            )
-        finally:
-            lock.release()
+        channels.hoi_request.write(
+            episode_id=episode_id, after_ns=time.monotonic_ns(),
+            after_sequence=channels.camera_ring.latest_sequence,
+        )
 
     def stop(self, detail, *, run_end_reason=RunEndReason.CANCELLED):
         if self.finished:
@@ -232,10 +223,15 @@ class Rollout:
         self, *, include_visual_payloads=True, include_raw_payloads=True,
     ) -> tuple[Observation, Observation]:
         """共享关节采样；模型使用派生观测时，Raw 独立读取相机。"""
+        needs = self.observations.needs
+        if self.record_raw and not self.read_raw_camera and (include_raw_payloads or not needs.camera_fields):
+            # 仅录制需要相机时，准备阶段仍读时间戳供准入检查。
+            needs = RAW_RECORDING_NEEDS
+            include_visual_payloads = include_visual_payloads and include_raw_payloads
         row = read_observation(
             self.sensors.channels,
             self.robot,
-            needs=self.read_needs,
+            needs=needs,
             include_visual_payloads=include_visual_payloads,
         )
         raw = row
@@ -313,9 +309,9 @@ class Rollout:
         self.robot.stop()
         if self.observations.needs.hoi:
             self._request_hoi(self.result.index)
-        # 先检查各来源就绪；只有 HOI 预热会消费这次模型载荷。
+        # 所有策略共用首次试次的有效观测预热，之后复用会话内模型。
         initial_hoi = self.observations.needs.hoi
-        warmup_needed = initial_hoi and not self.model.hoi_warmed_up
+        warmup_needed = not self.model.warmed_up
         row = self.start_observation(poll_operator, initial_hoi=initial_hoi, warmup_payloads=warmup_needed)
         if row is None:
             self.stop(self.preparation_issue)
@@ -327,29 +323,19 @@ class Rollout:
                 (self.observations.project(row),) * self.policy_info.n_obs_steps,
                 **kwargs,
             )
-            warmup_deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
-            while True:
-                if time.monotonic() >= warmup_deadline:
-                    raise TimeoutError("HOI policy warmup timeout")
+
+            def service_warmup():
                 poll_operator()
                 self.robot.service_feedback()
                 if not self.preparation_valid():
-                    raise OperationCancelled("HOI warmup cancelled")
-                future = self.model.poll()
-                if future is not None:
-                    future.result()
-                    break
-                time.sleep(0.005)
+                    raise OperationCancelled("policy warmup cancelled")
+
+            wait_for_model(self.model, stage="policy warmup", service=service_warmup)
+            self.model.warmed_up = True
+        if self.record_raw:
             poll_operator()
             if not self.preparation_valid():
-                raise OperationCancelled("HOI warmup cancelled")
-            if time.monotonic() >= warmup_deadline:
-                raise TimeoutError("HOI policy warmup timeout")
-            self.model.hoi_warmed_up = True
-        poll_operator()
-        if not self.preparation_valid():
-            raise OperationCancelled("cancelled before recorder start")
-        if self.record_raw:
+                raise OperationCancelled("cancelled before recorder start")
             self.recorder = EpisodeRecorder(
                 self.output_dir, control_hz=1 / self.execution.control_dt_s,
                 read_xhand_crc=self.robot.hand.crc_counts.copy,
