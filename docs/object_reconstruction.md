@@ -18,7 +18,7 @@ HOI 以有序的手部和物体表面点云表示交互几何，两者统一到 
 
 ## 跟踪与逐行快照
 
-离线标注处理 Raw 的 RGB-D，在线部署处理实时 RGB-D。两条路径共用位姿跟踪与点云变换。 [感知后端](../third_party/cordvip_geometry/README.md)
+离线标注处理 Raw 的 RGB-D，在线部署处理实时 RGB-D。两条路径共用 FoundationPose++（Cutie＋6D Kalman）的位姿跟踪与点云变换。 [感知后端](../third_party/cordvip_geometry/README.md)
 
 每行观测组合该行的实测关节与可用的物体点云。相机与关节反馈保留各自的来源时间。物体点云须包含全部任务对象并满足时效要求。
 

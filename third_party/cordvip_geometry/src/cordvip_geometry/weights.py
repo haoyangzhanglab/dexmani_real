@@ -57,6 +57,16 @@ def download_models(models, models_dir, sam_variant="small"):
     from huggingface_hub import snapshot_download
 
     for name in models:
+        if name == "cutie":
+            import torch
+            destination = Path(models_dir) / "cutie/cutie-base-mega.pth"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.is_file():
+                torch.hub.download_url_to_file(
+                    "https://github.com/hkchengrex/Cutie/releases/download/v1.0/cutie-base-mega.pth",
+                    str(destination),
+                )
+            continue
         spec: dict[str, Any]
         if name == "sam":
             model = SAM_MODELS[sam_variant]

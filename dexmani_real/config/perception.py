@@ -13,13 +13,14 @@ HOI_MAX_OBJECTS = HOI_NUM_POINTS // HOI_MIN_POINTS_PER_OBJECT
 class HOITrackingConfig:
     """实验参数在 HOI 入口转换为后端的有效配置。"""
 
-    segmentation_interval_frames: int = 10
     recovery_enabled: bool = True
-    ostrack_checkpoint: str = "third_party/weights/ostrack/OSTrack_ep0300.pth.tar"
+    cutie_checkpoint: str = "third_party/weights/cutie/cutie-base-mega.pth"
+    kalman_enabled: bool = True
+    kf_measurement_noise_scale: float = 0.05
+    est_refine_iter: int = 10
+    track_refine_iter: int = 3
     lost_timeout_s: float = 0.1
     recovery_retry_interval_frames: int = 2
-    xy_prior_gain: float = 0.2
-    kalman_xy_prior: bool = False
     recovery_crop: bool = True
 
 

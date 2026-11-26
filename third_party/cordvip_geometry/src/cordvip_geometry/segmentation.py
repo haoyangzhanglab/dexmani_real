@@ -137,13 +137,12 @@ class SAM2Segmenter:
             if masks[i].any()
         ]
 
-    def segment_boxes(self, rgb, boxes, *, reuse_image=False):
-        """按对象名返回 mask。同一帧增加框提示时可复用已计算的图像特征。"""
+    def segment_boxes(self, rgb, boxes):
+        """计算当前图像的分割特征，按对象名返回 mask。"""
         import torch
 
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-            if not reuse_image:
-                self.image_predictor.set_image(np.ascontiguousarray(rgb))
+            self.image_predictor.set_image(np.ascontiguousarray(rgb))
             masks, _, _ = self.image_predictor.predict(
                 box=np.stack(list(boxes.values())),
                 multimask_output=False,

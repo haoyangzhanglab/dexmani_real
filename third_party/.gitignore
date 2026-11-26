@@ -7,3 +7,5 @@
 
 # Local pretrained model weights
 /weights/
+
+/FoundationPose-plus-plus/

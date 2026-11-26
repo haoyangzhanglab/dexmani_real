@@ -9,16 +9,14 @@ from typing import Any
 import numpy as np
 
 from .camera import RGBDFrame, RGBDRectifier, camera_rays
+from .cutie import CutieAdapter
 from .foundationpose import (
     FoundationPoseTracker,
     TrackingFailure,
-    bbox_center_offset,
-    refinement_xy_delta,
     track_objects,
 )
-from .kalman import KalmanXY
+from .kalman import KalmanPose
 from .mesh import MeshRaycaster
-from .ostrack import OSTrackAdapter, mask_to_xyxy
 from .segmentation import SAM2Segmenter, normalize_prompt
 from .weights import DEFAULT_MODELS_DIR, GROUNDING_WEIGHTS_DIR, resolve_sam_model
 
@@ -39,7 +37,6 @@ class TrackingConfig:
     min_precision: float = 0.5
     min_recall: float = 0.5
 
-    segmentation_interval_frames: int = 10
     max_translation_speed_m_s: float | None = None
     max_rotation_speed_rad_s: float | None = None
 
@@ -48,18 +45,21 @@ class TrackingConfig:
     recovery_box_threshold: float = 0.3
     recovery_text_threshold: float = 0.25
 
-    ostrack_checkpoint: str = "third_party/weights/ostrack/OSTrack_ep0300.pth.tar"
+    cutie_checkpoint: str = "third_party/weights/cutie/cutie-base-mega.pth"
+    kalman_enabled: bool = True
+    kf_measurement_noise_scale: float = 0.05
+    est_refine_iter: int = 10
+    track_refine_iter: int = 3
     lost_timeout_s: float = 0.1
-    xy_prior_gain: float = 0.2
-    kalman_xy_prior: bool = False
     recovery_crop: bool = True
 
     def __post_init__(self):
-        if not isinstance(self.ostrack_checkpoint, str) or not self.ostrack_checkpoint.strip():
-            raise ValueError("ostrack_checkpoint must be a nonempty path")
+        if not isinstance(self.cutie_checkpoint, str) or not self.cutie_checkpoint.strip():
+            raise ValueError("cutie_checkpoint must be a nonempty path")
         for name in (
             "min_depth_pixels",
-            "segmentation_interval_frames",
+            "est_refine_iter",
+            "track_refine_iter",
             "recovery_retry_interval_frames",
         ):
             value = getattr(self, name)
@@ -68,6 +68,7 @@ class TrackingConfig:
         for name in (
             "depth_tolerance_m",
             "lost_timeout_s",
+            "kf_measurement_noise_scale",
             "max_translation_speed_m_s",
             "max_rotation_speed_rad_s",
         ):
@@ -95,15 +96,10 @@ class TrackingConfig:
                 or not 0 < float(value) <= 1
             ):
                 raise ValueError(f"{name} must lie in (0, 1]")
-        for name in ("recovery_enabled", "kalman_xy_prior", "recovery_crop"):
+        for name in ("recovery_enabled", "kalman_enabled", "recovery_crop"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
-        if (
-            isinstance(self.xy_prior_gain, bool)
-            or not isinstance(self.xy_prior_gain, Real)
-            or not 0 <= self.xy_prior_gain <= 1
-        ):
-            raise ValueError("xy_prior_gain must lie in [0, 1]")
+
 
 
 @dataclass
@@ -300,9 +296,10 @@ class SceneTracker:
 
         self.config = config
         workspace = Path(workspace)
-        self.ostrack = OSTrackAdapter(
-            workspace / "third_party/OSTrack",
-            workspace / Path(config.ostrack_checkpoint).expanduser(),
+        self.backend_root = workspace / "third_party/FoundationPose-plus-plus"
+        self.cutie = CutieAdapter(
+            self.backend_root / "Cutie",
+            workspace / Path(config.cutie_checkpoint).expanduser(),
         )
         models_dir = workspace / DEFAULT_MODELS_DIR
         checkpoint, sam_config = resolve_sam_model(models_dir)
@@ -318,7 +315,7 @@ class SceneTracker:
         shared = None
         for name, path in mesh_paths.items():
             tracker = FoundationPoseTracker(
-                workspace / "third_party/FoundationPose",
+                self.backend_root / "FoundationPose",
                 path,
                 shared_with=shared,
             )
@@ -357,21 +354,16 @@ class SceneTracker:
             raise ValueError("Prompts must uniquely identify every object")
         self.next_retry: dict[str, int] = {}
         self.last_pose: dict[str, tuple[np.ndarray, int]] = {}
-        self.motion_priors: dict[str, KalmanXY] = {}
+        self.motion_priors: dict[str, KalmanPose] = {}
         self._set_frame_time(frame, first=True)
-        self.ostrack.clear()
-        self.bbox_offsets: dict[str, np.ndarray] = {}
-        self.last_mask_sequence: dict[str, int] = {}
+        self.cutie.clear()
         self.frame_index = 0
-        self.last_sam_frame = 0
         self.frame_signature = (
             frame.K.copy(),
             frame.distortion_model,
             tuple(frame.distortion_coeffs),
         )
         self.frame_cache: dict[str, Any] = {}
-        for tracker in self.trackers.values():
-            tracker.estimator.pose_last = None
 
         self.rectifier = RGBDRectifier(
             frame.depth_m.shape, frame.K, frame.distortion_model, frame.distortion_coeffs
@@ -408,7 +400,7 @@ class SceneTracker:
         rgb, depth_m = self.rectifier.apply(frame.rgb, frame.depth_m)
         pose = track_objects(
             {name: self.trackers[name]}, rgb, depth_m, frame.K, self.frame_cache,
-            seed_poses={name: seed},
+            seed_poses={name: seed}, iteration=self.config.track_refine_iter,
         )[name]
         elapsed = abs(int(frame.timestamp_ns) - int(seed_ns)) / 1e9
         try:
@@ -515,23 +507,15 @@ class SceneTracker:
             except TrackingFailure as error:
                 result.failures[name] = str(error)
 
-        def evaluate(name, mask, geometry, *, coarse_recovery=False, verified_depth=None):
-            if mask is not None:
-                self.last_mask_sequence[name] = self.source_sequence
+        def evaluate(name, mask, geometry, *, coarse_recovery=False):
             if geometry is None:
                 return False
             rendered, motion, continuous = geometry
-            if verified_depth is not None:
-                metrics, verdict = verified_depth, "VALID"
-            elif mask is None:
-                metrics, verdict = pose_depth_quality(sampled, rendered, self.config)
-            else:
-                metrics, verdict = pose_quality(
-                    mask[PIXEL_GRID], sampled, rendered, self.config, coarse_recovery=coarse_recovery,
-                )
+            metrics, verdict = pose_quality(
+                mask[PIXEL_GRID], sampled, rendered, self.config, coarse_recovery=coarse_recovery,
+            )
             metrics.update(
-                mask_source=int(mask is not None),
-                mask_age_frames=self.source_sequence - self.last_mask_sequence[name],
+                mask_source=1,
                 dt_s=self.frame_dt_s,
                 source_frame_gap=self.source_frame_gap,
                 **motion,
@@ -554,23 +538,17 @@ class SceneTracker:
                 del self.next_retry[name]
                 logger.info("%s: REACQUIRE -> TRACKING", name)
             self.last_pose[name] = pose, self.timestamp_ns
-            xy = (pose @ self.trackers[name].object_from_center)[:2, 3]
-            if registered:
-                self.motion_priors[name] = KalmanXY(xy, self.timestamp_ns)
-            else:
-                self.motion_priors[name].update(xy, self.timestamp_ns)
+            centered = pose @ self.trackers[name].object_from_center
+            if self.config.kalman_enabled:
+                if registered:
+                    self.motion_priors[name] = KalmanPose(
+                        self.backend_root, centered, self.timestamp_ns,
+                        self.config.kf_measurement_noise_scale,
+                    )
+                else:
+                    self.motion_priors[name].accept(centered, self.timestamp_ns, predictions[name])
             result.poses[name] = pose
             result.valid[name] = True
-
-        def calibrate_offset(name, pose, mask_box, *, tracker_box=None):
-            offset = bbox_center_offset(
-                pose @ self.trackers[name].object_from_center, K, mask_box, depth_m.shape,
-                tracker_box=tracker_box,
-            )
-            if offset is None:
-                self.bbox_offsets.pop(name, None)
-            else:
-                self.bbox_offsets[name] = offset
 
         def register(name, mask, *, quick=False):
             tracker = self.trackers[name]
@@ -578,25 +556,17 @@ class SceneTracker:
             if np.count_nonzero(valid_depth) < self.config.min_depth_pixels:
                 result.failures[name] = "insufficient segmented depth"
                 return
-            estimator = tracker.estimator
-            previous = estimator.pose_last
             try:
-                pose = tracker.register(rgb, depth_m, K, mask, quick=quick)
+                pose = tracker.register(rgb, depth_m, K, mask, quick=quick, iteration=self.config.est_refine_iter)
             except TrackingFailure as error:
                 result.failures[name] = str(error)
-                estimator.pose_last = previous
                 return
             if not evaluate(name, mask, pose_geometry(name, pose), coarse_recovery=quick):
-                estimator.pose_last = previous
                 return
-            box = mask_to_xyxy(mask)
-            if self.config.xy_prior_gain and result.quality[name]["occluded_fraction"] == 0:
-                calibrate_offset(name, pose, box)
-            else:
-                self.bbox_offsets.pop(name, None)
-            self.ostrack.initialize(name, rgb, box)
+            self.cutie.initialize(name, mask)
             accept(name, pose, registered=True)
 
+        self.cutie.begin_frame(rgb, self.frame_index)
         if initial_masks is not None:
             for name in self.trackers:
                 register(name, initial_masks[name])
@@ -606,135 +576,36 @@ class SceneTracker:
             name: tracker for name, tracker in self.trackers.items()
             if name not in self.next_retry
         }
-        boxes = {}
-        xy_deltas = {}
-        previous = {name: tracker.estimator.pose_last for name, tracker in active.items()}
+        boxes, masks, seeds, predictions = {}, {}, {}, {}
         for name, tracker in active.items():
-            box = self.ostrack.track(name, rgb)
-            if box is not None:
-                boxes[name] = box
-            offset = self.bbox_offsets.get(name)
-            predicted = (
-                self.motion_priors[name].predict(self.timestamp_ns)
-                if self.config.kalman_xy_prior else None
-            )
-            gain = self.config.xy_prior_gain
-            if predicted is not None or (box is not None and offset is not None and gain):
-                xy_deltas[name] = refinement_xy_delta(
-                    self.last_pose[name][0] @ tracker.object_from_center,
-                    K, depth_m.shape, box, offset, gain, predicted,
-                    min(0.03, 0.25 * tracker.estimator.diameter),
-                )
-        candidates = (
-            track_objects(
-                active, rgb, depth_m, K, self.frame_cache,
-                xy_deltas=xy_deltas,
-            )
-            if active else {}
-        )
-        # 深度异常补分割复用本帧的 CAD 深度和运动检查。
-        checks = {
-            name: pose_geometry(name, pose, self.last_pose[name])
-            for name, pose in candidates.items()
-        }
-        elapsed = self.frame_index - self.last_sam_frame
-        interval = self.config.segmentation_interval_frames
-        periodic = elapsed >= interval
-        depth_valid = {
-            name: evaluate(name, None, geometry)
-            for name, geometry in checks.items()
-            if not periodic or name not in boxes
-        }
-        early_segmentation = not periodic and elapsed >= max(2, interval // 2) and any(
-            name in boxes and not valid and (geometry := checks[name]) is not None and geometry[2]
-            for name, valid in depth_valid.items()
-        )
-        active_boxes = boxes if periodic or early_segmentation else {}
-        masks = self.segmenter.segment_boxes(rgb, active_boxes) if active_boxes else {}
-        if active_boxes:
-            self.last_sam_frame = self.frame_index
-
-        for name, pose in candidates.items():
-            mask = masks.get(name)
-            if mask is None and name in depth_valid:
-                valid = depth_valid[name]
-            else:
-                valid = evaluate(name, mask, checks[name])
-            if valid:
-                accept(name, pose)
-                box = boxes.get(name)
-                if (
-                    mask is not None and box is not None and self.config.xy_prior_gain
-                    and result.quality[name]["occluded_fraction"] == 0
-                ):
-                    calibrate_offset(name, pose, mask_to_xyxy(mask), tracker_box=box)
+            mask, box = self.cutie.track(name)
+            masks[name] = mask
+            if box is None:
+                result.failures[name] = "empty Cutie foreground"
                 continue
-            self.trackers[name].estimator.pose_last = previous[name]
-            last_valid_ns = self.last_pose[name][1]
-            if (
-                self.config.recovery_enabled
-                and (self.timestamp_ns - last_valid_ns) / 1e9 >= self.config.lost_timeout_s
-            ):
+            boxes[name] = box
+            centered = self.last_pose[name][0] @ tracker.object_from_center
+            x, y = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+            xy = np.array([(x - K[0, 2]) / K[0, 0], (y - K[1, 2]) / K[1, 1]]) * centered[2, 3]
+            if self.config.kalman_enabled:
+                centered, predictions[name] = self.motion_priors[name].predict(self.timestamp_ns, xy)
+            else:
+                centered = centered.copy()
+                centered[:2, 3] = xy
+            seeds[name] = centered @ np.linalg.inv(tracker.object_from_center)
+        candidates = track_objects(
+            {name: active[name] for name in seeds}, rgb, depth_m, K, self.frame_cache,
+            seed_poses=seeds, iteration=self.config.track_refine_iter,
+        ) if seeds else {}
+        for name in active:
+            pose = candidates.get(name)
+            if pose is not None and evaluate(name, masks[name], pose_geometry(name, pose, self.last_pose[name])):
+                accept(name, pose)
+                continue
+            if (self.config.recovery_enabled
+                and (self.timestamp_ns - self.last_pose[name][1]) / 1e9 >= self.config.lost_timeout_s):
                 self.next_retry[name] = self.frame_index
                 logger.info("%s: TRACKING -> REACQUIRE", name)
-
-        missing = [name for name, valid in result.valid.items() if not valid]
-        # 只补紧接可靠观测的一帧。备用位姿从不进入跟踪历史或更新滤波器。
-        if missing and 0 < self.frame_dt_s < self.config.lost_timeout_s and all(
-            (geometry := checks.get(name)) is not None and geometry[2]
-            and geometry[1]["pose_dt_s"] == self.frame_dt_s
-            for name in missing
-        ):
-            fallback = {}
-            seeds = {}
-            deltas = {}
-            for name in missing:
-                tracker = active[name]
-                rendered, motion, _ = checks[name]
-                limit = tracker.estimator.diameter
-                depth_metrics, _ = pose_depth_quality(sampled, rendered, self.config)
-                if (
-                    motion["translation_delta_m"] <= limit
-                    and depth_metrics["depth_pixels"] >= max(16, self.config.min_depth_pixels)
-                    and depth_metrics["depth_fraction"] >= max(0.75, self.config.min_depth_fraction)
-                    and depth_metrics["depth_coverage"] >= self.config.min_depth_coverage
-                ):
-                    fallback[name] = candidates[name], None, checks[name], depth_metrics
-                    continue
-                predicted = self.motion_priors[name].predict(self.timestamp_ns)
-                if predicted is None or self.config.kalman_xy_prior:
-                    break
-                seeds[name] = self.last_pose[name][0]
-                deltas[name] = refinement_xy_delta(
-                    seeds[name] @ tracker.object_from_center,
-                    K, depth_m.shape, boxes.get(name), self.bbox_offsets.get(name),
-                    self.config.xy_prior_gain, predicted, min(0.03, 0.25 * limit),
-                )
-            if len(fallback) + len(seeds) == len(missing):
-                original_quality = {name: result.quality[name] for name in missing}
-                original_failures = {name: result.failures[name] for name in missing}
-                if seeds:
-                    alternatives = track_objects(
-                        {name: active[name] for name in seeds}, rgb, depth_m, K,
-                        self.frame_cache, xy_deltas=deltas, seed_poses=seeds,
-                    )
-                    for name, pose in alternatives.items():
-                        geometry = pose_geometry(name, pose, self.last_pose[name])
-                        if geometry is not None and geometry[1]["translation_delta_m"] > active[name].estimator.diameter:
-                            geometry = None
-                        fallback[name] = pose, masks.get(name), geometry, None
-                if all(
-                    evaluate(name, mask, geometry, verified_depth=verified_depth)
-                    or (mask is not None and evaluate(name, None, geometry))
-                    for name, (_, mask, geometry, verified_depth) in fallback.items()
-                ):
-                    for name, (pose, _, _, _) in fallback.items():
-                        result.valid[name] = True
-                        result.poses[name] = pose
-                        result.quality[name]["provisional"] = 1
-                else:
-                    result.quality.update(original_quality)
-                    result.failures.update(original_failures)
 
         due = [
             name for name in self.trackers
@@ -756,7 +627,7 @@ class SceneTracker:
                 if origin != (0, 0):
                     recovered_boxes = {name: box + origin * 2 for name, box in recovered_boxes.items()}
                 for name, mask in self.segmenter.segment_boxes(
-                    rgb, recovered_boxes, reuse_image=bool(active_boxes)
+                    rgb, recovered_boxes
                 ).items():
                     register(name, mask, quick=name in active)
 
@@ -765,6 +636,5 @@ class SceneTracker:
                 reason = result.failures.get(name, "awaiting recovery retry")
                 state = "REACQUIRE" if name in self.next_retry else "TRACKING"
                 result.failures[name] = f"{state}; {reason}"
-        if due or missing:
-            result.poses = {name: result.poses[name] for name in self.trackers if result.valid[name]}
+        result.poses = {name: result.poses[name] for name in self.trackers if result.valid[name]}
         return result

@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from itertools import pairwise
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 
@@ -107,21 +108,6 @@ def annotate_episodes(
             settings["short_hold"] = {"max_age_s": hoi_max_age_s, "held_rows": held_rows}
             if held_rows:
                 print(f"{reader.path}：短时保持 {len(held_rows)} 行物体点云")
-            provisional_rows = {}
-            for row, row_quality in enumerate(quality):
-                objects = [
-                    str(name) for name, metrics in zip(template["object_names"], row_quality, strict=True)
-                    if metrics.get("provisional")
-                ]
-                if objects:
-                    provisional_rows[row] = objects
-                    quality[row] = tuple(
-                        {key: value for key, value in metrics.items() if key != "provisional"}
-                        for metrics in row_quality
-                    )
-            if provisional_rows:
-                settings["provisional_rows"] = provisional_rows
-                print(f"{reader.path}：使用当帧备用位姿 {len(provisional_rows)} 行")
 
         output = write_hoi(
             output,
@@ -211,15 +197,14 @@ def hold_recent_scene(segment_starts, poses, timing, quality, valid, observed, s
 
 
 def repair_short_gaps(
-    reader, tracker, names, poses, timing, quality, valid, source_fresh, *, camera, depth, segment_starts,
+    reader, tracker, names, poses, timing, quality, valid, source_fresh, *,
+    camera, depth, segment_starts: np.ndarray,
 ) -> dict[str, list[int]]:
     """只回补同一 Raw 段内、由两侧有效观测夹住的短缺口。"""
     sequence, times = timing["camera_sequence"], timing["camera_ns"]
     rows = np.flatnonzero(np.r_[True, sequence[1:] != sequence[:-1]])
-    segment = np.searchsorted(segment_starts, rows, side="right")
-    trusted = valid & source_fresh[:, None] & np.array([
-        [not obj.get("provisional") for obj in row] for row in quality
-    ])
+    segment = cast(np.ndarray, np.searchsorted(segment_starts, rows, side="right"))
+    trusted = valid & source_fresh[:, None]
     gaps: dict[int, list[tuple[int, int, np.ndarray]]] = {}
     needed: set[int] = set()
     for obj in range(len(names)):

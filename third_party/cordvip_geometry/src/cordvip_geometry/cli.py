@@ -107,8 +107,8 @@ def parse_args(argv=None, *, workspace=None):
     download.add_argument(
         "--models",
         nargs="+",
-        choices=("grounding", "sam", "shape"),
-        default=["grounding", "sam"],
+        choices=("grounding", "sam", "shape", "cutie"),
+        default=["grounding", "sam", "cutie"],
     )
     download.add_argument("--sam-variant", choices=SAM_MODELS, default="small")
 

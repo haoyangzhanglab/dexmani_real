@@ -1,24 +1,73 @@
-diff --git a/Utils.py b/Utils.py
-index 283028f..df6b29a 100644
---- a/Utils.py
-+++ b/Utils.py
-@@ -94,12 +94,9 @@ COLOR_MAP=np.array([[0, 0, 0], #Ignore
-
-
+diff --git a/Cutie/cutie/model/big_modules.py b/Cutie/cutie/model/big_modules.py
+index da634d3..73fa7f1 100644
+--- a/Cutie/cutie/model/big_modules.py
++++ b/Cutie/cutie/model/big_modules.py
+@@ -25,9 +25,9 @@ class PixelEncoder(nn.Module):
+         self.is_resnet = 'resnet' in model_cfg.pixel_encoder.type
+         if self.is_resnet:
+             if model_cfg.pixel_encoder.type == 'resnet18':
+-                network = resnet.resnet18(pretrained=True)
++                network = resnet.resnet18(pretrained=False)
+             elif model_cfg.pixel_encoder.type == 'resnet50':
+-                network = resnet.resnet50(pretrained=True)
++                network = resnet.resnet50(pretrained=False)
+             else:
+                 raise NotImplementedError
+             self.conv1 = network.conv1
+@@ -98,9 +98,9 @@ class MaskEncoder(nn.Module):
+         extra_dim = 1 if single_object else 2
+ 
+         if model_cfg.mask_encoder.type == 'resnet18':
+-            network = resnet.resnet18(pretrained=True, extra_dim=extra_dim)
++            network = resnet.resnet18(pretrained=False, extra_dim=extra_dim)
+         elif model_cfg.mask_encoder.type == 'resnet50':
+-            network = resnet.resnet50(pretrained=True, extra_dim=extra_dim)
++            network = resnet.resnet50(pretrained=False, extra_dim=extra_dim)
+         else:
+             raise NotImplementedError
+         self.conv1 = network.conv1
+diff --git a/FoundationPose/Utils.py b/FoundationPose/Utils.py
+index 508b290..df6b29a 100644
+--- a/FoundationPose/Utils.py
++++ b/FoundationPose/Utils.py
+@@ -37,14 +37,16 @@ import ruamel.yaml
+ yaml = ruamel.yaml.YAML()
+ code_dir = os.path.dirname(os.path.realpath(__file__))
+ sys.path.append(code_dir)
+-# sys.path.append(f"{code_dir}/mycpp/build")
+ try:
+   import kornia
+-except:
++except Exception:
+   kornia = None
+ try:
+-  import mycpp.build.mycpp as mycpp
+-except:
++  _mycpp_build = os.path.join(code_dir, 'mycpp', 'build')
++  if os.path.isdir(_mycpp_build):
++    sys.path.insert(0, _mycpp_build)
++  import mycpp
++except Exception:
+   mycpp = None
+ try:
+   from bundlesdf.mycuda import common
+@@ -92,12 +94,9 @@ COLOR_MAP=np.array([[0, 0, 0], #Ignore
+ 
+ 
  def set_logging_format(level=logging.INFO):
 -  importlib.reload(logging)
    FORMAT = '[%(funcName)s()] %(message)s'
    logging.basicConfig(level=level, format=FORMAT)
-
+ 
 -set_logging_format()
 -
-
-
-
-@@ -190,10 +187,9 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
+ 
+ 
+ 
+@@ -188,10 +187,9 @@ def nvdiffrast_render(K=None, H=None, W=None, ob_in_cams=None, glctx=None, conte
    else:
      color, _ = dr.interpolate(mesh_tensors['vertex_color'], rast_out, pos_idx)
-
+ 
 -  if use_light:
 -    get_normal = True
 -  if get_normal:
@@ -28,9 +77,9 @@ index 283028f..df6b29a 100644
      normal_map, _ = dr.interpolate(vnormals_cam, rast_out, pos_idx)
      normal_map = F.normalize(normal_map, dim=-1)
      normal_map = torch.flip(normal_map, dims=[1])
-@@ -420,25 +416,25 @@ def depth2xyzmap(depth, K, uvs=None):
-
-
+@@ -418,25 +416,25 @@ def depth2xyzmap(depth, K, uvs=None):
+ 
+ 
  def depth2xyzmap_batch(depths, Ks, zfar):
 -  '''
 -  @depths: torch tensor (B,H,W)
@@ -70,13 +119,13 @@ index 283028f..df6b29a 100644
 +    xyz_maps = pts.reshape(bs, H, W, 3)
 +    xyz_maps[invalid_mask] = 0
 +    return xyz_maps
-
-
+ 
+ 
  def rle_to_mask(rle: dict) -> np.ndarray:
-@@ -558,75 +554,96 @@ def random_direction():
-
-
-
+@@ -556,75 +554,96 @@ def random_direction():
+ 
+ 
+ 
 -def compute_mesh_diameter(model_pts=None, mesh=None, n_sample=1000):
 -  from sklearn.decomposition import TruncatedSVD
 -  if mesh is not None:
@@ -147,7 +196,7 @@ index 283028f..df6b29a 100644
 -  return tf
 +def compute_mesh_diameter(model_pts, n_sample=1000):
 +    from scipy.spatial.distance import pdist
-
+ 
 +    if n_sample is None:
 +        pts = model_pts
 +    else:
@@ -235,17 +284,17 @@ index 283028f..df6b29a 100644
 +    invalid = invalid.expand(-1, 3, -1, -1) | (torch.abs(xyz_map) >= 2)
 +    xyz_map[invalid] = 0
 +    return xyz_map
-
-
+ 
+ 
  def cv_draw_text(img,text,uv_top_left,color=(255, 255, 255),fontScale=0.5,thickness=1,fontFace=cv2.FONT_HERSHEY_SIMPLEX,outline_color=None,line_spacing=1.5):
-diff --git a/estimater.py b/estimater.py
-index e147d56..67d32a8 100644
---- a/estimater.py
-+++ b/estimater.py
-@@ -7,264 +7,208 @@
+diff --git a/FoundationPose/estimater.py b/FoundationPose/estimater.py
+index d4c6fd6..67d32a8 100644
+--- a/FoundationPose/estimater.py
++++ b/FoundationPose/estimater.py
+@@ -7,283 +7,208 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -from Utils import *
 -from datareader import *
 -import itertools
@@ -271,10 +320,10 @@ index e147d56..67d32a8 100644
 +    mycpp,
 +    sample_views_icosphere,
 +)
-
-
+ 
+ 
  class FoundationPose:
--  def __init__(self, model_pts, model_normals, symmetry_tfs=None, mesh=None, scorer:ScorePredictor=None, refiner:PoseRefinePredictor=None, glctx=None, debug=0, debug_dir='/home/bowen/debug/novel_pose_debug/'):
+-  def __init__(self, model_pts, model_normals, symmetry_tfs=None, mesh=None, scorer:ScorePredictor=None, refiner:PoseRefinePredictor=None, glctx=None, debug=0, debug_dir='./debug/novel_pose_debug/'):
 -    self.gt_pose = None
 -    self.ignore_normal_flip = True
 -    self.debug = debug
@@ -290,7 +339,7 @@ index e147d56..67d32a8 100644
 +    ):
 +        self.reset_object(mesh, symmetry_tfs=symmetry_tfs)
 +        self.make_rotation_grid(min_n_views=40, inplane_step=60)
-
+ 
 -    self.reset_object(model_pts, model_normals, symmetry_tfs=symmetry_tfs, mesh=mesh)
 -    self.make_rotation_grid(min_n_views=40, inplane_step=60)
 -
@@ -437,7 +486,7 @@ index e147d56..67d32a8 100644
 -        # self.glctx = dr.RasterizeGLContext()
 -      else:
          self.glctx = glctx
-
+ 
 -    depth = erode_depth(depth, radius=2, device='cuda')
 -    depth = bilateral_filter_depth(depth, radius=2, device='cuda')
 -
@@ -534,7 +583,26 @@ index e147d56..67d32a8 100644
 -      extra['vis'] = vis
 -    self.pose_last = pose
 -    return (pose@self.get_tf_to_centered_mesh()).data.cpu().numpy().reshape(4,4)
+-  
+-  def track_one_w_spec_last_pose(self, rgb, depth, K, iteration, spec_last_pose, extra={}):
+-    if self.pose_last is None:
+-      logging.info("Please init pose by register first")
+-      raise RuntimeError
+-    logging.info("Welcome")
 -
+-    depth = torch.as_tensor(depth, device='cuda', dtype=torch.float)
+-    depth = erode_depth(depth, radius=2, device='cuda')
+-    depth = bilateral_filter_depth(depth, radius=2, device='cuda')
+-    logging.info("depth processing done")
+-
+-    xyz_map = depth2xyzmap_batch(depth[None], torch.as_tensor(K, dtype=torch.float, device='cuda')[None], zfar=np.inf)[0]
+-
+-    pose, vis = self.refiner.predict(mesh=self.mesh, mesh_tensors=self.mesh_tensors, rgb=rgb, depth=depth, K=K, ob_in_cams=spec_last_pose.reshape(1,4,4), normal_map=None, xyz_map=xyz_map, mesh_diameter=self.diameter, glctx=self.glctx, iteration=iteration, get_vis=self.debug>=2)
+-    logging.info("pose done")
+-    if self.debug>=2:
+-      extra['vis'] = vis
+-    self.pose_last = pose
+-    return (pose@self.get_tf_to_centered_mesh()).data.cpu().numpy().reshape(4,4)
 -
 +        self.scorer = scorer if scorer is not None else ScorePredictor()
 +        self.refiner = refiner if refiner is not None else PoseRefinePredictor()
@@ -706,10 +774,10 @@ index e147d56..67d32a8 100644
 +        )
 +        self.pose_last = pose
 +        return (pose @ self.tf_to_centered_mesh).detach().cpu().numpy().reshape(4, 4)
-diff --git a/learning/datasets/h5_dataset.py b/learning/datasets/h5_dataset.py
+diff --git a/FoundationPose/learning/datasets/h5_dataset.py b/FoundationPose/learning/datasets/h5_dataset.py
 deleted file mode 100644
 index 3bb51a5..0000000
---- a/learning/datasets/h5_dataset.py
+--- a/FoundationPose/learning/datasets/h5_dataset.py
 +++ /dev/null
 @@ -1,220 +0,0 @@
 -# Copyright (c) 2023, NVIDIA CORPORATION.  All rights reserved.
@@ -932,14 +1000,14 @@ index 3bb51a5..0000000
 -    batch = self.transform_depth_to_xyzmap(batch, H_ori, W_ori, bound=bound)
 -    return batch
 -
-diff --git a/learning/datasets/pose_dataset.py b/learning/datasets/pose_dataset.py
+diff --git a/FoundationPose/learning/datasets/pose_dataset.py b/FoundationPose/learning/datasets/pose_dataset.py
 index 8e76ee4..1edcb87 100644
---- a/learning/datasets/pose_dataset.py
-+++ b/learning/datasets/pose_dataset.py
+--- a/FoundationPose/learning/datasets/pose_dataset.py
++++ b/FoundationPose/learning/datasets/pose_dataset.py
 @@ -7,129 +7,18 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import os,sys
  from dataclasses import dataclass
 -from typing import Iterator, List, Optional, Set, Union
@@ -972,7 +1040,7 @@ index 8e76ee4..1edcb87 100644
 -    maskB = None
 -    poseA: np.ndarray = None   #(4,4)
 -    target: float = None
-
+ 
 -    def __init__(self, rgbA=None, rgbB=None, depthA=None, depthB=None, maskA=None, maskB=None, normalA=None, normalB=None, xyz_mapA=None, xyz_mapB=None, poseA=None, poseB=None, K=None, target=None, mesh_diameter=None, tf_to_crop=None, crop_mask=None, model_pts=None, label=None, model_scale=None):
 -      self.rgbA = rgbA      #(H,W,3) or (H,W*n_view,3) when multiview
 -      self.rgbB = rgbB
@@ -995,8 +1063,8 @@ index 8e76ee4..1edcb87 100644
 -      self.label = label
 -      self.model_scale = model_scale
 +import torch
-
-
+ 
+ 
  @dataclass
  class BatchPoseData:
 -    """
@@ -1075,14 +1143,14 @@ index 8e76ee4..1edcb87 100644
 +    xyz_mapBs: torch.Tensor
 +    poseA: torch.Tensor
 +    mesh_diameters: torch.Tensor
-diff --git a/learning/models/network_modules.py b/learning/models/network_modules.py
+diff --git a/FoundationPose/learning/models/network_modules.py b/FoundationPose/learning/models/network_modules.py
 index a0e4246..e008a05 100644
---- a/learning/models/network_modules.py
-+++ b/learning/models/network_modules.py
+--- a/FoundationPose/learning/models/network_modules.py
++++ b/FoundationPose/learning/models/network_modules.py
 @@ -7,42 +7,40 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import os,sys,copy,math,tqdm
 -import numpy as np
 -dir_path = os.path.dirname(os.path.realpath(__file__))
@@ -1110,8 +1178,8 @@ index a0e4246..e008a05 100644
 -
 -    def forward(self, x):
 -        return self.net(x)
-
-
+ 
+ 
  class ConvBNReLU(nn.Module):
 -    def __init__(self, C_in, C_out, kernel_size=3, stride=1, groups=1, bias=True,dilation=1, norm_layer=nn.BatchNorm2d):
 +    def __init__(
@@ -1145,11 +1213,11 @@ index a0e4246..e008a05 100644
 +            layers.append(norm_layer(C_out))
          layers.append(nn.ReLU(inplace=True))
          self.net = nn.Sequential(*layers)
-
+ 
 @@ -50,89 +48,92 @@ class ConvBNReLU(nn.Module):
          return self.net(x)
-
-
+ 
+ 
 -class ConvPadding(nn.Module):
 -  def __init__(self,C_in, C_out, kernel_size=3, stride=1, groups=1, bias=True,dilation=1):
 -    super(ConvPadding, self).__init__()
@@ -1175,11 +1243,11 @@ index a0e4246..e008a05 100644
 +        bias=bias,
 +        dilation=dilation,
 +    )
-
+ 
 -def conv1x1(in_planes, out_planes, stride=1, bias=False):
 -    """1x1 convolution"""
 -    return nn.Conv2d(in_planes, out_planes, kernel_size=1, stride=stride, bias=bias)
-
+ 
  class ResnetBasicBlock(nn.Module):
 -  __constants__ = ['downsample']
 -
@@ -1232,14 +1300,14 @@ index a0e4246..e008a05 100644
 +            self.bn2 = norm_layer(planes)
 +        self.downsample = downsample
 +        self.stride = stride
-
+ 
 -    out = self.conv1(x)
 -    if self.norm_layer is not None:
 -      out = self.bn1(out)
 -    out = self.relu(out)
 +    def forward(self, x):
 +        identity = x
-
+ 
 -    out = self.conv2(out)
 -    if self.norm_layer is not None:
 -      out = self.bn2(out)
@@ -1247,7 +1315,7 @@ index a0e4246..e008a05 100644
 +        if self.norm_layer is not None:
 +            out = self.bn1(out)
 +        out = self.relu(out)
-
+ 
 -    if self.downsample is not None:
 -      identity = self.downsample(x)
 -    out += identity
@@ -1255,16 +1323,16 @@ index a0e4246..e008a05 100644
 +        out = self.conv2(out)
 +        if self.norm_layer is not None:
 +            out = self.bn2(out)
-
+ 
 -    return out
 +        if self.downsample is not None:
 +            identity = self.downsample(x)
 +        out += identity
 +        out = self.relu(out)
-
+ 
 +        return out
-
-
+ 
+ 
  class PositionalEmbedding(nn.Module):
 -  def __init__(self, d_model, max_len=512):
 -    super().__init__()
@@ -1277,22 +1345,22 @@ index a0e4246..e008a05 100644
 -    div_term = (torch.arange(0, d_model, 2).float() * -(math.log(10000.0) / d_model)).exp()[None]
 +    def __init__(self, d_model, max_len=512):
 +        super().__init__()
-
+ 
 -    pe[:, 0::2] = torch.sin(position * div_term)  #(N, d_model/2)
 -    pe[:, 1::2] = torch.cos(position * div_term)
 +        # Compute the positional encodings once in log space.
 +        pe = torch.zeros(max_len, d_model).float()
-
+ 
 -    pe = pe.unsqueeze(0)
 -    self.register_buffer('pe', pe)  #(1, max_len, D)
 +        position = torch.arange(0, max_len).float().unsqueeze(1)  # (N,1)
 +        div_term = (
 +            torch.arange(0, d_model, 2).float() * -(math.log(10000.0) / d_model)
 +        ).exp()[None]
-
+ 
 +        pe[:, 0::2] = torch.sin(position * div_term)  # (N, d_model/2)
 +        pe[:, 1::2] = torch.cos(position * div_term)
-
+ 
 -  def forward(self, x):
 -    '''
 -    @x: (B,N,D)
@@ -1300,20 +1368,20 @@ index a0e4246..e008a05 100644
 -    return x + self.pe[:, :x.size(1)]
 +        pe = pe.unsqueeze(0)
 +        self.register_buffer("pe", pe)  # (1, max_len, D)
-
+ 
 +    def forward(self, x):
 +        """
 +        @x: (B,N,D)
 +        """
 +        return x + self.pe[:, : x.size(1)]
-diff --git a/learning/models/refine_network.py b/learning/models/refine_network.py
+diff --git a/FoundationPose/learning/models/refine_network.py b/FoundationPose/learning/models/refine_network.py
 index c2e399e..7f07924 100644
---- a/learning/models/refine_network.py
-+++ b/learning/models/refine_network.py
+--- a/FoundationPose/learning/models/refine_network.py
++++ b/FoundationPose/learning/models/refine_network.py
 @@ -7,87 +7,88 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import os,sys
 -import numpy as np
 -code_dir = os.path.dirname(os.path.realpath(__file__))
@@ -1327,10 +1395,10 @@ index c2e399e..7f07924 100644
 -from functools import partial
 -from network_modules import *
 -from Utils import *
-
+ 
 +from .network_modules import ConvBNReLU, PositionalEmbedding, ResnetBasicBlock
-
-
+ 
+ 
  class RefineNet(nn.Module):
 -  def __init__(self, cfg=None, c_in=4, n_view=1):
 -    super().__init__()
@@ -1477,14 +1545,14 @@ index c2e399e..7f07924 100644
 +        output["rot"] = self.rot_head(ab).mean(dim=1)
 +
 +        return output
-diff --git a/learning/models/score_network.py b/learning/models/score_network.py
+diff --git a/FoundationPose/learning/models/score_network.py b/FoundationPose/learning/models/score_network.py
 index fbf362e..d18314b 100644
---- a/learning/models/score_network.py
-+++ b/learning/models/score_network.py
+--- a/FoundationPose/learning/models/score_network.py
++++ b/FoundationPose/learning/models/score_network.py
 @@ -7,84 +7,79 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import os,sys
 -import numpy as np
 -code_dir = os.path.dirname(os.path.realpath(__file__))
@@ -1499,10 +1567,10 @@ index fbf362e..d18314b 100644
 -from network_modules import *
 -from Utils import *
 -
-
+ 
 +from .network_modules import ConvBNReLU, PositionalEmbedding, ResnetBasicBlock
-
-
+ 
+ 
  class ScoreNetMultiPair(nn.Module):
 -  def __init__(self, cfg=None, c_in=4):
 -    super().__init__()
@@ -1636,14 +1704,14 @@ index fbf362e..d18314b 100644
 +        output["score_logit"] = self.linear(x).reshape(bs, L)  # (B,L)
 +
 +        return output
-diff --git a/learning/training/predict_pose_refine.py b/learning/training/predict_pose_refine.py
+diff --git a/FoundationPose/learning/training/predict_pose_refine.py b/FoundationPose/learning/training/predict_pose_refine.py
 index fabb888..35fd052 100644
---- a/learning/training/predict_pose_refine.py
-+++ b/learning/training/predict_pose_refine.py
+--- a/FoundationPose/learning/training/predict_pose_refine.py
++++ b/FoundationPose/learning/training/predict_pose_refine.py
 @@ -7,290 +7,206 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import functools
 -import os,sys,kornia
 -import time
@@ -1671,8 +1739,8 @@ index fabb888..35fd052 100644
 +    so3_exp_map,
 +    transform_pts,
 +)
-
-
+ 
+ 
  @torch.inference_mode()
 -def make_crop_data_batch(render_size, ob_in_cams, mesh, rgb, depth, K, crop_ratio, xyz_map, normal_map=None, mesh_diameter=None, cfg=None, glctx=None, mesh_tensors=None, dataset:PoseRefinePairH5Dataset=None):
 -  logging.info("Welcome make_crop_data_batch")
@@ -1708,13 +1776,13 @@ index fabb888..35fd052 100644
 +        mesh_tensors,
 +    )
 +    return sample_observed_crops(poses, rgb, xyz_map, *crops, render_size)
-
+ 
 -  bs = 512
 -  rgb_rs = []
 -  depth_rs = []
 -  normal_rs = []
 -  xyz_map_rs = []
-
+ 
 -  bbox2d_crop = torch.as_tensor(np.array([0, 0, cfg['input_resize'][0]-1, cfg['input_resize'][1]-1]).reshape(2,2), device='cuda', dtype=torch.float)
 -  bbox2d_ori = transform_pts(bbox2d_crop, tf_to_crops.inverse()).reshape(-1,4)
 -
@@ -1796,7 +1864,7 @@ index fabb888..35fd052 100644
 +    rendered_xyz = extra["xyz_map"].permute(0, 3, 1, 2)
 +    diameters = torch.ones(len(poses), device=poses.device) * mesh_diameter
 +    return tf_to_crops, rendered_rgb, rendered_xyz, diameters
-
+ 
 -  logging.info("warp done")
 -
 -  mesh_diameters = torch.ones((len(rgbAs)), dtype=torch.float, device='cuda')*mesh_diameter
@@ -1806,7 +1874,7 @@ index fabb888..35fd052 100644
 -  logging.info("pose batch data done")
 -
 -  return pose_data
-
+ 
 +@torch.inference_mode()
 +def sample_observed_crops(
 +    poses,
@@ -1845,8 +1913,8 @@ index fabb888..35fd052 100644
 +        poseA=poses,
 +        mesh_diameters=diameters,
 +    )
-
-
+ 
+ 
  class PoseRefinePredictor:
 -  def __init__(self,):
 -    logging.info("welcome")
@@ -2121,14 +2189,14 @@ index fabb888..35fd052 100644
 +            torch.cuda.empty_cache()
 +
 +        return poses
-diff --git a/learning/training/predict_score.py b/learning/training/predict_score.py
+diff --git a/FoundationPose/learning/training/predict_score.py b/FoundationPose/learning/training/predict_score.py
 index 6e15f62..af076f8 100644
---- a/learning/training/predict_score.py
-+++ b/learning/training/predict_score.py
+--- a/FoundationPose/learning/training/predict_score.py
++++ b/FoundationPose/learning/training/predict_score.py
 @@ -7,221 +7,153 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -import functools
 -import os,sys,kornia
 -import time
@@ -2182,7 +2250,7 @@ index 6e15f62..af076f8 100644
 -def make_crop_data_batch(render_size, ob_in_cams, mesh, rgb, depth, K, crop_ratio, normal_map=None, mesh_diameter=None, glctx=None, mesh_tensors=None, dataset:TripletH5Dataset=None, cfg=None):
 -  logging.info("Welcome make_crop_data_batch")
 -  H,W = depth.shape[:2]
-
+ 
 -  args = []
 -  method = 'box_3d'
 -  tf_to_crops = compute_crop_window_tf_batch(pts=mesh.vertices, H=H, W=W, poses=ob_in_cams, K=K, crop_ratio=crop_ratio, out_size=(render_size[1], render_size[0]), method=method, mesh_diameter=mesh_diameter)
@@ -2334,8 +2402,8 @@ index 6e15f62..af076f8 100644
 +        poseA=poses,
 +        mesh_diameters=diameters,
 +    )
-
-
+ 
+ 
  class ScorePredictor:
 -  def __init__(self, amp=True):
 -    self.amp = amp
@@ -2489,21 +2557,21 @@ index 6e15f62..af076f8 100644
 +        scores = output["score_logit"].float().reshape(-1) + 100
 +        torch.cuda.empty_cache()
 +        return scores
-diff --git a/run_demo.py b/run_demo.py
+diff --git a/FoundationPose/run_demo.py b/FoundationPose/run_demo.py
 index fc542b4..ad8c80c 100644
---- a/run_demo.py
-+++ b/run_demo.py
+--- a/FoundationPose/run_demo.py
++++ b/FoundationPose/run_demo.py
 @@ -7,7 +7,9 @@
  # license agreement from NVIDIA CORPORATION is strictly prohibited.
-
-
+ 
+ 
 -from estimater import *
 +from estimater import FoundationPose
 +from learning.training.predict_pose_refine import PoseRefinePredictor
 +from learning.training.predict_score import ScorePredictor
  from datareader import *
  import argparse
-
+ 
 @@ -38,7 +40,7 @@ if __name__=='__main__':
    scorer = ScorePredictor()
    refiner = PoseRefinePredictor()
@@ -2511,12 +2579,12 @@ index fc542b4..ad8c80c 100644
 -  est = FoundationPose(model_pts=mesh.vertices, model_normals=mesh.vertex_normals, mesh=mesh, scorer=scorer, refiner=refiner, debug_dir=debug_dir, debug=debug, glctx=glctx)
 +  est = FoundationPose(mesh=mesh, scorer=scorer, refiner=refiner, glctx=glctx)
    logging.info("estimator initialization done")
-
+ 
    reader = YcbineoatReader(video_dir=args.test_scene_dir, shorter_side=None, zfar=np.inf)
-diff --git a/run_linemod.py b/run_linemod.py
+diff --git a/FoundationPose/run_linemod.py b/FoundationPose/run_linemod.py
 index b927bc6..f08cbfd 100644
---- a/run_linemod.py
-+++ b/run_linemod.py
+--- a/FoundationPose/run_linemod.py
++++ b/FoundationPose/run_linemod.py
 @@ -16,7 +16,7 @@ from functools import partial
  from itertools import repeat
  import itertools
@@ -2527,9 +2595,9 @@ index b927bc6..f08cbfd 100644
  sys.path.append(f'{code_dir}/mycpp/build')
  import yaml
 @@ -48,7 +48,7 @@ def get_mask(reader, i_frame, ob_id, detect_type):
-
-
-
+ 
+ 
+ 
 -def run_pose_estimation_worker(reader, i_frames, est:FoundationPose=None, debug=0, ob_id=None, device='cuda:0'):
 +def run_pose_estimation_worker(reader, i_frames, est:FoundationPose, debug, ob_id, device, debug_dir):
    torch.cuda.set_device(device)
@@ -2538,7 +2606,7 @@ index b927bc6..f08cbfd 100644
 @@ -63,17 +63,13 @@ def run_pose_estimation_worker(reader, i_frames, est:FoundationPose=None, debug=
      id_str = reader.id_strs[i_frame]
      H,W = color.shape[:2]
-
+ 
 -    debug_dir =est.debug_dir
 -
      ob_mask = get_mask(reader, i_frame, ob_id, detect_type=detect_type)
@@ -2546,26 +2614,26 @@ index b927bc6..f08cbfd 100644
        logging.info("ob_mask not found, skip")
        result[video_id][id_str][ob_id] = np.eye(4)
        return result
-
+ 
 -    est.gt_pose = reader.get_gt_pose(i_frame, ob_id)
 -
 -    pose = est.register(K=reader.K, rgb=color, depth=depth, ob_mask=ob_mask, ob_id=ob_id)
 +    pose = est.register(K=reader.K, rgb=color, depth=depth, ob_mask=ob_mask)
      logging.info(f"pose:\n{pose}")
-
+ 
      if debug>=3:
 @@ -94,11 +90,12 @@ def run_pose_estimation():
    debug = opt.debug
    use_reconstructed_mesh = opt.use_reconstructed_mesh
    debug_dir = opt.debug_dir
 +  os.makedirs(debug_dir, exist_ok=True)
-
+ 
    res = NestDict()
    glctx = dr.RasterizeCudaContext()
    mesh_tmp = trimesh.primitives.Box(extents=np.ones((3)), transform=np.eye(4)).to_mesh()
 -  est = FoundationPose(model_pts=mesh_tmp.vertices.copy(), model_normals=mesh_tmp.vertex_normals.copy(), symmetry_tfs=None, mesh=mesh_tmp, scorer=None, refiner=None, glctx=glctx, debug_dir=debug_dir, debug=debug)
 +  est = FoundationPose(mesh=mesh_tmp, symmetry_tfs=None, scorer=None, refiner=None, glctx=glctx)
-
+ 
    for ob_id in reader_tmp.ob_ids:
      ob_id = int(ob_id)
 @@ -113,10 +110,10 @@ def run_pose_estimation():
@@ -2574,17 +2642,17 @@ index b927bc6..f08cbfd 100644
      video_id = reader.get_video_id()
 -    est.reset_object(model_pts=mesh.vertices.copy(), model_normals=mesh.vertex_normals.copy(), symmetry_tfs=symmetry_tfs, mesh=mesh)
 +    est.reset_object(mesh, symmetry_tfs=symmetry_tfs)
-
+ 
      for i in range(len(reader.color_files)):
 -      args.append((reader, [i], est, debug, ob_id, "cuda:0"))
 +      args.append((reader, [i], est, debug, ob_id, "cuda:0", debug_dir))
-
+ 
      outs = []
      for arg in args:
-diff --git a/run_ycb_video.py b/run_ycb_video.py
+diff --git a/FoundationPose/run_ycb_video.py b/FoundationPose/run_ycb_video.py
 index 5a5968b..69dc2ab 100644
---- a/run_ycb_video.py
-+++ b/run_ycb_video.py
+--- a/FoundationPose/run_ycb_video.py
++++ b/FoundationPose/run_ycb_video.py
 @@ -10,7 +10,7 @@
  from Utils import *
  import json,uuid,joblib,os,sys,argparse
@@ -2595,9 +2663,9 @@ index 5a5968b..69dc2ab 100644
  sys.path.append(f'{code_dir}/mycpp/build')
  import yaml
 @@ -40,12 +40,11 @@ def get_mask(reader, i_frame, ob_id, detect_type):
-
-
-
+ 
+ 
+ 
 -def run_pose_estimation_worker(reader, i_frames, est:FoundationPose, debug=False, ob_id=None, device:int=0):
 +def run_pose_estimation_worker(reader, i_frames, est:FoundationPose, debug, ob_id, device, debug_dir):
    result = NestDict()
@@ -2605,42 +2673,78 @@ index 5a5968b..69dc2ab 100644
    est.to_device(f'cuda:{device}')
    est.glctx = dr.RasterizeCudaContext(device)
 -  debug_dir = est.debug_dir
-
+ 
    for i in range(len(i_frames)):
      i_frame = i_frames[i]
 @@ -64,8 +63,7 @@ def run_pose_estimation_worker(reader, i_frames, est:FoundationPose, debug=False
        continue
      ob_mask = get_mask(reader, i_frame, ob_id, detect_type=detect_type)
-
+ 
 -    est.gt_pose = reader.get_gt_pose(i_frame, ob_id)
 -    pose = est.register(K=reader.K, rgb=color, depth=depth, ob_mask=ob_mask, ob_id=ob_id, iteration=5)
 +    pose = est.register(K=reader.K, rgb=color, depth=depth, ob_mask=ob_mask, iteration=5)
      logging.info(f"pose:\n{pose}")
-
-
+ 
+ 
 @@ -87,11 +85,12 @@ def run_pose_estimation():
    debug = opt.debug
    use_reconstructed_mesh = opt.use_reconstructed_mesh
    debug_dir = opt.debug_dir
 +  os.makedirs(debug_dir, exist_ok=True)
-
+ 
    reader_tmp = YcbVideoReader(video_dirs[0])
    glctx = dr.RasterizeCudaContext()
    mesh_tmp = trimesh.primitives.Box(extents=np.ones((3)), transform=np.eye(4))
 -  est = FoundationPose(model_pts=mesh_tmp.vertices.copy(), model_normals=mesh_tmp.vertex_normals.copy(), symmetry_tfs=None, mesh=mesh_tmp, scorer=None, refiner=None, glctx=glctx, debug_dir=debug_dir, debug=debug)
 +  est = FoundationPose(mesh=mesh_tmp, symmetry_tfs=None, scorer=None, refiner=None, glctx=glctx)
-
+ 
    ob_ids = reader_tmp.ob_ids
-
+ 
 @@ -113,9 +112,9 @@ def run_pose_estimation():
        for i in range(len(reader.color_files)):
          if not reader.is_keyframe(i):
            continue
 -        args.append((reader, [i], est, debug, ob_id, 0))
 +        args.append((reader, [i], est, debug, ob_id, 0, debug_dir))
-
+ 
 -    est.reset_object(model_pts=mesh.vertices.copy(), model_normals=mesh.vertex_normals.copy(), symmetry_tfs=symmetry_tfs, mesh=mesh)
 +    est.reset_object(mesh, symmetry_tfs=symmetry_tfs)
      outs = []
      for arg in args:
        out = run_pose_estimation_worker(*arg)
+diff --git a/src/utils/kalman_filter_6d.py b/src/utils/kalman_filter_6d.py
+index 004b786..ac75f82 100644
+--- a/src/utils/kalman_filter_6d.py
++++ b/src/utils/kalman_filter_6d.py
+@@ -75,10 +75,11 @@ class KalmanFilter6D(object):
+         covariance = np.diag(np.square(std))
+         return mean, covariance
+ 
+-    def predict(self, mean, covariance):
++    def predict(self, mean, covariance, dt):
+         """Run Kalman filter prediction step"""
++        self._motion_mat[:6, 6:] = np.eye(6) * dt
+         scale_xyz = mean[2]     
+-        scale_rot = mean[5]     
++        scale_rot = max(np.linalg.norm(mean[3:6]), 1e-5)
+         
+         std_pos = [
+             self._std_weight_trans * scale_xyz,
+@@ -97,7 +98,7 @@ class KalmanFilter6D(object):
+             self._std_weight_vel_rot * scale_rot,
+             self._std_weight_vel_rot * scale_rot,
+         ]
+-        motion_cov = np.diag(np.square(np.r_[std_pos, std_vel]))
++        motion_cov = np.diag(np.square(np.r_[std_pos, std_vel])) * self._motion_mat[0, 6]
+         mean = np.dot(mean, self._motion_mat.T)
+         # accumulate the variance
+         covariance = np.linalg.multi_dot((
+@@ -109,7 +110,7 @@ class KalmanFilter6D(object):
+         """Project state to measurement space"""
+         # Initialize uncertainties
+         scale_xyz = mean[2]     
+-        scale_rot = mean[5]     
++        scale_rot = max(np.linalg.norm(mean[3:6]), 1e-5)
+         
+         std = [
+             self.measurement_noise_scale * self._std_weight_trans * scale_xyz,

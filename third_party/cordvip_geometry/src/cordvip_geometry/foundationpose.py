@@ -82,7 +82,7 @@ class FoundationPoseTracker:
             self.estimator.tf_to_centered_mesh.detach().cpu().numpy()
         )
 
-    def register(self, rgb, depth_m, intrinsics, mask, *, quick=False):
+    def register(self, rgb, depth_m, intrinsics, mask, *, quick=False, iteration=10):
         import torch
 
         estimator = self.estimator
@@ -100,7 +100,7 @@ class FoundationPoseTracker:
                     rgb=rgb,
                     depth=depth_m,
                     ob_mask=mask,
-                    iteration=2 if quick else 5,
+                    iteration=2 if quick else iteration,
                 )
         finally:
             estimator.rot_grid = rotations
@@ -108,79 +108,16 @@ class FoundationPoseTracker:
             raise TrackingFailure(
                 "FoundationPose registration did not initialize tracking"
             )
+        # 原生 pose_last 只用于判断注册是否成功；SceneTracker 持有已验证位姿。
+        estimator.pose_last = None
         return pose
-
-
-def _project_center(centered_pose, intrinsics, image_shape):
-    x, y, z = centered_pose[:3, 3]
-    fx, fy = intrinsics[0, 0], intrinsics[1, 1]
-    if not (0 < z < np.inf and 0 < fx < np.inf and 0 < fy < np.inf):
-        return None
-    u = x / z * fx + intrinsics[0, 2]
-    v = y / z * fy + intrinsics[1, 2]
-    height, width = image_shape
-    return (u, v) if 0 <= u < width and 0 <= v < height else None
-
-
-def _box_geometry(box_xyxy):
-    # OSTrack 适配器和已通过深度校验的 Mask 提供图像内非空框。
-    left = np.asarray(box_xyxy[:2])
-    size = np.asarray(box_xyxy[2:]) - left
-    return left + size / 2, size
-
-
-def bbox_center_offset(centered_pose, intrinsics, mask_box, image_shape, *, tracker_box=None):
-    """验证 Mask 框中的物体中心，再将它表达在同帧的跟踪框内。"""
-    pixel = _project_center(centered_pose, intrinsics, image_shape)
-    if pixel is None:
-        return None
-    mask_center, mask_size = _box_geometry(mask_box)
-    offset = (mask_center - pixel) / mask_size
-    if not np.all(np.abs(offset) <= 0.5):
-        return None
-    if tracker_box is None:
-        return offset
-    center, size = _box_geometry(tracker_box)
-    # 两个框共用同一像素锚点，后续先验按 OSTrack 的宽高还原。
-    offset = (center - pixel) / size
-    return offset if np.all(np.abs(offset) <= 0.5) else None
-
-
-def xy_prior_delta(centered_pose, intrinsics, box_xyxy, offset, image_shape, gain):
-    """以相机系米制单位修正居中原点的 XY，限制异常框的影响。"""
-    pixel = _project_center(centered_pose, intrinsics, image_shape)
-    if pixel is None:
-        return np.zeros(2)
-    center, size = _box_geometry(box_xyxy)
-    limit = size / 2
-    error = np.clip(center - offset * size - pixel, -limit, limit)
-    focal = np.array((intrinsics[0, 0], intrinsics[1, 1]))
-    return gain * error * centered_pose[2, 3] / focal
-
-
-def refinement_xy_delta(
-    centered_pose, intrinsics, image_shape, box, offset, gain, predicted_xy, max_delta_m,
-):
-    """在运动预测上计算二维框残差，合成一个有界的相机系平移。"""
-    delta = np.zeros(2)
-    if predicted_xy is not None:
-        delta = predicted_xy - centered_pose[:2, 3]
-        centered_pose = centered_pose.copy()
-        centered_pose[:2, 3] = predicted_xy
-    if box is not None and offset is not None and gain:
-        delta += xy_prior_delta(centered_pose, intrinsics, box, offset, image_shape, gain)
-    if predicted_xy is not None:
-        distance = np.linalg.norm(delta)
-        if distance > max_delta_m:
-            delta *= max_delta_m / distance
-    return delta
 
 
 def track_objects(
     trackers, rgb, depth_m, intrinsics, frame_cache, *,
-    xy_deltas=None, seed_poses=None,
+    seed_poses, iteration=3,
 ):
-    """合批生成候选。传入显式相机系初值时保留 pose_last。"""
+    """从显式初值合批生成候选，不改变已接受的跟踪状态。"""
     import torch
     from learning.training.predict_pose_refine import (
         render_crops,
@@ -190,19 +127,13 @@ def track_objects(
     names = list(trackers)
     estimators = [tracker.estimator for tracker in trackers.values()]
     refiner = estimators[0].refiner
-    if seed_poses is None:
-        poses = torch.cat([estimator.pose_last.reshape(1, 4, 4) for estimator in estimators])
-    else:
-        centered = [seed_poses[name] @ tracker.object_from_center for name, tracker in trackers.items()]
-        poses = torch.as_tensor(np.stack(centered), device="cuda", dtype=torch.float32)
+    centered = [seed_poses[name] @ tracker.object_from_center for name, tracker in trackers.items()]
+    poses = torch.as_tensor(np.stack(centered), device="cuda", dtype=torch.float32)
     with torch.inference_mode():
-        if xy_deltas:
-            deltas = np.asarray([xy_deltas.get(name, (0, 0)) for name in names], dtype=np.float32)
-            poses[:, :2, 3] += poses.new_tensor(deltas)
         rgb_tensor, xyz_map = prepare_tracking_frame(
             rgb, depth_m, intrinsics, refiner.cfg.input_resize, frame_cache
         )
-        for _ in range(2):
+        for _ in range(iteration):
             crops = [
                 render_crops(
                     refiner.cfg.input_resize,
@@ -240,7 +171,4 @@ def track_objects(
         )
         output = (poses @ mesh_transforms).cpu().numpy()
 
-    if seed_poses is None:
-        for index, estimator in enumerate(estimators):
-            estimator.pose_last = poses[index : index + 1]
     return dict(zip(names, output))

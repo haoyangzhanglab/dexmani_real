@@ -8,7 +8,7 @@ if [[ "${1:-}" == "--workspace" ]]; then
 fi
 cordvip_library="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cordvip_operation=tracking
-if [[ "${1:-}" == "reconstruction" || "${1:-}" == "ostrack" ]]; then
+if [[ "${1:-}" == "reconstruction" ]]; then
     cordvip_operation="$1"
     shift
 fi
@@ -16,16 +16,14 @@ fi
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     cat <<'USAGE'
 用法：conda activate real_robot
-      bash third_party/cordvip_geometry/scripts/install_perception.sh [--workspace PATH] [reconstruction|ostrack]
+      bash third_party/cordvip_geometry/scripts/install_perception.sh [--workspace PATH] [reconstruction]
 
-默认安装跟踪依赖，获取 Grounded-SAM-2、FoundationPose、nvdiffrast 和 OSTrack，
+默认安装跟踪依赖，获取 Grounded-SAM-2、FoundationPose++（含 Cutie）和 nvdiffrast，
 应用推理补丁并编译扩展。需要 conda CUDA 编译器及头文件、CMake、C++、
 系统 Boost（system/program_options）和 OpenMP 开发文件。
 
 reconstruction：在已完成跟踪安装的同一环境中获取 Hunyuan3D，
 应用分层解码补丁并安装重建依赖。
-
-ostrack：单独安装 OSTrack 源码和推理依赖。
 
 源码按固定 revision 获取。已有目录须为 Git 工作树根目录，HEAD 匹配固定
 revision 时复用本地修改。版本不符或补丁冲突时退出。
@@ -108,18 +106,7 @@ apply_source_patch() {
     fi
 }
 
-install_ostrack() {
-    checkout_source OSTrack https://github.com/botaoye/OSTrack.git 33b5e12586216b7fd0e95d255bd01ba44cbec759
-    apply_source_patch OSTrack ostrack_inference.patch
-    "$cordvip_python" -m pip install --no-deps easydict==1.13 timm==1.0.19
-    printf 'OSTrack 推理源码已安装。将官方 OSTrack-256 权重放到 third_party/weights/ostrack/OSTrack_ep0300.pth.tar。\n'
-}
-
 mkdir -p third_party
-if [[ "$cordvip_operation" == ostrack ]]; then
-    install_ostrack
-    exit 0
-fi
 
 cordvip_constraints="$(mktemp)"
 trap 'rm -f "$cordvip_constraints"' EXIT
@@ -140,16 +127,16 @@ if [[ "$cordvip_operation" == reconstruction ]]; then
     printf '重建依赖安装完成。下载模型：python -m cordvip_geometry download --models shape\n'
 else
     checkout_source Grounded-SAM-2 https://github.com/IDEA-Research/Grounded-SAM-2.git b7a9c29f196edff0eb54dbe14588d7ae5e3dde28
-    checkout_source FoundationPose https://github.com/NVlabs/FoundationPose.git a1b694b83e633c2cb6115b9063d940a687759392
+    checkout_source FoundationPose-plus-plus https://github.com/teal024/FoundationPose-plus-plus.git 58aa7154de23ae86d542366858fc6bcca3b747b0
+    apply_source_patch FoundationPose-plus-plus foundationpose_plus_plus_inference.patch
     checkout_source nvdiffrast https://github.com/NVlabs/nvdiffrast.git 253ac4fcea7de5f396371124af597e6cc957bfae
 
     apply_source_patch Grounded-SAM-2 sam2_inference.patch
-    apply_source_patch FoundationPose foundationpose_inference.patch
-    install_ostrack
 
     "$cordvip_python" -m pip install \
         --constraint "$cordvip_constraints" \
         hydra-core==1.3.5 \
+        einops==0.8.2 \
         iopath==0.1.10 \
         ninja==1.13.2 \
         kornia==0.7.3 \
@@ -175,11 +162,11 @@ from pathlib import Path
 print(Path(sysconfig.get_path('purelib')) / 'cmeel.prefix')
 PY
     )"
-    cmake -S third_party/FoundationPose/mycpp -B third_party/FoundationPose/mycpp/build \
+    cmake -S third_party/FoundationPose-plus-plus/FoundationPose/mycpp -B third_party/FoundationPose-plus-plus/FoundationPose/mycpp/build \
         -DPYTHON_EXECUTABLE="$cordvip_python" \
         -Dpybind11_DIR="$cordvip_pybind_dir" \
         -DCMAKE_PREFIX_PATH="$cordvip_cmeel_prefix"
-    cmake --build third_party/FoundationPose/mycpp/build -j"$MAX_JOBS"
+    cmake --build third_party/FoundationPose-plus-plus/FoundationPose/mycpp/build -j"$MAX_JOBS"
     printf '跟踪依赖编译完成。下载模型：python -m cordvip_geometry download\n'
-    printf 'FoundationPose 权重另放于 third_party/FoundationPose/weights/，见后端 README。\n'
+    printf 'FoundationPose 权重另放于 third_party/FoundationPose-plus-plus/FoundationPose/weights/，见后端 README。\n'
 fi
