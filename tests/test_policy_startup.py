@@ -1,21 +1,40 @@
 """策略准备使用设备替身；不连接机器人或加载跟踪权重。"""
 
+import sys
 from concurrent.futures import Future
 from multiprocessing import get_context
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
 from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real.config.real import RealConfig
 from dexmani_real.config.sensor import CameraConfig
 from dexmani_real.deployment.inference import PolicyWorker
 from dexmani_real.deployment.rollout import Rollout
+from dexmani_real.deployment.session import PolicySession
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
 from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.runtime.observation import ObservationNeeds
 from dexmani_real.runtime.state import SessionState
+
+
+def test_invalid_raw_task_label_stops_before_device_setup(tmp_path, monkeypatch):
+    model = Mock(info=SimpleNamespace(task_name=' '))
+    monkeypatch.setitem(sys.modules, 'dexmani_policy.deployment', SimpleNamespace(load_policy=lambda *a, **kw: model))
+    session = PolicySession(RealConfig(), 'model.pt', record_raw=True, output_root=tmp_path)
+    session.keyboard = Mock()
+    session.start_devices = Mock()
+
+    assert session.run() == 1
+    assert len(session.errors) == 1 and 'task_label' in session.errors[0]['message']
+    session.start_devices.assert_not_called()
+    model.close.assert_called_once()
+    assert session.robot is None and not any(tmp_path.iterdir())
 
 
 @pytest.fixture
@@ -142,30 +161,33 @@ def test_policy_worker_first_prediction_still_resets_episode():
         worker.close().result(timeout=5)
 
 
-def test_recording_starts_after_warmup_and_before_fresh_admission(preparation, monkeypatch):
+def test_recording_starts_after_warmup_and_before_fresh_admission(preparation, monkeypatch, tmp_path):
     import dexmani_real.deployment.rollout as module
 
     rollout, events, _, _ = preparation
     rollout.record_raw = True
-    rollout.output_dir = None
-    rollout.camera_snapshot = None
-    rollout.effective_parameters = {}
+    rollout.output_dir = tmp_path
+    rollout.camera_snapshot = CameraSnapshot('cam', CameraIntrinsics(8, 6, 5, 5, 4, 3, 'none', (0,) * 5), .001, None)
+    rollout.effective_parameters = {'seed': 7}
     rollout.policy_info.task_name = 'test'
-    rollout.robot.hand = SimpleNamespace(
-        crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={},
-    )
+    rollout.robot.hand = Mock()
 
     class Recorder:
-        def __init__(self, *args, **kwargs):
+        def __init__(self, data_dir, *, control_hz, hand):
             assert rollout.model.warmed_up
             assert rollout.started_ns == 0
+            assert data_dir == tmp_path and control_hz == 16 and hand is rollout.robot.hand
             events.append('recorder')
 
         def start(self, **kwargs):
+            assert rollout.recorder is self
+            assert kwargs == {
+                'task_label': 'test', 'collection_source': 'policy_rollout', 'episode_index': 1,
+                'camera_snapshot': rollout.camera_snapshot, 'effective_parameters': {'seed': 7},
+            }
             events.append('recording')
 
     monkeypatch.setattr(module, 'EpisodeRecorder', Recorder)
-    monkeypatch.setattr(module, 'episode_recording_metadata', lambda *a, **kw: {})
     rollout.prepare(lambda: None)
     position = events.index('recording')
     assert events[position + 1][0] == 'observation'

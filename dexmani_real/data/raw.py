@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
+from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -152,9 +153,9 @@ def camera_metadata(camera: CameraSnapshot) -> dict[str, object]:
     return values
 
 
-def robot_recording_parameters(runtime: RealConfig) -> dict[str, dict[str, object]]:
-    """提取 Arm/Hand 的录制参数白名单。"""
-    return {
+def robot_recording_parameters(runtime: RealConfig, *, action_mode: str) -> dict[str, dict[str, object]]:
+    """记录当前动作模式使用的机器人参数。"""
+    parameters = {
         "arm": {name: getattr(runtime.arm, name) for name in (
             "ip", "collision_sensitivity", "tcp_load_mass_kg", "tcp_load_cog_mm",
             "joint_limit_lower", "joint_limit_upper", "max_joint_velocity_deg_per_s",
@@ -170,24 +171,13 @@ def robot_recording_parameters(runtime: RealConfig) -> dict[str, dict[str, objec
             "baudrate" if runtime.hand.comm_type == "serial" else "ethercat_slave_position",
         )},
     }
-
-
-def episode_recording_metadata(
-    camera_snapshot: CameraSnapshot,
-    effective_parameters: Mapping[str, object],
-    *,
-    tactile_reset: Mapping[str, object],
-    tactile_calibration: Mapping[str, object],
-) -> dict[str, object]:
-    """相机标定存于顶层，实验参数与触觉校准存于 JSON。"""
-    metadata = camera_metadata(camera_snapshot)
-    parameters = {
-        **effective_parameters,
-        "tactile_reset": tactile_reset,
-        "tactile_calibration": tactile_calibration,
-    }
-    metadata["effective_parameters"] = json.dumps(parameters, allow_nan=False)
-    return metadata
+    if action_mode == "eef":
+        parameters["motion"] = asdict(runtime.motion)
+        parameters["environment"] = {
+            "workspace": asdict(runtime.environment.workspace),
+            "eef_workspace_tolerance_m": runtime.environment.eef_workspace_tolerance_m,
+        }
+    return parameters
 
 
 def positive_metadata_scalar(meta, key):
@@ -202,36 +192,6 @@ def decode_camera_extrinsic(meta):
         np.asarray(meta["camera_T_xarm_base_from_color"]).reshape(4, 4),
         label="camera_T_xarm_base_from_color",
     )
-
-
-def decode_camera_metadata(meta, *, include_depth=True, include_extrinsics=True) -> CameraSnapshot:
-    model = meta["camera_color_distortion_model"]
-    if not isinstance(model, str):
-        raise RawDataError("Raw camera_color_distortion_model must be a string")
-    coeffs = np.asarray(meta["camera_color_distortion_coeffs"])
-    if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu":
-        raise RawDataError("camera_color_distortion_coeffs must contain five numeric values")
-    matrix = parse_camera_matrix(meta["camera_color_intrinsics"])
-    color = CameraIntrinsics(
-        width=np.asarray(meta["camera_color_width"]).item(),
-        height=np.asarray(meta["camera_color_height"]).item(),
-        fx=float(matrix[0, 0]),
-        fy=float(matrix[1, 1]),
-        ppx=float(matrix[0, 2]),
-        ppy=float(matrix[1, 2]),
-        distortion_model=model,
-        distortion_coeffs=tuple(coeffs),
-    )
-    transform = None
-    if include_extrinsics and "camera_T_xarm_base_from_color" in meta:
-        transform = decode_camera_extrinsic(meta)
-    scale = None
-    if include_depth:
-        mode = meta["camera_payload_mode"]
-        if not isinstance(mode, str) or mode != "depth_to_color_aligned_rgbd":
-            raise RawDataError(f"Raw camera_payload_mode must be depth_to_color_aligned_rgbd, got {mode!r}")
-        scale = positive_metadata_scalar(meta, "depth_scale")
-    return CameraSnapshot(None, color, scale, transform)
 
 
 _RGB_TIME_BASE = Fraction(1, 1_000_000_000)
@@ -631,10 +591,32 @@ class RawReader:
         """由逐物体掩码计算所选前缀的整帧有效性。"""
         return self.hoi_file["object_valid"][:stop].all(axis=1)
 
-    def read_camera(self, *, include_depth=True, include_extrinsics=True) -> CameraSnapshot:
-        return decode_camera_metadata(
-            self.meta, include_depth=include_depth, include_extrinsics=include_extrinsics,
+    def read_camera(self, *, include_depth: bool = True, include_extrinsics: bool = True) -> CameraSnapshot:
+        meta = self.meta
+        model = meta["camera_color_distortion_model"]
+        if not isinstance(model, str):
+            raise RawDataError("Raw camera_color_distortion_model must be a string")
+        coeffs = np.asarray(meta["camera_color_distortion_coeffs"])
+        if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu":
+            raise RawDataError("camera_color_distortion_coeffs must contain five numeric values")
+        matrix = parse_camera_matrix(meta["camera_color_intrinsics"])
+        color = CameraIntrinsics(
+            width=np.asarray(meta["camera_color_width"]).item(),
+            height=np.asarray(meta["camera_color_height"]).item(),
+            fx=float(matrix[0, 0]), fy=float(matrix[1, 1]),
+            ppx=float(matrix[0, 2]), ppy=float(matrix[1, 2]),
+            distortion_model=model, distortion_coeffs=tuple(coeffs),
         )
+        transform = None
+        if include_extrinsics and "camera_T_xarm_base_from_color" in meta:
+            transform = decode_camera_extrinsic(meta)
+        scale = None
+        if include_depth:
+            mode = meta["camera_payload_mode"]
+            if not isinstance(mode, str) or mode != "depth_to_color_aligned_rgbd":
+                raise RawDataError(f"Raw camera_payload_mode must be depth_to_color_aligned_rgbd, got {mode!r}")
+            scale = positive_metadata_scalar(meta, "depth_scale")
+        return CameraSnapshot(meta.get("camera_serial"), color, scale, transform)
 
     def validate_joint_metadata(self, device, joint_names) -> None:
         if self.meta["joint_units"] != "rad":

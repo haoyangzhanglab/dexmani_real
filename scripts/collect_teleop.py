@@ -48,7 +48,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--vr-transform", default=None, help="Explicit VR alignment JSON")
     parser.add_argument(
-        "--camera-calibration", default=None, help="Explicit camera extrinsics JSON"
+        "--camera-calibration", type=Path,
+        help="Extrinsics JSON keyed by camera serial for Raw recording. A supplied file must contain the active camera.",
     )
     parser.add_argument("--timing-output", type=Path, metavar="PATH", help="退出后保存遥操作时序诊断 JSON")
     args = parser.parse_args(argv)

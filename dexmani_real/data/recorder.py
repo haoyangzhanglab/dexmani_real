@@ -1,19 +1,25 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Full, Queue
+from typing import TYPE_CHECKING, Literal
 
-from dexmani_real.data.raw import RawWriter, validate_task_label
+from dexmani_real.data.raw import RawWriter, camera_metadata, validate_task_label
 from dexmani_real.robot.commands import RobotCommand
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.utils.io import publish
+
+if TYPE_CHECKING:
+    from dexmani_real.geometry.camera import CameraSnapshot
+    from dexmani_real.robot.xhand.driver import XHand
 
 logger = logging.getLogger(__name__)
 RECORDER_START_TIMEOUT_S = 10.0
@@ -72,7 +78,7 @@ class RecordingCompletion:
 class EpisodeRecorder:
     """每段独占一个 writer。主线程确定处置意图并缓存最终决定。"""
 
-    def __init__(self, data_dir, *, control_hz, read_xhand_crc: Callable[[], dict[str, int]]):
+    def __init__(self, data_dir, *, control_hz, hand: XHand):
         self.data_dir = Path(data_dir)
         self.control_hz = float(control_hz)
         self.thread: threading.Thread | None = None
@@ -88,8 +94,8 @@ class EpisodeRecorder:
         self.staging_path: Path | None = None
         self.published_path: Path | None = None
         self.writer: RawWriter | None = None
-        self.read_xhand_crc = read_xhand_crc
-        self.initial_xhand_crc = read_xhand_crc()
+        self.hand = hand
+        self.initial_xhand_crc: dict[str, int] = {}
 
     @property
     def written_frames(self):
@@ -146,14 +152,25 @@ class EpisodeRecorder:
     def start(
         self,
         *,
-        task_label,
-        collection_source,
-        metadata,
+        task_label: str,
+        collection_source: Literal["teleop", "policy_rollout"],
+        camera_snapshot: CameraSnapshot,
+        effective_parameters: Mapping[str, object],
         episode_index: int | None = None,
     ):
         try:
             validate_task_label(task_label)
-            metadata = dict(metadata, task_label=task_label, collection_source=collection_source)
+            self.initial_xhand_crc = self.hand.crc_counts.copy()
+            metadata = {
+                **camera_metadata(camera_snapshot),
+                "task_label": task_label,
+                "collection_source": collection_source,
+                "effective_parameters": json.dumps({
+                    **effective_parameters,
+                    "tactile_reset": self.hand.tactile_reset_metadata,
+                    "tactile_calibration": self.hand.tactile_calibration_metadata,
+                }, allow_nan=False),
+            }
             self.data_dir.mkdir(parents=True, exist_ok=True)
             name = (
                 f"episode_{time.strftime('%Y%m%d_%H%M%S')}"
@@ -214,8 +231,7 @@ class EpisodeRecorder:
         if self.completion is not None:
             return self.completion
         if self.finish_request is None:
-            counts = self.read_xhand_crc()
-            delta = {key: count - self.initial_xhand_crc[key] for key, count in counts.items()}
+            delta = {key: self.hand.crc_counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
             self.finish_request = _FinishRequest(save, reason, time.monotonic() + RECORDER_STOP_TIMEOUT_S, delta)
         request = self.finish_request
 

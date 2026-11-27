@@ -13,7 +13,6 @@ from typing import Literal, cast
 import numpy as np
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
-from dexmani_real.data.raw import episode_recording_metadata
 from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
 from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
@@ -353,17 +352,12 @@ class Rollout:
             if not self.preparation_valid():
                 raise OperationCancelled("cancelled before recorder start")
             self.recorder = EpisodeRecorder(
-                self.output_dir, control_hz=1 / self.execution.control_dt_s,
-                read_xhand_crc=self.robot.hand.crc_counts.copy,
-            )
-            metadata = episode_recording_metadata(
-                self.camera_snapshot, self.effective_parameters,
-                tactile_reset=self.robot.hand.tactile_reset_metadata,
-                tactile_calibration=self.robot.hand.tactile_calibration_metadata,
+                self.output_dir, control_hz=1 / self.execution.control_dt_s, hand=self.robot.hand,
             )
             self.recorder.start(
-                task_label=self.policy_info.task_name,
-                episode_index=self.result.index, collection_source="policy_rollout", metadata=metadata,
+                task_label=self.policy_info.task_name, collection_source="policy_rollout",
+                camera_snapshot=self.camera_snapshot, effective_parameters=self.effective_parameters,
+                episode_index=self.result.index,
             )
             # writer 初始化期间设备保持停止，准备运动前重新等候新反馈。
             if self.start_observation(poll_operator, after_ns=time.monotonic_ns()) is None:

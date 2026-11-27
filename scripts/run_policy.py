@@ -86,7 +86,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Without either option, results go to the terminal."
         ),
     )
-    parser.add_argument("--camera-calibration", type=Path, default=None)
+    parser.add_argument(
+        "--camera-calibration", type=Path,
+        help="Extrinsics JSON keyed by camera serial. Used for point clouds, camera_extrinsic inputs or Raw recording.",
+    )
     parser.add_argument(
         "--task-dir", type=Path, default=None,
         help="HOI task assets directory; required by HOI policies; relative to cwd, supports ~",

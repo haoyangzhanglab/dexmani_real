@@ -18,7 +18,11 @@ from dexmani_real.config.deployment import (
     DEFAULT_NUM_EPISODES,
 )
 from dexmani_real.control.actions import ActionMapper
-from dexmani_real.data.raw import camera_metadata, robot_recording_parameters
+from dexmani_real.data.raw import (
+    camera_metadata,
+    robot_recording_parameters,
+    validate_task_label,
+)
 from dexmani_real.data.recorder import format_recording_result
 from dexmani_real.deployment.inference import (
     MODEL_SHUTDOWN_TIMEOUT_S,
@@ -31,7 +35,7 @@ from dexmani_real.deployment.preflight import (
     resolve_deployment_config,
 )
 from dexmani_real.deployment.rollout import EpisodeResult, Rollout, utc_now
-from dexmani_real.ipc.sensors import SensorChannels, snapshot_camera_parameters
+from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.perception.hoi import build_tracking_config, load_hoi_task
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
@@ -47,7 +51,6 @@ from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
-    CAMERA_READY_TIMEOUT_S,
     POINTCLOUD_READY_TIMEOUT_S,
     BackgroundShutdownTimeout,
     SensorWorkers,
@@ -58,7 +61,10 @@ from dexmani_real.runtime.state import (
     RunEndReason,
     SessionState,
 )
-from dexmani_real.sensor.realsense import run_camera
+from dexmani_real.utils.camera_calibrate.extrinsics import (
+    load_camera_extrinsics,
+    load_optional_camera_extrinsics,
+)
 from dexmani_real.utils.io import write_json, write_yaml
 from dexmani_real.utils.log import configure_logging, error_detail
 from dexmani_real.utils.table_plane import load_table_plane, resolve_table_plane_path
@@ -144,14 +150,14 @@ class PolicySession:
     def save_run_config(self):
         if self.output_dir is None:
             return
+        camera = self.camera_snapshot
         payload = {
             "effective_parameters": self.effective_parameters,
             "training_processing": self.info.data_processing,
             "actual_processing": self.actual_processing,
-            "camera_calibration_path": str(self.camera_calibration_path or CAMERAS_PATH),
-            "effective_camera": ({"camera_T_xarm_base_from_color": None,
-                                  **camera_metadata(self.camera_snapshot)}
-                                 if self.camera_snapshot is not None else None),
+            "camera_calibration_path": (str(self.camera_calibration_path or CAMERAS_PATH)
+                                        if camera is not None and camera.T_xarm_base_from_color is not None else None),
+            "effective_camera": camera_metadata(camera) if camera is not None else None,
             "table_plane_path": (str(resolve_table_plane_path(self.runtime.environment.table_plane_path))
                                  if self.table_plane_abcd is not None else None),
             "num_episodes": self.num_episodes, "max_duration_s": self.max_duration_s,
@@ -212,6 +218,8 @@ class PolicySession:
         )
         self.model.load()
         self.info = wait_for_model(self.model, stage="policy model load", service=self.check_startup)
+        if self.record_raw:
+            validate_task_label(self.info.task_name)
         declared_execution = self.runtime.execution
         self.runtime = resolve_deployment_config(self.info, self.runtime)
         self.observations = ObservationBuilder(self.info, self.runtime)
@@ -249,18 +257,10 @@ class PolicySession:
             "seed": self.seed, "device": self.device,
             "max_duration_s": self.max_duration_s,
             "execution": execution,
-            **robot_recording_parameters(runtime),
+            **robot_recording_parameters(runtime, action_mode=self.info.action_mode),
         }
         if needs.hoi:
             self.effective_parameters["hoi_tracking"] = asdict(self.hoi_tracking)
-        if self.info.action_mode == "eef":
-            self.effective_parameters.update(
-                motion=asdict(runtime.motion),
-                environment={
-                    "workspace": asdict(runtime.environment.workspace),
-                    "eef_workspace_tolerance_m": runtime.environment.eef_workspace_tolerance_m,
-                },
-            )
         if camera_required:
             self.effective_parameters["camera_config"] = asdict(runtime.camera)
         self.action_mapper = ActionMapper.for_mode(
@@ -318,21 +318,12 @@ class PolicySession:
         robot.stop()
         self.check_startup()
         if self.sensors.channels is not None:
-            self.sensors.start(
-                self.process_context.Process(
-                    name="camera",
-                    target=run_camera,
-                    args=(self.sensors.channels, self.runtime.camera),
-                ),
-                ring=self.sensors.channels.camera_ring,
-                timeout_s=CAMERA_READY_TIMEOUT_S,
-                may_start=self.startup_allowed,
-            )
-            needs_extrinsics = needs.hoi or needs.point_cloud or "camera_extrinsic" in self.info.observation_fields
-            self.camera_snapshot = snapshot_camera_parameters(
-                self.sensors.channels, self.camera_calibration_path,
-                require_extrinsics=needs_extrinsics,
-                include_extrinsics=needs_extrinsics or self.record_raw,
+            load_extrinsics = load_optional_camera_extrinsics if self.record_raw else None
+            if needs.hoi or needs.point_cloud or "camera_extrinsic" in self.info.observation_fields:
+                load_extrinsics = load_camera_extrinsics
+            self.camera_snapshot = self.sensors.start_camera(
+                self.process_context, self.runtime.camera, self.camera_calibration_path, may_start=self.startup_allowed,
+                load_extrinsics=load_extrinsics,
             )
             if not (needs.camera_worker or self.record_raw):
                 self.sensors.shutdown(self.runtime_state)

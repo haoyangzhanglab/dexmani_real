@@ -1,13 +1,24 @@
 """传感进程启停与会话资源回收。"""
 
+from __future__ import annotations
+
+import json
 import logging
 import signal
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
 from dexmani_real.runtime.state import SessionState
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from dexmani_real.config.sensor import CameraConfig
+    from dexmani_real.geometry.camera import CameraSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +53,25 @@ class SensorWorkers:
         self.processes = []
         self._reported_exits = set()
 
+    def start_camera(
+        self, ctx, config: CameraConfig, calibration_path: str | Path | None, *, may_start: Callable[[], bool],
+        load_extrinsics: Callable[[str, str | Path | None], np.ndarray | None] | None = None,
+    ) -> CameraSnapshot:
+        from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+        from dexmani_real.sensor.realsense import run_camera
+
+        channels = self.channels
+        self.start(
+            ctx.Process(name="camera", target=run_camera, args=(channels, config)),
+            ring=channels.camera_ring, timeout_s=CAMERA_READY_TIMEOUT_S, may_start=may_start,
+        )
+        # Worker 在发布首帧之前写入相机参数，快照可在相机关闭后使用。
+        serial = channels.camera_serial.value.decode("utf-8").strip()
+        color = CameraIntrinsics(**json.loads(channels.camera_intrinsics.value))
+        scale = channels.camera_depth_scale.value if channels.camera_depth_scale is not None else None
+        transform = load_extrinsics(serial, calibration_path) if load_extrinsics is not None else None
+        return CameraSnapshot(serial, color, scale, transform)
+
     def start(self, process, *, may_start, ring=None, timeout_s=None) -> None:
         """传入超时时等待就绪，否则仅启动；失败后仍由本对象回收进程。"""
         allowed = may_start()
@@ -50,21 +80,20 @@ class SensorWorkers:
             raise OperationCancelled("sensor startup cancelled")
         self.processes.append(process)
         process.start()
-        if timeout_s is not None:
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                ready = ring.latest_sequence > 0
-                allowed = may_start()
-                self.check()
-                if not allowed:
-                    raise OperationCancelled(f"{process.name} startup cancelled")
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                if ready:
-                    return
-                time.sleep(min(0.05, remaining))
-            raise RuntimeError(f"{process.name} failed to become ready")
+        if timeout_s is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        while True:
+            allowed = may_start()
+            self.check()
+            if not allowed:
+                raise OperationCancelled(f"{process.name} startup cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{process.name} failed to become ready")
+            if ring.latest_sequence > 0:
+                return
+            time.sleep(min(0.05, remaining))
 
     def check(self) -> None:
         for process in self.processes:
@@ -79,7 +108,6 @@ class SensorWorkers:
             self.channels.is_running.value = False
         deadline = time.monotonic() + SENSOR_SHUTDOWN_TIMEOUT_S
         errors: list[tuple[str, BaseException]] = []
-        unresolved = []
 
         def join_worker(process, timeout):
             try:
@@ -90,7 +118,7 @@ class SensorWorkers:
                 errors.append((process.name, exc))
 
         for process in self.processes:
-            try:
+            with collect_shutdown_error(runtime_state, errors, process.name):
                 if process.pid is None:
                     continue
                 join_worker(process, max(0.0, deadline - time.monotonic()))
@@ -115,13 +143,7 @@ class SensorWorkers:
                 ):
                     raise RuntimeError(f"worker {process.name}: exitcode={exitcode}")
                 logger.warning("worker %s terminated during shutdown: exitcode=%s", process.name, exitcode)
-            except BaseException as exc:
-                if isinstance(exc, KeyboardInterrupt):
-                    runtime_state.request_emergency_stop()
-                errors.append((process.name, exc))
-                if process.pid is not None and process.exitcode is None:
-                    unresolved.append(process)
-        self.processes = unresolved
+        self.processes = [p for p in self.processes if p.pid is not None and p.exitcode is None]
         self._reported_exits.clear()
         if errors:
             for stage, error in errors[1:]:

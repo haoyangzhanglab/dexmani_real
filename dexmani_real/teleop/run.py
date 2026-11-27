@@ -13,7 +13,7 @@ from dexmani_real.config.teleop import DEFAULT_TASK_NAME
 from dexmani_real.control.actions import ActionMapper
 from dexmani_real.data.raw import validate_task_label
 from dexmani_real.data.recorder import format_recording_result
-from dexmani_real.ipc.sensors import SensorChannels, snapshot_camera_parameters
+from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.robot.home import home_hand
 from dexmani_real.robot.system import (
@@ -24,7 +24,6 @@ from dexmani_real.robot.system import (
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
-    CAMERA_READY_TIMEOUT_S,
     VR_READY_TIMEOUT_S,
     BackgroundShutdownTimeout,
     SensorWorkers,
@@ -33,11 +32,13 @@ from dexmani_real.runtime.lifecycle import (
 )
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
-from dexmani_real.sensor.realsense import run_camera
 from dexmani_real.sensor.vr import run_vr
 from dexmani_real.teleop.audio import AudioFeedback, play_wav
 from dexmani_real.teleop.loop import TeleopLoop
 from dexmani_real.teleop.vr import VRController
+from dexmani_real.utils.camera_calibrate.extrinsics import (
+    load_optional_camera_extrinsics,
+)
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import sample_is_fresh, sampling_clock_ns
 from dexmani_real.utils.vr_heading import load_vr_transform
@@ -196,19 +197,9 @@ def run_teleop(
             # 相机/VR 启动和标定期间保持停止，不撤销操作者的启动意图。
             robot.stop()
             if record:
-                sensors.start(
-                    ctx.Process(
-                        name="camera",
-                        target=run_camera,
-                        args=(sensors.channels, runtime.camera),
-                    ),
-                    ring=sensors.channels.camera_ring,
-                    timeout_s=CAMERA_READY_TIMEOUT_S,
-                    may_start=startup_allowed,
-                )
-                loop.camera_snapshot = snapshot_camera_parameters(
-                    channels,
-                    camera_calibration_path,
+                loop.camera_snapshot = sensors.start_camera(
+                    ctx, runtime.camera, camera_calibration_path, may_start=startup_allowed,
+                    load_extrinsics=load_optional_camera_extrinsics,
                 )
             robot.check()
             if not runtime_state.operation_current(startup_cancel_epoch):

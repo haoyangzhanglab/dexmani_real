@@ -1,16 +1,10 @@
-import json
 from typing import cast
 
 import numpy as np
 
 from dexmani_real.config.perception import HOI_NUM_POINTS
 from dexmani_real.config.sensor import CameraConfig
-from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
 from dexmani_real.ipc.ring import SharedRing
-from dexmani_real.utils.camera_calibrate.extrinsics import (
-    load_camera_extrinsics,
-    load_optional_camera_extrinsics,
-)
 
 # 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
 VR_DTYPE = np.dtype(
@@ -98,22 +92,6 @@ class SensorChannels:
         self.camera_depth_scale = ctx.RawValue("d", 0.0) if camera is not None and depth_enabled else None
         self.camera_serial = ctx.RawArray("c", 32)
         self.camera_intrinsics = ctx.RawArray("c", 2048)
-
-
-def snapshot_camera_parameters(
-    channels: SensorChannels, calibration_path, *, require_extrinsics=False, include_extrinsics=True,
-) -> CameraSnapshot:
-    """调用方已启用相机通道；首帧发布后复制静态参数，之后不再依赖 worker。"""
-    if cast(SharedRing, channels.camera_ring).latest_sequence <= 0:
-        raise ValueError("camera parameters require a published camera frame")
-    serial = channels.camera_serial.value.decode("utf-8").strip()
-    color = CameraIntrinsics(**json.loads(channels.camera_intrinsics.value.decode("utf-8")))
-    transform = None
-    if include_extrinsics:
-        loader = load_camera_extrinsics if require_extrinsics else load_optional_camera_extrinsics
-        transform = loader(serial, calibration_path)
-    scale = channels.camera_depth_scale.value if channels.camera_depth_scale is not None else None
-    return CameraSnapshot(serial, color, scale, transform)
 
 
 def read_camera_frame(channels: SensorChannels, *, fields: tuple[str, ...]) -> dict | None:

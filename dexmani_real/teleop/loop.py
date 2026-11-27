@@ -13,7 +13,7 @@ import numpy as np
 
 from dexmani_real.control.actions import StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
-from dexmani_real.data.raw import episode_recording_metadata, robot_recording_parameters
+from dexmani_real.data.raw import robot_recording_parameters
 from dexmani_real.data.recorder import (
     EpisodeRecorder,
     RecordingCompletion,
@@ -273,39 +273,28 @@ class TeleopLoop:
                 return False
             if self.recording_dir is not None:
                 runtime = self.runtime
+                retargeter = self.controller.hand_retargeter
+                calibration = retargeter.calibration
                 effective_parameters = {
                     "teleop": asdict(runtime.teleop),
                     "max_duration_s": self.max_duration_s,
-                    **robot_recording_parameters(runtime),
-                    "motion": asdict(runtime.motion),
-                    "environment": {
-                        "workspace": asdict(runtime.environment.workspace),
-                        "eef_workspace_tolerance_m": runtime.environment.eef_workspace_tolerance_m,
-                    },
+                    **robot_recording_parameters(runtime, action_mode="eef"),
                     "camera_config": asdict(runtime.camera),
                     "vr": asdict(runtime.vr),
                     "vr_to_robot_rotation": self.controller.rotation.as_matrix().tolist(),
+                    "hand_retargeting": asdict(retargeter.config),
+                    "dex_retargeting_version": version("dex-retargeting"),
+                    "hand_retargeting_calibration": {
+                        "bone_lengths": calibration.bone_lengths.tolist(),
+                        "palm_width": calibration.palm_width,
+                    },
                 }
-                retargeter = self.controller.hand_retargeter
-                calibration = retargeter.calibration
-                effective_parameters["hand_retargeting"] = asdict(retargeter.config)
-                effective_parameters["dex_retargeting_version"] = version("dex-retargeting")
-                effective_parameters["hand_retargeting_calibration"] = {
-                    "bone_lengths": calibration.bone_lengths.tolist(),
-                    "palm_width": calibration.palm_width,
-                }
-                metadata = episode_recording_metadata(
-                    self.camera_snapshot, effective_parameters,
-                    tactile_reset=self.robot.hand.tactile_reset_metadata,
-                    tactile_calibration=self.robot.hand.tactile_calibration_metadata,
-                )
                 self.recorder = EpisodeRecorder(
-                    self.recording_dir, control_hz=self.runtime.teleop.control_hz,
-                    read_xhand_crc=self.robot.hand.crc_counts.copy,
+                    self.recording_dir, control_hz=runtime.teleop.control_hz, hand=self.robot.hand,
                 )
                 self.recorder.start(
                     task_label=self.task_label, collection_source="teleop",
-                    metadata=metadata,
+                    camera_snapshot=self.camera_snapshot, effective_parameters=effective_parameters,
                 )
             # writer 可能阻塞超过反馈 TTL，准备运动前重新等候新反馈。
             if self.recorder is not None and self.start_observation(after_ns=time.monotonic_ns()) is None:

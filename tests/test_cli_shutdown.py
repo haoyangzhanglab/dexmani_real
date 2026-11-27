@@ -51,6 +51,7 @@ def _run_cli(entry, confirmed, output_dir):
 
     from dexmani_real.config.deployment import ExecutionConfig
     from dexmani_real.data import recorder as recording
+    from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
     from dexmani_real.runtime.state import RunEndReason
 
     release = Event()
@@ -79,8 +80,12 @@ def _run_cli(entry, confirmed, output_dir):
 
     def capture(state, source):
         assert state.begin_trial(state.cancel_epoch)
-        recorder = recording.EpisodeRecorder(output_dir, control_hz=20, read_xhand_crc=dict)
-        recorder.start(task_label="test", collection_source=source, metadata={}, episode_index=1)
+        hand = SimpleNamespace(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
+        camera = CameraSnapshot(None, CameraIntrinsics(8, 6, 5, 5, 4, 3, "none", (0,) * 5), .001, None)
+        recorder = recording.EpisodeRecorder(output_dir, control_hz=20, hand=hand)
+        recorder.start(
+            task_label="test", collection_source=source, camera_snapshot=camera, effective_parameters={}, episode_index=1,
+        )
         recorder.append(object())
         return recorder
 
@@ -123,7 +128,7 @@ def _run_cli(entry, confirmed, output_dir):
                     action_mapper=None, model=self.model, max_duration_s=None,
                     index=1, output_dir=output_dir, record_raw=True, effective_parameters={},
                 )
-                episode.recorder = capture(state, "policy")
+                episode.recorder = capture(state, "policy_rollout")
                 self.episodes.append(episode.result)
                 episode.stop("quit", run_end_reason=RunEndReason.QUIT)
                 state.request_quit()

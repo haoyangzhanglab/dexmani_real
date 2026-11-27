@@ -9,14 +9,17 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+import yaml
 
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.real import RealConfig
 from dexmani_real.data.recorder import RecordingCompletion
 from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.deployment.session import PolicySession
-from dexmani_real.robot.commands import RobotCommand, RobotError
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xarm7.process import ArmProcess
 from dexmani_real.runtime.keyboard import Keyboard
@@ -102,6 +105,88 @@ def test_listener_failure_prevents_arm_process_start(state, keyboard):
 
     assert state.estop_request
     arm.ctx.Process.assert_not_called()
+
+
+@pytest.mark.parametrize("failure,expected,message", [
+    ("cancel", OperationCancelled, "startup cancelled"),
+    ("timeout", RuntimeError, "failed to become ready"),
+    ("exit", RobotError, "camera exited: exitcode=1"),
+])
+def test_camera_start_requires_first_frame_and_keeps_worker_for_cleanup(failure, expected, message, monkeypatch):
+    from dexmani_real.runtime import lifecycle
+
+    sensors = SensorWorkers(SimpleNamespace(camera_ring=SimpleNamespace(latest_sequence=0)))
+    ctx = Mock()
+    process = ctx.Process.return_value
+    process.name, process.exitcode = "camera", None
+    may_start = Mock(side_effect=[True, failure != "cancel"])
+    monkeypatch.setattr(lifecycle, "CAMERA_READY_TIMEOUT_S", 0)
+    if failure == "exit":
+        process.start.side_effect = lambda: setattr(process, "exitcode", 1)
+
+    with pytest.raises(expected, match=message):
+        sensors.start_camera(ctx, RealConfig().camera, None, may_start=may_start)
+
+    process.start.assert_called_once_with()
+    assert sensors.processes == [process]
+
+
+def test_sensor_shutdown_continues_after_failure_and_retains_live_worker(state):
+    sensors = SensorWorkers()
+    camera, vr = Mock(pid=1, exitcode=None), Mock(pid=2, exitcode=0)
+    camera.name, vr.name = "camera", "vr"
+    camera.is_alive.return_value = True
+    vr.is_alive.return_value = False
+    failure = OSError("could not signal camera")
+    camera.terminate.side_effect = failure
+    sensors.processes = [camera, vr]
+
+    with pytest.raises(OSError) as error:
+        sensors.shutdown(state)
+
+    assert error.value is failure
+    vr.join.assert_called_once()
+    assert sensors.processes == [camera]
+
+
+@pytest.mark.parametrize("field", ["camera_intrinsic", "camera_extrinsic"])
+def test_static_camera_policy_releases_camera_and_reports_used_calibration(policy_session, tmp_path, field):
+    session, _, _ = policy_session
+    session.process_context = Mock()
+    session.info.observation_fields = (field,)
+    session.info.data_processing = {}
+    session.observations.configure_camera = Mock()
+    path = session.camera_calibration_path = tmp_path / "calibration.json"
+    if field == "camera_extrinsic":
+        path.write_text(json.dumps({"test-camera": {"T_base_from_camera": np.eye(4).tolist()}}))
+    channels = Mock(camera_depth_scale=None)
+    channels.camera_ring.latest_sequence = 0
+    channels.camera_serial.value = b"test-camera"
+    channels.camera_intrinsics.value = json.dumps({
+        "width": 16, "height": 16, "fx": 10., "fy": 10., "ppx": 8., "ppy": 8.,
+        "distortion_model": "none", "distortion_coeffs": [0.] * 5,
+    }).encode()
+    session.sensors = SensorWorkers(channels)
+    process = session.process_context.Process.return_value
+    process.exitcode = None
+    process.start.side_effect = lambda: setattr(channels.camera_ring, "latest_sequence", 1)
+    process.join.side_effect = lambda timeout: setattr(process, "exitcode", 0)
+    process.is_alive.return_value = False
+
+    PolicySession.start_devices(session)
+
+    process.join.assert_called_once()
+    assert not channels.is_running.value
+    assert session.sensors.channels is None and not session.sensors.processes
+    assert session.camera_snapshot.serial == "test-camera"
+    session.observations.configure_camera.assert_called_once_with(session.camera_snapshot)
+    report = yaml.safe_load((tmp_path / "run_config.yaml").read_text())
+    if field == "camera_extrinsic":
+        assert report["camera_calibration_path"] == str(path)
+        assert report["effective_camera"]["camera_T_xarm_base_from_color"] == np.eye(4).ravel().tolist()
+    else:
+        assert report["camera_calibration_path"] is None
+        assert "camera_T_xarm_base_from_color" not in report["effective_camera"]
 
 
 def test_poll_latches_listener_failure_before_raising(state, keyboard):
@@ -427,10 +512,14 @@ def make_recording(tmp_path, monkeypatch):
 
     writer.append_frame = append_frame
     monkeypatch.setattr(module, "RawWriter", Mock(return_value=writer))
-    recorder = module.EpisodeRecorder(tmp_path / "raw", control_hz=20, read_xhand_crc=dict)
+    hand = SimpleNamespace(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
+    camera = CameraSnapshot(None, CameraIntrinsics(8, 6, 5, 5, 4, 3, "none", (0,) * 5), .001, None)
+    recorder = module.EpisodeRecorder(tmp_path / "raw", control_hz=20, hand=hand)
 
     def start():
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        recorder.start(
+            task_label="test", collection_source="policy_rollout", camera_snapshot=camera, effective_parameters={},
+        )
         assert recorder.append(object()) is None
         assert written.wait(3)
         return recorder

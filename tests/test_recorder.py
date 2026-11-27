@@ -1,15 +1,31 @@
 """用真实 writer 线程和可控 I/O 验证发布、失败传播与收尾。"""
 
+import json
 import signal
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from av.error import InvalidDataError
 
 from dexmani_real.data import recorder as module
+from dexmani_real.data.raw import RawReader
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
+from dexmani_real.runtime.observation import Observation
+
+CAMERA = CameraSnapshot("test-camera", CameraIntrinsics(8, 6, 5, 5, 4, 3, "none", (0,) * 5), .00025, None)
+
+
+def start_recording(recorder, **effective_parameters):
+    recorder.start(
+        task_label="test", collection_source="policy_rollout",
+        camera_snapshot=CAMERA, effective_parameters=effective_parameters,
+    )
 
 
 @pytest.fixture
@@ -24,12 +40,60 @@ def recording(tmp_path, monkeypatch):
     writer.append_frame.side_effect = append
     monkeypatch.setattr(module, "RawWriter", lambda *args, **kwargs: writer)
     counts = {"read": 2, "write": 3}
-    recorder = module.EpisodeRecorder(tmp_path, control_hz=10, read_xhand_crc=counts.copy)
+    hand = SimpleNamespace(crc_counts=counts, tactile_reset_metadata={}, tactile_calibration_metadata={})
+    recorder = module.EpisodeRecorder(tmp_path, control_hz=10, hand=hand)
     yield recorder, writer, counts
     recorder.finish(save=False, reason="test_cleanup", wait=False)
     if recorder.thread is not None:
         recorder.thread.join(timeout=3)
         assert not recorder.writer_pending
+
+
+def test_published_raw_preserves_camera_tactile_parameters_and_crc(tmp_path):
+    counts = {"read_errors": 2, "unconfirmed_writes": 3}
+    hand = SimpleNamespace(
+        crc_counts=counts, tactile_reset_metadata={"confirmed": True}, tactile_calibration_metadata={"bias_applied": True},
+    )
+    recorder = module.EpisodeRecorder(tmp_path, control_hz=10, hand=hand)
+    depth = np.full((6, 8), 1000, dtype=np.uint16)
+    arm_state = np.zeros(1, dtype=ARM_STATE_DTYPE)
+    hand_state = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    arm_state["timestamp_ns"] = 1
+    for field in ("timestamp_ns", "tactile_aggregate_timestamp_ns", "tactile_dense_timestamp_ns"):
+        hand_state[field] = 1
+    row = Observation(
+        arm=arm_state, hand=hand_state,
+        camera={"rgb": np.zeros((6, 8, 3), dtype=np.uint8), "depth": depth, "ring_sequence": 1, "timestamp_ns": 1},
+        vr=None, point_cloud=None, control_timestamp_ns=1, observation_timestamp_ns=2,
+    )
+    counts["read_errors"] += 5
+    start_recording(recorder, seed=42)
+    try:
+        assert recorder.append(row) is None
+        counts["read_errors"] += 2
+    finally:
+        completion = recorder.finish(save=True, reason="operator")
+    assert completion.error is None
+    with RawReader(completion.raw["path"]) as reader:
+        assert reader.read_camera() == CAMERA
+        np.testing.assert_array_equal(reader["depth"][0], depth)
+        assert reader.num_frames == 1 and np.isnan(reader["action_arm_joint_target"][0]).all()
+        assert reader.meta["task_label"] == "test" and reader.meta["collection_source"] == "policy_rollout"
+        assert json.loads(reader.meta["effective_parameters"]) == {
+            "seed": 42, "tactile_reset": {"confirmed": True}, "tactile_calibration": {"bias_applied": True},
+        }
+        expected_crc = {"read_errors": 2, "unconfirmed_writes": 0}
+        assert json.loads(reader.meta["xhand_crc_counts_json"]) == completion.raw["xhand_crc_counts"] == expected_crc
+
+
+def test_metadata_failure_is_reported_before_staging(recording):
+    recorder, writer, _ = recording
+    with pytest.raises(ValueError) as error:
+        start_recording(recorder, invalid=float("nan"))
+    completion = recorder.finish(save=True, reason="failed")
+    assert completion.error is error.value and completion.raw["status"] == "failed"
+    assert completion.raw["staging_path"] is None
+    writer.open.assert_not_called()
 
 
 @pytest.mark.parametrize("stage,failure", [
@@ -48,10 +112,10 @@ def test_recording_failure_preserves_original_exception_and_staging(recording, m
 
     if stage == "open":
         with pytest.raises(type(failure)) as caught:
-            recorder.start(task_label="test", collection_source="policy", metadata={})
+            start_recording(recorder)
         assert caught.value is failure
     else:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
     completion = recorder.finish(save=True, reason="operator")
 
@@ -73,7 +137,7 @@ def test_writer_cleanup_error_does_not_replace_first_failure(recording):
     writer.append_frame.side_effect = first
     close_failure = ValueError("close also failed")
     writer.close.side_effect = close_failure
-    recorder.start(task_label="test", collection_source="policy", metadata={})
+    start_recording(recorder)
     recorder.append(object())
 
     completion = recorder.finish(save=True, reason="operator")
@@ -91,7 +155,7 @@ def test_pending_writer_keeps_first_disposition_and_publishes_only_after_close(r
 
     writer.close.side_effect = close
     try:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
         counts["read"] += 1
         assert recorder.finish(save=True, reason="operator", wait=False) is None
@@ -125,7 +189,7 @@ def test_timeout_remains_failure_after_writer_eventually_exits(recording, monkey
     writer.close.side_effect = OSError("late close failure")
     monkeypatch.setattr(module, "RECORDER_STOP_TIMEOUT_S", 0)
     try:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
         assert entered.wait(3)
         recorder.append(object())
@@ -155,7 +219,7 @@ def test_write_failure_stays_primary_when_close_times_out(recording, monkeypatch
     writer.close.side_effect = close
     monkeypatch.setattr(module, "RECORDER_STOP_TIMEOUT_S", 0)
     try:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
         assert closing.wait(3)
         completion = recorder.finish(save=True, reason="failed")
@@ -180,7 +244,7 @@ def test_open_error_survives_start_wait_timeout(recording, monkeypatch):
 
     monkeypatch.setattr(recorder.ready, "wait", wait_at_deadline)
     with pytest.raises(OSError) as caught:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
     assert caught.value is first
     completion = recorder.finish(save=True, reason="failed")
     assert completion.error is first
@@ -200,7 +264,7 @@ def test_thread_start_failure_keeps_handle_only_if_start_was_interrupted(recordi
 
     monkeypatch.setattr(module.threading.Thread, "start", fail_start)
     with pytest.raises(type(failure)) as caught:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
     assert caught.value is failure and recorder.writer_pending == started
 
     completion = recorder.finish(save=False, reason="failed")
@@ -232,7 +296,7 @@ def test_interrupt_during_wait_does_not_change_disposition_or_drop_frames(record
 
     monkeypatch.setattr(recorder._writer_done, "wait", interrupt_wait)
     try:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
         assert entered.wait(3)
         recorder.append(object())
@@ -253,7 +317,7 @@ def test_interrupt_during_wait_does_not_change_disposition_or_drop_frames(record
 ])
 def test_save_discard_empty_and_truncated_recording(recording, save, rows, issue):
     recorder, _, _ = recording
-    recorder.start(task_label="test", collection_source="policy", metadata={})
+    start_recording(recorder)
     for _ in range(rows):
         recorder.append(object())
     if issue:
@@ -279,7 +343,7 @@ def test_full_queue_saves_accepted_rows_as_truncated(recording):
 
     writer.append_frame.side_effect = append
     try:
-        recorder.start(task_label="test", collection_source="policy", metadata={})
+        start_recording(recorder)
         recorder.append(object())
         assert entered.wait(3)
         for _ in range(recorder.queue.maxsize):
