@@ -13,7 +13,7 @@ class ExecutionConfig:
     # 未指定时使用 checkpoint 保存的控制周期。
     control_dt_s: float | None = None
     # action_steps 限制每次执行的步数，预测全长决定可提交窗口。
-    # None 使用 checkpoint n_action_steps；显式值仍须满足模型约束。
+    # None 使用 checkpoint n_action_steps；显式值须在 [1, future_steps] 内。
     action_steps: int | None = None
     mode: str = "sync"
     prefetch_steps: int = 1

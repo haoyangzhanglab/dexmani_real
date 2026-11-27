@@ -103,7 +103,6 @@ class Rollout:
         self.started_ns = 0
         self.ik_reference: IKReference | None = None
         self.reset_pending = True
-        self.prev_action: np.ndarray | None = None
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
         self.next_hoi_hold_ns = 0
 
@@ -390,8 +389,6 @@ class Rollout:
             "delay_steps": min(self.execution.prefetch_steps, len(prefix)),
             "rtc_guidance_cap": self.execution.rtc_guidance_cap,
         }
-        if self.policy_info.requires_prev_action:
-            kwargs["prev_action"] = self.prev_action
         rows = tuple(self.history)
         # sync 和无前缀 RTC 的首动作在下一槽。
         first_action_offset = int(self.execution.mode != "async" and prefix is None)
@@ -557,7 +554,6 @@ class Rollout:
         self.history.clear()
         self.plan = self.query = None
         self.cursor = 0
-        self.prev_action = None
         self.ik_reference = None
         self.reset_pending = True
 
@@ -649,11 +645,6 @@ class Rollout:
             self.poll_model()
             return
         was_running = self.state == "RUNNING"
-        ode_gap = skipped and self.policy_info.requires_prev_action
-        if ode_gap:
-            self._clear_policy_context()
-            if was_running and self.recorder is not None:
-                self.recorder.mark_gap()
         if self.reset_pending and self.model.future is not None:
             self.poll_model()
             if self.model.future is not None:
@@ -688,10 +679,6 @@ class Rollout:
             submitted_command = command
             if self.duration_expired():
                 return
-            if self.policy_info.requires_prev_action:
-                self.prev_action = np.concatenate(
-                    (cast(np.ndarray, command.arm_qpos), cast(np.ndarray, command.hand_qpos)),
-                )
             if anchor is not None:
                 self.ik_reference = IKReference(
                     cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns),
@@ -715,7 +702,7 @@ class Rollout:
                 submitted_command is not None or quality_issue is not None or still_running
             ):
                 try:
-                    if skipped and not ode_gap and was_running:
+                    if skipped and was_running:
                         self.recorder.mark_gap()
                     issue = self.recorder.append(raw, submitted_command, quality_issue=quality_issue)
                     if issue is not None:

@@ -104,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--inference-steps",
         type=positive_int,
         default=None,
-        help="override saved inference steps; ODE uses substeps per control period",
+        help="override saved inference steps",
     )
     research.add_argument(
         "--seed", type=nonnegative_int, default=0,

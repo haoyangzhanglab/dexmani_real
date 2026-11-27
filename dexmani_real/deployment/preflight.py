@@ -49,10 +49,6 @@ def validate_execution_config(info, execution: ExecutionConfig) -> None:
             f"execution.action_steps={action_steps!r} requires an integer in "
             f"[1, Checkpoint future_steps={prediction_steps}]"
         )
-    if info.requires_prev_action and (
-        execution.mode != "sync" or action_steps != info.n_action_steps
-    ):
-        raise ValueError("ODE requires sync execution with action_steps == n_action_steps")
     if execution.mode != "sync":
         prefetch_steps = execution.prefetch_steps
         if (
