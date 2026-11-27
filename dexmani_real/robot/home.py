@@ -181,8 +181,7 @@ def home_robot(state, robot, *, environment, cancel_epoch, cancel_requested):
     def cancelled():
         return (
             cancel_requested()
-            or state.cancel_epoch != cancel_epoch
-            or not state.requests_allow_motion()
+            or not state.operation_current(cancel_epoch)
         )
 
     def check():

@@ -10,8 +10,8 @@ import numpy as np
 
 from dexmani_real.config.perception import HOI_NUM_POINTS
 from dexmani_real.data.raw import CAMERA_TIMING_DTYPE
-from dexmani_real.geometry.hoi import transform_task_points
 from dexmani_real.geometry.pose import validate_rigid_transform
+from dexmani_real.perception.hoi import transform_task_points
 from dexmani_real.utils.io import publish
 
 logger = logging.getLogger(__name__)

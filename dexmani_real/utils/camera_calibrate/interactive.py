@@ -110,9 +110,9 @@ class CameraCalibrator(KeyboardTeleop):
             if "closed" in self.viewer.poll_events():
                 self.runtime_state.request_quit()
 
-    def check_services(self) -> bool:
+    def check_services(self) -> None:
         self.poll_window()
-        return super().check_services()
+        super().check_services()
 
     def show_preview(self, status: str | None = None) -> None:
         # 预览不能用 SDK 的阻塞等待，避免它耗尽点动命令的租期。
@@ -146,7 +146,7 @@ class CameraCalibrator(KeyboardTeleop):
             self.poll_window(force=True)
         self.robot.check()
         state = self.runtime_state
-        if state.cancel_epoch != cancel_epoch or not state.requests_allow_motion():
+        if not state.operation_current(cancel_epoch):
             raise OperationCancelled("camera calibration operation cancelled")
 
     def prepare_jog(self, cancel_epoch: int) -> None:

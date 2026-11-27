@@ -17,10 +17,10 @@ from dexmani_real.robot.commands import (
     RobotCommand,
     RobotError,
 )
+from dexmani_real.robot.home import home_robot
 from dexmani_real.robot.system import Robot
-from dexmani_real.runtime.home import home_robot
 from dexmani_real.runtime.keyboard import Keyboard
-from dexmani_real.runtime.lifecycle import close_runtime
+from dexmani_real.runtime.lifecycle import close_runtime, collect_shutdown_error
 from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
@@ -56,7 +56,7 @@ def run_replay(
     def check_input(robot: Robot, keyboard: Keyboard, *, waiting_for_home=False) -> list[str]:
         robot.check()
         events, stopped = keyboard.poll(state, timeout=0.05 if waiting_for_home else 0)
-        if state.estop_request or state.cancel_epoch != epoch or state.quit_requested:
+        if not state.operation_current(epoch):
             raise OperationCancelled("replay cancelled")
         if stopped and not waiting_for_home:
             raise RobotError("replay device stopped without operator input")
@@ -103,7 +103,7 @@ def run_replay(
             raise ValueError(
                 "start differs by more than 10 degrees; position the robot before replay"
             )
-        if not (state.cancel_epoch == epoch and state.requests_allow_motion() and not state.stop_signal.is_set()):
+        if not (state.operation_current(epoch) and not state.stop_signal.is_set()):
             raise OperationCancelled("replay admission cancelled")
         for i, (arm, hand) in enumerate(
             zip(trajectory.action_arm_joint, trajectory.action_hand_joint)
@@ -176,26 +176,17 @@ def run_replay(
         primary = sys.exc_info()[1]
         if isinstance(primary, KeyboardInterrupt):
             state.request_emergency_stop()
-        try:
-            close_runtime(state, robot, keyboard=keyboard)
-        except BaseException as exc:
-            if primary is None:
-                primary = exc
-                raise
-            logger.exception("replay close also failed")
-        finally:
-            logger.info(
-                "Replay submitted %d/%d rows; session elapsed %.3f s",
-                sent_count,
-                len(trajectory),
-                time.monotonic() - started,
-            )
+        failures = close_runtime(state, robot, keyboard=keyboard)
+        with collect_shutdown_error(state, failures, "timing_output"):
             if timing is not None:
-                try:
-                    timing.write()
-                except Exception:
-                    if primary is None and not state.estop_request:
-                        raise
-                    logger.exception("replay timing output also failed")
+                timing.write()
+        logger.info(
+            "Replay submitted %d/%d rows; session elapsed %.3f s",
+            sent_count, len(trajectory), time.monotonic() - started,
+        )
+        for stage, error in failures[1:] if primary is None else failures:
+            logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
+        if primary is None and failures:
+            raise failures[0][1]
     if state.estop_request:
         raise OperationCancelled("replay emergency stop during shutdown")

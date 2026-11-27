@@ -33,6 +33,15 @@ class IKResult:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class IKReference:
+    """调用方持有的已提交参考，准备与求解不更新它。"""
+
+    command: np.ndarray
+    anchor: np.ndarray
+    submitted_ns: int
+
+
 class IKSolver:
     def __init__(self, arm, environment, *, target_speed):
         device_speed = arm.max_joint_velocity_rad_per_s
@@ -155,3 +164,22 @@ class IKSolver:
         ):
             return IKResult(qpos=None, reason="final_eef_workspace")
         return IKResult(qpos=q.copy())
+
+
+def prepare_reference(
+    solver: IKSolver,
+    reference: IKReference | None,
+    measured: np.ndarray,
+    *,
+    control_ns: int,
+    period_s: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """首帧给一个名义周期；后续按成功提交后的间隔分配，至多一个周期。"""
+    measured = solver.measured_reference(measured)
+    if reference is None:
+        command = anchor = measured
+        h = period_s
+    else:
+        command, anchor = reference.command, reference.anchor
+        h = min((control_ns - reference.submitted_ns) * 1e-9, period_s)
+    return measured, command, anchor, h

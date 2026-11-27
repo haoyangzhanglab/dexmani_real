@@ -3,6 +3,8 @@
 import logging
 import signal
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
 from dexmani_real.runtime.state import SessionState
@@ -17,13 +19,30 @@ SENSOR_SHUTDOWN_TIMEOUT_S = 5.0
 WORKER_STOP_TIMEOUT_S = 1.0
 
 
+class BackgroundShutdownTimeout(TimeoutError):
+    """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
+
+
+@contextmanager
+def collect_shutdown_error(
+    state: SessionState, errors: list[tuple[str, BaseException]], stage: str,
+) -> Iterator[None]:
+    """先保留异常对象，等必要资源收尾后再格式化和报告。"""
+    try:
+        yield
+    except BaseException as exc:  # noqa: BLE001 — 后续资源仍须关闭，调用方处理原始异常。
+        errors.append((stage, exc))
+        if isinstance(exc, KeyboardInterrupt):
+            state.request_emergency_stop()
+
+
 class SensorWorkers:
     def __init__(self, channels=None):
         self.channels = channels
         self.processes = []
         self._reported_exits = set()
 
-    def start(self, process, *, ring, timeout_s=None, may_start) -> None:
+    def start(self, process, *, may_start, ring=None, timeout_s=None) -> None:
         """传入超时时等待就绪，否则仅启动；失败后仍由本对象回收进程。"""
         allowed = may_start()
         self.check()
@@ -34,20 +53,17 @@ class SensorWorkers:
         if timeout_s is not None:
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
+                ready = ring.latest_sequence > 0
                 allowed = may_start()
-                sequence = ring.latest_sequence
                 self.check()
                 if not allowed:
                     raise OperationCancelled(f"{process.name} startup cancelled")
-                if sequence > 0:
-                    allowed = may_start()
-                    self.check()
-                    if not allowed:
-                        raise OperationCancelled(f"{process.name} startup cancelled")
-                    if time.monotonic() >= deadline:
-                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if ready:
                     return
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+                time.sleep(min(0.05, remaining))
             raise RuntimeError(f"{process.name} failed to become ready")
 
     def check(self) -> None:
@@ -114,25 +130,18 @@ class SensorWorkers:
 
 
 def close_runtime(
-    runtime_state: SessionState, robot=None, *, sensors=None, keyboard=None, release_hand: bool = False,
-) -> None:
-    """停止后尝试全部关闭；即时锁存中断，首错传播，其余错误记录 traceback。"""
+    runtime_state: SessionState, robot=None, *, sensors=None, keyboard=None,
+) -> list[tuple[str, BaseException]]:
+    """请求停止并尝试关闭所有运行资源，按执行顺序返回原始异常。"""
     runtime_state.stop_signal.set()
-    errors = []
-    for stage, close in (
-        ("robot_close", (lambda: robot.close(release_hand=release_hand)) if robot is not None else None),
-        ("keyboard_stop", keyboard.stop if keyboard is not None else None),
-        ("sensor_shutdown", (lambda: sensors.shutdown(runtime_state)) if sensors is not None else None),
-    ):
-        if close is None:
-            continue
-        try:
-            close()
-        except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
-                runtime_state.request_emergency_stop()
-            errors.append((stage, exc))
-    if errors:
-        for stage, error in errors[1:]:
-            logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
-        raise errors[0][1]
+    errors: list[tuple[str, BaseException]] = []
+    if robot is not None:
+        with collect_shutdown_error(runtime_state, errors, "robot_close"):
+            robot.close()
+    if keyboard is not None:
+        with collect_shutdown_error(runtime_state, errors, "keyboard_stop"):
+            keyboard.stop()
+    if sensors is not None:
+        with collect_shutdown_error(runtime_state, errors, "sensor_shutdown"):
+            sensors.shutdown(runtime_state)
+    return errors

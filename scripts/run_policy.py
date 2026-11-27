@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import logging
 import os
-import sys
 from pathlib import Path
 from pprint import pprint
 
@@ -146,15 +144,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    from dexmani_real.deployment.inference import ModelShutdownTimeout
+    from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout
 
     try:
         raise SystemExit(main())
-    except ModelShutdownTimeout:
-        # 设备、录制与结果已收尾；绕过解释器对卡住的模型线程的无限等待。
-        try:
-            logging.shutdown()
-            sys.stdout.flush()
-            sys.stderr.flush()
-        finally:
-            os._exit(1)
+    except BackgroundShutdownTimeout:
+        os._exit(1)

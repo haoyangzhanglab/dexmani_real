@@ -9,6 +9,8 @@ import threading
 from collections import deque
 from typing import Any
 
+from dexmani_real.robot.commands import RobotError
+
 logger = logging.getLogger(__name__)
 
 LISTENER_START_TIMEOUT_S = 2.0
@@ -242,8 +244,8 @@ class Keyboard:
 
     def poll(self, state, timeout=0.05) -> tuple[list[str], bool]:
         """事件与 stop 在同一输入临界区取快照；调用方在锁外处理。"""
-        if self.active and not self.check_health():
-            timeout = 0
+        if self.active:
+            self.check_health()
         with self.condition:
             if timeout > 0:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
@@ -251,15 +253,14 @@ class Keyboard:
             self.events.clear()
             return events, state.stop_signal.is_set()
 
-    def check_health(self):
-        healthy = bool(self.active and self.listener is not None and self.listener.is_alive())
-        if not healthy and self.active:
-            if not self.estop_latched:
-                logger.error("keyboard listener exited; latching emergency stop")
+    def check_health(self) -> None:
+        if self.active and self.listener is not None and self.listener.is_alive():
+            return
+        if self.active:
             self.latch_emergency_stop()
             with self.condition:
                 self.held_keys.clear()
-        return healthy
+        raise RobotError("keyboard listener unavailable")
 
     def snapshot(self) -> frozenset[str]:
         with self.condition:

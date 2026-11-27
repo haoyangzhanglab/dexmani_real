@@ -2,7 +2,7 @@
 
 from concurrent.futures import Future
 from multiprocessing import get_context
-from threading import Lock
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -15,6 +15,7 @@ from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.runtime.observation import ObservationNeeds
+from dexmani_real.runtime.state import SessionState
 
 
 @pytest.fixture
@@ -38,10 +39,7 @@ def preparation(monkeypatch):
     model.warmup = warmup
     rollout = Rollout.__new__(Rollout)
     rollout.model = model
-    rollout.runtime_state = SimpleNamespace(
-        motion_lock=Lock(), cancel_epoch=1, requests_allow_motion=lambda: True,
-        stop_signal=SimpleNamespace(is_set=lambda: False),
-    )
+    rollout.runtime_state = SessionState(stop_signal=Event(), emergency_signal=Event())
     rollout.episode_cancel_epoch = 1
     rollout.robot = SimpleNamespace(
         stop=lambda: events.append('stop'),

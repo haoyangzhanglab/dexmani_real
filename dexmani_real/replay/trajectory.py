@@ -10,7 +10,7 @@ import numpy as np
 
 from dexmani_real.data.raw import RawReader
 from dexmani_real.robot.commands import validate_arm_target, validate_hand_target
-from dexmani_real.runtime.preflight import (
+from dexmani_real.robot.system import (
     validate_robot_config,
     validate_xhand_target_rate,
 )

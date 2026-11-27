@@ -16,7 +16,7 @@ from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import episode_recording_metadata, robot_recording_parameters
 from dexmani_real.data.recorder import (
     EpisodeRecorder,
-    RecordingError,
+    RecordingCompletion,
     format_recording_result,
 )
 from dexmani_real.robot.commands import (
@@ -27,7 +27,7 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
 )
-from dexmani_real.runtime.home import (
+from dexmani_real.robot.home import (
     HomeConfigurationError,
     HomePathRejected,
     home_robot,
@@ -90,18 +90,16 @@ class TeleopLoop:
         self.previous_wrist: tuple[int, int, np.ndarray, np.ndarray] | None = None
 
         self.recorder: EpisodeRecorder | None = None
+        self.recording_completion: RecordingCompletion | None = None
         self.episode_deadline_ns: int | None = None
-        self.discard_requested = False
-        self.pending_termination_reason = None
+        self.pending_termination_reason: str | None = None
         self.termination_details: list[dict[str, str]] = []
-        self.session_failed = False  # 新段会重置结束状态，会话失败保留到退出。
 
     def record_error(self, stage, exc):
         if isinstance(exc, KeyboardInterrupt):
             self.runtime_state.request_emergency_stop()
         self.request_episode_end(stage, run_end_reason=RunEndReason.FAILED)
         self.termination_details.append(error_detail(stage, exc))
-        self.audio.play("emergency")
 
     def end_episode(self):
         primary_failure = sys.exc_info()[1]
@@ -122,8 +120,6 @@ class TeleopLoop:
         self.previous_wrist = None
         self.controller.clear()
 
-        if self.runtime_state.estop_request:
-            self.audio.play("emergency")
         try:
             if failure is None and not self.runtime_state.quit_requested and not self.runtime_state.estop_request:
                 while self.recorder is not None:
@@ -132,8 +128,11 @@ class TeleopLoop:
                         break
                     self.robot.service_feedback()
                     if self.finish_recording(wait=False):
+                        self.play_recording_result()
                         break
                     time.sleep(0.005)
+                if recorder is None:
+                    self.runtime_state.freeze_trial()
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 self.runtime_state.request_emergency_stop()
@@ -154,41 +153,39 @@ class TeleopLoop:
                 and not self.runtime_state.quit_requested and not self.runtime_state.estop_request):
             logger.info("停止流程已完成；遥操作控制锚点已清空。检查上方结束原因及录制结果后按 B 开始新段。")
 
-    def finish_recording(self, *, wait=True) -> bool:
-        """True 仅表示收尾完成；录制成败由 Recorder 结果报告。"""
+    def finish_recording(self, *, wait=True, on_interrupt=None) -> bool:
+        """收尾完成返回 True；录制失败传播到会话边界。"""
+        save = not self.runtime_state.freeze_trial()
         recorder = self.recorder
         if recorder is None:
             return True
-        request = recorder.finish(
-            save=not self.discard_requested, reason=self.pending_termination_reason, wait=wait,
+        completion = recorder.finish(
+            save=save, reason=self.pending_termination_reason, wait=wait, on_interrupt=on_interrupt,
         )
-        if request is None:
+        if completion is None:
             return False
-        # 仅收尾完成后释放 owner；pending 或异常仍保留资源。
-        self.recorder = None
-        if recorder.error is not None:
-            self.termination_details.append(error_detail("recording", recorder.error))
-            self.request_episode_end("recording_failed", run_end_reason=RunEndReason.FAILED)
-            return True
-        if self.runtime_state.estop_request:
-            self.audio.play("emergency")
-            return True
-        if request.reason not in {"operator", "quit", "duration_complete"}:
-            return True
-        if recorder.published_path is not None and recorder.recording_truncated_reason is None:
-            self.audio.play("save")
-        elif not request.save:
-            logger.info("本段已丢弃。")
-            self.audio.play("discard")
+        self.recording_completion = completion
+        if not recorder.writer_pending:
+            self.recorder = None
+        if completion.error is not None:
+            raise completion.error
         return True
+
+    def play_recording_result(self):
+        completion = self.recording_completion
+        if (completion is None or completion.error is not None or self.runtime_state.estop_request
+                or completion.reason not in {"operator", "quit", "duration_complete"}):
+            return
+        if not completion.save:
+            self.audio.play("discard")
+        elif completion.raw["status"] == "published" and completion.raw["recording_truncated_reason"] is None:
+            self.audio.play("save")
 
     def request_episode_end(
         self, reason, *, run_end_reason=RunEndReason.CANCELLED,
     ):
         """先请求停止并保留结束意图，资源收尾由 run_episode 的边界执行。"""
         self.runtime_state.stop_signal.set()
-        if run_end_reason is RunEndReason.FAILED:
-            self.session_failed = True
         if self.pending_termination_reason is None or (
             run_end_reason is RunEndReason.FAILED and self.pending_termination_reason != "failed"
         ):
@@ -207,10 +204,7 @@ class TeleopLoop:
         return bool(terminal) or not self.runtime_state.requests_allow_motion()
 
     def preparation_valid(self):
-        return (
-            self.runtime_state.cancel_epoch == self.episode_cancel_epoch
-            and self.runtime_state.requests_allow_motion()
-        )
+        return self.runtime_state.operation_current(self.episode_cancel_epoch)
 
     def check_vr_connection(self) -> bool:
         if self.sensors.channels.vr_connection_epoch.value == self.episode_vr_epoch:
@@ -258,15 +252,12 @@ class TeleopLoop:
             raise RuntimeError("previous capture still owns resources")
         with self.runtime_state.motion_lock:
             # 主线程接纳时捕获取消上下文；停止不能被随后准备覆盖。
-            if (
-                expected_cancel_epoch != self.runtime_state.cancel_epoch
-                or not self.runtime_state.requests_allow_motion()
-            ):
+            if not self.runtime_state.begin_trial(expected_cancel_epoch):
                 return False
             self.runtime_state.stop_signal.set()
             self.episode_cancel_epoch = self.runtime_state.cancel_epoch
             self.episode_vr_epoch = self.sensors.channels.vr_connection_epoch.value
-            self.discard_requested = False
+        self.recording_completion = None
         logger.info("Teleop preparing")
         self.pending_termination_reason = None
         self.termination_details = []
@@ -356,8 +347,7 @@ class TeleopLoop:
         except OperationCancelled:
             self.robot.check()
             if (self.check_vr_connection()
-                    and self.runtime_state.cancel_epoch == self.episode_cancel_epoch
-                    and self.runtime_state.requests_allow_motion()):
+                    and self.runtime_state.operation_current(self.episode_cancel_epoch)):
                 raise
             self.poll_blocking_commands()
             if self.pending_termination_reason is None:
@@ -408,8 +398,7 @@ class TeleopLoop:
             return self._run_home(expected_cancel_epoch)
         elif cmd == "b":
             if (self.episode_cancel_epoch is None
-                    and self.runtime_state.cancel_epoch == expected_cancel_epoch
-                    and self.runtime_state.requests_allow_motion()):
+                    and self.runtime_state.operation_current(expected_cancel_epoch)):
                 self.run_episode(expected_cancel_epoch)
                 return True
             return False
@@ -421,8 +410,7 @@ class TeleopLoop:
             return False
         if (
             self.episode_cancel_epoch is not None or self.recorder is not None
-            or self.runtime_state.cancel_epoch != expected_cancel_epoch
-            or not self.runtime_state.requests_allow_motion()
+            or not self.runtime_state.operation_current(expected_cancel_epoch)
         ):
             logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
             return False
@@ -443,8 +431,7 @@ class TeleopLoop:
             if self.episode_cancel_epoch is not None or self.recorder is not None:
                 logger.warning("H ignored: 请先按 S 结束本段，再回初始位。")
                 return True
-            if (self.runtime_state.cancel_epoch != expected_cancel_epoch
-                    or not self.runtime_state.requests_allow_motion()):
+            if not self.runtime_state.operation_current(expected_cancel_epoch):
                 logger.info("忽略已被停止指令撤销的 HOME。")
                 return False
             self.runtime_state.stop_signal.set()
@@ -462,15 +449,13 @@ class TeleopLoop:
             except (FeedbackUnavailable, HomeTimeout) as exc:
                 # 组合 HOME 已完成停止收尾。
                 interrupted = self.poll_blocking_commands()
-                if (interrupted or self.runtime_state.cancel_epoch != expected_cancel_epoch
-                        or not self.runtime_state.requests_allow_motion()):
+                if interrupted or not self.runtime_state.operation_current(expected_cancel_epoch):
                     logger.info("HOME cancelled: %s", exc)
                 else:
                     logger.warning("本次 HOME 未完成：%s", exc)
             except OperationCancelled as exc:
                 self.robot.check()
-                if (self.runtime_state.cancel_epoch == expected_cancel_epoch
-                        and self.runtime_state.requests_allow_motion()):
+                if self.runtime_state.operation_current(expected_cancel_epoch):
                     raise
                 logger.info("HOME cancelled: %s", exc)
             except (HomeConfigurationError, HomePathRejected) as exc:
@@ -487,9 +472,7 @@ class TeleopLoop:
                 and self.recorder.finish_request is not None):
             # 首次收尾请求已固定处置意图；此时只处理退出与急停。
             commands = tuple(event for event in commands if event in ("q", "esc"))
-        if "d" in commands and self.episode_cancel_epoch is not None:
-            self.discard_requested = True
-        # 回调已置停止信号；先登记 D 意图，再按原优先级选择结束原因。
+        # 回调已登记丢弃并请求停止，这里只选择结束原因。
         for terminal in ("esc", "q", "d", "s", "c"):
             if terminal in commands:
                 self.handle_operator_command(terminal)
@@ -511,8 +494,7 @@ class TeleopLoop:
             result, ik_anchor, discarded_position_m = self.controller.compute_target(row, control_ns=compute_start_ns)
             if self.recorder is not None:
                 self.recorder.check_error()
-            if (self.runtime_state.cancel_epoch != episode_cancel_epoch
-                    or not self.runtime_state.requests_allow_motion()
+            if (not self.runtime_state.operation_current(episode_cancel_epoch)
                     or self.runtime_state.stop_signal.is_set()):
                 raise OperationCancelled("teleop cancelled before submission")
             issues = self.admit_observation(row)
@@ -752,9 +734,6 @@ class TeleopLoop:
                 return
             while self.service_episode(0.005):
                 self.run_control_tick()
-        except RecordingError:
-            self.request_episode_end("recording_failed", run_end_reason=RunEndReason.FAILED)
-            self.robot.check()
         except BaseException as exc:
             # 主错误由会话边界报告；阻塞停止前仍须锁存中断并标记本段失败。
             if isinstance(exc, KeyboardInterrupt):

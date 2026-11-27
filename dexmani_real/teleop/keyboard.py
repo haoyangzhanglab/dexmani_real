@@ -2,27 +2,38 @@
 
 import logging
 import time
+from collections.abc import Callable, Iterable
+from typing import cast
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
-from dexmani_real.control.ik import IKSolver
+from dexmani_real.control.ik import (
+    IKReference,
+    IKReferenceError,
+    IKResult,
+    IKSolver,
+    prepare_reference,
+)
+from dexmani_real.geometry.pose import Pose, quat_multiply
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
-from dexmani_real.robot.system import Robot
-from dexmani_real.runtime.home import (
+from dexmani_real.robot.home import (
     HomeConfigurationError,
     HomePathRejected,
     home_robot,
 )
-from dexmani_real.runtime.jog import CartesianJog
-from dexmani_real.runtime.keyboard import Keyboard
+from dexmani_real.robot.system import Robot, validate_robot_config
+from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
-from dexmani_real.runtime.preflight import validate_robot_config
+from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns, sampling_clock_ns
 
 logger = logging.getLogger(__name__)
+
+JOG_CONTROL_KEYS = JOG_MOTION_KEYS | {"q", "r", "esc"}
 
 
 class KeyboardTeleop:
@@ -89,18 +100,18 @@ class KeyboardTeleop:
             self.runtime_state.request_emergency_stop()
             raise
         finally:
+            close_errors = close_runtime(self.runtime_state, self.robot, keyboard=self.keys)
+            shutdown_clean = not close_errors
             try:
-                close_runtime(self.runtime_state, self.robot, keyboard=self.keys)
-            except BaseException:
-                logger.exception("keyboard runtime cleanup failed")
-            else:
-                shutdown_clean = True
-            if timing is not None:
-                try:
-                    timing.write()
-                except Exception:
-                    logger.exception("keyboard timing output failed")
-                    shutdown_clean = False
+                if timing is not None:
+                    try:
+                        timing.write()
+                    except Exception:
+                        logger.exception("keyboard timing output failed")
+                        shutdown_clean = False
+            finally:
+                for stage, error in close_errors:
+                    logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
         return int(
             not clean or not shutdown_clean
             or self.runtime_state.estop_request
@@ -109,12 +120,11 @@ class KeyboardTeleop:
     def start(self):
         startup_epoch = self.runtime_state.cancel_epoch
         self.keys.start()
-        if not self.keys.check_health():
-            raise RuntimeError("keyboard stop listener unavailable")
+        self.keys.check_health()
         self.robot.check_services = self.check_services
         self.robot.connect()
         self.robot.check()
-        if not (self.runtime_state.cancel_epoch == startup_epoch and self.runtime_state.requests_allow_motion()):
+        if not self.runtime_state.operation_current(startup_epoch):
             raise OperationCancelled("startup cancelled")
         self.prepare_jog(startup_epoch)
         print(
@@ -127,13 +137,13 @@ class KeyboardTeleop:
         )
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
-    def check_services(self):
-        return self.keys.check_health()
+    def check_services(self) -> None:
+        self.keys.check_health()
 
     def prepare_jog(self, cancel_epoch):
         self.jog.clear_reference()
         self.robot.prepare_streaming(cancel_epoch)
-        if not (self.runtime_state.cancel_epoch == cancel_epoch and self.runtime_state.requests_allow_motion() and not self.runtime_state.stop_signal.is_set()):
+        if not (self.runtime_state.operation_current(cancel_epoch) and not self.runtime_state.stop_signal.is_set()):
             raise OperationCancelled("jog cancelled during preparation")
         self.robot.send_action(
             RobotCommand(arm_hold=True),
@@ -183,8 +193,7 @@ class KeyboardTeleop:
 
     def run_home(self, expected_cancel_epoch) -> None:
         with self.runtime_state.motion_lock:
-            if (self.runtime_state.cancel_epoch != expected_cancel_epoch
-                    or not self.runtime_state.requests_allow_motion()):
+            if not self.runtime_state.operation_current(expected_cancel_epoch):
                 logger.info("Ignored revoked HOME intent")
                 return
             self.runtime_state.stop_signal.set()
@@ -213,8 +222,181 @@ class KeyboardTeleop:
             )
         else:
             logger.info("HOME completed")
-        if (self.runtime_state.cancel_epoch != cancel_epoch
-                or not self.runtime_state.requests_allow_motion()):
+        if not self.runtime_state.operation_current(cancel_epoch):
             return
         self.prepare_jog(cancel_epoch)
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
+
+
+class CartesianJog:
+    """持有提交参考；下一次增量从已提交解的 FK 出发。"""
+
+    def __init__(self, solver, config, bounds, *, timing=None):
+        self.solver = solver
+        self.config = config
+        self.position_lower, self.position_upper = bounds
+        self.ik_reference = None
+        self.rejection_reason = None
+        self.timing = timing
+        self.target_rejection: Callable[[np.ndarray], str | None] | None = None
+
+    def clear_reference(self):
+        self.ik_reference = None
+
+    def step(self, robot, keys, state, runtime, *, scheduled_ns=None):
+        """发布点动目标或减速保持；故障由会话边界记录、撤权并收尾。"""
+        timing = self.timing
+        trace_control_ns = time.monotonic_ns() if timing is not None else None
+        pressed_keys = keys.snapshot() & JOG_CONTROL_KEYS
+        with state.motion_lock:
+            if not (state.requests_allow_motion() and not state.stop_signal.is_set()):
+                raise OperationCancelled("jog authority revoked")
+
+        row = robot.read_state()
+        if timing is not None:
+            timing.add(
+                "control_tick", timestamp_ns=trace_control_ns, scheduled_ns=scheduled_ns,
+                observation_ns=time.monotonic_ns(), arm_feedback_ns=int(row.arm["timestamp_ns"][0]),
+                keys=sorted(pressed_keys),
+            )
+        issues = check_device_feedback(row, runtime)
+        if issues:
+            raise OperationCancelled("jog feedback rejected: " + "; ".join(issues))
+        target = None
+        rejection_reason = None
+        if jog_motion_requested(pressed_keys):
+            compute_ns = time.monotonic_ns()
+            try:
+                result, anchor = self.propose(
+                    pressed_keys,
+                    row.arm["qpos"][0],
+                    control_ns=compute_ns,
+                    trace_control_ns=trace_control_ns,
+                )
+            except IKReferenceError as exc:
+                if timing is not None:
+                    timing.add(
+                        "ik", timestamp_ns=compute_ns, control_ns=trace_control_ns,
+                        finished_ns=time.monotonic_ns(), rejection_reason=str(exc),
+                    )
+                raise OperationCancelled(str(exc)) from exc
+            if result.qpos is None:
+                rejection_reason = result.reason
+            elif keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
+                target = result.qpos
+        if rejection_reason is not None and rejection_reason != self.rejection_reason:
+            logger.warning(
+                "Jog target rejected; braking and holding: %s", rejection_reason
+            )
+        self.rejection_reason = rejection_reason
+        if target is not None:
+            issues = check_device_feedback(row, runtime)
+            if issues:
+                raise OperationCancelled(
+                    "jog mapping sources expired: " + "; ".join(issues)
+                )
+        command = RobotCommand(arm_qpos=target, arm_hold=target is None)
+        submit_start_ns = time.monotonic_ns()
+        arm_published_ns = None
+        try:
+            arm_published_ns = robot.send_action(
+                command,
+                expires_ns=submit_start_ns + int(self.config.target_max_age_s * 1e9),
+            )
+        finally:
+            if timing is not None:
+                timing.add(
+                    "arm_submit", timestamp_ns=submit_start_ns, control_ns=trace_control_ns,
+                    finished_ns=time.monotonic_ns(), arm_published_ns=arm_published_ns,
+                    goal_qpos=command.arm_qpos, hold=command.arm_hold,
+                    accepted=arm_published_ns is not None, rejection_reason=rejection_reason,
+                )
+        if target is not None:
+            self.ik_reference = IKReference(
+                cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns)
+            )
+        else:
+            self.clear_reference()
+
+    def propose(
+        self, pressed_keys, measured_qpos, *, control_ns, trace_control_ns=None
+    ) -> tuple[IKResult, np.ndarray]:
+        measured, command, anchor, h = prepare_reference(
+            self.solver,
+            self.ik_reference,
+            measured_qpos,
+            control_ns=control_ns,
+            period_s=1 / self.config.control_hz,
+        )
+        baseline_pose = self.solver.compute_eef_pose_base(command)
+        dx, drpy = jog_delta(
+            pressed_keys, self.config.delta_pos_m, self.config.delta_rpy_rad
+        )
+        pose = jog_pose(
+            baseline_pose,
+            dx,
+            drpy,
+            self.position_lower,
+            self.position_upper,
+        )
+        result = self.solver.solve(pose, command, anchor, h=h)
+        if result.qpos is not None and self.target_rejection is not None:
+            reason = self.target_rejection(result.qpos)
+            if reason is not None:
+                result = IKResult(qpos=None, reason=reason)
+        if self.timing is not None:
+            self.timing.add(
+                "ik", timestamp_ns=control_ns, control_ns=trace_control_ns,
+                finished_ns=time.monotonic_ns(), desired_position_m=pose.p, desired_quat_wxyz=pose.q,
+                h_s=h, reference_qpos=command, measured_qpos=measured, goal_qpos=result.qpos,
+                rejection_reason=None if result.qpos is not None else result.reason,
+            )
+        return result, anchor
+
+
+def jog_motion_requested(active_keys: Iterable[str]) -> bool:
+    keys = frozenset(active_keys)
+    if keys.intersection({"r", "q", "esc"}):
+        return False
+    return any(
+        (positive in keys) != (negative in keys) for positive, negative in JOG_KEY_PAIRS
+    )
+
+
+def jog_pose(
+    command_pose: Pose,
+    dx: np.ndarray,
+    drpy: np.ndarray,
+    position_lower: np.ndarray,
+    position_upper: np.ndarray,
+) -> Pose:
+    p = command_pose.p
+    # 允许从内缩范围外逐步退回；无平移输入的轴保持原位。
+    lower = np.minimum(position_lower, p)
+    upper = np.maximum(position_upper, p)
+    position = np.clip(p + dx, lower, upper)
+    rotating = bool(np.any(drpy != 0.0))
+    quaternion = command_pose.q
+    if rotating:
+        delta_quaternion = Rotation.from_euler("xyz", drpy).as_quat()[[3, 0, 1, 2]]
+        quaternion = quat_multiply(delta_quaternion, quaternion)
+    return Pose(p=position, q=quaternion)
+
+
+def jog_delta(
+    pressed_keys: Iterable[str],
+    delta_pos: float,
+    delta_rpy: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    keys = frozenset(pressed_keys)
+    directions = np.array(
+        [
+            int(positive in keys) - int(negative in keys)
+            for positive, negative in JOG_KEY_PAIRS
+        ],
+        dtype=np.float64,
+    )
+    dx, drpy = directions[:3], directions[3:]
+    dx *= delta_pos / max(1.0, float(np.linalg.norm(dx)))
+    drpy *= delta_rpy / max(1.0, float(np.linalg.norm(drpy)))
+    return dx, drpy

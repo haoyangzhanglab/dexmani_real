@@ -33,8 +33,11 @@ from dexmani_real.data.raw import (
     discover_episode_dirs,
 )
 from dexmani_real.geometry.camera import CameraSnapshot
-from dexmani_real.geometry.hoi import load_hoi_task
-from dexmani_real.perception.hoi import build_tracking_config, track_hoi_frame
+from dexmani_real.perception.hoi import (
+    build_tracking_config,
+    load_hoi_task,
+    track_hoi_frame,
+)
 from dexmani_real.utils.timing import sample_is_fresh
 
 GAP_WINDOW_NS = 1_000_000_000

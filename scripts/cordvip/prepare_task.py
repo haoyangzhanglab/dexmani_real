@@ -21,7 +21,7 @@ from cordvip_geometry.weights import (
     resolve_sam_model,
 )
 
-from dexmani_real.geometry.hoi import TASK_MESH_PATH, task_objects
+from dexmani_real.perception.hoi import TASK_MESH_PATH, task_objects
 from dexmani_real.utils.io import publish
 
 

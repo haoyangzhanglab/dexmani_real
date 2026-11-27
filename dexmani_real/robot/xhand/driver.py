@@ -62,9 +62,7 @@ EC_STATE_INIT = 1
 POST_EC_DISCONNECT_S = 2.0
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
-PASSIVE_MODE = 0
 POSITION_MODE = 3
-RELEASE_TIMEOUT_S = 0.25
 HOLD_FEEDBACK_MAX_AGE_S = 4 / 30
 
 
@@ -578,27 +576,6 @@ class XHand:
             deadline_ns=timestamp_ns + int(max_age_s * 1e9), check_abort=check_abort,
         )
         return True
-
-    def release(self) -> bool:
-        """显式提交 Passive，返回 SDK 是否确认提交。"""
-        confirmed = False
-        try:
-            if self.control is None or self.command is None or not self.connected_flag:
-                raise RuntimeError("XHand command path is not initialized")
-
-            def prepare():
-                for joint in self.command.finger_command:
-                    joint.mode = PASSIVE_MODE
-
-            confirmed = self._send_with_crc_retry(
-                prepare, deadline_ns=time.monotonic_ns() + int(RELEASE_TIMEOUT_S * 1e9),
-            ) == 0
-            return confirmed
-        finally:
-            if confirmed:
-                logger.info("XHand release: Passive command acknowledged")
-            else:
-                logger.warning("XHand release: Passive command unconfirmed")
 
     def _send_command(self) -> int:
         error = self.control.send_command(self.cfg.device_id, self.command)

@@ -10,10 +10,10 @@ import pytest
 
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.deployment.preflight import validate_execution_config
-from dexmani_real.deployment.rollout import Rollout
-from dexmani_real.deployment.schedule import ActionChunk
-from dexmani_real.robot.commands import RobotCommand
+from dexmani_real.deployment.rollout import ActionChunk, Rollout
+from dexmani_real.robot.commands import OperationCancelled, RobotCommand
 from dexmani_real.runtime.observation import ObservationNeeds
+from dexmani_real.runtime.state import SessionState
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
@@ -49,7 +49,7 @@ def control(monkeypatch):
         return clock.now
 
     rollout = Rollout(
-        SimpleNamespace(cancel_epoch=1, requests_allow_motion=lambda: True, stop_signal=Event()),
+        SessionState(stop_signal=Event(), emergency_signal=Event()),
         SimpleNamespace(execution=ExecutionConfig(control_dt_s=.05, action_steps=4)),
         SimpleNamespace(n_obs_steps=2, n_action_steps=2, future_steps=6),
         episode_cancel_epoch=1,
@@ -137,3 +137,27 @@ def test_skipped_slot_preserves_valid_plan_and_records_gap(control, mode, action
     np.testing.assert_array_equal(command.arm_qpos, actions[action_index, :7])
     np.testing.assert_array_equal(command.hand_qpos, actions[action_index, 7:])
     rollout.model.predict.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt", ["request_stop", "request_quit", "request_emergency_stop"])
+def test_interrupted_operation_cannot_resume_old_plan(control, interrupt):
+    rollout, clock, events = control
+    rollout.plan = ActionChunk(np.zeros((4, 19)), anchor_slot=0, deadline_ns=clock.now + 10 * rollout.dt_ns)
+    rollout.reset_pending = False
+    state = rollout.runtime_state
+    getattr(state, interrupt)()
+    # 后续准备清 stop 也不能让旧操作重新获得提交权限。
+    state.stop_signal.clear()
+
+    with pytest.raises(OperationCancelled):
+        rollout.step_control()
+
+    assert events == []
+    assert state.stop_signal.is_set()
+    if interrupt == "request_stop":
+        # 普通停止后，新接纳的操作仍可执行；退出和急停不允许恢复。
+        rollout.episode_cancel_epoch = state.cancel_epoch
+        state.stop_signal.clear()
+        clock.now += rollout.dt_ns
+        rollout.step_control()
+        assert [event[0] for event in events] == ["send", "append"]

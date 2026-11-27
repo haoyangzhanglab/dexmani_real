@@ -22,4 +22,4 @@ def configure_logging() -> None:
 
 def error_detail(stage: str, error: BaseException) -> dict[str, str]:
     """结果只存简短原因；原始 traceback 由实际错误边界记录。"""
-    return dict(stage=stage, exception_type=type(error).__name__, message=str(error))
+    return {"stage": stage, "exception_type": type(error).__name__, "message": str(error)}

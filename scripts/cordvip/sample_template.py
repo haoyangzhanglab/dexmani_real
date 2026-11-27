@@ -18,26 +18,17 @@ from dexmani_real.config.perception import (
     HOI_MIN_POINTS_PER_OBJECT,
     HOI_NUM_POINTS,
 )
-from dexmani_real.geometry.hoi import (
+from dexmani_real.geometry.sampling import (
+    allocate_surface_counts,
+    sample_surface_points,
+)
+from dexmani_real.perception.hoi import (
     TASK_MESH_PATH,
     load_hoi_task,
-    sample_surface_points,
     task_objects,
     validate_task_template,
 )
 from dexmani_real.utils.io import publish
-
-
-def allocate_counts(areas):
-    """按已通过对象数量校验的网格表面积分配点数。"""
-    areas = np.asarray(areas, dtype=np.float64)
-    remaining = HOI_NUM_POINTS - HOI_MIN_POINTS_PER_OBJECT * len(areas)
-    quota = remaining * (areas / areas.sum())
-    counts = np.floor(quota).astype(int)
-    order = np.argsort(-(quota - counts), kind="stable")
-    counts += HOI_MIN_POINTS_PER_OBJECT
-    counts[order[: HOI_NUM_POINTS - counts.sum()]] += 1
-    return counts
 
 
 def sample_template(task, *, overwrite=False):
@@ -62,14 +53,16 @@ def sample_template(task, *, overwrite=False):
         return output
 
     meshes = [load_mesh(mesh_path, simplify=True) for mesh_path in mesh_paths.values()]
-    counts = allocate_counts([mesh.area for mesh in meshes])
+    counts = allocate_surface_counts(
+        [mesh.area for mesh in meshes], HOI_NUM_POINTS, minimum=HOI_MIN_POINTS_PER_OBJECT,
+    )
     points = [
         sample_surface_points(mesh, int(count), seed=0) for mesh, count in zip(meshes, counts)
     ]
     template = {
         "points_local": np.concatenate(points),
         "object_names": np.asarray(tuple(mesh_paths)),
-        "offsets": np.r_[0, np.cumsum(counts)].astype(np.int64),
+        "offsets": np.r_[0, np.cumsum(counts)],
     }
     validate_task_template(template)
     output.mkdir(parents=True, exist_ok=True)

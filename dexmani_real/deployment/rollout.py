@@ -12,15 +12,10 @@ from typing import Literal, cast
 
 import numpy as np
 
-from dexmani_real.control.ik import IKReferenceError
+from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
 from dexmani_real.data.raw import episode_recording_metadata
-from dexmani_real.data.recorder import EpisodeRecorder, RecordingError
+from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
 from dexmani_real.deployment.inference import wait_for_model
-from dexmani_real.deployment.schedule import (
-    ActionChunk,
-    Prediction,
-    control_slot,
-)
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.commands import (
@@ -34,7 +29,6 @@ from dexmani_real.robot.commands import (
 )
 from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.robot.xhand.feedback import expire_tactile
-from dexmani_real.runtime.ik_reference import IKReference, prepare_reference
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
     Observation,
@@ -54,6 +48,30 @@ HOI_HOLD_REFRESH_S = 1.0
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass
+class Prediction:
+    slot: int
+    handoff_slot: int
+    deadline_ns: int
+    result: np.ndarray | None = None
+    request_cursor: int = 0
+
+
+@dataclass
+class ActionChunk:
+    actions: np.ndarray
+    anchor_slot: int  # async 切片首步的槽号。
+    deadline_ns: int  # 沿用原预测的截止。
+
+
+def control_slot(*, now_ns, next_step_ns, last_slot, dt_ns):
+    if now_ns < next_step_ns:
+        return None, 0
+    skipped = (now_ns - next_step_ns) // dt_ns
+    slot = last_slot + 1 + skipped
+    return slot, skipped
 
 
 @dataclass
@@ -87,6 +105,7 @@ class Rollout:
         self.read_raw_camera = record_raw and (model_needs.hoi or model_needs.point_cloud)
         self.action_mapper, self.model = action_mapper, model
         self.recorder: EpisodeRecorder | None = None
+        self.recording_completion: RecordingCompletion | None = None
         self.output_dir, self.record_raw = output_dir, record_raw
         self.result = EpisodeResult(index)
         self.camera_snapshot = camera_snapshot
@@ -145,24 +164,30 @@ class Rollout:
 
     def snapshot_result(self) -> EpisodeResult:
         """活动 Recorder 提供当前快照，释放后保留最后的完整结果。"""
-        if self.recorder is not None:
+        if self.recording_completion is None and self.recorder is not None:
             self.result.raw = self.recorder.result()
         return self.result
 
-    def finish_recording(self, *, wait=True) -> bool:
-        """True 仅表示收尾完成；录制成败保留在本段 result 中。"""
-        result = self.result
-        if self.recorder is not None:
-            recorder = self.recorder
-            if recorder.finish(
-                save=not result.discard_requested, reason=result.termination_reason, wait=wait,
-            ) is None:
-                return False
-            self.snapshot_result()
-            # 线程实际退出才释放 owner；失败结果及 staging 路径保留在 result。
+    def finish_recording(self, *, wait=True, on_interrupt=None) -> bool:
+        """保存录制结果；未完成返回 False，失败向会话传播。"""
+        self.result.discard_requested = self.runtime_state.freeze_trial()
+        recorder = self.recorder
+        if recorder is None:
+            return True
+        completion = recorder.finish(
+            save=not self.result.discard_requested, reason=self.result.termination_reason,
+            wait=wait, on_interrupt=on_interrupt,
+        )
+        if completion is None:
+            return False
+        self.recording_completion = completion
+        self.result.raw = completion.raw
+        if not recorder.writer_pending:
             self.recorder = None
-            if recorder.error is not None:
-                self.fail("recording", recorder.error)
+        if completion.error is not None:
+            # 录制关闭或发布失败发生在控制结束后，保留原控制时长和停止详情。
+            self.result.termination_reason = "failed" if self.started_ns else "preparation_failed"
+            raise completion.error
         return True
 
     def fail(self, stage, error):
@@ -182,17 +207,12 @@ class Rollout:
                     poll_operator(timeout=timeout)
                     self.robot.service_feedback()
                     self.step()
-            except RecordingError:
-                self.stop("recording_failed", run_end_reason=RunEndReason.FAILED)
-                self.robot.check()
-                poll_operator()
             except OperationCancelled as exc:
                 # 取消不能掩盖同时发生的设备或 worker 故障。
                 self.robot.check()
                 poll_operator()
                 if (not isinstance(exc, FeedbackUnavailable) and not self.started_ns
-                        and self.runtime_state.cancel_epoch == self.episode_cancel_epoch
-                        and self.runtime_state.requests_allow_motion()):
+                        and self.runtime_state.operation_current(self.episode_cancel_epoch)):
                     raise
                 self.stop(str(exc))
         except BaseException as exc:
@@ -210,10 +230,7 @@ class Rollout:
         return self.result
 
     def preparation_valid(self):
-        valid = (
-            self.runtime_state.cancel_epoch == self.episode_cancel_epoch
-            and self.runtime_state.requests_allow_motion()
-        )
+        valid = self.runtime_state.operation_current(self.episode_cancel_epoch)
         if not valid:
             self.robot.check()
         return valid
@@ -362,8 +379,7 @@ class Rollout:
         with self.runtime_state.motion_lock:
             started_ns = (
                 time.monotonic_ns()
-                if self.runtime_state.cancel_epoch == self.episode_cancel_epoch
-                and self.runtime_state.requests_allow_motion()
+                if self.runtime_state.operation_current(self.episode_cancel_epoch)
                 and not self.runtime_state.stop_signal.is_set()
                 else None
             )
@@ -468,8 +484,7 @@ class Rollout:
         return plan.actions[index]
 
     def check_motion(self):
-        if (self.runtime_state.cancel_epoch != self.episode_cancel_epoch
-                or not self.runtime_state.requests_allow_motion()
+        if (not self.runtime_state.operation_current(self.episode_cancel_epoch)
                 or self.runtime_state.stop_signal.is_set()):
             self.robot.check()
             raise OperationCancelled("operation cancelled")

@@ -11,8 +11,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.geometry.hoi import transform_task_points
-from dexmani_real.perception.hoi import track_hoi_frame
+from dexmani_real.perception.hoi import track_hoi_frame, transform_task_points
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig

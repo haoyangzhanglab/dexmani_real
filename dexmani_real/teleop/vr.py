@@ -8,12 +8,12 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.control.actions import ActionResult, StartPoseRejected
+from dexmani_real.control.ik import IKReference, prepare_reference
 from dexmani_real.geometry.pose import (
     WXYZ_TO_XYZW,
     XYZW_TO_WXYZ,
     Pose,
 )
-from dexmani_real.runtime.ik_reference import IKReference, prepare_reference
 
 
 class VRController:

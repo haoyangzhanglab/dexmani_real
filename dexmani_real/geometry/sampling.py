@@ -1,6 +1,17 @@
-"""点云的最远点采样与表面模板分段校验。"""
+"""网格表面采样、点云最远点采样与模板分段校验。"""
 
 import numpy as np
+
+
+def allocate_surface_counts(areas, num_points: int, *, minimum: int = 0) -> np.ndarray:
+    """按已校验的面积分配点数，并以输入顺序打破余数相同的情况。"""
+    areas = np.asarray(areas, dtype=np.float64)
+    quota = (num_points - minimum * len(areas)) * (areas / areas.sum())
+    counts = np.floor(quota).astype(np.int64)
+    order = np.argsort(-(quota - counts), kind="stable")
+    counts += minimum
+    counts[order[:num_points - int(counts.sum())]] += 1
+    return counts
 
 
 def validate_point_segments(
@@ -48,3 +59,18 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
     _, first = np.unique(indices, return_index=True)
     remaining = np.flatnonzero(~used)[:count - first.size]
     return np.concatenate((indices[np.sort(first)], remaining))
+
+
+def sample_surface_points(mesh, num_points, seed=0):
+    """从已校验的网格按面积采样，再用 FPS 选出固定点序。"""
+    candidate_count = 8 * num_points
+    areas = mesh.area_faces
+    rng = np.random.default_rng(seed)
+    indices = rng.choice(len(mesh.faces), candidate_count, p=areas / areas.sum())
+    triangles = mesh.vertices[mesh.faces[indices]]
+    # sqrt(u) 保证三角面内均匀采样。
+    uv = rng.random((candidate_count, 2))
+    root_u = np.sqrt(uv[:, 0])
+    weights = np.column_stack((1 - root_u, root_u * (1 - uv[:, 1]), root_u * uv[:, 1]))
+    dense = np.sum(triangles * weights[:, :, None], axis=1).astype(np.float32)
+    return dense[farthest_point_indices(dense, num_points)]

@@ -3,6 +3,7 @@
 import logging
 import multiprocessing as mp
 import time
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
@@ -85,7 +86,7 @@ class ArmProcess:
             return self.io.stop_reason.value.decode() or None
         return None
 
-    def connect(self, *, check_services=None):
+    def connect(self, *, check_services: Callable[[], None] | None = None):
         from dexmani_real.robot.xarm7.worker import run_arm
 
         if self.process is not None:
@@ -98,8 +99,8 @@ class ArmProcess:
 
         def check_startup():
             self.check_error()
-            if check_services is not None and not check_services():
-                raise RobotError("runtime service unavailable during arm startup")
+            if check_services is not None:
+                check_services()
             if (self.io.stop.is_set() or self.io.emergency.is_set()
                     or self.io.closing.is_set() or self.runtime_state.cancel_epoch != cancel_epoch):
                 raise OperationCancelled("arm startup cancelled")
@@ -187,8 +188,7 @@ class ArmProcess:
         self.io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9)))
         with self.runtime_state.motion_lock:
             self.check_error()
-            if (self.runtime_state.cancel_epoch != cancel_epoch
-                    or not self.runtime_state.requests_allow_motion() or self.io.closing.is_set()):
+            if not self.runtime_state.operation_current(cancel_epoch) or self.io.closing.is_set():
                 raise OperationCancelled("operation cancelled before preparation")
             if time.monotonic_ns() >= deadline_ns:
                 raise TimeoutError("arm operation deadline expired before preparation")

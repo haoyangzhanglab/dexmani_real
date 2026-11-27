@@ -10,7 +10,7 @@ from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.robot.commands import COMMAND_LEASE_NS
 from dexmani_real.robot.model import ARM_DOF, HAND_DOF
-from dexmani_real.runtime.preflight import (
+from dexmani_real.robot.system import (
     validate_robot_config,
     validate_xhand_target_rate,
 )

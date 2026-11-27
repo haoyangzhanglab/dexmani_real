@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 from pprint import pprint
 
@@ -80,4 +81,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout
+
+    try:
+        raise SystemExit(main())
+    except BackgroundShutdownTimeout:
+        os._exit(1)

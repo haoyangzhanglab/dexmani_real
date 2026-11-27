@@ -2,7 +2,7 @@
 
 import logging
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
@@ -28,9 +28,24 @@ FEEDBACK_PERIOD_NS = round(1e9 / 30)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 if TYPE_CHECKING:
+    from dexmani_real.config.real import RealConfig
     from dexmani_real.robot.xarm7.process import ArmProcess
     from dexmani_real.robot.xhand.driver import XHand
     from dexmani_real.runtime.state import SessionState
+
+
+def validate_robot_config(cfg: "RealConfig") -> None:
+    """连接前校验臂手配置及反馈周期，不读取设备或标定。"""
+    cfg.arm.validate()
+    if cfg.hand.enabled:
+        cfg.hand.validate()
+        if FEEDBACK_PERIOD_NS >= int(cfg.hand.feedback_max_age_s * 1e9):
+            raise ValueError("30 Hz feedback service must fit hand.feedback_max_age_s")
+
+
+def validate_xhand_target_rate(control_hz: float) -> None:
+    if control_hz > 83:
+        raise ValueError("XHand targets exceed the documented 83 Hz upper bound")
 
 
 @dataclass(frozen=True)
@@ -46,7 +61,7 @@ class Robot:
         hand_config,
         *,
         runtime_state: "SessionState",
-        check_services=None,
+        check_services: Callable[[], None] | None = None,
         timing=None,
         hand_tactile_channels: tuple[str, ...] = (),
         defer_hand_crc: bool = True,
@@ -73,8 +88,8 @@ class Robot:
     def check(self) -> None:
         if self.arm is not None:
             self.arm.check_error()
-        if self.check_services is not None and not self.check_services():
-            raise RobotError("required runtime service unavailable")
+        if self.check_services is not None:
+            self.check_services()
 
     def check_run(self):
         self.check()
@@ -419,7 +434,7 @@ class Robot:
         if self.connected:
             self.service_feedback()
 
-    def close(self, *, release_hand: bool = False) -> None:
+    def close(self) -> None:
         """请求 Arm 停止并确认停稳，再处理 Hand 和设备关闭。"""
         if self.arm is None and self.hand is None:
             return
@@ -429,14 +444,10 @@ class Robot:
         if self.arm is not None and self.arm.needs_close_stop_confirmation:
             with self._stop_stage(errors, "arm_stop_confirm"):
                 self.arm.wait_physical_stop()
-        release_hand = release_hand and not errors
         # disconnect 失败仍持有句柄，但驱动已撤销读写；重试关闭只释放资源。
-        if self.hand is not None and self.hand.is_connected:
-            with self._stop_stage(errors, "hand_release" if release_hand else "hand_hold"):
-                if release_hand:
-                    if not self.hand.release():
-                        raise RobotError("XHand release not confirmed")
-                elif self.hand_stop_required and not self.hold_hand():
+        if self.hand is not None and self.hand.is_connected and self.hand_stop_required:
+            with self._stop_stage(errors, "hand_hold"):
+                if not self.hold_hand():
                     raise FeedbackUnavailable("XHand position hold not confirmed during close")
         if self.arm is not None:
             try:

@@ -10,7 +10,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.config.perception import HandCloudConfig
-from dexmani_real.geometry.hoi import sample_surface_points
+from dexmani_real.geometry.sampling import (
+    allocate_surface_counts,
+    sample_surface_points,
+)
 from dexmani_real.perception.hand_cloud import HAND_TEMPLATE_DIR
 from dexmani_real.robot.model import XARM7_XHAND_RIGHT_URDF_PATH
 from dexmani_real.utils.io import publish
@@ -60,17 +63,14 @@ def generate_hand_template(
     if not meshes:
         raise ValueError(f"No hand visual surfaces in {urdf_path}")
 
-    areas = np.array([mesh.area for mesh in meshes])
-    quota = num_points * areas / areas.sum()
-    counts = np.floor(quota).astype(np.int64)
-    order = np.argsort(-(quota - counts), kind="stable")
-    counts[order[: num_points - int(counts.sum())]] += 1
+    counts = allocate_surface_counts([mesh.area for mesh in meshes], num_points)
     if np.any(counts == 0):
         raise ValueError("Hand point budget leaves a retained link without samples; increase num_points")
 
-    clouds = []
-    for index, (mesh, count) in enumerate(zip(meshes, counts)):
-        clouds.append(sample_surface_points(mesh, int(count), seed=index))
+    clouds = [
+        sample_surface_points(mesh, int(count), seed=index)
+        for index, (mesh, count) in enumerate(zip(meshes, counts))
+    ]
 
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
