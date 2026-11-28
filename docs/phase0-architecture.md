@@ -1,6 +1,6 @@
 # DexMani Real · Phase 0 行为基线
 
-本报告记录基准 `1294effef1fc31b4854758bc5b6b554cb3c26019` 的审查结果和 Phase 0 的无硬件测试。下文六项预测期限失败已在 Phase 1A 修复。当前的邮箱、伺服和 XHand 提交规则见[策略部署](policy_deployment.md#动作序列接续)。
+本报告记录基准 `1294effef1fc31b4854758bc5b6b554cb3c26019` 的审查结果和 Phase 0 的无硬件测试。下文六项预测期限失败已在 Phase 1A 修复。当前的邮箱、伺服和 XHand 提交规则见[机器人控制契约](../README.md#机器人控制契约)。
 
 ## 后续阶段的无硬件复核
 

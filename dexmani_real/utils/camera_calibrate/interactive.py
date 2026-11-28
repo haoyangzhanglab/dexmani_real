@@ -105,10 +105,10 @@ class CameraCalibrator(KeyboardTeleop):
 
     def poll_window(self, *, force: bool = False) -> None:
         now_ns = time.monotonic_ns()
-        if not self.runtime_state.quit_requested and (force or now_ns >= self.next_window_poll_ns):
+        if not self.motion.quit_requested and (force or now_ns >= self.next_window_poll_ns):
             self.next_window_poll_ns = now_ns + WINDOW_POLL_NS
             if "closed" in self.viewer.poll_events():
-                self.runtime_state.request_quit()
+                self.motion.request_quit()
 
     def check_services(self) -> None:
         self.poll_window()
@@ -144,9 +144,8 @@ class CameraCalibrator(KeyboardTeleop):
     def check_operation(self, cancel_epoch: int, *, force_window_poll: bool = False) -> None:
         if force_window_poll:
             self.poll_window(force=True)
-        self.robot.check()
-        state = self.runtime_state
-        if not state.operation_current(cancel_epoch):
+        self.robot.check_health()
+        if not self.motion.operation_current(cancel_epoch):
             raise OperationCancelled("camera calibration operation cancelled")
 
     def prepare_jog(self, cancel_epoch: int) -> None:
@@ -159,24 +158,23 @@ class CameraCalibrator(KeyboardTeleop):
         super().prepare_jog(cancel_epoch)
 
     def handle_operation(self, events: list[str]) -> bool:
-        state = self.runtime_state
         if "r" in events:
             self.poll_window(force=True)
-            if state.requests_allow_motion():
+            if self.motion.accepts_operations:
                 self.show_preview("Returning to HOME. See terminal.")
             return super().handle_operation(events)
 
         for key in events:
             if key in {"space", "enter"}:
-                if state.stop_signal.is_set():
+                if self.motion.stop_signal.is_set():
                     continue
                 if key == "enter" and len(self.samples) < MIN_SAMPLES:
                     self.status = f"Need at least {MIN_SAMPLES} valid samples."
                     print(f"至少需要 {MIN_SAMPLES} 组有效样本，当前 {len(self.samples)} 组。", flush=True)
                     continue
-                cancel_epoch = self.keys.accept_operation(state)
+                cancel_epoch = self.keys.accept_operation()
                 if cancel_epoch is not None:
-                    self.robot.check_run()
+                    self.robot.check_motion_allowed()
                     self.robot.stop()
                     self.check_operation(cancel_epoch)
                     if key == "space":
@@ -200,7 +198,7 @@ class CameraCalibrator(KeyboardTeleop):
                     self.worst_sample = None
                     self.status = f"Removed sample #{worst + 1}. Enter to recompute."
                     print(f"已移除样本 #{worst + 1}，按 Enter 重算。")
-        self.show_preview("Jog stopped. Press R for HOME." if state.stop_signal.is_set() else None)
+        self.show_preview("Jog stopped. Press R for HOME." if self.motion.stop_signal.is_set() else None)
         return False
 
     def capture_sample(self, cancel_epoch: int) -> None:

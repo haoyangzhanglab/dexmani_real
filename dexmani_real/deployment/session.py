@@ -55,7 +55,6 @@ from dexmani_real.runtime.lifecycle import (
     BackgroundShutdownTimeout,
     SensorWorkers,
     close_runtime,
-    collect_shutdown_error,
 )
 from dexmani_real.runtime.state import (
     RunEndReason,
@@ -131,13 +130,13 @@ class PolicySession:
         self.camera_calibration_path = camera_calibration_path
         self.camera_snapshot: CameraSnapshot | None = None
         self.runtime_state = SessionState()
-        self.startup_cancel_epoch = self.runtime_state.cancel_epoch
+        self.startup_cancel_epoch = self.runtime_state.motion.cancel_epoch
         self.sensors = SensorWorkers()
         self.keyboard = Keyboard(
-            estop_callback=self.runtime_state.request_emergency_stop,
+            motion=self.runtime_state.motion,
             bindings={
-                "s": self.runtime_state.request_stop, "c": self.runtime_state.request_stop,
-                "d": self.runtime_state.request_discard, "q": self.runtime_state.request_quit,
+                "s": self.runtime_state.motion.request_stop, "c": self.runtime_state.motion.request_stop,
+                "d": self.runtime_state.request_discard, "q": self.runtime_state.motion.request_quit,
             },
         )
         self.robot: Robot | None = None
@@ -173,7 +172,7 @@ class PolicySession:
             return
         payload = dict(self.summary, errors=self.errors,
                        episodes=[asdict(result) for result in self.episodes],
-                       emergency_stop_requested=self.runtime_state.estop_request)
+                       emergency_stop_requested=self.runtime_state.motion.estop_request)
         write_json(payload, self.output_dir / "session_result.json")
 
     def run(self):
@@ -186,21 +185,21 @@ class PolicySession:
                 self.start_devices()
             except OperationCancelled:
                 if self.robot is not None:
-                    self.robot.check()
-                if self.runtime_state.operation_current(self.startup_cancel_epoch):
+                    self.robot.check_health()
+                if self.runtime_state.motion.operation_current(self.startup_cancel_epoch):
                     raise
-                self.runtime_state.request_quit()
+                self.runtime_state.motion.request_quit()
                 self.summary["termination_reason"] = "startup_cancelled"
             else:
                 print("就绪：B 新段 | S/C 保存结束 | D 丢弃 | Q 保存退出 | Esc 急停退出 | 空闲 H 回位、确认五指无接触后 T 校准触觉。", flush=True)
                 self.run_control_loop()
-                cast(Robot, self.robot).check()
+                cast(Robot, self.robot).check_health()
         except KeyboardInterrupt as exc:
             failure = exc
-            self.runtime_state.request_emergency_stop()
+            self.runtime_state.motion.request_emergency_stop()
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — 会话边界在停机后统一保存故障。
             failure = exc
-            self.runtime_state.stop_signal.set()
+            self.runtime_state.motion.stop_signal.set()
         finally:
             exit_code = self.close(failure=failure)
         return exit_code
@@ -300,7 +299,7 @@ class PolicySession:
             ) if camera_required else None
         )
         self.robot = Robot(
-            self.runtime.arm, self.runtime.hand, runtime_state=self.runtime_state,
+            self.runtime.arm, self.runtime.hand, motion=self.runtime_state.motion,
             check_services=self.check_services,
             hand_tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile,
         )
@@ -326,7 +325,7 @@ class PolicySession:
                 load_extrinsics=load_extrinsics,
             )
             if not (needs.camera_worker or self.record_raw):
-                self.sensors.shutdown(self.runtime_state)
+                self.sensors.shutdown(self.runtime_state.motion)
                 self.sensors.channels = None
         self.observations.configure_camera(self.camera_snapshot)
         if needs.hoi:
@@ -367,7 +366,7 @@ class PolicySession:
         self.check_startup()
 
     def close(self, *, failure=None):
-        state = self.runtime_state
+        motion = self.runtime_state.motion
         errors = [] if failure is None else [("session", failure)]
         recording_errors: list[tuple[str, BaseException]] = []
         episode = self.episode
@@ -375,22 +374,22 @@ class PolicySession:
         pending_model_close = None
 
         def interrupted(stage, exc):
-            state.request_emergency_stop()
+            motion.request_emergency_stop()
             errors.append((stage, exc))
 
         try:
-            with collect_shutdown_error(state, errors, "shutdown"):
-                device_errors = close_runtime(state, self.robot, sensors=self.sensors, keyboard=self.keyboard)
+            with motion.cleanup_stage(errors, "shutdown"):
+                device_errors = close_runtime(motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
                 errors.extend(device_errors)
                 runtime_closed = not device_errors
         finally:
             try:
                 if episode is not None:
-                    with collect_shutdown_error(state, recording_errors, "recording_finalize"):
+                    with motion.cleanup_stage(recording_errors, "recording_finalize"):
                         episode.finish_recording(on_interrupt=lambda exc: interrupted("recording_wait", exc))
             finally:
                 if self.model is not None:
-                    with collect_shutdown_error(state, errors, "model_close"):
+                    with motion.cleanup_stage(errors, "model_close"):
                         model_close = self.model.close()
                         deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
                         while not model_close.done():
@@ -407,7 +406,7 @@ class PolicySession:
         completion = episode.recording_completion if episode is not None else None
         if completion is not None:
             recording_errors.extend(completion.secondary_errors)
-        with collect_shutdown_error(state, errors, "reporting"):
+        with motion.cleanup_stage(errors, "reporting"):
             seen = set()
             for stage, error in errors + recording_errors:
                 if id(error) in seen:
@@ -424,9 +423,9 @@ class PolicySession:
             for stage, error in recording_errors:
                 episode.fail(stage, error)
 
-        failed = bool(self.errors or any(result.errors for result in self.episodes) or state.estop_request)
+        failed = bool(self.errors or any(result.errors for result in self.episodes) or motion.estop_request)
         self.summary["termination_reason"] = (
-            "estop" if state.estop_request else "failed" if failed
+            "estop" if motion.estop_request else "failed" if failed
             else self.summary["termination_reason"] or "quit"
         )
         self.summary["ended_utc"] = utc_now()
@@ -434,12 +433,12 @@ class PolicySession:
             self.save_results()
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
-                state.request_emergency_stop()
+                motion.request_emergency_stop()
             errors.append(("results_write", exc))
             self.errors.append(error_detail("results_write", exc))
-            self.summary["termination_reason"] = "estop" if state.estop_request else "failed"
+            self.summary["termination_reason"] = "estop" if motion.estop_request else "failed"
             failed = True
-            with collect_shutdown_error(state, errors, "reporting"):
+            with motion.cleanup_stage(errors, "reporting"):
                 logger.exception("policy results_write failed")
 
         writer_pending = episode is not None and episode.recorder is not None and episode.recorder.writer_pending
@@ -460,19 +459,19 @@ class PolicySession:
 
     def startup_allowed(self) -> bool:
         self.keyboard.check_health()
-        return self.runtime_state.operation_current(self.startup_cancel_epoch)
+        return self.runtime_state.motion.operation_current(self.startup_cancel_epoch)
 
     def check_startup(self):
         if self.robot is None:
             self.keyboard.check_health()
         else:
             self.robot.service_feedback()
-        if not self.runtime_state.operation_current(self.startup_cancel_epoch):
+        if not self.runtime_state.motion.operation_current(self.startup_cancel_epoch):
             raise OperationCancelled("startup cancelled")
 
     def poll_operator(self, *, timeout=0) -> int | None:
         return self.handle_command_batch(
-            self.keyboard.poll(self.runtime_state, timeout=timeout)[0],
+            self.keyboard.poll(timeout=timeout)[0],
         )
 
     def handle_command_batch(self, signals: Sequence[str]) -> int | None:
@@ -484,16 +483,16 @@ class PolicySession:
                           RunEndReason.QUIT if "q" in stop_keys else RunEndReason.OPERATOR)
                 self.episode.stop("operator input", run_end_reason=reason)
             if "esc" in stop_keys:
-                self.runtime_state.request_emergency_stop()
+                self.runtime_state.motion.request_emergency_stop()
             return None
         for signal in signals:
             if signal not in {"b", "h", "t"}:
                 continue
-            cancel_epoch = self.keyboard.accept_operation(self.runtime_state)
+            cancel_epoch = self.keyboard.accept_operation()
             if cancel_epoch is None:
                 return None
             if signal == "b":
-                if self.episode is None and self.runtime_state.operation_current(cancel_epoch):
+                if self.episode is None and self.runtime_state.motion.operation_current(cancel_epoch):
                     return cancel_epoch
             elif signal == "h":
                 if self.run_home(cancel_epoch):
@@ -502,17 +501,16 @@ class PolicySession:
                 if self.episode is not None:
                     logger.warning("T ignored: tactile calibration requires idle")
                     continue
-                if not self.runtime_state.operation_current(cancel_epoch):
+                if not self.runtime_state.motion.operation_current(cancel_epoch):
                     continue
                 try:
                     logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
                     robot.calibrate_tactile(
                         no_contact=True,
                         cancel_epoch=cancel_epoch,
-                        cancel_requested=self.home_abort_requested,
                     )
                 except OperationCancelled as exc:
-                    robot.check()
+                    robot.check_health()
                     logger.info("%s", exc)
                 return None
         return None
@@ -521,7 +519,7 @@ class PolicySession:
         """处理空闲态 HOME 请求；返回是否已处理，不表示回位成功。"""
         home_allowed = (
             self.episode is None
-            and self.runtime_state.operation_current(cancel_epoch)
+            and self.runtime_state.motion.operation_current(cancel_epoch)
         )
         if not home_allowed:
             logger.warning("H 仅限空闲时使用；活动段请先按 S。")
@@ -531,42 +529,37 @@ class PolicySession:
         logger.info("正在回初始位…")
         try:
             home_robot(
-                self.runtime_state, robot,
+                robot,
                 environment=self.runtime.environment,
                 cancel_epoch=cancel_epoch,
-                cancel_requested=self.home_abort_requested,
             )
         except (FeedbackUnavailable, HomeTimeout) as exc:
             # 底层 HOME 已确认停止；这里检查硬故障并保留操作指令优先级。
-            robot.check()
+            robot.check_health()
             self.poll_operator()
-            if not self.runtime_state.operation_current(cancel_epoch):
+            if not self.runtime_state.motion.operation_current(cancel_epoch):
                 logger.info("回初始位已中断：%s", exc)
             else:
                 logger.warning("本次 HOME 未完成：%s", exc)
         except OperationCancelled as exc:
-            robot.check()
-            if self.runtime_state.operation_current(cancel_epoch):
+            robot.check_health()
+            if self.runtime_state.motion.operation_current(cancel_epoch):
                 raise
             logger.info("回初始位已中断：%s", exc)
         except (HomeConfigurationError, HomePathRejected) as exc:
-            robot.check()
+            robot.check_health()
             logger.warning("本次 HOME 未完成：%s", exc)
         else:
             logger.info("已回初始位，按 B 开始。")
         return True
 
-    def home_abort_requested(self) -> bool:
-        cast(Robot, self.robot).check()
-        return not self.runtime_state.requests_allow_motion()
-
     def run_control_loop(self):
         robot = cast(Robot, self.robot)
-        while not self.runtime_state.quit_requested:
+        while not self.runtime_state.motion.quit_requested:
             self.keyboard.allow_start()
             cancel_epoch = self.poll_operator()
             robot.service_idle()
-            if self.runtime_state.estop_request:
+            if self.runtime_state.motion.estop_request:
                 break
             if cancel_epoch is not None and not self.runtime_state.begin_trial(cancel_epoch):
                 cancel_epoch = None
@@ -597,8 +590,8 @@ class PolicySession:
             if result.started_utc is not None:
                 completed = sum(item.started_utc is not None for item in self.episodes)
                 if self.num_episodes is not None and completed >= self.num_episodes:
-                    self.runtime_state.request_quit()
-            if self.runtime_state.quit_requested or self.runtime_state.estop_request:
+                    self.runtime_state.motion.request_quit()
+            if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
                 break
             if self.episode is None:
                 print("停止流程已完成；本轮观测历史与动作计划已清空。检查上方结束原因及录制结果后按 B 开始新轮，按需 H 回初始位；Q 退出。", flush=True)
@@ -609,13 +602,13 @@ class PolicySession:
         model = cast(PolicyWorker, self.model)
         robot = cast(Robot, self.robot)
         self.poll_operator()
-        if self.runtime_state.quit_requested or self.runtime_state.estop_request:
+        if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
             return
         try:
             while True:
                 self.poll_operator()
                 robot.service_feedback()
-                if self.runtime_state.quit_requested or self.runtime_state.estop_request:
+                if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
                     return
                 if episode.finish_recording(wait=False):
                     break
@@ -624,7 +617,7 @@ class PolicySession:
             while model.future is not None:
                 self.poll_operator()
                 robot.service_feedback()
-                if self.runtime_state.quit_requested or self.runtime_state.estop_request:
+                if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
                     return
                 episode.poll_model()
                 if model.future is None:
@@ -636,7 +629,7 @@ class PolicySession:
             episode.fail("episode_finalize", exc)
             raise
         self.poll_operator()
-        if self.runtime_state.quit_requested or self.runtime_state.estop_request:
+        if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
             return
         self.episode = None
         self.save_results()

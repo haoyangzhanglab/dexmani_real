@@ -20,7 +20,7 @@ from dexmani_real.utils.timing import sample_is_fresh
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
-    from dexmani_real.runtime.state import SessionState
+    from dexmani_real.runtime.state import MotionAuthority
 
 logger = logging.getLogger(__name__)
 
@@ -32,17 +32,17 @@ class ArmProcess:
         self,
         cfg,
         *,
-        runtime_state: "SessionState",
+        motion: "MotionAuthority",
         timing=None,
     ):
-        self.runtime_state = runtime_state
+        self.motion = motion
         self.cfg = cfg
         self.timing = timing
         self.ctx = mp.get_context("spawn")
         self.io = ArmChannels(
             self.ctx,
-            stop_signal=runtime_state.stop_signal,
-            emergency_signal=runtime_state.emergency_signal,
+            stop_signal=motion.stop_signal,
+            emergency_signal=motion.emergency_signal,
         )
         self.pipe, self.child_pipe = self.ctx.Pipe()
         self.process: BaseProcess | None = None
@@ -92,7 +92,7 @@ class ArmProcess:
         if self.process is not None:
             raise RuntimeError("arm process is single-use")
 
-        cancel_epoch = self.runtime_state.cancel_epoch
+        cancel_epoch = self.motion.cancel_epoch
         startup_deadline_ns = time.monotonic_ns() + int(
             (READY_TIMEOUT_S + EXECUTOR_TIMEOUT_S) * 1e9
         )
@@ -101,8 +101,8 @@ class ArmProcess:
             self.check_error()
             if check_services is not None:
                 check_services()
-            if (self.io.stop.is_set() or self.io.emergency.is_set()
-                    or self.io.closing.is_set() or self.runtime_state.cancel_epoch != cancel_epoch):
+            if (self.io.stop.is_set() or self.io.closing.is_set()
+                    or not self.motion.operation_current(cancel_epoch)):
                 raise OperationCancelled("arm startup cancelled")
             if time.monotonic_ns() >= startup_deadline_ns:
                 raise TimeoutError("arm initialization unresolved; owner may still be in SDK")
@@ -124,7 +124,7 @@ class ArmProcess:
             check_startup()
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
-                self.runtime_state.request_emergency_stop()
+                self.motion.request_emergency_stop()
             self.io.stop.set()
             self.io.closing.set()
             raise
@@ -186,9 +186,9 @@ class ArmProcess:
             time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9), deadline_ns,
         ))
         self.io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9)))
-        with self.runtime_state.motion_lock:
+        with self.motion.lock:
             self.check_error()
-            if not self.runtime_state.operation_current(cancel_epoch) or self.io.closing.is_set():
+            if not self.motion.operation_current(cancel_epoch) or self.io.closing.is_set():
                 raise OperationCancelled("operation cancelled before preparation")
             if time.monotonic_ns() >= deadline_ns:
                 raise TimeoutError("arm operation deadline expired before preparation")
@@ -236,7 +236,7 @@ class ArmProcess:
                 raise OperationCancelled("arm operation cancelled")
         except BaseException as failure:
             if isinstance(failure, KeyboardInterrupt):
-                self.runtime_state.request_emergency_stop()
+                self.motion.request_emergency_stop()
             self.io.stop.set()
             if (isinstance(failure, OperationCancelled)
                     and not self.io.emergency.is_set() and not self.io.closing.is_set()):
@@ -265,7 +265,7 @@ class ArmProcess:
                             self.io.sdk_stop_handled.wait(min(0.005, remaining))
                 except BaseException as cleanup:
                     if isinstance(cleanup, KeyboardInterrupt):
-                        self.runtime_state.request_emergency_stop()
+                        self.motion.request_emergency_stop()
                     self.io.closing.set()
                     raise
                 raise
@@ -279,7 +279,7 @@ class ArmProcess:
                 time.monotonic_ns() + int((READY_TIMEOUT_S + EXECUTOR_TIMEOUT_S) * 1e9),
             ),
             service=service,
-            abort=lambda: self.runtime_state.cancel_epoch != cancel_epoch or self.io.stop.is_set(),
+            abort=lambda: not self.motion.operation_current(cancel_epoch) or self.io.stop.is_set(),
             cancel_epoch=cancel_epoch,
         )
 
@@ -364,7 +364,7 @@ class ArmProcess:
                 self.process.join(EXECUTOR_TIMEOUT_S)
             except BaseException as exc:  # noqa: BLE001 — 中断 join 后仍须检查 Owner 状态。
                 if isinstance(exc, KeyboardInterrupt):
-                    self.runtime_state.request_emergency_stop()
+                    self.motion.request_emergency_stop()
                 errors.append(exc)
         # join 后报告晚到的故障和断开错误，已经传播的故障由其调用者保留。
         fault = self._read_owner_fault()
@@ -392,7 +392,7 @@ class ArmProcess:
                     pipe.close()
                 except BaseException as exc:  # noqa: BLE001 — 其余管道仍须回收。
                     if isinstance(exc, KeyboardInterrupt):
-                        self.runtime_state.request_emergency_stop()
+                        self.motion.request_emergency_stop()
                     errors.append(exc)
         if errors:
             for error in errors[1:]:

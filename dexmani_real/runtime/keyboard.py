@@ -10,6 +10,7 @@ from collections import deque
 from typing import Any
 
 from dexmani_real.robot.commands import RobotError
+from dexmani_real.runtime.state import MotionAuthority
 
 logger = logging.getLogger(__name__)
 
@@ -40,27 +41,26 @@ def restore_terminal_echo(saved):
 
 
 class Keyboard:
-    def __init__(self, *, bindings=None, estop_callback=None, timing=None):
+    def __init__(self, motion: MotionAuthority, *, bindings=None, timing=None):
         self.events: deque[str] = deque()
         self.accepting_starts = False
         self.held_keys: set[str] = set()
         self.condition = threading.Condition(threading.Lock())
         self.listener: Any = None
         self.active = False
-        self.estop_latched = False
-        self.estop_callback = estop_callback
+        self._emergency_event_sent = False
+        self.motion = motion
         self.bindings = dict(bindings or {})
         self.saved_termios = None
         self.timing = timing
 
     def latch_emergency_stop(self):
         with self.condition:
-            if not self.active or self.estop_latched:
+            if not self.active or self._emergency_event_sent:
                 return
-            self.estop_latched = True
+            self._emergency_event_sent = True
             try:
-                if self.estop_callback is not None:
-                    self.estop_callback()
+                self.motion.request_emergency_stop()
             finally:
                 self.events.append("esc")
                 self.condition.notify()
@@ -92,7 +92,7 @@ class Keyboard:
         with self.condition:
             self.accepting_starts = True
 
-    def accept_operation(self, state):
+    def accept_operation(self) -> int | None:
         """与快停回调排序；返回主线程当前操作的取消上下文。"""
         with self.condition:
             if not self.accepting_starts or any(
@@ -101,10 +101,10 @@ class Keyboard:
                 return None
             self.accepting_starts = False
             self.events = deque(event for event in self.events if event not in OPERATION_KEYS)
-            with state.motion_lock:
-                if not state.requests_allow_motion():
+            with self.motion.lock:
+                if not self.motion.accepts_operations:
                     return None
-                return state.cancel_epoch
+                return self.motion.cancel_epoch
 
     def callbacks(self, keyboard):
         special = {
@@ -202,47 +202,26 @@ class Keyboard:
             self.events.clear()
             self.held_keys.clear()
             self.condition.notify_all()
-        failure = None
-
-        def remember_failure(stage, exc):
-            nonlocal failure
-            first_failure = failure is None
-            if first_failure:
-                failure = exc
-            if isinstance(exc, KeyboardInterrupt) and self.estop_callback is not None:
-                self.estop_callback()
-            if not first_failure:
-                logger.exception("keyboard %s also failed", stage)
-
+        errors: list[tuple[str, BaseException]] = []
         try:
             if self.listener is not None:
-                try:
+                with self.motion.cleanup_stage(errors, "listener stop"):
                     self.listener.stop()
-                except BaseException as exc:
-                    remember_failure("listener stop", exc)
-                finally:
-                    try:
-                        if self.listener.ident is not None:
-                            self.listener.join(timeout=LISTENER_STOP_TIMEOUT_S)
-                    except BaseException as exc:
-                        remember_failure("listener join", exc)
+                with self.motion.cleanup_stage(errors, "listener join"):
+                    if self.listener.ident is not None:
+                        self.listener.join(timeout=LISTENER_STOP_TIMEOUT_S)
         finally:
-            try:
+            with self.motion.cleanup_stage(errors, "terminal restore"):
                 restore_terminal_echo(self.saved_termios)
-            except BaseException as exc:
-                remember_failure("terminal restore", exc)
-            else:
                 self.saved_termios = None
         if self.listener is not None and self.listener.is_alive():
-            pending = TimeoutError("keyboard listener remains active after join")
-            if failure is None:
-                failure = pending
-            else:
-                logger.error("%s", pending)
-        if failure is not None:
-            raise failure
+            errors.append(("listener join", TimeoutError("keyboard listener remains active after join")))
+        if errors:
+            for stage, error in errors[1:]:
+                logger.error("keyboard %s also failed", stage, exc_info=(type(error), error, error.__traceback__))
+            raise errors[0][1]
 
-    def poll(self, state, timeout=0.05) -> tuple[list[str], bool]:
+    def poll(self, *, timeout: float = 0.05) -> tuple[list[str], bool]:
         """事件与 stop 在同一输入临界区取快照；调用方在锁外处理。"""
         if self.active:
             self.check_health()
@@ -251,7 +230,7 @@ class Keyboard:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
             events = list(self.events)
             self.events.clear()
-            return events, state.stop_signal.is_set()
+            return events, self.motion.stop_signal.is_set()
 
     def check_health(self) -> None:
         if self.active and self.listener is not None and self.listener.is_alive():

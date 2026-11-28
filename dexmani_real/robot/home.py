@@ -3,6 +3,7 @@
 import logging
 import sys
 import time
+from collections.abc import Callable
 from math import ceil
 
 import numpy as np
@@ -175,17 +176,13 @@ def home_hand(robot, check) -> np.ndarray:
         time.sleep(0.005)
 
 
-def home_robot(state, robot, *, environment, cancel_epoch, cancel_requested):
-    """cancel_requested 须服务故障并读取取消；返回前确认停止。"""
+def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
+    """先确认初始停稳，回位期间轮询运动授权，退出时确认最终停止。"""
 
     def cancelled():
-        return (
-            cancel_requested()
-            or not state.operation_current(cancel_epoch)
-        )
+        return robot.operation_cancelled(cancel_epoch, poll_operator)
 
     def check():
-        # cancel_requested 服务运行故障并读取操作指令；此处只补充本次操作的取消上下文。
         if cancelled():
             raise OperationCancelled("HOME cancelled")
 
@@ -258,7 +255,7 @@ def home_robot(state, robot, *, environment, cancel_epoch, cancel_requested):
             if not hand_enabled:
                 return
             stamp = int(_hand_sample(robot)["timestamp_ns"])
-            if stamp > published_hand_stamp and not state.stop_signal.is_set():
+            if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
                 robot.arm.publish_home_hand_stamp(stamp)
                 published_hand_stamp = stamp
 
@@ -273,7 +270,7 @@ def home_robot(state, robot, *, environment, cancel_epoch, cancel_requested):
 
             def execution_service():
                 # 取消收尾时只服务反馈和设备故障。
-                if state.stop_signal.is_set():
+                if robot.motion.stop_signal.is_set():
                     robot.service_feedback()
                 else:
                     check_path()
@@ -303,7 +300,7 @@ def home_robot(state, robot, *, environment, cancel_epoch, cancel_requested):
         ):
             raise FeedbackUnavailable("arm HOME position/standstill not confirmed")
     except KeyboardInterrupt:
-        state.request_emergency_stop()
+        robot.motion.request_emergency_stop()
         raise
     finally:
         failure = sys.exc_info()[1]

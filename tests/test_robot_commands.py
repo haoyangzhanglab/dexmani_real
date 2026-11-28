@@ -20,6 +20,7 @@ from dexmani_real.robot.commands import (
     hand_reference_from_feedback,
 )
 from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
+from dexmani_real.robot.xhand.feedback import XHandState
 
 
 def test_command_owns_targets_and_requires_unambiguous_arm_mode():
@@ -123,41 +124,53 @@ def test_mailbox_contention_near_expiry(mailbox, clock, monkeypatch, acquired, o
 
 @pytest.mark.parametrize("already_held", [False, True], ids=["after_connect", "after_hold"])
 @pytest.mark.parametrize("stage", ["before_hand_write", "unknown_hand_delivery", "after_hand_reply"])
-def test_partial_submission_preserves_failure_and_stops(connected_robot, mailbox, stage, already_held):
+def test_partial_submission_preserves_failure_and_stops(connected_robot, mailbox, sdk_hand, clock, stage, already_held):
     robot = connected_robot
+    robot.hand = sdk_hand
     command = RobotCommand(robot.arm_lower, robot.hand_upper)
-    assert robot.hand_stop_required
+    feedback = robot.hand_feedback.snapshot()
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=0)
     if already_held:
-        robot.hand.hold_feedback_max_age_s = robot.hand_config.feedback_max_age_s
-        robot.hand.hold.return_value = True
         assert robot.hold_hand()
-        assert not robot.hand_stop_required
-    failures = {
-        "before_hand_write": CommandExpired("deadline before write"),
-        "unknown_hand_delivery": HandCommandUnconfirmed("write CRC"),
-        "after_hand_reply": OSError("service failed after SDK reply"),
-    }
-    failure = failures[stage]
+    failure = OSError(stage)
 
-    def hand_send(target, **kwargs):
-        goal = mailbox.take_goal()
-        np.testing.assert_array_equal(goal["q_goal"], command.arm_qpos)
-        np.testing.assert_array_equal(target, command.hand_qpos)
-        if stage == "after_hand_reply":
-            def service_failure():
-                raise failure
-            robot.check_services = service_failure
-            return
+    def fail():
         raise failure
 
-    robot.hand.send_position.side_effect = hand_send
-    with pytest.raises(type(failure)) as caught:
-        robot.send_action(command, expires_ns=time.monotonic_ns() + 10**9)
+    def publish(command, *, expires_ns):
+        stamp = mailbox.publish_goal(command, expires_ns=expires_ns)
+        if stage == "before_hand_write":
+            robot.check_services = fail
+        return stamp
+
+    def write(device_id, payload):
+        np.testing.assert_array_equal([joint.position for joint in payload.finger_command], command.hand_qpos)
+        if stage == "unknown_hand_delivery":
+            raise failure
+        robot.check_services = fail
+        return SimpleNamespace(error_code=0)
+
+    robot.arm.submit.side_effect = publish
+    sdk_hand.control.send_command.reset_mock()
+    sdk_hand.control.send_command.side_effect = write
+    with pytest.raises(OSError) as caught:
+        robot.send_action(command, expires_ns=clock.now + 10**9)
     assert caught.value is failure
+    np.testing.assert_array_equal(mailbox.take_goal()["q_goal"], command.arm_qpos)
     assert mailbox.stop.is_set()
+    assert sdk_hand.control.send_command.call_count == int(stage != "before_hand_write")
     assert robot.hand_feedback_pending == (stage == "unknown_hand_delivery")
-    assert robot.hand_stop_required == (not already_held or stage != "before_hand_write")
-    robot.hand.send_position.assert_called_once()
+    needs_hold = not already_held or stage != "before_hand_write"
+    assert robot.hand_stop_required == needs_hold
+    sdk_hand.control.send_command.side_effect = None
+    sdk_hand.control.send_command.reset_mock()
+    sdk_hand.get_state = Mock(return_value=XHandState(
+        feedback["qpos"][0], None, None, clock.now, False, np.zeros(12, dtype=bool),
+    ))
+    robot.stop()
+    assert sdk_hand.get_state.call_count == int(stage == "unknown_hand_delivery")
+    assert sdk_hand.control.send_command.call_count == int(needs_hold)
+    assert not robot.hand_stop_required
 
 
 def test_cached_hand_timestamp_cannot_renew_command(connected_robot, mailbox, monkeypatch):
@@ -217,13 +230,13 @@ def test_hand_submission_deadline_after_arm_publication(connected_robot, mailbox
 
     assert mailbox.take_goal()["expires_ns"] == deadline
     assert mailbox.stop.is_set()
-    assert robot.hand_feedback_pending == (stage != "before_sdk")
+    assert robot.hand_feedback_pending == (stage in {"late_reply", "crc_retry"})
     assert hand.control.send_command.call_count == int(stage in {"late_reply", "crc_retry"})
     assert hand.crc_counts["unconfirmed_writes"] == int(stage in {"late_reply", "crc_retry"})
     if stage == "crc_retry":
         assert clock.now == deadline + 1
     with pytest.raises(OperationCancelled):
-        robot.check_run()
+        robot.check_motion_allowed()
     assert mailbox.stop.is_set()
 
 
@@ -330,7 +343,7 @@ def test_optional_timing_error_preserves_original_submission_failure(connected_r
         robot.send_action(RobotCommand(robot.arm_lower, robot.hand_upper), expires_ns=clock.now + 1000)
     assert caught.value is error
     assert robot.last_submission.outcome == "submission_unknown"
-    assert robot.last_submission.message == str(error) and robot.runtime_state.stop_signal.is_set()
+    assert robot.last_submission.message == str(error) and robot.motion.stop_signal.is_set()
 
 
 def test_sdk_reply_on_time_but_confirmation_processing_late(connected_robot, sdk_hand, clock):
@@ -350,7 +363,7 @@ def test_sdk_reply_on_time_but_confirmation_processing_late(connected_robot, sdk
     assert event["hand_writes"] == [{"reply_ns": started, "return_code": OVERCURRENT_WARNING_CODE}]
     assert event["outcome"] == "submission_unknown"
     assert sdk_hand.crc_counts["unconfirmed_writes"] == 1
-    assert robot.hand_feedback_pending and robot.runtime_state.stop_signal.is_set()
+    assert robot.hand_feedback_pending and robot.motion.stop_signal.is_set()
 
 
 def test_interrupt_before_send_returns_records_current_attempt(connected_robot, sdk_hand, clock):
@@ -374,7 +387,7 @@ def test_interrupt_before_send_returns_records_current_attempt(connected_robot, 
     event, = events
     assert event["attempt_sequence"] == 2 and event["outcome"] == "partial_submission"
     assert event["arm_published_ns"] == clock.now and event["hand_status"] == "sdk_reply_received"
-    assert event["exception_type"] == "KeyboardInterrupt" and robot.runtime_state.estop_request
+    assert event["exception_type"] == "KeyboardInterrupt" and robot.motion.estop_request
 
 
 def test_failure_sink_error_preserves_device_exception(connected_robot, sdk_hand, clock, caplog):
@@ -390,3 +403,155 @@ def test_failure_sink_error_preserves_device_exception(connected_robot, sdk_hand
     assert event["outcome"] == "submission_unknown" and event["message"] == str(error)
     assert "capture failed" in caplog.text
     assert sdk_hand.crc_counts["unconfirmed_writes"] == 1
+
+
+def test_service_failure_during_retry_keeps_home_hold_limit(connected_robot, sdk_hand, clock):
+    robot = connected_robot
+    robot.hand = sdk_hand
+    failure = OSError("service lost after CRC")
+
+    def write(*args):
+        robot.check_services = Mock(side_effect=failure)
+        return SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE)
+
+    sdk_hand.control.send_command.side_effect = write
+    deadline = clock.now + 100_000_000
+    with pytest.raises(OSError) as caught:
+        robot.send_hand_home(robot.hand_lower, deadline_ns=deadline, check_abort=robot.check_health)
+    assert caught.value is failure
+    assert sdk_hand.control.send_command.call_count == 1
+    assert robot.hand_feedback_pending and robot.hand_stop_required
+
+    # 拒绝新目标后，stop 仍须刷新并使用 HOME 的低输出上限。
+    with pytest.raises(FeedbackUnavailable):
+        robot.send_action(RobotCommand(hand_qpos=robot.hand_upper), expires_ns=deadline)
+    sdk_hand.get_state = Mock(return_value=XHandState(
+        robot.hand_lower, None, None, clock.now, False, np.zeros(12, dtype=bool),
+    ))
+    sdk_hand.control.send_command.side_effect = None
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=0)
+    robot.stop()
+    sdk_hand.get_state.assert_called_once()
+    assert sdk_hand.control.send_command.call_count == 2
+    assert [joint.tor_max for joint in sdk_hand.command.finger_command] == [
+        min(limit, 150) for limit in robot.hand_config.tor_max
+    ]
+    assert not robot.hand_feedback_pending and not robot.hand_stop_required
+
+
+@pytest.mark.parametrize("diagnostic", ["timing", "failure_event"])
+def test_diagnostic_interrupt_preserves_sdk_fault(connected_robot, sdk_hand, clock, caplog, diagnostic):
+    robot = connected_robot
+    robot.hand = sdk_hand
+    failure = OSError("hand disconnected")
+    sdk_hand.control.send_command.side_effect = failure
+    sink = Mock()
+    if diagnostic == "timing":
+        robot.timing = Mock()
+        robot.timing.add.side_effect = KeyboardInterrupt()
+    else:
+        sink.side_effect = KeyboardInterrupt()
+    with pytest.raises(OSError) as caught:
+        robot.send_action(RobotCommand(robot.arm_lower, robot.hand_upper), expires_ns=clock.now + 1000, on_failure=sink)
+    assert caught.value is failure
+    assert robot.motion.estop_request and robot.motion.stop_signal.is_set()
+    assert sink.call_args.args[0]["outcome"] == "submission_unknown"
+    assert sink.call_args.args[0]["message"] == str(failure)
+    assert "Interrupted while recording" in caplog.text
+
+
+@pytest.mark.parametrize("warned", [False, True])
+def test_hand_home_requires_stable_samples_and_stops_on_overcurrent(connected_robot, sdk_hand, clock, monkeypatch, warned):
+    from dexmani_real.robot.home import STANDSTILL_DWELL_S, home_hand
+    from dexmani_real.robot.xhand.driver import XHandError
+
+    robot = connected_robot
+    robot.hand = sdk_hand
+    target = robot.hand_config.home_qpos_rad
+    reads = []
+
+    def feedback(**kwargs):
+        reads.append(clock.now)
+        return XHandState(target, None, None, clock.now, warned, np.full(12, warned))
+
+    sdk_hand.get_state = feedback
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=0)
+    robot.feedback_next_ns = 0
+    monkeypatch.setattr(time, "sleep", lambda s: setattr(clock, "now", clock.now + round(s * 1e9)))
+    if warned:
+        with pytest.raises(XHandError, match="persistent overcurrent"):
+            home_hand(robot, robot.check_health)
+        assert len(reads) == 3 and sdk_hand.control.send_command.call_count == 2
+    else:
+        np.testing.assert_array_equal(home_hand(robot, robot.check_health), target)
+        assert len(reads) >= 4 and reads[-1] - reads[1] >= round(STANDSTILL_DWELL_S * 1e9)
+
+
+def test_close_disconnect_error_survives_timing_interrupt(connected_robot):
+    robot = connected_robot
+    hand = robot.hand
+    hand.hold_feedback_max_age_s = robot.hand_config.feedback_max_age_s
+    hand.hold.return_value = True
+    hand.control = object()
+    hand.crc_counts = {}
+    error = OSError("disconnect failed")
+    hand.disconnect.side_effect = error
+    robot.timing = Mock()
+    robot.timing.add.side_effect = KeyboardInterrupt()
+    with pytest.raises(OSError) as caught:
+        robot.close()
+    assert caught.value is error and robot.motion.estop_request
+    assert not robot.connected and robot.hand is hand and robot.arm is None
+
+
+@pytest.mark.parametrize("prior_write", [False, True])
+def test_xhand_diagnostic_prewrite_cancel_preserves_existing_hold(sdk_hand, clock, prior_write):
+    from scripts.tools.control_xhand import XHandDiagnostic
+
+    hand = XHandDiagnostic(sdk_hand.cfg)
+    hand.command, hand.control = sdk_hand.command, sdk_hand.control
+    hand.is_connected = True
+    target = np.asarray(hand.cfg.home_qpos_rad)
+    state = XHandState(target, None, None, clock.now, False, np.zeros(12, dtype=bool))
+    hand.read_fresh_state = Mock(return_value=state)
+    hand.get_state = Mock(return_value=state)
+    if prior_write:
+        hand.control.send_command.side_effect = OSError("delivery unknown")
+        with pytest.raises(OSError, match="delivery unknown"):
+            hand.execute_action(target)
+    hand.cancel_requested = lambda: True
+    with pytest.raises(OperationCancelled):
+        hand.execute_action(target)
+    assert hand.control.send_command.call_count == int(prior_write)
+
+    hand.control.send_command.side_effect = None
+    hand.control.send_command.return_value = SimpleNamespace(error_code=0)
+    hand.stop_action()
+    hand.stop_action()
+    assert hand.get_state.call_count == int(prior_write)
+    assert hand.control.send_command.call_count == 2 * int(prior_write)
+
+
+def test_new_hand_connection_cannot_inherit_tactile_samples(connected_robot, clock, monkeypatch):
+    from dexmani_real.robot.model import HAND_TACTILE_SUM_SHAPE
+    from dexmani_real.robot.xarm7 import process
+    from dexmani_real.robot.xhand import driver
+
+    robot = connected_robot
+    hand, arm = robot.hand, robot.arm
+    initial = hand.connect.return_value
+    robot.hand_feedback.consume(XHandState(
+        initial.qpos, np.ones(HAND_TACTILE_SUM_SHAPE), None, clock.now, False, initial.overcurrent_joint_mask,
+    ))
+    assert np.all(robot.read_state().hand["tactile_aggregate_timestamp_ns"] == clock.now)
+    hand.hold_feedback_max_age_s = robot.hand_config.feedback_max_age_s
+    hand.control = None
+    robot.close()
+    monkeypatch.setattr(driver, "XHand", Mock(return_value=hand))
+    monkeypatch.setattr(process, "ArmProcess", Mock(return_value=arm))
+    robot.motion.stop_signal.clear()
+    robot.connect()
+    frame = robot.read_state().hand
+    assert np.isnan(frame["tactile_aggregate"]).all()
+    assert not frame["tactile_aggregate_timestamp_ns"].any()
+    assert int(frame["timestamp_ns"][0]) == initial.timestamp_ns

@@ -34,7 +34,7 @@ def clock(monkeypatch):
 
 @pytest.fixture
 def mailbox(state):
-    return ArmChannels(mp.get_context("spawn"), stop_signal=state.stop_signal, emergency_signal=state.emergency_signal)
+    return ArmChannels(mp.get_context("spawn"), stop_signal=state.motion.stop_signal, emergency_signal=state.motion.emergency_signal)
 
 
 @pytest.fixture
@@ -56,7 +56,7 @@ def arm_owner(mailbox, clock):
 def connected_robot(state, mailbox, clock, monkeypatch):
     """只替换设备 I/O，连接、首次反馈准入及保持标志由 Robot 建立。"""
     config = RealConfig()
-    robot = Robot(config.arm, config.hand, runtime_state=state)
+    robot = Robot(config.arm, config.hand, motion=state.motion)
     feedback = np.zeros(1, dtype=ARM_STATE_DTYPE)
     feedback["timestamp_ns"] = clock.now
     arm = Mock(spec=process.ArmProcess, is_connected=True, stop_reason=None)
@@ -76,7 +76,7 @@ def connected_robot(state, mailbox, clock, monkeypatch):
 @pytest.fixture
 def sdk_hand():
     hand = driver.XHand(HandConfig())
-    hand.connected_flag = True
+    hand.is_connected = True
     hand.control = Mock()
     hand.command = SimpleNamespace(finger_command=[SimpleNamespace() for _ in range(12)])
     return hand

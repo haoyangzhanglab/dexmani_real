@@ -6,13 +6,12 @@ import json
 import logging
 import signal
 import time
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
-from dexmani_real.runtime.state import SessionState
+from dexmani_real.runtime.state import MotionAuthority
 
 if TYPE_CHECKING:
     import numpy as np
@@ -32,19 +31,6 @@ WORKER_STOP_TIMEOUT_S = 1.0
 
 class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
-
-
-@contextmanager
-def collect_shutdown_error(
-    state: SessionState, errors: list[tuple[str, BaseException]], stage: str,
-) -> Iterator[None]:
-    """先保留异常对象，等必要资源收尾后再格式化和报告。"""
-    try:
-        yield
-    except BaseException as exc:  # noqa: BLE001 — 后续资源仍须关闭，调用方处理原始异常。
-        errors.append((stage, exc))
-        if isinstance(exc, KeyboardInterrupt):
-            state.request_emergency_stop()
 
 
 class SensorWorkers:
@@ -102,7 +88,7 @@ class SensorWorkers:
                 self._reported_exits.add(process)
                 raise RobotError(f"sensor worker {process.name} exited: exitcode={exitcode}")
 
-    def shutdown(self, runtime_state: SessionState) -> None:
+    def shutdown(self, motion: MotionAuthority) -> None:
         """短时退出，必要时终止 sensor；仅保留实际未回收的句柄。"""
         if self.channels is not None:
             self.channels.is_running.value = False
@@ -114,11 +100,11 @@ class SensorWorkers:
                 process.join(timeout=timeout)
             except KeyboardInterrupt as exc:
                 # 等待被打断仍要查看进程状态，并在必要时升级停止信号。
-                runtime_state.request_emergency_stop()
+                motion.request_emergency_stop()
                 errors.append((process.name, exc))
 
         for process in self.processes:
-            with collect_shutdown_error(runtime_state, errors, process.name):
+            with motion.cleanup_stage(errors, process.name):
                 if process.pid is None:
                     continue
                 join_worker(process, max(0.0, deadline - time.monotonic()))
@@ -152,18 +138,18 @@ class SensorWorkers:
 
 
 def close_runtime(
-    runtime_state: SessionState, robot=None, *, sensors=None, keyboard=None,
+    motion: MotionAuthority, robot=None, *, sensors=None, keyboard=None,
 ) -> list[tuple[str, BaseException]]:
     """请求停止并尝试关闭所有运行资源，按执行顺序返回原始异常。"""
-    runtime_state.stop_signal.set()
+    motion.stop_signal.set()
     errors: list[tuple[str, BaseException]] = []
     if robot is not None:
-        with collect_shutdown_error(runtime_state, errors, "robot_close"):
+        with motion.cleanup_stage(errors, "robot_close"):
             robot.close()
     if keyboard is not None:
-        with collect_shutdown_error(runtime_state, errors, "keyboard_stop"):
+        with motion.cleanup_stage(errors, "keyboard_stop"):
             keyboard.stop()
     if sensors is not None:
-        with collect_shutdown_error(runtime_state, errors, "sensor_shutdown"):
-            sensors.shutdown(runtime_state)
+        with motion.cleanup_stage(errors, "sensor_shutdown"):
+            sensors.shutdown(motion)
     return errors

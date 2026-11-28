@@ -97,8 +97,8 @@ def test_servo_uses_controller_mode_after_sdk_setup(arm_owner, mailbox, clock):
 def robot_with_mock_arm(monkeypatch):
     cfg = ArmConfig()
     state = SessionState()
-    robot = Robot(cfg, HandConfig(enabled=False), runtime_state=state)
-    robot.arm = arm = process.ArmProcess(cfg, runtime_state=state)
+    robot = Robot(cfg, HandConfig(enabled=False), motion=state.motion)
+    robot.arm = arm = process.ArmProcess(cfg, motion=state.motion)
     robot.connected = True
     arm.process = Mock(pid=1, exitcode=None)
     arm.process.is_alive.return_value = True
@@ -134,7 +134,7 @@ def robot_with_mock_arm(monkeypatch):
     monkeypatch.setattr(arm.io.closing, "wait", advance)
 
     def acknowledge_stop(_timeout):
-        assert state.stop_signal.is_set()
+        assert state.motion.stop_signal.is_set()
         if not arm.io.sdk_stop_handled.is_set():
             owner.stop()
         return arm.io.sdk_stop_handled.is_set()
@@ -216,7 +216,7 @@ def test_stop_confirms_dwell_with_fresh_feedback(robot_with_mock_arm):
     assert len(samples) > previous_count
 
     arm = robot.arm
-    arm.resume(robot.runtime_state.cancel_epoch, deadline_ns=clock.now_ns + 1_000_000_000)
+    arm.resume(robot.motion.cancel_epoch, deadline_ns=clock.now_ns + 1_000_000_000)
     assert not arm.physical_stop_confirmed
 
 
@@ -278,7 +278,7 @@ def test_robot_stop_preserves_interrupt_during_owner_failure(robot_with_mock_arm
     with pytest.raises(KeyboardInterrupt):
         robot.stop()
 
-    assert robot.runtime_state.estop_request
+    assert robot.motion.estop_request
     assert robot.arm.io.closing.is_set()
     assert not robot.arm.physical_stop_confirmed
 
@@ -300,7 +300,7 @@ def test_resume_clears_old_publication_before_next_operation(robot_with_mock_arm
 
     robot, _, clock, _ = robot_with_mock_arm
     arm = robot.arm
-    state = robot.runtime_state
+    state = robot.motion
     old_epoch = state.cancel_epoch
     arm.submit(RobotCommand(arm_hold=True), expires_ns=clock.now_ns + 10**9)
     state.request_stop()
@@ -311,3 +311,158 @@ def test_resume_clears_old_publication_before_next_operation(robot_with_mock_arm
     arm.resume(state.cancel_epoch, deadline_ns=deadline)
     assert not state.stop_signal.is_set()
     assert arm.io.take_goal() is None
+
+
+@pytest.mark.parametrize("operation", ["prepare", "home"])
+def test_lifecycle_service_failure_while_waiting(robot_with_mock_arm, monkeypatch, operation):
+    robot, _, clock, _ = robot_with_mock_arm
+    arm = robot.arm
+    error = OSError("service lost while request outstanding")
+
+    def service():
+        if arm.child_pipe.poll():
+            raise error
+
+    monkeypatch.setattr(arm.pipe, "poll", lambda _: False)
+    with pytest.raises(OSError) as caught:
+        if operation == "prepare":
+            arm.prepare(robot.motion.cancel_epoch, service=service)
+        else:
+            arm.home(robot.motion.cancel_epoch, samples=np.zeros((2, 7)), hand_max_age_s=None,
+                     deadline_ns=clock.now_ns + 10**9, service=service, abort=lambda: False)
+    assert caught.value is error
+    assert arm.child_pipe.poll() and arm.io.stop.is_set() and arm.io.closing.is_set()
+
+
+def test_cancel_consumes_late_prepare_reply(robot_with_mock_arm, monkeypatch):
+    from dexmani_real.robot.commands import OperationCancelled
+
+    robot, _, _, _ = robot_with_mock_arm
+    arm = robot.arm
+    epoch = robot.motion.cancel_epoch
+    cancelled = False
+
+    def service():
+        nonlocal cancelled
+        if not cancelled and arm.child_pipe.poll():
+            arm.child_pipe.recv()
+            robot.motion.request_stop()
+            cancelled = True
+        elif cancelled and not arm.io.sdk_stop_handled.is_set():
+            arm.child_pipe.send(OperationCancelled("owner acknowledged cancellation"))
+            arm.io.sdk_stop_handled.set()
+
+    # Model the owner accepting PREPARE and invalidating the previous stop acknowledgment.
+    def reply_available():
+        return type(arm.pipe).poll(arm.pipe, 0)
+
+    def poll_reply(timeout):
+        if arm.child_pipe.poll():
+            arm.io.sdk_stop_handled.clear()
+        return reply_available()
+
+    monkeypatch.setattr(arm.pipe, "poll", poll_reply)
+    with pytest.raises(OperationCancelled):
+        arm.prepare(epoch, service=service)
+    assert cancelled and not reply_available() and not arm.io.closing.is_set()
+    assert arm.io.sdk_stop_handled.is_set()
+
+
+def test_unconfirmed_arm_stop_takes_precedence_over_hand_cancellation(connected_robot):
+    from dexmani_real.robot.commands import OperationCancelled
+
+    robot = connected_robot
+    robot.hold_hand = Mock(side_effect=OperationCancelled("hold cancelled"))
+    error = RobotError("physical stop unresolved")
+    robot.arm.wait_physical_stop.side_effect = error
+    with pytest.raises(RobotError) as caught:
+        robot.stop()
+    assert caught.value is error
+    assert robot.hand_stop_required and robot.motion.stop_signal.is_set()
+
+
+def test_home_path_rejected_before_arm_execution(robot_with_mock_arm):
+    from dexmani_real.config.real import RealConfig
+    from dexmani_real.robot.home import HomePathRejected, home_robot
+
+    robot, _, _, _ = robot_with_mock_arm
+    robot.home_collision_model = Mock(arm_radii=np.ones(7))
+    robot.home_collision_model.rejection.return_value = "self collision"
+    row = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)
+    row["qpos"] = robot.arm_config.home_qpos
+    row["qpos"][0, 0] += 0.1
+
+    def snapshot():
+        import time
+        row["timestamp_ns"] = time.monotonic_ns()
+        return row
+
+    robot.arm.snapshot = snapshot
+    robot.arm.home = Mock()
+    with pytest.raises(HomePathRejected, match="self collision"):
+        home_robot(robot, environment=RealConfig().environment, cancel_epoch=robot.motion.cancel_epoch)
+    robot.arm.home.assert_not_called()
+    robot.home_collision_model.rejection.assert_called_once()
+    assert robot.arm.physical_stop_confirmed
+
+
+def test_estop_racing_resume_survives_stop_clear(robot_with_mock_arm, monkeypatch):
+    from threading import Thread
+
+    robot, _, clock, _ = robot_with_mock_arm
+    motion = robot.motion
+    clear_stop = motion.stop_signal.clear
+    emergency = Thread(target=motion.request_emergency_stop)
+
+    def clear_during_estop():
+        emergency.start()
+        assert motion.emergency_signal.wait(1)
+        clear_stop()
+
+    monkeypatch.setattr(motion.stop_signal, "clear", clear_during_estop)
+    robot.arm.resume(motion.cancel_epoch, deadline_ns=clock.now_ns + 10**9)
+    emergency.join(1)
+    assert not emergency.is_alive()
+    assert motion.stop_signal.is_set() and motion.estop_request
+    assert not motion.operation_current(motion.cancel_epoch)
+
+
+def test_stop_service_failure_still_waits_for_standstill(connected_robot):
+    robot = connected_robot
+    failure = OSError("feedback service failed")
+    completed = []
+
+    def wait_for_stop(*, service):
+        service()
+        service()
+        completed.append(True)
+
+    robot.arm.wait_physical_stop.side_effect = wait_for_stop
+    service = Mock(side_effect=failure)
+    with pytest.raises(OSError) as caught:
+        robot.stop(hold_hand=False, service=service)
+    assert caught.value is failure and completed == [True]
+    service.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["feedback", "servo"])
+def test_owner_diagnostic_interrupt_preserves_sdk_error(arm_owner, mailbox, clock, stage):
+    owner = arm_owner
+    failure = OSError("SDK disconnected")
+    owner.timing = Mock()
+    if stage == "feedback":
+        owner.timing.record_feedback.side_effect = KeyboardInterrupt()
+        owner.driver.api.get_err_warn_code.return_value = 0, (0, 0)
+        owner.driver.api.get_joint_states.side_effect = failure
+        operation = owner.read_feedback
+    else:
+        owner.timing.record_servo.side_effect = KeyboardInterrupt()
+        owner.driver.api.set_servo_angle_j.side_effect = failure
+        mailbox.publish_goal(RobotCommand(arm_hold=True), expires_ns=clock.now + 1000)
+
+        def operation():
+            owner.tick(clock.now)
+
+    with pytest.raises(OSError) as caught:
+        operation()
+    assert caught.value is failure and mailbox.emergency.is_set()

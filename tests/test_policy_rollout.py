@@ -51,8 +51,8 @@ def control(state, clock):
         state,
         SimpleNamespace(execution=ExecutionConfig(control_dt_s=.05, action_steps=4)),
         SimpleNamespace(n_obs_steps=2, n_action_steps=2, future_steps=6),
-        episode_cancel_epoch=state.cancel_epoch,
-        robot=SimpleNamespace(send_action=send_action, check_run=lambda: None),
+        episode_cancel_epoch=state.motion.cancel_epoch,
+        robot=SimpleNamespace(send_action=send_action, check_motion_allowed=lambda: None),
         observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: row),
         sensors=None, action_mapper=None, model=model, max_duration_s=None,
         index=1, output_dir=None, record_raw=True, effective_parameters={},
@@ -152,15 +152,15 @@ def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, 
     rollout.plan = ActionChunk(np.zeros((4, 19)), anchor_slot=0, deadline_ns=clock.now + 10 * rollout.dt_ns)
     rollout.reset_pending = False
     state = rollout.runtime_state
-    getattr(state, interrupt)()
+    getattr(state.motion, interrupt)()
     # 后续准备清 stop 也不能让旧操作重新获得提交权限。
-    state.stop_signal.clear()
+    state.motion.stop_signal.clear()
 
     with pytest.raises(OperationCancelled):
         rollout.step_control()
 
     assert events == []
-    assert state.stop_signal.is_set()
+    assert state.motion.stop_signal.is_set()
     rollout.stop(interrupt)
     late_prediction = Future()
     late_prediction.set_result(np.ones((4, 19)))
@@ -170,8 +170,8 @@ def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, 
     assert rollout.plan is None and rollout.query is None
     assert not rollout.history and rollout.reset_pending
     if interrupt == "request_stop":
-        assert state.begin_trial(state.cancel_epoch)
-        state.stop_signal.clear()
+        assert state.begin_trial(state.motion.cancel_epoch)
+        state.motion.stop_signal.clear()
         rollout.step()
         assert events == []
         assert mailbox.take_goal() is None
@@ -211,7 +211,7 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
         with pytest.raises(CommandExpired):
             rollout.step_control()
         assert mailbox.take_goal() is None
-        assert rollout.runtime_state.stop_signal.is_set()
+        assert rollout.runtime_state.motion.stop_signal.is_set()
         robot.hand.send_position.assert_not_called()
         assert rollout.cursor == 0
         assert events == []
@@ -235,14 +235,14 @@ def test_rollout_reports_active_arm_expiry(control, connected_robot):
     rollout, _, events = control
     rollout.robot = connected_robot
     connected_robot.arm.stop_reason = "command_expired"
-    rollout.runtime_state.stop_signal.set()
+    rollout.runtime_state.motion.stop_signal.set()
     rollout.prepare = Mock()
     connected_robot.stop = Mock()
 
     result = rollout.run(poll_operator=Mock())
 
     assert result.termination_details == "command_expired"
-    assert rollout.runtime_state.stop_signal.is_set()
+    assert rollout.runtime_state.motion.stop_signal.is_set()
     connected_robot.stop.assert_called_once()
     assert events == []
 
@@ -263,7 +263,7 @@ def test_prediction_expires_during_mapping(control, mode):
     rollout.step_control()
 
     assert rollout.result.termination_details == "prediction_expired"
-    assert rollout.runtime_state.stop_signal.is_set()
+    assert rollout.runtime_state.motion.stop_signal.is_set()
     assert events == []
 
 
@@ -294,7 +294,7 @@ def test_valid_prediction_replaces_expired_active_goal(control, connected_robot,
     np.testing.assert_array_equal(arm_owner.active["q_goal"], new_action[:7])
     assert arm_owner.active["expires_ns"] == new_deadline
     assert arm_owner.driver.api.set_servo_angle_j.call_count == 2
-    assert not rollout.runtime_state.stop_signal.is_set()
+    assert not rollout.runtime_state.motion.stop_signal.is_set()
 
 
 def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connected_robot, mailbox, sdk_hand):

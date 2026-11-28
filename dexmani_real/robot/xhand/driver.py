@@ -145,7 +145,7 @@ class XHand:
     def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...] = TACTILE_CHANNELS):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.connected_flag = False
+        self.is_connected = False
         self.consecutive_read_crc = 0
         self.consecutive_write_crc = 0
         self.crc_counts = {
@@ -164,10 +164,6 @@ class XHand:
         self._tactile_bias_time_ns: int | None = None
         self._tactile_bias_applied = False
         self._tactile_calibration_issue: str | None = "not calibrated"
-
-    @property
-    def is_connected(self) -> bool:
-        return self.connected_flag
 
     def connect(self, *, cancel_requested=lambda: False) -> XHandState:
         """设备发现与首帧读取共用期限；命令与上层缓存使用同一份实测状态。"""
@@ -190,9 +186,8 @@ class XHand:
             self._tactile_calibration_issue = "not calibrated"
             self.control = self.sdk.XHandControl()
             device_name = self.open_device()
-            self.connected_flag = True
+            self.is_connected = True
             deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
-            hand_ids = []
             while time.monotonic_ns() < deadline_ns:
                 if cancel_requested():
                     raise OperationCancelled("XHand connection cancelled")
@@ -249,7 +244,7 @@ class XHand:
         return device_name
 
     def disconnect(self) -> None:
-        connected_ethercat = self.connected_flag and self.cfg.comm_type == "ethercat"
+        connected_ethercat = self.is_connected and self.cfg.comm_type == "ethercat"
         errors = []
         try:
             if self.control is not None:
@@ -269,7 +264,7 @@ class XHand:
                     except BaseException as exc:
                         errors.append(exc)
         finally:
-            self.connected_flag = False
+            self.is_connected = False
         if errors:
             failure = next((error for error in errors if isinstance(error, KeyboardInterrupt)), errors[0])
             for error in errors:
@@ -295,7 +290,7 @@ class XHand:
 
     def reset_tactile_sensors(self, *, cancel_requested=lambda: False) -> dict[int, int]:
         """一次五指请求；返回码不证明物理零点效果，操作者可显式重试。"""
-        if self.control is None or not self.connected_flag:
+        if self.control is None or not self.is_connected:
             raise RobotError("XHand is not connected")
         results: dict[int, int] = {}
         for sensor_id in TACTILE_SENSOR_IDS:
@@ -426,7 +421,7 @@ class XHand:
     def _read_state(
         self, *, deadline_ns: int | None, tactile_channels: tuple[str, ...], retry_crc: bool = True,
     ) -> XHandState | None:
-        if self.control is None or not self.connected_flag:
+        if self.control is None or not self.is_connected:
             raise RobotError("XHand is not connected")
         retry_deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
         if deadline_ns is not None:
@@ -503,7 +498,7 @@ class XHand:
         writes: list[HandWrite] | None = None,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
-        if self.control is None or self.command is None or not self.connected_flag:
+        if self.control is None or self.command is None or not self.is_connected:
             raise RuntimeError("XHand command path is not initialized")
         # 普通运动和 HOME 由 Robot 校验操作限位，实测位置保持使用额定限位。
         target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
@@ -514,7 +509,9 @@ class XHand:
             joint.position = float(value)
 
         interval_s = self.cfg.crc_retry_interval_s
-        write_attempted = False
+        if writes is None:
+            writes = []
+        initial_count = len(writes)
         try:
             for attempt in range(self.cfg.crc_retries + 1):
                 if attempt:
@@ -528,9 +525,7 @@ class XHand:
                     check_abort()
                 if time.monotonic_ns() >= deadline_ns:
                     break
-                write_attempted = True
-                if writes is not None:
-                    writes.append(write)
+                writes.append(write)
                 code = self._send_command(write)
                 if time.monotonic_ns() >= deadline_ns:
                     raise HandCommandUnconfirmed(
@@ -539,11 +534,11 @@ class XHand:
                     )
                 if code != COMMUNICATION_CRC_ERROR_CODE:
                     return code
-            if not write_attempted:
+            if len(writes) == initial_count:
                 raise CommandExpired("XHand command expired before SDK submission")
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
         except BaseException:
-            if write_attempted:
+            if len(writes) > initial_count:
                 self.crc_counts["unconfirmed_writes"] += 1
             raise
 
@@ -553,6 +548,7 @@ class XHand:
 
     def hold(
         self, qpos: np.ndarray, *, timestamp_ns: int, tor_max: tuple[int, ...], check_abort=None,
+        writes: list[HandWrite] | None = None,
     ) -> bool:
         """用新鲜反馈提交额定范围内的保持目标。"""
         max_age_s = self.hold_feedback_max_age_s
@@ -567,7 +563,7 @@ class XHand:
         target = np.clip(feedback, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
         self.send_position(
             target, tor_max=tor_max,
-            deadline_ns=timestamp_ns + int(max_age_s * 1e9), check_abort=check_abort,
+            deadline_ns=timestamp_ns + int(max_age_s * 1e9), check_abort=check_abort, writes=writes,
         )
         return True
 

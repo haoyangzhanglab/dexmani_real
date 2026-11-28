@@ -79,7 +79,7 @@ def _run_cli(entry, confirmed, output_dir):
     recording.RECORDER_STOP_TIMEOUT_S = 0.25
 
     def capture(state, source):
-        assert state.begin_trial(state.cancel_epoch)
+        assert state.begin_trial(state.motion.cancel_epoch)
         hand = SimpleNamespace(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
         camera = CameraSnapshot(None, CameraIntrinsics(8, 6, 5, 5, 4, 3, "none", (0,) * 5), .001, None)
         recorder = recording.EpisodeRecorder(output_dir, control_hz=20, hand=hand)
@@ -123,7 +123,7 @@ def _run_cli(entry, confirmed, output_dir):
             def run_control_loop(self):
                 state = self.runtime_state
                 episode = self.episode = Rollout(
-                    state, self.runtime, self.info, episode_cancel_epoch=state.cancel_epoch,
+                    state, self.runtime, self.info, episode_cancel_epoch=state.motion.cancel_epoch,
                     robot=self.robot, sensors=self.sensors, observations=SimpleNamespace(needs=ObservationNeeds()),
                     action_mapper=None, model=self.model, max_duration_s=None,
                     index=1, output_dir=output_dir, record_raw=True, effective_parameters={},
@@ -131,7 +131,7 @@ def _run_cli(entry, confirmed, output_dir):
                 episode.recorder = capture(state, "policy_rollout")
                 self.episodes.append(episode.result)
                 episode.stop("quit", run_end_reason=RunEndReason.QUIT)
-                state.request_quit()
+                state.motion.request_quit()
 
         deployment.PolicySession = Session
         deployment.MODEL_SHUTDOWN_TIMEOUT_S = 0.25
@@ -141,10 +141,10 @@ def _run_cli(entry, confirmed, output_dir):
 
         def run_loop(loop):
             state = loop.runtime_state
-            loop.episode_cancel_epoch = state.cancel_epoch
+            loop.episode_cancel_epoch = state.motion.cancel_epoch
             loop.recorder = capture(state, "teleop")
             loop.request_episode_end("quit", run_end_reason=RunEndReason.QUIT)
-            state.request_quit()
+            state.motion.request_quit()
 
         teleop.TeleopLoop.run = run_loop
         teleop.load_vr_transform = Mock()

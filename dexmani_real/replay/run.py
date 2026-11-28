@@ -6,7 +6,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
@@ -20,11 +20,11 @@ from dexmani_real.robot.commands import (
 from dexmani_real.robot.home import home_robot
 from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import Keyboard
-from dexmani_real.runtime.lifecycle import close_runtime, collect_shutdown_error
+from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
-from dexmani_real.runtime.state import SessionState
+from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.teleop_timing import TeleopTiming
-from dexmani_real.utils.timing import add_submission_timing
+from dexmani_real.utils.timing import record_optional_timing
 
 logger = logging.getLogger(__name__)
 
@@ -48,16 +48,16 @@ def run_replay(
             arm=runtime.arm, motion=runtime.motion,
         ) if timing_output is not None else None
     )
-    state = SessionState()
-    epoch = state.cancel_epoch
+    motion = MotionAuthority()
+    epoch = motion.cancel_epoch
     robot = keyboard = None
     sent_count = 0
     started = time.monotonic()
 
     def check_input(robot: Robot, keyboard: Keyboard, *, waiting_for_home=False) -> list[str]:
-        robot.check()
-        events, stopped = keyboard.poll(state, timeout=0.05 if waiting_for_home else 0)
-        if not state.operation_current(epoch):
+        robot.check_health()
+        events, stopped = keyboard.poll(timeout=0.05 if waiting_for_home else 0)
+        if not motion.operation_current(epoch):
             raise OperationCancelled("replay cancelled")
         if stopped and not waiting_for_home:
             raise RobotError("replay device stopped without operator input")
@@ -73,16 +73,15 @@ def run_replay(
             time.sleep(min(0.005, remaining_ns / 1e9))
 
     try:
-        robot = Robot(
-            runtime.arm, runtime.hand, runtime_state=state,
-            timing=timing, defer_hand_crc=False,
-        )
         keyboard = Keyboard(
-            estop_callback=state.request_emergency_stop,
-            bindings={"s": state.request_stop, "q": state.request_quit},
+            motion=motion,
+            bindings={"s": motion.request_stop, "q": motion.request_quit},
+        )
+        robot = Robot(
+            runtime.arm, runtime.hand, motion=motion,
+            check_services=keyboard.check_health, timing=timing, defer_hand_crc=False,
         )
         keyboard.start()
-        robot.check_services = keyboard.check_health
         check_input(robot, keyboard)
         robot.connect()
         check_input(robot, keyboard)
@@ -98,13 +97,13 @@ def run_replay(
             np.max(np.abs(frame["qpos"][0] - target)) > np.deg2rad(10)
             for frame, target in (
                 (current.arm, trajectory.action_arm_joint[0]),
-                (current.hand, trajectory.action_hand_joint[0]),
+                (cast(np.ndarray, current.hand), trajectory.action_hand_joint[0]),
             )
         ):
             raise ValueError(
                 "start differs by more than 10 degrees; position the robot before replay"
             )
-        if not (state.operation_current(epoch) and not state.stop_signal.is_set()):
+        if not motion.operation_current(epoch) or motion.stop_signal.is_set():
             raise OperationCancelled("replay admission cancelled")
         for i, (arm, hand) in enumerate(
             zip(trajectory.action_arm_joint, trajectory.action_hand_joint)
@@ -117,34 +116,39 @@ def run_replay(
             check_input(robot, keyboard)
             submit_now_ns = time.monotonic_ns()
             arm_published_ns = None
-            failure: dict = {}
+            command = RobotCommand(arm, hand)
             try:
                 arm_published_ns = robot.send_action(
-                    RobotCommand(arm, hand),
+                    command,
                     expires_ns=max(submit_now_ns, row_deadline_ns) + COMMAND_LEASE_NS,
-                    on_failure=failure.update if timing is not None else None,
                 )
                 sent_count += 1
                 dwell_started_ns = time.monotonic_ns() if last_row else 0
             finally:
                 if timing is not None:
-                    add_submission_timing(
+                    attempt = robot.last_submission
+                    record_optional_timing(
                         timing, "replay_row", timestamp_ns=submit_now_ns, finished_ns=time.monotonic_ns(),
-                        raw_row=trajectory.raw_start_row + i, arm_published_ns=failure.get("arm_published_ns", arm_published_ns),
+                        raw_row=trajectory.raw_start_row + i,
+                        arm_published_ns=attempt.arm_published_ns if attempt is not None and attempt.command is command else None,
                         accepted=arm_published_ns is not None,
+                        on_secondary_interrupt=motion.request_emergency_stop if arm_published_ns is None else None,
                     )
             if not last_row:
                 wait_until(row_deadline_ns, robot, keyboard)
                 continue
             dwell_deadline_ns = dwell_started_ns + 500_000_000
+            dwell_complete = False
             try:
                 wait_until(dwell_deadline_ns, robot, keyboard)
+                dwell_complete = True
             finally:
                 if timing is not None:
                     # 从 Owner 已记录的反馈中离线读取终点，不增加 SDK 查询。
-                    timing.add(
-                        "replay_endpoint", timestamp_ns=dwell_started_ns, finished_ns=time.monotonic_ns(),
+                    record_optional_timing(
+                        timing, "replay_endpoint", timestamp_ns=dwell_started_ns, finished_ns=time.monotonic_ns(),
                         deadline_ns=dwell_deadline_ns, raw_row=trajectory.raw_start_row + i, qpos=arm,
+                        on_secondary_interrupt=None if dwell_complete else motion.request_emergency_stop,
                     )
         robot.stop()
         if timing is not None:
@@ -158,29 +162,24 @@ def run_replay(
         while True:
             robot.service_idle()
             events = check_input(robot, keyboard, waiting_for_home=True)
-            if "h" in events and keyboard.accept_operation(state) == epoch:
+            if "h" in events and keyboard.accept_operation() == epoch:
                 break
 
         logger.info("正在回初始位…")
-        home_robot(
-            state, robot, environment=runtime.environment, cancel_epoch=epoch,
-            cancel_requested=robot.check,
-        )
+        home_robot(robot, environment=runtime.environment, cancel_epoch=epoch)
         logger.info("已回初始位。")
     except OperationCancelled:
         if robot is not None:
-            robot.check()
-        if state.estop_request or not (
-            state.cancel_epoch != epoch or state.quit_requested
-        ):
+            robot.check_health()
+        if motion.estop_request or motion.operation_current(epoch):
             raise
         logger.info("Replay stopped by operator")
     finally:
         primary = sys.exc_info()[1]
         if isinstance(primary, KeyboardInterrupt):
-            state.request_emergency_stop()
-        failures = close_runtime(state, robot, keyboard=keyboard)
-        with collect_shutdown_error(state, failures, "timing_output"):
+            motion.request_emergency_stop()
+        failures = close_runtime(motion, robot, keyboard=keyboard)
+        with motion.cleanup_stage(failures, "timing_output"):
             if timing is not None:
                 timing.write()
         logger.info(
@@ -191,5 +190,5 @@ def run_replay(
             logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
         if primary is None and failures:
             raise failures[0][1]
-    if state.estop_request:
+    if motion.estop_request:
         raise OperationCancelled("replay emergency stop during shutdown")

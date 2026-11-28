@@ -28,7 +28,6 @@ from dexmani_real.runtime.lifecycle import (
     BackgroundShutdownTimeout,
     SensorWorkers,
     close_runtime,
-    collect_shutdown_error,
 )
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
@@ -120,7 +119,8 @@ def run_teleop(
     )
     ctx = mp.get_context("spawn")
     runtime_state = SessionState()
-    startup_cancel_epoch = runtime_state.cancel_epoch
+    motion = runtime_state.motion
+    startup_cancel_epoch = motion.cancel_epoch
     channels = SensorChannels(
         ctx,
         camera=runtime.camera if record else None,
@@ -132,26 +132,31 @@ def run_teleop(
     errors: list[tuple[str, BaseException]] = []
 
     def recording_interrupted(exc):
-        runtime_state.request_emergency_stop()
+        motion.request_emergency_stop()
         errors.append(("recording_wait", exc))
 
     try:
         try:
             sensors = SensorWorkers(channels)
+            keyboard = Keyboard(
+                motion=motion,
+                bindings={
+                    "s": motion.request_stop,
+                    "c": motion.request_stop,
+                    "d": runtime_state.request_discard,
+                },
+            )
+
+            def check_services() -> None:
+                keyboard.check_health()
+                sensors.check()
+
             robot = Robot(
                 runtime.arm,
                 runtime.hand,
-                runtime_state=runtime_state,
-                timing=timing,
+                motion=motion,
+                check_services=check_services, timing=timing,
                 hand_tactile_channels=TACTILE_CHANNELS if record else (),
-            )
-            keyboard = Keyboard(
-                estop_callback=runtime_state.request_emergency_stop,
-                bindings={
-                    "s": runtime_state.request_stop,
-                    "c": runtime_state.request_stop,
-                    "d": runtime_state.request_discard,
-                },
             )
             audio = AudioFeedback()
             loop = TeleopLoop(
@@ -171,24 +176,19 @@ def run_teleop(
             keyboard.bindings["q"] = loop.handle_quit_key
             keyboard.start()
 
-            def check_services() -> None:
-                keyboard.check_health()
-                sensors.check()
-
             def startup_allowed() -> bool:
                 keyboard.check_health()
-                return runtime_state.operation_current(startup_cancel_epoch)
+                return motion.operation_current(startup_cancel_epoch)
 
-            robot.check_services = check_services
             robot.connect()
             if runtime.hand.enabled:
                 # 立即请求机械臂停止，手部回位完成后再保持实测位置。
-                runtime_state.stop_signal.set()
+                motion.stop_signal.set()
 
                 def check_startup_home():
                     if (
                         loop.poll_blocking_commands()
-                        or runtime_state.cancel_epoch != startup_cancel_epoch
+                        or motion.cancel_epoch != startup_cancel_epoch
                     ):
                         raise OperationCancelled("XHand startup HOME cancelled")
 
@@ -201,8 +201,8 @@ def run_teleop(
                     ctx, runtime.camera, camera_calibration_path, may_start=startup_allowed,
                     load_extrinsics=load_optional_camera_extrinsics,
                 )
-            robot.check()
-            if not runtime_state.operation_current(startup_cancel_epoch):
+            robot.check_health()
+            if not motion.operation_current(startup_cancel_epoch):
                 raise OperationCancelled("startup cancelled")
             initialize_teleop(
                 loop,
@@ -214,28 +214,28 @@ def run_teleop(
             )
         except OperationCancelled:
             if robot is not None:
-                robot.check()
-            if runtime_state.operation_current(startup_cancel_epoch):
+                robot.check_health()
+            if motion.operation_current(startup_cancel_epoch):
                 raise
-            runtime_state.request_quit()
+            motion.request_quit()
             logger.info("Teleop startup cancelled")
         else:
             loop.run()
-            robot.check()
+            robot.check_health()
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 — 完成会话收尾后报告并返回失败状态。
-        runtime_state.stop_signal.set()
+        motion.stop_signal.set()
         if isinstance(exc, KeyboardInterrupt):
-            runtime_state.request_emergency_stop()
+            motion.request_emergency_stop()
         errors.append(("session", exc))
         if audio is not None:
-            with collect_shutdown_error(runtime_state, errors, "audio_feedback"):
+            with motion.cleanup_stage(errors, "audio_feedback"):
                 audio.play("emergency")
     finally:
         runtime_closed = False
         recording_finishing = loop is not None and loop.recorder is not None
         try:
-            with collect_shutdown_error(runtime_state, errors, "runtime_cleanup"):
-                device_errors = close_runtime(runtime_state, robot, sensors=sensors, keyboard=keyboard)
+            with motion.cleanup_stage(errors, "runtime_cleanup"):
+                device_errors = close_runtime(motion, robot, sensors=sensors, keyboard=keyboard)
                 errors.extend(device_errors)
                 runtime_closed = not device_errors
         finally:
@@ -243,29 +243,29 @@ def run_teleop(
                 if loop is not None:
                     if errors:
                         loop.pending_termination_reason = "failed"
-                    with collect_shutdown_error(runtime_state, errors, "recording_finalize"):
+                    with motion.cleanup_stage(errors, "recording_finalize"):
                         loop.finish_recording(on_interrupt=recording_interrupted)
             finally:
                 if audio is not None:
                     try:
-                        with collect_shutdown_error(runtime_state, errors, "audio_feedback"):
-                            if runtime_state.estop_request or (errors and errors[0][0] != "session"):
+                        with motion.cleanup_stage(errors, "audio_feedback"):
+                            if motion.estop_request or (errors and errors[0][0] != "session"):
                                 audio.play("emergency")
                             elif loop is not None and recording_finishing:
                                 loop.play_recording_result()
                     finally:
-                        with collect_shutdown_error(runtime_state, errors, "audio_close"):
+                        with motion.cleanup_stage(errors, "audio_close"):
                             audio.close()
-        if (not errors and loop is not None and loop.quit_presses == 2 and not runtime_state.estop_request):
-            with collect_shutdown_error(runtime_state, errors, "audio_feedback"):
+        if (not errors and loop is not None and loop.quit_presses == 2 and not motion.estop_request):
+            with motion.cleanup_stage(errors, "audio_feedback"):
                 play_wav(ASSET_DIR / "audio" / "操作结束.wav", timeout_s=5.0)
         if timing is not None:
-            with collect_shutdown_error(runtime_state, errors, "timing_output"):
+            with motion.cleanup_stage(errors, "timing_output"):
                 timing.write()
         completion = loop.recording_completion if loop is not None else None
         if completion is not None:
             errors.extend(completion.secondary_errors)
-        with collect_shutdown_error(runtime_state, errors, "reporting"):
+        with motion.cleanup_stage(errors, "reporting"):
             if completion is not None and (recording_finishing or completion.error is not None):
                 level, description = format_recording_result(completion.raw)
                 logger.log(level, "%s", description)
@@ -284,12 +284,12 @@ def run_teleop(
     failed = any(stage != "audio_close" or not isinstance(error, Exception) for stage, error in errors)
     if failed and loop is not None:
         loop.pending_termination_reason = "failed"
-    return int(not runtime_state.quit_requested or failed or runtime_state.estop_request)
+    return int(not motion.quit_requested or failed or motion.estop_request)
 
 
 def initialize_teleop(loop, vr_process, *, cancel_epoch) -> None:
     def may_start():
-        if loop.poll_blocking_commands() or loop.runtime_state.cancel_epoch != cancel_epoch:
+        if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
             return False
         loop.robot.service_idle()
         loop.keyboard.check_health()
@@ -302,7 +302,7 @@ def initialize_teleop(loop, vr_process, *, cancel_epoch) -> None:
         may_start=may_start,
     )
     calibrate_hand(loop, cancel_epoch)
-    if loop.poll_blocking_commands() or loop.runtime_state.cancel_epoch != cancel_epoch:
+    if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
         raise OperationCancelled("teleop startup cancelled")
     print(
         "就绪：B 空闲时开始新段 | S/C 保存结束本段 | D 丢弃本段 | "
@@ -332,7 +332,7 @@ def calibrate_hand(loop, cancel_epoch) -> None:
     last_sequence = 0
     last_error = "no fresh hand frames"
     while True:
-        if loop.poll_blocking_commands() or loop.runtime_state.cancel_epoch != cancel_epoch:
+        if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
             raise OperationCancelled("hand calibration cancelled")
         loop.robot.service_idle()
         current_epoch = channels.vr_connection_epoch.value

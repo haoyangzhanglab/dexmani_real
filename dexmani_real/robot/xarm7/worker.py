@@ -28,7 +28,12 @@ from dexmani_real.robot.xarm7.protocol import (
 )
 from dexmani_real.robot.xarm7.trajectory import ArmTrajectory
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import next_tick_ns, sample_is_fresh, sampling_clock_ns
+from dexmani_real.utils.timing import (
+    next_tick_ns,
+    optional_diagnostic,
+    sample_is_fresh,
+    sampling_clock_ns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -94,10 +99,13 @@ class ArmController:
             finished = time.monotonic_ns() if self.timing is not None else 0
             self.io.publish_status(self.status)
             if self.timing is not None:
-                self.timing.record_feedback(
-                    started_ns=started, finished_ns=finished,
-                    qpos=self.status["qpos"], qvel=self.status["qvel"], succeeded=succeeded,
-                )
+                with optional_diagnostic(
+                    "arm feedback timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
+                ):
+                    self.timing.record_feedback(
+                        started_ns=started, finished_ns=finished,
+                        qpos=self.status["qpos"], qvel=self.status["qvel"], succeeded=succeeded,
+                    )
 
     def wait_settled(
         self,
@@ -331,10 +339,13 @@ class ArmController:
             return now
 
         def record(started_ns, finished_ns, succeeded):
-            self.timing.record_servo(
-                scheduled_ns=scheduled_ns, sdk_started_ns=started_ns, sdk_finished_ns=finished_ns,
-                goal_published_ns=int(goal["published_ns"]), qpos=q, succeeded=succeeded,
-            )
+            with optional_diagnostic(
+                "arm servo timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
+            ):
+                self.timing.record_servo(
+                    scheduled_ns=scheduled_ns, sdk_started_ns=started_ns, sdk_finished_ns=finished_ns,
+                    goal_published_ns=int(goal["published_ns"]), qpos=q, succeeded=succeeded,
+                )
 
         try:
             check_goal()

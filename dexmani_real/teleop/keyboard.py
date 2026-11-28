@@ -26,12 +26,12 @@ from dexmani_real.robot.system import Robot, validate_robot_config
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
-from dexmani_real.runtime.state import SessionState
+from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.teleop_timing import TeleopTiming
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import (
-    add_submission_timing,
     next_tick_ns,
+    record_optional_timing,
     sampling_clock_ns,
 )
 
@@ -78,15 +78,15 @@ class KeyboardTeleop:
                 target_max_age_s=config.target_max_age_s, hand_enabled=self.runtime.hand.enabled,
             )
         self.jog = CartesianJog(solver, config, (lower, upper), timing=timing)
-        self.runtime_state = SessionState()
+        self.motion = MotionAuthority()
         self.robot = Robot(
-            self.runtime.arm, self.runtime.hand, runtime_state=self.runtime_state,
-            timing=timing,
+            self.runtime.arm, self.runtime.hand, motion=self.motion,
+            check_services=self.check_services, timing=timing,
         )
 
         self.keys = Keyboard(
-            estop_callback=self.runtime_state.request_emergency_stop,
-            bindings={'q': self.runtime_state.request_quit},
+            motion=self.motion,
+            bindings={'q': self.motion.request_quit},
             timing=timing,
         )
         clean = False
@@ -95,16 +95,16 @@ class KeyboardTeleop:
             try:
                 self.start()
                 clean = self.run_control_loop()
-                self.robot.check()
+                self.robot.check_health()
             except OperationCancelled as exc:
-                self.robot.check()
+                self.robot.check_health()
                 logger.info("Keyboard teleop cancelled: %s", exc)
-                clean = bool(self.runtime_state.quit_requested)
+                clean = bool(self.motion.quit_requested)
         except KeyboardInterrupt:
-            self.runtime_state.request_emergency_stop()
+            self.motion.request_emergency_stop()
             raise
         finally:
-            close_errors = close_runtime(self.runtime_state, self.robot, keyboard=self.keys)
+            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
             shutdown_clean = not close_errors
             try:
                 if timing is not None:
@@ -118,17 +118,16 @@ class KeyboardTeleop:
                     logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
         return int(
             not clean or not shutdown_clean
-            or self.runtime_state.estop_request
+            or self.motion.estop_request
         )
 
     def start(self):
-        startup_epoch = self.runtime_state.cancel_epoch
+        startup_epoch = self.motion.cancel_epoch
         self.keys.start()
         self.keys.check_health()
-        self.robot.check_services = self.check_services
         self.robot.connect()
-        self.robot.check()
-        if not self.runtime_state.operation_current(startup_epoch):
+        self.robot.check_health()
+        if not self.motion.operation_current(startup_epoch):
             raise OperationCancelled("startup cancelled")
         self.prepare_jog(startup_epoch)
         print(
@@ -147,7 +146,7 @@ class KeyboardTeleop:
     def prepare_jog(self, cancel_epoch):
         self.jog.clear_reference()
         self.robot.prepare_streaming(cancel_epoch)
-        if not (self.runtime_state.operation_current(cancel_epoch) and not self.runtime_state.stop_signal.is_set()):
+        if not self.motion.operation_current(cancel_epoch) or self.motion.stop_signal.is_set():
             raise OperationCancelled("jog cancelled during preparation")
         self.robot.send_action(
             RobotCommand(arm_hold=True),
@@ -156,7 +155,7 @@ class KeyboardTeleop:
         logger.info("Keyboard jog ready")
 
     def run_control_loop(self):
-        while not self.runtime_state.quit_requested:
+        while not self.motion.quit_requested:
             while time.monotonic_ns() < self.tick_due_ns:
                 self.robot.service_idle()
                 remaining_ns = self.tick_due_ns - time.monotonic_ns()
@@ -166,15 +165,15 @@ class KeyboardTeleop:
             self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, time.monotonic_ns())
             self.robot.service_feedback()
             self.keys.allow_start()
-            events = self.keys.poll(self.runtime_state, timeout=0)[0]
-            if self.runtime_state.estop_request:
+            events = self.keys.poll(timeout=0)[0]
+            if self.motion.estop_request:
                 break
-            if self.runtime_state.quit_requested:
+            if self.motion.quit_requested:
                 return True
 
             if self.handle_operation(events):
                 continue
-            if self.runtime_state.stop_signal.is_set():
+            if self.motion.stop_signal.is_set():
                 continue
             timing = self.jog.timing
             if timing is not None:
@@ -182,51 +181,45 @@ class KeyboardTeleop:
                 if missed_slots > 0:
                     timing.add("control_miss", scheduled_ns=scheduled_ns, slots=missed_slots)
             self.jog.step(
-                self.robot, self.keys, self.runtime_state, self.runtime,
+                self.robot, self.keys, self.runtime,
                 scheduled_ns=scheduled_ns,
             )
-        return bool(self.runtime_state.quit_requested)
+        return bool(self.motion.quit_requested)
 
     def handle_operation(self, events) -> bool:
         if "r" not in events:
             return False
-        epoch = self.keys.accept_operation(self.runtime_state)
+        epoch = self.keys.accept_operation()
         if epoch is not None:
             self.run_home(epoch)
         return True
 
-    def run_home(self, expected_cancel_epoch) -> None:
-        with self.runtime_state.motion_lock:
-            if not self.runtime_state.operation_current(expected_cancel_epoch):
+    def run_home(self, cancel_epoch) -> None:
+        with self.motion.lock:
+            if not self.motion.operation_current(cancel_epoch):
                 logger.info("Ignored revoked HOME intent")
                 return
-            self.runtime_state.stop_signal.set()
-            cancel_epoch = self.runtime_state.cancel_epoch
+            self.motion.stop_signal.set()
         logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
-
-        def cancelled():
-            self.robot.check()
-            return not self.runtime_state.requests_allow_motion()
 
         try:
             home_robot(
-                self.runtime_state, self.robot,
+                self.robot,
                 environment=self.runtime.environment,
                 cancel_epoch=cancel_epoch,
-                cancel_requested=cancelled,
             )
         except HomeConfigurationError as exc:
-            self.robot.check()
+            self.robot.check_health()
             logger.warning("本次 HOME 未完成：%s", exc)
         except HomePathRejected as exc:
-            self.robot.check()
+            self.robot.check_health()
             logger.warning(
                 "机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 R。",
                 exc,
             )
         else:
             logger.info("HOME completed")
-        if not self.runtime_state.operation_current(cancel_epoch):
+        if not self.motion.operation_current(cancel_epoch):
             return
         self.prepare_jog(cancel_epoch)
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
@@ -247,13 +240,13 @@ class CartesianJog:
     def clear_reference(self):
         self.ik_reference = None
 
-    def step(self, robot, keys, state, runtime, *, scheduled_ns=None):
+    def step(self, robot: Robot, keys, runtime, *, scheduled_ns=None):
         """发布点动目标或减速保持；故障由会话边界记录、撤权并收尾。"""
         timing = self.timing
         trace_control_ns = time.monotonic_ns() if timing is not None else None
         pressed_keys = keys.snapshot() & JOG_CONTROL_KEYS
-        with state.motion_lock:
-            if not (state.requests_allow_motion() and not state.stop_signal.is_set()):
+        with robot.motion.lock:
+            if not robot.motion.accepts_operations or robot.motion.stop_signal.is_set():
                 raise OperationCancelled("jog authority revoked")
 
         row = robot.read_state()
@@ -302,20 +295,21 @@ class CartesianJog:
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
         submit_start_ns = time.monotonic_ns()
         arm_published_ns = None
-        failure: dict = {}
         try:
             arm_published_ns = robot.send_action(
                 command,
                 expires_ns=submit_start_ns + int(self.config.target_max_age_s * 1e9),
-                on_failure=failure.update if timing is not None else None,
             )
         finally:
             if timing is not None:
-                add_submission_timing(
+                attempt = robot.last_submission
+                record_optional_timing(
                     timing, "arm_submit", timestamp_ns=submit_start_ns, control_ns=trace_control_ns,
-                    finished_ns=time.monotonic_ns(), arm_published_ns=failure.get("arm_published_ns", arm_published_ns),
+                    finished_ns=time.monotonic_ns(),
+                    arm_published_ns=attempt.arm_published_ns if attempt is not None and attempt.command is command else None,
                     goal_qpos=command.arm_qpos, hold=command.arm_hold,
                     accepted=arm_published_ns is not None, rejection_reason=rejection_reason,
+                    on_secondary_interrupt=robot.motion.request_emergency_stop if arm_published_ns is None else None,
                 )
         if target is not None:
             self.ik_reference = IKReference(

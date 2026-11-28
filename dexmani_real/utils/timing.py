@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+from contextlib import contextmanager
 
 
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
@@ -29,9 +30,20 @@ def sample_is_fresh(timestamp_ns, max_age_s, now_ns):
     return 0 < stamp <= now_ns and now_ns - stamp < int(max_age_s * 1e9)
 
 
-def add_submission_timing(timing, event, **fields):
-    """Optional trace storage must preserve the outcome and exception from the device path."""
+@contextmanager
+def optional_diagnostic(stage, *, on_secondary_interrupt=None):
+    """记录诊断故障；已有设备错误时锁存诊断中断并保留原错。"""
     try:
-        timing.add(event, **fields)
+        yield
+    except KeyboardInterrupt:
+        if on_secondary_interrupt is None:
+            raise
+        on_secondary_interrupt()
+        logging.getLogger(__name__).exception("Interrupted while recording %s", stage)
     except Exception:
-        logging.getLogger(__name__).exception("Could not capture %s timing", event)
+        logging.getLogger(__name__).exception("Could not record %s", stage)
+
+
+def record_optional_timing(timing, event, *, on_secondary_interrupt=None, **fields):
+    with optional_diagnostic(event, on_secondary_interrupt=on_secondary_interrupt):
+        timing.add(event, **fields)

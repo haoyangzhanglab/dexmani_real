@@ -16,6 +16,7 @@ from dexmani_real.config.real import load_config
 from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
+    HandWrite,
     OperationCancelled,
     validate_hand_target,
 )
@@ -67,7 +68,7 @@ class XHandDiagnostic(XHand):
     def __init__(self, config: HandConfig, *, cancel_requested=lambda: False) -> None:
         super().__init__(config)
         self.cancel_requested = cancel_requested
-        self.motion_pending = False
+        self.hold_required = False
 
     def check_active(self, deadline_ns: int | None = None) -> int:
         """检查取消及固定期限，并返回本次检查的时刻。"""
@@ -141,13 +142,17 @@ class XHandDiagnostic(XHand):
         deadline_ns = time.monotonic_ns() + int(ACTION_TIMEOUT_S * 1e9)
         state = self.read_fresh_state(action_deadline_ns=deadline_ns)
         feedback_deadline_ns = state.timestamp_ns + int(self.cfg.feedback_max_age_s * 1e9)
-        self.motion_pending = True  # SDK 抛错也不能证明目标未送达，仍须停止收尾。
-        code = self.send_position(
-            target, tor_max=self.cfg.tor_max, deadline_ns=min(deadline_ns, feedback_deadline_ns),
-            check_abort=self.check_active,
-        )
+        writes: list[HandWrite] = []
+        try:
+            code = self.send_position(
+                target, tor_max=self.cfg.tor_max, deadline_ns=min(deadline_ns, feedback_deadline_ns),
+                check_abort=self.check_active, writes=writes,
+            )
+        finally:
+            if writes:
+                self.hold_required = True
         if code != 0:
-            raise FeedbackUnavailable(f"XHand diagnostic position submission not confirmed (SDK code={code})")
+            raise FeedbackUnavailable(f"XHand diagnostic position submission returned a warning (SDK code={code})")
         last_sample_ns = time.monotonic_ns()
         print("  Position submission confirmed; checking measured convergence")
         tolerance_rad = np.deg2rad(self.cfg.home_tolerance_deg)
@@ -175,13 +180,13 @@ class XHandDiagnostic(XHand):
         self.check_active()
 
     def stop_action(self) -> None:
-        if not self.motion_pending:
+        if not self.hold_required:
             return
         # 取消后仍查询反馈，用实测位置完成保持收尾。
         state = self.get_state()
         if state is None or not self.hold(state.qpos, timestamp_ns=state.timestamp_ns, tor_max=self.cfg.tor_max):
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
-        self.motion_pending = False
+        self.hold_required = False
         print("  Position hold accepted by SDK")
 
 

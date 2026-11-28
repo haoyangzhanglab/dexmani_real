@@ -58,11 +58,11 @@ def preparation(state, monkeypatch):
         stop=lambda: events.append('stop'),
         service_feedback=lambda: events.append('feedback'),
         prepare_streaming=lambda *a, **kw: events.append('streaming'),
-        check=lambda: None,
+        check_health=lambda: None,
     )
     rollout = Rollout(
         state, RealConfig(execution=ExecutionConfig(control_dt_s=.0625)), SimpleNamespace(n_obs_steps=3),
-        episode_cancel_epoch=state.cancel_epoch, robot=robot, sensors=None, action_mapper=None, model=model,
+        episode_cancel_epoch=state.motion.cancel_epoch, robot=robot, sensors=None, action_mapper=None, model=model,
         observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: {'joint_state': row}),
         max_duration_s=None, index=1, output_dir=None, record_raw=False, effective_parameters={},
     )
@@ -119,7 +119,7 @@ def test_failed_warmup_never_starts_motion_or_marks_ready(preparation, failure):
             if failure == 'timeout':
                 clock.now += 121
             elif failure == 'cancel':
-                rollout.runtime_state.request_stop()
+                rollout.runtime_state.motion.request_stop()
 
     expected = {'exception': RuntimeError, 'timeout': TimeoutError, 'cancel': OperationCancelled}
     with pytest.raises(expected[failure]):
@@ -202,7 +202,7 @@ def test_prepare_reads_only_model_payloads_with_shared_recording_camera(camera_f
     )
     rollout = Rollout(
         state, RealConfig(execution=ExecutionConfig(control_dt_s=.05)), SimpleNamespace(n_obs_steps=1),
-        episode_cancel_epoch=state.cancel_epoch, robot=robot, sensors=SimpleNamespace(channels=channels),
+        episode_cancel_epoch=state.motion.cancel_epoch, robot=robot, sensors=SimpleNamespace(channels=channels),
         observations=SimpleNamespace(needs=ObservationNeeds(camera_fields=camera_fields)),
         action_mapper=None, model=None, max_duration_s=None, index=1, output_dir=None,
         record_raw=True, effective_parameters={},

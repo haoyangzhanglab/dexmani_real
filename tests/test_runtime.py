@@ -34,7 +34,7 @@ from dexmani_real.teleop.loop import TeleopLoop
 
 @pytest.fixture
 def keyboard(state):
-    keys = Keyboard(estop_callback=state.request_emergency_stop)
+    keys = Keyboard(motion=state.motion)
     keys.active = True
     keys.listener = Mock(ident=None)
     keys.listener.is_alive.return_value = True
@@ -76,16 +76,16 @@ def test_service_failure_stops_before_submission(robot, keyboard, state, clock, 
         device.send_action(RobotCommand(arm_hold=True), expires_ns=clock.now + 1_000)
 
     device.arm.submit.assert_not_called()
-    assert state.stop_signal.is_set()
+    assert state.motion.stop_signal.is_set()
     if source == "keyboard":
-        assert state.estop_request
+        assert state.motion.estop_request
         assert not keyboard.snapshot()
         assert list(keyboard.events) == ["esc"]
 
 
 def test_listener_failure_prevents_arm_process_start(state, keyboard):
     keyboard.listener.is_alive.return_value = False
-    arm = ArmProcess(RealConfig().arm, runtime_state=state)
+    arm = ArmProcess(RealConfig().arm, motion=state.motion)
     arm.ctx = Mock()
     try:
         with pytest.raises(RobotError, match="keyboard listener unavailable"):
@@ -93,7 +93,7 @@ def test_listener_failure_prevents_arm_process_start(state, keyboard):
     finally:
         arm.close()
 
-    assert state.estop_request
+    assert state.motion.estop_request
     arm.ctx.Process.assert_not_called()
 
 
@@ -132,7 +132,7 @@ def test_sensor_shutdown_continues_after_failure_and_retains_live_worker(state):
     sensors.processes = [camera, vr]
 
     with pytest.raises(OSError) as error:
-        sensors.shutdown(state)
+        sensors.shutdown(state.motion)
 
     assert error.value is failure
     vr.join.assert_called_once()
@@ -184,16 +184,16 @@ def test_poll_latches_listener_failure_before_raising(state, keyboard):
     keyboard.held_keys.add("w")
 
     with pytest.raises(RobotError, match="keyboard listener unavailable"):
-        keyboard.poll(state, timeout=0)
+        keyboard.poll(timeout=0)
 
-    assert state.estop_request and state.stop_signal.is_set()
+    assert state.motion.estop_request and state.motion.stop_signal.is_set()
     assert not keyboard.snapshot()
     # 故障重复检查不重复发送 Esc；关闭后仍可读取终止状态。
     with pytest.raises(RobotError):
         keyboard.check_health()
     assert list(keyboard.events) == ["esc"]
     keyboard.stop()
-    assert keyboard.poll(state, timeout=0) == ([], True)
+    assert keyboard.poll(timeout=0) == ([], True)
 
 
 def test_cleanup_attempts_all_resources_and_preserves_original_errors(state, keyboard, caplog):
@@ -202,12 +202,12 @@ def test_cleanup_attempts_all_resources_and_preserves_original_errors(state, key
     robot = SimpleNamespace(close=Mock(side_effect=first))
     sensors = SimpleNamespace(shutdown=Mock(side_effect=second))
 
-    assert close_runtime(state, robot, keyboard=keyboard, sensors=sensors) == [
+    assert close_runtime(state.motion, robot, keyboard=keyboard, sensors=sensors) == [
         ("robot_close", first), ("sensor_shutdown", second),
     ]
-    assert state.stop_signal.is_set()
+    assert state.motion.stop_signal.is_set()
     assert not keyboard.active and not keyboard.listener.is_alive()
-    sensors.shutdown.assert_called_once_with(state)
+    sensors.shutdown.assert_called_once_with(state.motion)
     assert not caplog.records
 
 
@@ -242,9 +242,9 @@ def policy_session(state, keyboard, tmp_path, monkeypatch):
     closed = Future()
     closed.set_result(None)
     session.model = SimpleNamespace(future=None, close=Mock(return_value=closed))
-    session.poll_operator = Mock(return_value=state.cancel_epoch)
+    session.poll_operator = Mock(return_value=state.motion.cancel_epoch)
     episode = Rollout(
-        state, session.runtime, session.info, episode_cancel_epoch=state.cancel_epoch,
+        state, session.runtime, session.info, episode_cancel_epoch=state.motion.cancel_epoch,
         robot=session.robot, sensors=session.sensors,
         observations=session.observations, action_mapper=None,
         model=session.model, max_duration_s=None, index=1, output_dir=tmp_path,
@@ -336,7 +336,7 @@ def test_policy_recording_failure_exits_session_and_saves_result(policy_session,
             raise failure
         episode.stop("operator", run_end_reason=RunEndReason.OPERATOR)
         if stage == "quit":
-            session.runtime_state.request_quit()
+            session.runtime_state.motion.request_quit()
 
     episode.step = Mock(side_effect=step)
     assert session.run() == 1
@@ -347,8 +347,8 @@ def test_policy_recording_failure_exits_session_and_saves_result(policy_session,
     session.keyboard.stop.assert_called_once()
     session.sensors.shutdown.assert_called_once()
     session.model.close.assert_called_once()
-    assert session.runtime_state.stop_signal.is_set()
-    assert session.runtime_state.estop_request == isinstance(failure, KeyboardInterrupt)
+    assert session.runtime_state.motion.stop_signal.is_set()
+    assert session.runtime_state.motion.estop_request == isinstance(failure, KeyboardInterrupt)
     assert episode.recorder is None
     saved = json.loads((session.output_dir / "session_result.json").read_text())
     assert saved["termination_reason"] == ("estop" if isinstance(failure, KeyboardInterrupt) else "failed")
@@ -365,7 +365,7 @@ def test_policy_recording_wait_interrupt_preserves_finished_trial(policy_session
 
     def finish(*, on_interrupt, **kwargs):
         on_interrupt(KeyboardInterrupt())
-        assert session.runtime_state.estop_request
+        assert session.runtime_state.motion.estop_request
         return recording_completion()
 
     episode.recorder = SimpleNamespace(writer_pending=False, finish=finish)
@@ -441,8 +441,8 @@ def run_vr_session(teleop, state, monkeypatch):
     }.items():
         monkeypatch.setattr(module, name, Mock(return_value=value))
 
-    def build_keyboard(*, estop_callback, bindings):
-        teleop.keyboard.estop_callback = estop_callback
+    def build_keyboard(*, motion, bindings):
+        teleop.keyboard.motion = motion
         teleop.keyboard.bindings.update(bindings)
         return teleop.keyboard
 
@@ -473,7 +473,7 @@ def test_teleop_recording_failure_exits_session_without_success_audio(teleop, st
 
     teleop.start_episode = Mock(side_effect=start)
     teleop.service_episode = Mock(side_effect=service)
-    teleop.keyboard.accept_operation.return_value = state.cancel_epoch
+    teleop.keyboard.accept_operation.return_value = state.motion.cancel_epoch
     teleop.keyboard.poll.return_value = (["b"], False)
     final_audio = Mock()
     monkeypatch.setattr(module, "play_wav", final_audio)
@@ -486,7 +486,7 @@ def test_teleop_recording_failure_exits_session_without_success_audio(teleop, st
     teleop.sensors.shutdown.assert_called_once()
     teleop.audio.close.assert_called_once()
     final_audio.assert_not_called()
-    assert state.stop_signal.is_set() and teleop.pending_termination_reason == "failed"
+    assert state.motion.stop_signal.is_set() and teleop.pending_termination_reason == "failed"
     assert teleop.recorder is None
     assert "save" not in [call.args[0] for call in teleop.audio.play.call_args_list]
 
@@ -534,11 +534,11 @@ def test_discard_survives_failure_before_event_poll(
 
     def press_discard(keys, robot):
         keys.handle_key("d", True)
-        assert state.stop_signal.is_set()
+        assert state.motion.stop_signal.is_set()
         assert list(keys.events) == ["d"]
         if failed_check == "device":
-            robot.check.side_effect = RobotError("device unavailable")
-            robot.check()
+            robot.check_health.side_effect = RobotError("device unavailable")
+            robot.check_health()
         keys.listener.is_alive.return_value = False
 
     if kind == "policy":
@@ -571,7 +571,7 @@ def test_discard_survives_failure_before_event_poll(
     keys.allow_start()
     keys.handle_key("b", True)
     assert run_session() == 1
-    assert state.estop_request == (failed_check == "listener")
+    assert state.motion.estop_request == (failed_check == "listener")
     assert not keys.events
     if kind == "policy":
         saved = json.loads((session.output_dir / "session_result.json").read_text())
@@ -599,13 +599,13 @@ def test_sigint_during_deferred_error_reporting_preserves_cleanup(
         return True
 
     def quit_session(timeout):
-        state.request_quit()
+        state.motion.request_quit()
         teleop.request_episode_end("operator quit", run_end_reason=RunEndReason.QUIT)
         return False
 
     teleop.start_episode = start
     teleop.service_episode = quit_session
-    teleop.keyboard.accept_operation.return_value = state.cancel_epoch
+    teleop.keyboard.accept_operation.return_value = state.motion.cancel_epoch
     teleop.keyboard.poll.return_value = (["b"], False)
     failure = OSError("device close failed")
     teleop.robot.close.side_effect = failure
@@ -628,7 +628,7 @@ def test_sigint_during_deferred_error_reporting_preserves_cleanup(
 
     assert run_vr_session() == 1
     assert interrupted == [True]
-    assert state.estop_request and state.stop_signal.is_set()
+    assert state.motion.estop_request and state.motion.stop_signal.is_set()
     assert recorder.completion.raw["status"] == "published"
 
 
@@ -638,7 +638,7 @@ def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, conn
 
     robot = connected_robot
     teleop.robot = robot
-    teleop.episode_cancel_epoch = robot.runtime_state.cancel_epoch
+    teleop.episode_cancel_epoch = robot.motion.cancel_epoch
     teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
     teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
     teleop.recorder = Mock(submission_failures=[])
@@ -667,7 +667,7 @@ def test_teleop_submission_failure_record(teleop, episode_io, mailbox, monkeypat
 
     robot, row, recorder = episode_io("teleop")
     teleop.robot, teleop.recorder = robot, recorder
-    teleop.episode_cancel_epoch = robot.runtime_state.cancel_epoch
+    teleop.episode_cancel_epoch = robot.motion.cancel_epoch
     teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
     teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
     teleop.controller.compute_target.return_value = (
@@ -737,3 +737,39 @@ def test_replay_timing_uses_only_the_rows_own_publication():
     rows = summarize_timing(trace)["replay"]["rows"]
     assert [row["arm_published_ns"] for row in rows] == [100, None]
     assert all(not row["accepted"] for row in rows)
+
+
+def test_replay_endpoint_trace_interrupt_preserves_feedback_failure(connected_robot, keyboard, monkeypatch):
+    from dexmani_real.replay import run
+    from dexmani_real.replay.trajectory import Trajectory
+
+    robot = connected_robot
+    row = robot.read_state()
+    trajectory = Trajectory(20, row.arm["qpos"], row.hand["qpos"], 0)
+    failure = OSError("feedback lost during endpoint dwell")
+    timing = Mock()
+
+    def record(event, **fields):
+        if event == "replay_endpoint":
+            raise KeyboardInterrupt()
+
+    timing.add.side_effect = record
+    keyboard.start = Mock()
+    robot.connect = Mock()
+    def check_feedback():
+        if robot.last_submission is not None:
+            raise failure
+
+    robot.service_feedback = check_feedback
+    robot.hand.control = None
+    monkeypatch.setattr(run, "Robot", Mock(return_value=robot))
+    monkeypatch.setattr(run, "Keyboard", Mock(return_value=keyboard))
+    monkeypatch.setattr(run, "MotionAuthority", lambda: robot.motion)
+    monkeypatch.setattr(run, "load_trajectory", Mock(return_value=trajectory))
+    monkeypatch.setattr(run, "TeleopTiming", Mock(return_value=timing))
+    robot.hand.hold_feedback_max_age_s = robot.hand_config.feedback_max_age_s
+    with pytest.raises(OSError) as caught:
+        run.run_replay("unused", RealConfig(), timing_output="unused")
+    assert caught.value is failure and robot.motion.estop_request
+    assert robot.last_submission.outcome == "complete_submission"
+    assert not robot.connected

@@ -153,7 +153,7 @@ class Rollout:
         if self.finished:
             return
         ended_ns = time.monotonic_ns()
-        self.runtime_state.stop_signal.set()
+        self.runtime_state.motion.stop_signal.set()
         self.result.duration_s = (ended_ns - self.started_ns) / 1e9 if self.started_ns else 0.0
         self.result.termination_reason = (
             run_end_reason.name.lower() if self.started_ns
@@ -195,7 +195,7 @@ class Rollout:
 
     def fail(self, stage, error):
         if isinstance(error, KeyboardInterrupt):
-            self.runtime_state.request_emergency_stop()
+            self.runtime_state.motion.request_emergency_stop()
         self.result.errors.append(error_detail(stage, error))
         self.stop(None, run_end_reason=RunEndReason.FAILED)
 
@@ -212,10 +212,10 @@ class Rollout:
                     self.step()
             except OperationCancelled as exc:
                 # 取消不能掩盖同时发生的设备或 worker 故障。
-                self.robot.check()
+                self.robot.check_health()
                 poll_operator()
                 if (not isinstance(exc, FeedbackUnavailable) and not self.started_ns
-                        and self.runtime_state.operation_current(self.episode_cancel_epoch)):
+                        and self.runtime_state.motion.operation_current(self.episode_cancel_epoch)):
                     raise
                 self.stop(str(exc))
         except BaseException as exc:
@@ -233,9 +233,9 @@ class Rollout:
         return self.result
 
     def preparation_valid(self):
-        valid = self.runtime_state.operation_current(self.episode_cancel_epoch)
+        valid = self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
         if not valid:
-            self.robot.check()
+            self.robot.check_health()
         return valid
 
     def read_observations(
@@ -374,15 +374,15 @@ class Rollout:
         if self.start_observation(poll_operator) is None:
             self.stop(self.preparation_issue)
             return
-        with self.runtime_state.motion_lock:
+        with self.runtime_state.motion.lock:
             started_ns = (
                 time.monotonic_ns()
-                if self.runtime_state.operation_current(self.episode_cancel_epoch)
-                and not self.runtime_state.stop_signal.is_set()
+                if self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
+                and not self.runtime_state.motion.stop_signal.is_set()
                 else None
             )
         if started_ns is None:
-            self.robot.check()
+            self.robot.check_health()
             raise OperationCancelled("final admission declined")
         self.started_ns = started_ns
         self.result.started_utc = utc_now()
@@ -482,9 +482,9 @@ class Rollout:
         return plan, plan.actions[index]
 
     def check_motion(self):
-        if (not self.runtime_state.operation_current(self.episode_cancel_epoch)
-                or self.runtime_state.stop_signal.is_set()):
-            self.robot.check_run()
+        if (not self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
+                or self.runtime_state.motion.stop_signal.is_set()):
+            self.robot.check_motion_allowed()
             raise OperationCancelled("operation cancelled")
 
     def sample_observation(self, *, include_visual_payloads=True) -> tuple[Observation, Observation]:
@@ -716,9 +716,9 @@ class Rollout:
         finally:
             primary_error = sys.exc_info()[1]
             if primary_error is not None:
-                self.runtime_state.stop_signal.set()
+                self.runtime_state.motion.stop_signal.set()
             still_running = (
-                self.state == "RUNNING" and not self.finished and not self.runtime_state.stop_signal.is_set()
+                self.state == "RUNNING" and not self.finished and not self.runtime_state.motion.stop_signal.is_set()
             )
             if self.recorder is not None and (
                 submitted_command is not None or quality_issue is not None or still_running
@@ -735,5 +735,5 @@ class Rollout:
                     if exc is not primary_error:
                         self.result.errors.append(error_detail("recording_append", exc))
                         if isinstance(exc, KeyboardInterrupt):
-                            self.runtime_state.request_emergency_stop()
+                            self.runtime_state.motion.request_emergency_stop()
                         logger.exception("recording also failed during control failure")
