@@ -503,26 +503,34 @@ class XHand:
             target, tor_max=self.cfg.tor_max, deadline_ns=deadline_ns, check_abort=check_abort,
         )
 
-    def _send_with_crc_retry(self, prepare, *, deadline_ns: int, check_abort=None) -> int:
-        """仅重试 CRC 回执；成功和过流回执都须在期内收到。"""
+    def send_position(
+        self, target: np.ndarray, *, tor_max: tuple[int, ...], deadline_ns: int, check_abort=None,
+    ) -> int:
+        """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
+        if self.control is None or self.command is None or not self.connected_flag:
+            raise RuntimeError("XHand command path is not initialized")
+        # 普通运动和 HOME 由 Robot 校验操作限位，实测位置保持使用额定限位。
+        target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
+        for index, value in enumerate(target):
+            joint = self.command.finger_command[index]
+            joint.tor_max = int(tor_max[index])
+            joint.mode = POSITION_MODE
+            joint.position = float(value)
+
         interval_s = self.cfg.crc_retry_interval_s
         code = None
         try:
             for attempt in range(self.cfg.crc_retries + 1):
                 if attempt:
-                    if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
-                        break
                     if check_abort is not None:
                         check_abort()
+                    if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
+                        break
                     time.sleep(interval_s)
                 if check_abort is not None:
                     check_abort()
                 if time.monotonic_ns() >= deadline_ns:
                     break
-                if not attempt:
-                    prepare()
-                    if time.monotonic_ns() >= deadline_ns:
-                        break
                 code = self._send_command()
                 if time.monotonic_ns() >= deadline_ns:
                     raise HandCommandUnconfirmed(f"XHand SDK reply arrived after the submission deadline (code={code})")
@@ -534,24 +542,6 @@ class XHand:
         finally:
             if code == COMMUNICATION_CRC_ERROR_CODE:
                 self.crc_counts["unconfirmed_writes"] += 1
-
-    def send_position(
-        self, target: np.ndarray, *, tor_max: tuple[int, ...], deadline_ns: int, check_abort=None,
-    ) -> int:
-        """受限重试同一位置命令，保留 SDK 成功码或过流告警码。"""
-        if self.control is None or self.command is None or not self.connected_flag:
-            raise RuntimeError("XHand command path is not initialized")
-        # 普通运动和 HOME 由 Robot 校验操作限位，实测位置保持使用额定限位。
-        target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
-
-        def prepare():
-            for index, value in enumerate(target):
-                joint = self.command.finger_command[index]
-                joint.tor_max = int(tor_max[index])
-                joint.mode = POSITION_MODE
-                joint.position = float(value)
-
-        return self._send_with_crc_retry(prepare, deadline_ns=deadline_ns, check_abort=check_abort)
 
     @property
     def hold_feedback_max_age_s(self) -> float:

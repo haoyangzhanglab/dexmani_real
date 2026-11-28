@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
@@ -18,6 +19,7 @@ from dexmani_real.robot.commands import (
     arm_reference_from_feedback,
     hand_reference_from_feedback,
 )
+from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE, XHand
 
 
 def test_command_owns_targets_and_requires_unambiguous_arm_mode():
@@ -89,6 +91,31 @@ def test_mailbox_overwrite_expiry_and_cancel(mailbox, monkeypatch):
     assert mailbox.take_goal() is None
 
 
+@pytest.mark.parametrize("acquired,offset_ns", [(True, -1), (True, 0), (False, 0)])
+def test_mailbox_contention_near_expiry(mailbox, clock, monkeypatch, acquired, offset_ns):
+    deadline = clock.now + 1_000
+    old = RobotCommand(arm_qpos=np.zeros(7))
+    new = RobotCommand(arm_qpos=np.ones(7))
+    mailbox.publish_goal(old, expires_ns=deadline)
+
+    def wait_for_mailbox(*, timeout):
+        assert timeout == (deadline - clock.now) / 1e9
+        clock.now = deadline + offset_ns
+        return acquired
+
+    lock = Mock()
+    lock.acquire.side_effect = wait_for_mailbox
+    with monkeypatch.context() as patch:
+        patch.setattr(mailbox, "goal_lock", lock)
+        if offset_ns < 0:
+            assert mailbox.publish_goal(new, expires_ns=deadline) == deadline - 1
+        else:
+            with pytest.raises(CommandExpired):
+                mailbox.publish_goal(new, expires_ns=deadline)
+    assert lock.release.call_count == int(acquired)
+    np.testing.assert_array_equal(mailbox.take_goal()["q_goal"], new.arm_qpos if offset_ns < 0 else old.arm_qpos)
+
+
 @pytest.mark.parametrize("already_held", [False, True], ids=["after_connect", "after_hold"])
 @pytest.mark.parametrize("stage", ["before_hand_write", "unknown_hand_delivery", "after_hand_reply"])
 def test_partial_submission_preserves_failure_and_stops(connected_robot, mailbox, stage, already_held):
@@ -140,15 +167,91 @@ def test_cached_hand_timestamp_cannot_renew_command(connected_robot, mailbox, mo
     robot.hand.send_action.assert_not_called()
 
 
-@pytest.mark.parametrize("reply_offset_ns", [-1, 0])
-def test_hand_hold_requires_timely_sdk_reply(monkeypatch, reply_offset_ns):
-    from dexmani_real.config.xhand import HandConfig
-    from dexmani_real.robot.xhand.driver import XHand
-
+@pytest.fixture
+def sdk_hand():
     hand = XHand(HandConfig())
     hand.connected_flag = True
     hand.control = Mock()
     hand.command = SimpleNamespace(finger_command=[SimpleNamespace() for _ in range(12)])
+    return hand
+
+
+@pytest.mark.parametrize("stage", ["before_sdk", "cancel_during_prepare", "late_reply", "crc_retry"])
+def test_hand_submission_deadline_after_arm_publication(connected_robot, mailbox, sdk_hand, clock, monkeypatch, stage):
+    robot = connected_robot
+    robot.hand = hand = sdk_hand
+    if stage == "cancel_during_prepare":
+        class Joint:
+            def __setattr__(self, name, value):
+                mailbox.stop.set()
+                super().__setattr__(name, value)
+
+        hand.command.finger_command[-1] = Joint()
+    command = RobotCommand(robot.arm_lower, robot.hand_upper)
+    deadline = clock.now + round(hand.cfg.crc_retry_interval_s * 1e9) + 1_000
+
+    def publish(target, *, expires_ns):
+        stamp = mailbox.publish_goal(target, expires_ns=expires_ns)
+        if stage == "before_sdk":
+            clock.now = deadline
+        return stamp
+
+    def sdk_write(device_id, payload):
+        assert clock.now < deadline
+        if stage == "late_reply":
+            clock.now = deadline
+            return SimpleNamespace(error_code=0)
+        return SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE)
+
+    def retry_sleep(seconds):
+        assert seconds == hand.cfg.crc_retry_interval_s
+        clock.now = deadline + 1
+
+    robot.arm.submit.side_effect = publish
+    hand.control.send_command.side_effect = sdk_write
+    monkeypatch.setattr(time, "sleep", retry_sleep)
+    expected = {
+        "before_sdk": CommandExpired,
+        "cancel_during_prepare": OperationCancelled,
+        "late_reply": HandCommandUnconfirmed,
+        "crc_retry": HandCommandUnconfirmed,
+    }[stage]
+    with pytest.raises(expected):
+        robot.send_action(command, expires_ns=deadline)
+
+    assert mailbox.take_goal()["expires_ns"] == deadline
+    assert mailbox.stop.is_set()
+    assert robot.hand_feedback_pending == (stage != "before_sdk")
+    assert hand.control.send_command.call_count == int(stage in {"late_reply", "crc_retry"})
+    if stage == "crc_retry":
+        assert clock.now == deadline + 1
+    with pytest.raises(OperationCancelled):
+        robot.check_run()
+    assert mailbox.stop.is_set()
+
+
+def test_hand_crc_retry_can_confirm_before_original_deadline(sdk_hand, clock, monkeypatch):
+    hand = sdk_hand
+    target = np.array(hand.cfg.qpos_min_rad)
+    interval_ns = round(hand.cfg.crc_retry_interval_s * 1e9)
+    deadline = clock.now + interval_ns + 1
+    calls = []
+
+    def sdk_write(device_id, payload):
+        np.testing.assert_array_equal([joint.position for joint in payload.finger_command], target)
+        calls.append(clock.now)
+        return SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE if len(calls) == 1 else 0)
+
+    monkeypatch.setattr(time, "sleep", lambda seconds: setattr(clock, "now", clock.now + round(seconds * 1e9)))
+    hand.control.send_command.side_effect = sdk_write
+    hand.send_action(target, deadline_ns=deadline, check_abort=Mock())
+    assert calls == [deadline - interval_ns - 1, deadline - 1]
+    assert hand.crc_counts["write_recoveries"] == 1
+
+
+@pytest.mark.parametrize("reply_offset_ns", [-1, 0])
+def test_hand_hold_requires_timely_sdk_reply(sdk_hand, monkeypatch, reply_offset_ns):
+    hand = sdk_hand
     stamp = now = 1_000_000_000
     deadline = stamp + int(hand.hold_feedback_max_age_s * 1e9)
     measured = (np.array(hand.cfg.qpos_min_rad) + hand.cfg.qpos_max_rad) / 2

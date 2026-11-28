@@ -14,6 +14,7 @@ from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HomeTimeout,
     OperationCancelled,
+    RobotCommand,
     RobotError,
     validate_arm_target,
     validate_hand_target,
@@ -91,10 +92,11 @@ class Robot:
         if self.check_services is not None:
             self.check_services()
 
-    def check_run(self):
+    def check_run(self) -> None:
         self.check()
         if self.runtime_state.stop_signal.is_set() or self.runtime_state.emergency_signal.is_set():
-            raise OperationCancelled("device operation cancelled")
+            reason = self.arm.stop_reason if self.arm is not None else None
+            raise OperationCancelled(reason or "device operation cancelled")
 
     def connect(self):
         if self.arm is not None or self.hand is not None:
@@ -269,8 +271,8 @@ class Robot:
         cast("ArmProcess", self.arm).prepare(cancel_epoch, service=service)
         self.check_run()
 
-    def send_action(self, command, *, expires_ns) -> int | None:
-        """组合提交成功后返回臂邮箱发布时间，纯手部命令返回 None。"""
+    def send_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
+        """臂手共用主机单调截止时刻；组合提交成功后返回臂邮箱发布时间，纯手部返回 None。"""
         self.validate_command(command)
         hand_target = command.hand_qpos
         if hand_target is not None and self.hand_feedback_pending:

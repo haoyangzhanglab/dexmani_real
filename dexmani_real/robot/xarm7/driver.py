@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -98,25 +99,31 @@ class XArm7:
             )
         return qpos, qvel
 
-    def servo(self, qpos: np.ndarray, *, record=None) -> None:
-        """Mode 1 只发送采样参考，SDK 速度参数不负责轨迹规划。"""
-        state, mode = self.api.state, self.api.mode
-        if state not in STREAMING_STATES or mode != 1:
-            raise RuntimeError(f"xArm is not in streaming state ({self._stream_status(state, mode)})")
+    def servo(
+        self, qpos: np.ndarray, *, check_submission: Callable[[], int],
+        record: Callable[[int, int, bool], None] | None = None,
+    ) -> int:
+        """写入前由 owner 检查本次运动，返回通过检查的主机单调时刻。"""
         angles = qpos.tolist()
         self.api.set_timeout(SDK_STREAM_TIMEOUT_S)
-        started_ns = time.monotonic_ns() if record is not None else 0
+        started_ns = None
         code = None
         try:
+            state, mode = self.api.state, self.api.mode
+            admitted_ns = check_submission()
+            if state not in STREAMING_STATES or mode != 1:
+                raise RuntimeError(f"xArm is not in streaming state ({self._stream_status(state, mode)})")
+            started_ns = admitted_ns
             code = self.api.set_servo_angle_j(angles=angles, is_radian=True)
         finally:
             finished_ns = time.monotonic_ns() if record is not None else 0
             self.api.set_timeout(SDK_TIMEOUT_S)
-            if record is not None:
+            if record is not None and started_ns is not None:
                 record(started_ns, finished_ns, code == 0)
         if code != 0:
             status = self._stream_status(self.api.state, self.api.mode)
             raise RuntimeError(f"servo failed with SDK code {code!r} ({status})")
+        return started_ns
 
     def _stream_status(self, state, mode) -> str:
         return (

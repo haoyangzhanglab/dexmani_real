@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from dexmani_real.robot.commands import OperationCancelled, RobotError
+from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.xarm7.protocol import (
     EXECUTOR_TIMEOUT_S,
     READY_TIMEOUT_S,
@@ -80,7 +80,7 @@ class ArmProcess:
         return self.io.device_claimed.is_set() and not confirmed
 
     @property
-    def stop_reason(self):
+    def stop_reason(self) -> str | None:
         self.check_error()
         if self.io.stop.is_set():
             return self.io.stop_reason.value.decode() or None
@@ -170,7 +170,7 @@ class ArmProcess:
         frame.flags.writeable = False
         return frame
 
-    def submit(self, command, *, expires_ns) -> int:
+    def submit(self, command: RobotCommand, *, expires_ns: int) -> int:
         self.check_error()
         if not self.is_connected:
             raise RuntimeError("arm unavailable for target submission")

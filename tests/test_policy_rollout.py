@@ -11,7 +11,12 @@ import pytest
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.deployment.preflight import validate_execution_config
 from dexmani_real.deployment.rollout import ActionChunk, Rollout
-from dexmani_real.robot.commands import CommandExpired, OperationCancelled, RobotCommand
+from dexmani_real.robot.commands import (
+    COMMAND_LEASE_NS,
+    CommandExpired,
+    OperationCancelled,
+    RobotCommand,
+)
 from dexmani_real.runtime.observation import ObservationNeeds
 
 
@@ -47,7 +52,7 @@ def control(state, clock):
         SimpleNamespace(execution=ExecutionConfig(control_dt_s=.05, action_steps=4)),
         SimpleNamespace(n_obs_steps=2, n_action_steps=2, future_steps=6),
         episode_cancel_epoch=state.cancel_epoch,
-        robot=SimpleNamespace(send_action=send_action, check=lambda: None),
+        robot=SimpleNamespace(send_action=send_action, check_run=lambda: None),
         observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: row),
         sensors=None, action_mapper=None, model=model, max_duration_s=None,
         index=1, output_dir=None, record_raw=True, effective_parameters={},
@@ -86,7 +91,8 @@ def test_rtc_prefetch_uses_prefix_and_committed_progress(control):
     rollout.reset_pending = False
     clock.now += 2 * rollout.dt_ns
 
-    np.testing.assert_array_equal(rollout.select_action(2), actions[2])
+    plan, action = rollout.select_action(2)
+    np.testing.assert_array_equal(action, actions[2])
 
     rollout.model.predict.assert_called_once()
     call = rollout.model.predict.call_args
@@ -99,10 +105,14 @@ def test_rtc_prefetch_uses_prefix_and_committed_progress(control):
     rollout.query.result = following
     rollout.cursor = 3
     clock.now += rollout.dt_ns
-    np.testing.assert_array_equal(rollout.select_action(3), actions[3])
+    current, action = rollout.select_action(3)
+    assert current is plan
+    np.testing.assert_array_equal(action, actions[3])
     rollout.cursor = 4
     clock.now += rollout.dt_ns
-    np.testing.assert_array_equal(rollout.select_action(4), following[2])
+    current, action = rollout.select_action(4)
+    assert current is not plan
+    np.testing.assert_array_equal(action, following[2])
 
 
 @pytest.mark.parametrize("mode,action_index", [("sync", 1), ("async", 2), ("rtc", 1)])
@@ -192,6 +202,8 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
         rollout.step_control()
         goal = mailbox.take_goal()
         assert goal is not None and goal["published_ns"] == deadline - 1
+        assert goal["expires_ns"] == deadline
+        assert robot.hand.send_action.call_args.kwargs["deadline_ns"] == deadline
         assert [event[0] for event in events] == ["append"]
     else:
         # 最后一次策略侧检查已通过，过期发生在邮箱接纳处。
@@ -202,6 +214,86 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
         robot.hand.send_action.assert_not_called()
         assert rollout.cursor == 0
         assert events == []
+
+
+def test_long_prediction_preserves_command_lease_and_hand_feedback_deadline(control, connected_robot, mailbox):
+    rollout, clock, _ = control
+    rollout.robot = robot = connected_robot
+    action = np.concatenate((robot.arm_lower, robot.hand_upper))
+    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS + 1)
+    stamp = int(robot.hand_feedback.snapshot()["timestamp_ns"][0])
+
+    rollout.step_control()
+
+    assert mailbox.take_goal()["expires_ns"] == clock.now + COMMAND_LEASE_NS
+    feedback_deadline = stamp + int(robot.hand_config.feedback_max_age_s * 1e9)
+    assert robot.hand.send_action.call_args.kwargs["deadline_ns"] == feedback_deadline
+
+
+def test_rollout_reports_active_arm_expiry(control, connected_robot):
+    rollout, _, events = control
+    rollout.robot = connected_robot
+    connected_robot.arm.stop_reason = "command_expired"
+    rollout.runtime_state.stop_signal.set()
+    rollout.prepare = Mock()
+    connected_robot.stop = Mock()
+
+    result = rollout.run(poll_operator=Mock())
+
+    assert result.termination_details == "command_expired"
+    assert rollout.runtime_state.stop_signal.is_set()
+    connected_robot.stop.assert_called_once()
+    assert events == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
+def test_prediction_expires_during_mapping(control, mode):
+    rollout, clock, events = control
+    rollout.execution = replace(rollout.execution, mode=mode)
+    deadline = clock.now + 1_000
+    rollout.plan = ActionChunk(np.zeros((4, 19)), 0, deadline)
+    prepare = rollout.prepare_command
+
+    def map_at_deadline(action, row):
+        clock.now = deadline
+        return prepare(action, row)
+
+    rollout.prepare_command = map_at_deadline
+    rollout.step_control()
+
+    assert rollout.result.termination_details == "prediction_expired"
+    assert rollout.runtime_state.stop_signal.is_set()
+    assert events == []
+
+
+@pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
+def test_valid_prediction_replaces_expired_active_goal(control, connected_robot, arm_owner, mode):
+    rollout, clock, _ = control
+    rollout.robot = robot = connected_robot
+    rollout.execution = replace(rollout.execution, mode=mode, action_steps=1)
+    old_action = np.concatenate((robot.arm_config.home_qpos, robot.hand_upper))
+    deadline = clock.now + 2 * rollout.dt_ns
+    rollout.plan = ActionChunk(np.tile(old_action, (4, 1)), 0, deadline)
+    rollout.reset_pending = False
+    rollout.step_control()
+    assert arm_owner.tick(clock.now) == clock.now
+    assert arm_owner.active["expires_ns"] == deadline
+
+    if mode == "sync":
+        clock.now += rollout.dt_ns
+        rollout.step_control()  # Sync requests the successor after consuming the chunk.
+    new_action = old_action.copy()
+    new_action[0] += 0.1
+    rollout.query.result = np.tile(new_action, (rollout.policy_info.future_steps, 1))
+    new_deadline = rollout.query.deadline_ns
+    clock.now = deadline
+    rollout.step_control()
+
+    assert arm_owner.tick(clock.now) == clock.now
+    np.testing.assert_array_equal(arm_owner.active["q_goal"], new_action[:7])
+    assert arm_owner.active["expires_ns"] == new_deadline
+    assert arm_owner.driver.api.set_servo_angle_j.call_count == 2
+    assert not rollout.runtime_state.stop_signal.is_set()
 
 
 def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connected_robot, mailbox):

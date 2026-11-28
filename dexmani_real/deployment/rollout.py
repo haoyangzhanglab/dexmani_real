@@ -450,7 +450,7 @@ class Rollout:
             self.stop("prediction_expired")
         return True
 
-    def select_action(self, slot: int) -> np.ndarray | None:
+    def select_action(self, slot: int) -> tuple[ActionChunk, np.ndarray] | None:
         now = time.monotonic_ns()
         self._adopt_prediction(slot, now)
         if self._expire_plan(now):
@@ -475,12 +475,12 @@ class Rollout:
                 self._submit_prediction(slot, prefix=plan.actions[index:].copy())
             else:
                 self._submit_prediction(slot, handoff_slot=plan.anchor_slot + limit)
-        return plan.actions[index]
+        return plan, plan.actions[index]
 
     def check_motion(self):
         if (not self.runtime_state.operation_current(self.episode_cancel_epoch)
                 or self.runtime_state.stop_signal.is_set()):
-            self.robot.check()
+            self.robot.check_run()
             raise OperationCancelled("operation cancelled")
 
     def sample_observation(self, *, include_visual_payloads=True) -> tuple[Observation, Observation]:
@@ -673,10 +673,10 @@ class Rollout:
                 return
             self.poll_model()
             # 本 tick 固定选中的目标，映射后重查同一预测窗口。
-            action = self.select_action(slot)
-            if action is None:
+            selected = self.select_action(slot)
+            if selected is None:
                 return
-            plan = cast(ActionChunk, self.plan)
+            plan, action = selected
             prepared = self.prepare_command(action, row)
             if prepared is None:
                 return
@@ -684,7 +684,8 @@ class Rollout:
             now = time.monotonic_ns()
             if self._expire_plan(now):
                 return
-            arm_published_ns = self.robot.send_action(command, expires_ns=now + COMMAND_LEASE_NS)
+            expires_ns = min(plan.deadline_ns, now + COMMAND_LEASE_NS)
+            arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns)
             submitted_command = command
             if self.duration_expired():
                 return

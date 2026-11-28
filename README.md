@@ -101,7 +101,7 @@ python -m pip install -e './third_party/cordvip_geometry[cloud]'
 
 ## 无硬件验证
 
-在已配置 pytest、控制与几何依赖的项目环境中，从仓库根目录运行 `python -m pytest -q --ignore=tests/test_pose_tracking.py`。该命令包含相机/关节观测、HOI 来源与试次隔离的读端检查。装有 CordViP 与 FoundationPose++/Cutie 测试依赖的环境可运行 `python -m pytest -q` 覆盖跟踪后端。当前基线保留六个预测期限失败用例。[架构核查与复现命令](docs/phase0-architecture.md)
+在已配置 pytest、控制与几何依赖的项目环境中，从仓库根目录运行 `python -m pytest -q --ignore=tests/test_pose_tracking.py`。该命令包含相机/关节观测、HOI 来源与试次隔离的读端检查。装有 CordViP 与 FoundationPose++/Cutie 测试依赖的环境可运行 `python -m pytest -q` 覆盖跟踪后端。三种策略执行模式均检查预测截止前 1 ns、截止时及截止后 1 ns 的邮箱接纳行为。[Phase 0 架构核查与复现命令](docs/phase0-architecture.md)
 
 ## 专题文档
 

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.robot.commands import CommandExpired, OperationCancelled
+from dexmani_real.robot.commands import CommandExpired, OperationCancelled, RobotCommand
 from dexmani_real.robot.model import ARM_JOINT_SHAPE
 
 # startup 和 prepare 的基础等待预算。
@@ -70,7 +70,7 @@ class ArmChannels:
         self.goal = ctx.RawArray("b", GOAL_DTYPE.itemsize)
         self.status = ctx.RawArray("b", ARM_STATE_DTYPE.itemsize)
 
-    def publish_goal(self, command, *, expires_ns) -> int:
+    def publish_goal(self, command: RobotCommand, *, expires_ns: int) -> int:
         if not self.goal_lock.acquire(timeout=max(0, expires_ns - time.monotonic_ns()) / 1e9):
             raise CommandExpired("arm target publication expired waiting for mailbox")
         try:

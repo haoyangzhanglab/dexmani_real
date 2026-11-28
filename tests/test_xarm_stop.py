@@ -6,12 +6,91 @@ import pytest
 
 from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.robot.commands import RobotError
+from dexmani_real.robot.commands import HomeTimeout, RobotCommand, RobotError
 from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xarm7 import process, protocol, worker
-from dexmani_real.robot.xarm7.driver import XArm7
-from dexmani_real.robot.xarm7.protocol import STANDSTILL_DWELL_S
+from dexmani_real.robot.xarm7.driver import SDK_STREAM_TIMEOUT_S, SDK_TIMEOUT_S, XArm7
+from dexmani_real.robot.xarm7.protocol import STANDSTILL_DWELL_S, HomeRequest
 from dexmani_real.runtime.state import SessionState
+
+
+@pytest.mark.parametrize("stage,reason", [
+    ("before_tick", b"command_expired"),
+    ("sdk_setup", b"command_expired"),
+    ("feedback", b"arm_feedback_expired"),
+    ("cancel", b""),
+])
+def test_invalid_active_goal_stops_servo(arm_owner, mailbox, clock, stage, reason):
+    sdk = arm_owner.driver.api
+    arm_owner.timing = Mock()
+    age_ns = int(arm_owner.cfg.feedback_max_age_s * 1e9)
+    deadline = clock.now + (age_ns + 1 if stage == "feedback" else 1)
+    mailbox.publish_goal(RobotCommand(arm_qpos=arm_owner.cfg.home_qpos), expires_ns=deadline)
+    assert arm_owner.tick(clock.now) == clock.now
+
+    def sdk_setup(timeout):
+        if timeout == SDK_STREAM_TIMEOUT_S:
+            if stage == "cancel":
+                mailbox.stop.set()
+            else:
+                clock.now += age_ns if stage == "feedback" else 1
+
+    if stage == "before_tick":
+        clock.now = deadline
+    else:
+        sdk.set_timeout.side_effect = sdk_setup
+
+    assert arm_owner.tick(clock.now) is None
+    assert mailbox.stop_reason.value == reason
+    assert arm_owner.active is None and arm_owner.reference is None
+    assert mailbox.stop.is_set()
+    sdk.set_servo_angle_j.assert_called_once()
+    arm_owner.timing.record_servo.assert_called_once()
+    assert sdk.set_timeout.call_args.args == (SDK_TIMEOUT_S,)
+
+
+@pytest.mark.parametrize("expiry", ["operation", "point", None], ids=["operation", "point", "on_time"])
+def test_home_servo_submission_window(arm_owner, clock, monkeypatch, expiry):
+    owner = arm_owner
+    sdk = owner.driver.api
+    home = np.array(owner.cfg.home_qpos)
+    owner.driver.prepare_motion = Mock()
+    owner.driver.read = Mock(return_value=(home, np.zeros(7)))
+    owner.wait_settled = Mock()
+    sdk.set_state.return_value = 0
+    period_ns = round(1e9 / owner.cfg.servo_hz)
+    deadline = clock.now + (1 if expiry == "operation" else 2 * period_ns)
+
+    def wait(seconds):
+        clock.now += round(seconds * 1e9)
+
+    def sdk_setup(timeout):
+        if timeout == SDK_STREAM_TIMEOUT_S and expiry is not None:
+            clock.now += 1 if expiry == "operation" else period_ns
+
+    monkeypatch.setattr(owner.io.stop, "wait", wait)
+    sdk.set_timeout.side_effect = sdk_setup
+    error = owner.motion_operation(HomeRequest(deadline, np.stack([home, home]), None))
+
+    if expiry is None:
+        assert error is None
+        assert sdk.set_servo_angle_j.call_count == 2
+        owner.wait_settled.assert_called_once()
+    else:
+        assert isinstance(error, HomeTimeout)
+        sdk.set_servo_angle_j.assert_not_called()
+    assert owner.io.stop.is_set() and not owner.io.fault.value
+    sdk.set_state.assert_called_once_with(4)
+
+
+def test_servo_uses_controller_mode_after_sdk_setup(arm_owner, mailbox, clock):
+    sdk = arm_owner.driver.api
+    mailbox.publish_goal(RobotCommand(arm_hold=True), expires_ns=clock.now + 1)
+    sdk.set_timeout.side_effect = lambda _: setattr(sdk, "mode", 0)
+    with pytest.raises(RuntimeError, match="not in streaming state"):
+        arm_owner.tick(clock.now)
+    sdk.set_servo_angle_j.assert_not_called()
+    assert sdk.set_timeout.call_args.args == (SDK_TIMEOUT_S,)
 
 
 @pytest.fixture
