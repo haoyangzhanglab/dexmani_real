@@ -125,16 +125,27 @@ python -m pip install -e './third_party/cordvip_geometry[cloud]'
 
 ## 无硬件验证
 
-从仓库根目录，在现有 Linux 项目环境运行。第一条 pytest 命令包含真实 Ruckig、IK、组合碰撞模型、实际 IPC 和 Raw 文件测试。完整入口另需 CordViP、Torch 及 FoundationPose++/Cutie 测试依赖。
+从仓库根目录运行，按本机依赖选择测试范围。基础组使用项目的控制、几何和数据处理依赖，覆盖真实 Ruckig、IK、组合碰撞模型、IPC 及 Raw 文件往返。
 
 ```bash
 conda activate real_robot
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+cross=tests/test_feature_roundtrip.py::test_training_and_runtime_consume_same_file_features
+
+# 基础无硬件组
+python -m pytest -q --ignore=tests/test_pose_tracking.py --deselect="$cross"
+
+# 加上 dexmani_policy、Torch 和模型预处理依赖后，运行基础组及跨仓库 CPU 对照
 python -m pytest -q --ignore=tests/test_pose_tracking.py
+
+# 可选感知后端组使用 CordViP、Torch、FoundationPose++ 和 Cutie 测试依赖
+python -m pytest -q tests/test_pose_tracking.py
+
+# 具备上述全部依赖时运行完整组
 python -m pytest -q
 ```
 
-遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)和[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)。
+遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)、[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)和[Phase 4 特征计算与文件边界](docs/phase0-architecture.md#phase-4-特征计算与文件边界)。
 
 ## 专题文档
 

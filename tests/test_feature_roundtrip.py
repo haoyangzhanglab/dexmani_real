@@ -239,6 +239,7 @@ def test_decoded_features_and_codec_error(recording, tmp_path):
 
 
 def test_training_and_runtime_consume_same_file_features(recording, tmp_path):
+    import torch
     from dexmani_policy.datasets.demonstration import DemonstrationDataset
     from dexmani_policy.deployment import prepare_observations
 
@@ -251,6 +252,7 @@ def test_training_and_runtime_consume_same_file_features(recording, tmp_path):
             pointcloud=config.pointcloud, table_plane_abcd=(0, 0, 1, 0)
         ),
     )
+    data = zarr.open_group(str(target), mode="r")["data"]
     calibrated = ["point_cloud", "rgb", "camera_intrinsic", "camera_extrinsic"]
     for fields, width in (
         (["rgb", "joint_state"], None),
@@ -273,9 +275,7 @@ def test_training_and_runtime_consume_same_file_features(recording, tmp_path):
             target, sensor_modalities=fields, horizon=2, obs_horizon=2, pc_dim=width
         )
         train = dataset[0]["obs"]
-        history = {
-            name: dataset.episode_store.read(name, slice(0, 2)) for name in fields
-        }
+        history = {name: data[name][:2] for name in fields}
         dims = {
             name: width
             if name in {"point_cloud", "hand_pointcloud", "object_pointcloud"}
@@ -288,8 +288,12 @@ def test_training_and_runtime_consume_same_file_features(recording, tmp_path):
             "device": "cpu",
             "rgb_preprocessing": {"resize_hw": None, "center_crop_hw": None},
         }
-        for name, tensor in prepare_observations(history, **kwargs).items():
-            np.testing.assert_array_equal(train[name].numpy(), tensor[0].numpy())
+        assert train.keys() == set(fields)
+        torch.testing.assert_close(
+            prepare_observations(history, **kwargs),
+            {name: tensor.unsqueeze(0) for name, tensor in train.items()},
+            rtol=0, atol=0,
+        )
         if "rgb" in fields:
             with pytest.raises(ValueError, match="uint8"):
                 prepare_observations(

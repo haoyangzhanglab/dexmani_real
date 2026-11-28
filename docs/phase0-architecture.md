@@ -20,6 +20,105 @@
 
 模型线程堆叠历史，导出端读取有界块，两者均调用 `measured_features`；每个执行入口独占其 FK 实例。动作目标的 FK 在离线分段保持后单独计算。RGB 映射与相机模型字段共用 geometry.camera，在线缓存由 ObservationBuilder 持有。场景点云由 worker 或导出循环逐帧调用 PointCloudProcessor。导出和部署通过 `pointcloud_metadata` 记录实际使用的点云配置和滤波参数。64 MiB 是分块估算预算，进程内存还包含算子临时数组及库资源。[字段和真实文件验证](data.md#图像与模型输入)
 
+#### 验收环境与源码
+
+基线为 `3838eb3f5ef189102ee5f71fb694ed09e4acff47`，开始验证时主仓库工作树干净。以下结果在 Linux x86_64 的现有 Conda `real_robot` 中测得。
+
+| 组件 | 实际版本 |
+|---|---|
+| 解释器与测试 | Python 3.10.20，pytest 9.1.1 |
+| 数值、几何与控制 | NumPy 1.26.4，SciPy 1.15.3，Pinocchio 2.7.0，Ruckig 0.17.3，fpsample 0.3.3 |
+| 图像与文件 | OpenCV 4.9.0（opencv-python 4.9.0.80），h5py 3.16.0，Zarr 2.18.3，PyAV 17.1.0 |
+| 模型与检查工具 | Torch 2.4.1+cu124，Ruff 0.16.8，mypy 2.3.0 |
+
+`dexmani_policy` 0.1.0 的 `direct_url.json` 指向 editable 安装。实际包入口为 `/home/zhanghaoyang/Desktop/dexmani_policy/dexmani_policy/__init__.py`。CPU 对照分别从同一包的 `datasets/demonstration.py` 和 `deployment.py` 导入训练和部署实现。该工作树 HEAD 为 `83faae2097a54b5b249406a035ffcec98b50e3f1`，验收和本次复核时均有未提交修改。
+
+CordViP 适配包 `cordvip_geometry` 0.1.0 从主仓库 `third_party/cordvip_geometry` editable 安装。跟踪测试使用本地 `third_party/FoundationPose-plus-plus`，HEAD 为 `58aa7154de23ae86d542366858fc6bcca3b747b0`，其 Cutie 子目录的包元数据声明版本 1.0.0。该工作树含本地修改。
+
+#### 回归与文件边界
+
+从主仓库根目录运行以下配置，再执行表中各命令。每行都是独立运行，范围有重叠。
+
+```bash
+conda activate real_robot
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+cross=tests/test_feature_roundtrip.py::test_training_and_runtime_consume_same_file_features
+```
+
+| 范围 | 命令 | 通过 | 失败 | 跳过 | 未选中 |
+|---|---|---:|---:|---:|---:|
+| Phase 4 定向 | `python -m pytest -q tests/test_feature_roundtrip.py tests/test_policy_observations.py tests/test_data_export.py tests/test_policy_startup.py` | 65 | 0 | 0 | 0 |
+| 基础无硬件 | `python -m pytest -q --ignore=tests/test_pose_tracking.py --deselect="$cross"` | 296 | 0 | 0 | 1 |
+| 跨仓库 CPU 对照 | `python -m pytest -q "$cross"` | 1 | 0 | 0 | 0 |
+| 基础加跨仓库 | `python -m pytest -q --ignore=tests/test_pose_tracking.py` | 297 | 0 | 0 | 0 |
+| 可选感知后端 | `python -m pytest -q tests/test_pose_tracking.py` | 20 | 0 | 0 | 0 |
+| 完整回归 | `python -m pytest -q` | **317** | **0** | **0** | **0** |
+
+基础组另在 pytest 主进程屏蔽 `dexmani_policy`、`torch`、`cordvip_geometry` 和 `cutie` 顶层导入后复跑，296 项通过，1 项未选中。
+
+- **同源特征计算。** 在线观测和离线导出在相同输入上的共同字段逐元素相等。仅请求 `joint_state` 时，测试守卫确认相关路径无需相机、HOI 和几何资源。
+- **真实文件往返。** 固定种子 42 的五行、两段合成 Raw 经 HDF5 / MP4 写入与读取，再导出 Zarr。夹具含非单位外参、非零畸变和 0.00025 m/count 深度尺度。在同一组解码像素和反馈上，在线特征与 Zarr 共同字段逐元素相等。测试分别核对实测关节的 FK 和按段保持的动作目标 FK，覆盖段首尚无提交的行。
+- **训练与部署预处理。** 对照测试通过 DemonstrationDataset 获取训练样本，并直接从同一 Zarr 读取前两行送入部署预处理。五种字段组合在关闭训练增强的 CPU 路径上核对请求字段、完整批次形状、dtype 和全部张量值。临时从部署输出移除 `joint_state` 后复测，原断言通过，修订后的断言准确报告缺失字段。启动测试另行覆盖处理参数差异报告、云通道数或单位不兼容时在设备启动前拒绝，以及模型配对的场景云或 HOI 图像早于当行 Raw 相机帧的情况。
+
+用 `python -m pytest -q -s tests/test_feature_roundtrip.py::test_decoded_features_and_codec_error` 对比原始 RGB 与编解码后的 RGB。保持深度及标定相同时，64×48 合成序列经 libx264 / yuv444p / CRF 18 往返的实测结果如下。
+
+| 比较量 | 平均绝对误差 | 最大绝对误差 |
+|---|---:|---:|
+| 原始网格 RGB（0–255） | 5.05820313 | 33 |
+| 针孔网格 RGB（0–255） | 3.19702691 | 30 |
+| 场景云 XYZ（米） | 0 | 0 |
+| 场景云 RGB（0–1） | 0.0153370091 | 0.0823529363 |
+
+#### 静态检查、CLI 与打包
+
+```bash
+ruff check dexmani_real scripts tests
+mypy --explicit-package-bases --ignore-missing-imports --check-untyped-defs dexmani_real scripts
+python scripts/export_zarr.py --help
+python scripts/run_policy.py --help
+python scripts/run_policy.py --print-config
+python scripts/visualize_episode.py --help
+```
+
+Ruff 通过，mypy 检查 96 个源文件通过。四项 CLI 命令均返回 0。三个帮助入口在参数解析时退出，配置打印分支在导入 `PolicySession` 前返回；这些路径均未连接设备或执行模型推理。
+
+离线构建得到 `dexmani_real-0.0.1-py3-none-any.whl`。包内 84 个项目文件（含 `perception/features.py`）的集合及字节内容与工作树逐项相符。从临时工作目录以 `python -I` 加载解包的项目包并复核相关模块的来源。
+
+```bash
+(
+  set -e
+  repo=$PWD
+  wheel_dir=$(mktemp -d)
+  python -m pip wheel --no-index --no-deps --no-build-isolation . --wheel-dir "$wheel_dir"
+  cd "$wheel_dir"
+  python -I - "$repo" <<'PYTHON'
+from importlib import import_module
+from pathlib import Path
+import subprocess
+import sys
+from zipfile import ZipFile
+
+repo = Path(sys.argv[1])
+files = set(subprocess.check_output(["git", "ls-files", "dexmani_real"], cwd=repo, text=True).splitlines())
+root = Path.cwd() / "unpacked"
+wheel, = Path.cwd().glob("*.whl")
+with ZipFile(wheel) as archive:
+    assert {n for n in archive.namelist() if n.startswith("dexmani_real/") and not n.endswith("/")} == files
+    for name in files:
+        assert archive.read(name) == (repo / name).read_bytes(), name
+    archive.extractall(root)
+
+sys.path.insert(0, str(root))
+for suffix in ("perception.features", "perception.pointcloud", "data.export", "geometry.camera",
+               "deployment.observation", "deployment.inference", "deployment.preflight", "deployment.session"):
+    module = import_module("dexmani_real." + suffix)
+    assert Path(module.__file__).resolve().is_relative_to(root), module.__file__
+PYTHON
+)
+```
+
+Phase 4 无硬件验收通过，无未解决的离线阻塞项。结论限于已记录环境、文件样本和预处理边界。现场标定、传感来源与有损编码均会影响实际输入分布。真实模型表现、真机性能及仓库外资产与设备的独立运行仍待验证。
+
 ## A. 实际调用链及所有权
 
 ```mermaid
