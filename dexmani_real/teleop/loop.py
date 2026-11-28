@@ -17,6 +17,7 @@ from dexmani_real.data.recorder import (
     EpisodeRecorder,
     format_recording_result,
 )
+from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
@@ -61,7 +62,6 @@ class TeleopLoop:
         max_duration_s,
         keyboard,
         audio,
-        camera_snapshot=None,
         timing=None,
     ):
         self.runtime_state = runtime_state
@@ -76,7 +76,7 @@ class TeleopLoop:
         self.recording_dir = recording_dir
         self.max_duration_s = max_duration_s
         self.task_label = task_label
-        self.camera_snapshot = camera_snapshot
+        self.camera_snapshot: CameraSnapshot  # 录制模式在相机就绪后赋值。
         self.keyboard = keyboard
         self.audio = audio
         self.timing = timing
@@ -184,11 +184,11 @@ class TeleopLoop:
             return True
         return False
 
-    def start_observation(self, *, after_ns=None):
+    def wait_for_start_observation(self, *, after_ns=None) -> bool:
         until = time.monotonic_ns() + int(INITIAL_STATE_TIMEOUT_S * 1e9)
         while True:
             if self.preparation_interrupted():
-                return None
+                return False
             self.robot.service_feedback()
             row = read_observation(
                 self.sensors.channels, self.robot, needs=self.capture_needs, include_visual_payloads=False,
@@ -196,7 +196,7 @@ class TeleopLoop:
             issues = self.admit_observation(row)
             joints_ready = joints_sampled_since(row, after_ns, hand_enabled=self.runtime.hand.enabled)
             if not issues and joints_ready and not self.robot.hand_feedback_pending:
-                return row
+                return True
             if time.monotonic_ns() >= until:
                 if issues:
                     reason = "initial_observation_unavailable: " + "; ".join(issues)
@@ -204,7 +204,7 @@ class TeleopLoop:
                     reason = "initial_joint_feedback_unavailable"
                 logger.warning("本段未开始：%s；等待停止与收尾。", reason)
                 self.request_episode_end(reason)
-                return None
+                return False
             time.sleep(0.005)
 
     def start_episode(self, expected_cancel_epoch) -> bool:
@@ -228,7 +228,7 @@ class TeleopLoop:
             if self.preparation_interrupted():
                 return False
             # 各来源先于 writer 就绪；等待与资源初始化期间设备保持停止。
-            if self.start_observation() is None or self.preparation_interrupted():
+            if not self.wait_for_start_observation() or self.preparation_interrupted():
                 return False
             if self.recording_dir is not None:
                 runtime = self.runtime
@@ -256,7 +256,7 @@ class TeleopLoop:
                     camera_snapshot=self.camera_snapshot, effective_parameters=effective_parameters,
                 )
                 # writer 可能阻塞超过反馈 TTL，准备运动前重新等候新反馈。
-                if self.start_observation(after_ns=time.monotonic_ns()) is None:
+                if not self.wait_for_start_observation(after_ns=time.monotonic_ns()):
                     return False
             if self.preparation_interrupted():
                 return False
@@ -266,7 +266,7 @@ class TeleopLoop:
                     self.check_vr_connection()
 
             self.robot.prepare_streaming(self.episode_cancel_epoch, poll_operator=poll_prepare)
-            if self.start_observation() is None:
+            if not self.wait_for_start_observation():
                 return False
             if self.preparation_interrupted():
                 return False
@@ -438,7 +438,9 @@ class TeleopLoop:
             try:
                 if initializing_anchor:
                     self.controller.reset(row)
-                result, ik_anchor, discarded_position_m = self.controller.compute_target(row, control_ns=compute_start_ns)
+                result, ik_anchor, discarded_position_m = self.controller.compute_target(
+                    row, control_ns=compute_start_ns, on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop,
+                )
                 if recorder is not None:
                     recorder.check_error()
                 if (not self.runtime_state.motion.operation_current(episode_cancel_epoch)
@@ -456,8 +458,8 @@ class TeleopLoop:
                         self.target_deadline_ns is not None and now_ns >= self.target_deadline_ns):
                     self.request_episode_end("target_expired")
                     return
-                rejected = result.rejection_reason is not None or result.arm_qpos is None
-                reason = (result.rejection_reason or "no_candidate") if rejected else None
+                rejected = result.arm_qpos is None
+                reason = result.rejection_reason
                 if reason != self.hold_reason:
                     logger.info("Teleop %s", f"保持/等待：{reason}" if rejected else "恢复有效目标")
                     self.hold_reason = reason

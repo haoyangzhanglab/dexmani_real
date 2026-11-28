@@ -275,7 +275,10 @@ def raw_input():
 
 def held_joint_targets(reader, boundaries):
     """使用最近一次完整提交的目标，保留 float64 以供动作 FK。"""
-    targets = np.concatenate([reader[field][:] for field in ACTION_TARGET_FIELDS], axis=1)
+    arm, hand = (reader[name] for name in ACTION_TARGET_FIELDS)
+    targets = np.empty((reader.num_frames, ARM_DOF + HAND_DOF), dtype=np.float64)
+    arm.read_direct(targets, dest_sel=np.s_[:, :ARM_DOF])
+    hand.read_direct(targets, dest_sel=np.s_[:, ARM_DOF:])
     accepted = np.isfinite(targets).all(axis=1)
     missing = np.isnan(targets).all(axis=1)
     invalid = np.flatnonzero(~(accepted | missing))

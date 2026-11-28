@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from pprint import pprint
 
+from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
 from dexmani_real.config.teleop import DEFAULT_TASK_NAME
 
@@ -46,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print Real config and recording options without loading hardware or calibration",
     )
-    parser.add_argument("--vr-transform", default=None, help="Explicit VR alignment JSON")
+    parser.add_argument("--vr-transform", type=Path, default=VR_TRANSFORM_PATH, help="Explicit VR alignment JSON")
     parser.add_argument(
         "--camera-calibration", type=Path,
         help="Extrinsics JSON keyed by camera serial for Raw recording. A supplied file must contain the active camera.",
@@ -55,30 +56,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     runtime = load_config(args.config)
+    options = {
+        "task_name": args.task_name,
+        "episodes_dir": args.episodes_dir,
+        "max_duration_s": args.max_duration,
+        "vr_transform_path": args.vr_transform,
+        "camera_calibration_path": args.camera_calibration,
+        "timing_output": args.timing_output,
+    }
     if args.print_config:
-        pprint({
-            "runtime": runtime,
-            "collection": {
-                "enabled": args.record,
-                "episodes_dir": args.episodes_dir,
-                "max_duration_s": args.max_duration,
-            },
-        }, sort_dicts=False)
+        pprint({"runtime": runtime, "collection": {"enabled": args.record, **options}}, sort_dicts=False)
         return 0
 
-    from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
     from dexmani_real.teleop.run import run_teleop
 
-    return run_teleop(
-        runtime,
-        record=args.record,
-        episodes_dir=args.episodes_dir,
-        max_duration_s=args.max_duration,
-        task_name=args.task_name,
-        vr_transform_path=VR_TRANSFORM_PATH if args.vr_transform is None else args.vr_transform,
-        camera_calibration_path=args.camera_calibration,
-        timing_output=args.timing_output,
-    )
+    return run_teleop(runtime, record=args.record, **options)
 
 
 if __name__ == "__main__":

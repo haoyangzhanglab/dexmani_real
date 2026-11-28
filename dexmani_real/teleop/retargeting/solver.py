@@ -82,7 +82,6 @@ class HandRetargeter:
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
         self.calibration: HandCalibration | None = None
         self.reference: tuple[np.ndarray, int] | None = None
-        self.rejection_reason: str | None = None
         self.fk = HandFK()
         model = self.fk.model
         finger_frames = [
@@ -160,9 +159,8 @@ class HandRetargeter:
         except HandTargetRejected as exc:
             raise StartPoseRejected(f"手部实测参考不满足要求，请先就位后再次按 B。{exc}") from exc
         self.reference = qpos, int(timestamp_ns)
-        self.rejection_reason = None
 
-    def retarget(self, landmarks: np.ndarray, *, timestamp_ns: int) -> np.ndarray | None:
+    def retarget(self, landmarks: np.ndarray, *, timestamp_ns: int) -> tuple[np.ndarray, None] | tuple[None, str]:
         calibration, reference = self.calibration, self.reference
         if calibration is None or reference is None:
             raise RuntimeError("hand retargeting requires calibration and a measured reset pose")
@@ -170,9 +168,8 @@ class HandRetargeter:
         if timestamp_ns < reference_ns:
             raise ValueError("hand computation time moved backwards")
         dt_s = (timestamp_ns - reference_ns) * 1e-9
-        self.rejection_reason = None
         if dt_s == 0:
-            return q_prev.copy()
+            return q_prev.copy(), None
         tau = self.config.smoothing_tau_s
         alpha = 1.0 if tau == 0 else -expm1(-dt_s / tau)
         try:
@@ -199,14 +196,13 @@ class HandRetargeter:
             if not np.isfinite(self.optimizer.last_optimum_value()):
                 raise ValueError("hand solver objective is non-finite")
             solution = validate_hand_target(solution, lower, upper)
-            if alpha == 1.0:
-                return solution
-            return validate_hand_target(q_prev + alpha * (solution - q_prev), *self.limits.T)
+            if alpha != 1.0:
+                solution = validate_hand_target(q_prev + alpha * (solution - q_prev), *self.limits.T)
+            return solution, None
         except nlopt.RoundoffLimited as exc:
-            self.rejection_reason = f"hand solver failed: {type(exc).__name__}: {exc}"
+            return None, f"hand solver failed: {type(exc).__name__}: {exc}"
         except (HandGeometryRejected, HandTargetRejected) as exc:
-            self.rejection_reason = str(exc)
-        return None
+            return None, str(exc)
 
     def commit(self, qpos: np.ndarray, *, timestamp_ns: int) -> None:
         # 控制线程在发送正常返回后更新最后提交参考。

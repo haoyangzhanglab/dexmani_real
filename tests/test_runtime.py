@@ -706,6 +706,94 @@ def test_teleop_submission_failure_record(teleop, episode_io, mailbox, monkeypat
     assert event["arm_status"] == "published_to_mailbox" and event["outcome"] == "submission_unknown"
 
 
+def test_vr_wrist_mapping_to_mailbox_and_raw(teleop, episode_io, mailbox):
+    from dexmani_real.control.actions import ActionMapper
+    from dexmani_real.data.raw import RawReader
+    from dexmani_real.runtime.teleop_timing import summarize_control
+    from dexmani_real.teleop.vr import VRController
+
+    robot, row, recorder = episode_io("teleop")
+    cfg = teleop.runtime
+    mapper = ActionMapper.for_mode("eef", arm=cfg.arm, hand=cfg.hand, motion=cfg.motion, environment=cfg.environment)
+    retargeter = Mock()
+    retargeter.retarget.side_effect = [(None, "landmarks rejected"), (cfg.hand.home_qpos_rad, None)]
+    events = []
+
+    def record(event, **fields):
+        events.append({"event": event, **fields})
+
+    teleop.controller = VRController(mapper, retargeter, cfg.teleop, np.eye(3), timing=Mock(add=record))
+    teleop.robot, teleop.recording.recorder = robot, recorder
+    teleop.episode_cancel_epoch = robot.motion.cancel_epoch
+    teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
+    teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
+    arm = row.arm.copy()
+    arm["qpos"] = cfg.arm.home_qpos
+    row = replace(row, arm=arm)
+    teleop.controller.reset(row)
+    row = replace(row, vr={**row.vr, "wrist_pos": np.array([0.005, 0., 0.])})
+    teleop.execute_control_step(row)
+    assert teleop.hold_reason == "landmarks rejected"
+    assert mailbox.take_goal() is None
+    robot.hand.control.send_command.assert_not_called()
+    teleop.execute_control_step(row)
+    assert teleop.hold_reason is None
+    assert summarize_control(events)["hand_retarget"]["failed_samples"] == 1
+    assert [event["event"] for event in events].count("ik") == 1
+    goal = mailbox.take_goal()["q_goal"]
+    assert np.any(goal != row.arm["qpos"][0])
+    robot.hand.control.send_command.assert_called_once()
+    sdk_target = [finger.position for finger in robot.hand.command.finger_command]
+    assert teleop.recording.finish("operator")
+    with RawReader(teleop.recording.completion.raw["path"]) as reader:
+        assert reader.num_frames == 1
+        np.testing.assert_array_equal(reader["arm_qpos"][0], row.arm["qpos"][0])
+        np.testing.assert_array_equal(reader["action_arm_joint_target"][0], goal)
+        np.testing.assert_array_equal(reader["action_hand_joint_target"][0], sdk_target)
+
+
+@pytest.mark.parametrize("stage", ["hand_retarget", "ik"])
+@pytest.mark.parametrize("diagnostic_error", [OSError, KeyboardInterrupt])
+def test_vr_solver_error_survives_failed_timing(teleop, stage, diagnostic_error):
+    from dexmani_real.geometry.pose import Pose
+    from dexmani_real.teleop.vr import VRController
+
+    primary = RuntimeError("solver failed")
+    mapper = Mock()
+    mapper.solver.workspace = np.array([[-1, 1]] * 3)
+    mapper.solver.compute_eef_pose_base.return_value = Pose(np.zeros(3), np.array([1., 0., 0., 0.]))
+    retargeter = Mock() if stage == "hand_retarget" else None
+    if retargeter is not None:
+        retargeter.retarget.side_effect = primary
+    else:
+        mapper.map_eef.side_effect = primary
+
+    failures = []
+
+    def record(event, **fields):
+        if event == stage:
+            failures.append(fields["rejection_reason"])
+            raise diagnostic_error("trace interrupted")
+
+    teleop.controller = VRController(mapper, retargeter, teleop.runtime.teleop, np.eye(3), timing=Mock(add=record))
+    row = SimpleNamespace(
+        arm={"qpos": [np.zeros(7)]}, hand={"qpos": [np.zeros(12)]},
+        vr={"wrist_pos": np.zeros(3), "wrist_quat_wxyz": np.array([1., 0., 0., 0.]), "landmarks": np.zeros((21, 3))},
+        control_timestamp_ns=1, observation_timestamp_ns=1,
+    )
+    teleop.target_deadline_ns = None
+    recorder = teleop.recording.recorder = Mock()
+    with pytest.raises(RuntimeError) as caught:
+        teleop.execute_control_step(row)
+    assert caught.value is primary
+    assert failures == [str(primary)]
+    assert teleop.runtime_state.motion.stop_signal.is_set()
+    assert teleop.runtime_state.motion.estop_request == (diagnostic_error is KeyboardInterrupt)
+    assert teleop.controller.ik_reference is None
+    teleop.robot.send_action.assert_not_called()
+    recorder.append.assert_not_called()
+
+
 def test_policy_session_result_preserves_failure_without_raw(policy_session, connected_robot, sdk_hand, clock):
     session, rollout, _ = policy_session
     robot = rollout.robot = connected_robot
