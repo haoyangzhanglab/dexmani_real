@@ -56,10 +56,10 @@ def test_home_servo_submission_window(arm_owner, clock, monkeypatch, expiry):
     home = np.array(owner.cfg.home_qpos)
     owner.driver.prepare_motion = Mock()
     owner.driver.read = Mock(return_value=(home, np.zeros(7)))
-    owner.wait_settled = Mock()
     sdk.set_state.return_value = 0
     period_ns = round(1e9 / owner.cfg.servo_hz)
-    deadline = clock.now + (1 if expiry == "operation" else 2 * period_ns)
+    start_ns = clock.now
+    deadline = start_ns + (1 if expiry == "operation" else 10**9)
 
     def wait(seconds):
         clock.now += round(seconds * 1e9)
@@ -75,7 +75,7 @@ def test_home_servo_submission_window(arm_owner, clock, monkeypatch, expiry):
     if expiry is None:
         assert error is None
         assert sdk.set_servo_angle_j.call_count == 2
-        owner.wait_settled.assert_called_once()
+        assert clock.now >= start_ns + period_ns + round(STANDSTILL_DWELL_S * 1e9)
     else:
         assert isinstance(error, HomeTimeout)
         sdk.set_servo_angle_j.assert_not_called()
@@ -334,10 +334,11 @@ def test_lifecycle_service_failure_while_waiting(robot_with_mock_arm, monkeypatc
     assert arm.child_pipe.poll() and arm.io.stop.is_set() and arm.io.closing.is_set()
 
 
-def test_cancel_consumes_late_prepare_reply(robot_with_mock_arm, monkeypatch):
+@pytest.mark.parametrize("operation", ["prepare", "home"])
+def test_cancel_consumes_late_lifecycle_reply(robot_with_mock_arm, monkeypatch, operation):
     from dexmani_real.robot.commands import OperationCancelled
 
-    robot, _, _, _ = robot_with_mock_arm
+    robot, _, clock, _ = robot_with_mock_arm
     arm = robot.arm
     epoch = robot.motion.cancel_epoch
     cancelled = False
@@ -352,7 +353,7 @@ def test_cancel_consumes_late_prepare_reply(robot_with_mock_arm, monkeypatch):
             arm.child_pipe.send(OperationCancelled("owner acknowledged cancellation"))
             arm.io.sdk_stop_handled.set()
 
-    # Model the owner accepting PREPARE and invalidating the previous stop acknowledgment.
+    # Model the owner accepting the request and invalidating the previous stop acknowledgment.
     def reply_available():
         return type(arm.pipe).poll(arm.pipe, 0)
 
@@ -363,9 +364,21 @@ def test_cancel_consumes_late_prepare_reply(robot_with_mock_arm, monkeypatch):
 
     monkeypatch.setattr(arm.pipe, "poll", poll_reply)
     with pytest.raises(OperationCancelled):
-        arm.prepare(epoch, service=service)
+        if operation == "prepare":
+            arm.prepare(epoch, service=service)
+        else:
+            arm.home(epoch, samples=np.zeros((2, 7)), hand_max_age_s=None, service=service,
+                     abort=lambda: not robot.motion.operation_current(epoch), deadline_ns=clock.now_ns + 10**9)
     assert cancelled and not reply_available() and not arm.io.closing.is_set()
     assert arm.io.sdk_stop_handled.is_set()
+
+    def acknowledge_next():
+        if arm.child_pipe.poll():
+            assert isinstance(arm.child_pipe.recv(), protocol.PrepareRequest)
+            arm.child_pipe.send(None)
+
+    arm.prepare(robot.motion.cancel_epoch, service=acknowledge_next)
+    assert not reply_available() and not arm.child_pipe.poll()
 
 
 def test_unconfirmed_arm_stop_takes_precedence_over_hand_cancellation(connected_robot):
@@ -381,16 +394,25 @@ def test_unconfirmed_arm_stop_takes_precedence_over_hand_cancellation(connected_
     assert robot.hand_stop_required and robot.motion.stop_signal.is_set()
 
 
-def test_home_path_rejected_before_arm_execution(robot_with_mock_arm):
+@pytest.mark.parametrize("reason", ["self_collision", "environment_collision"])
+def test_home_path_rejected_before_arm_execution(robot_with_mock_arm, reason):
+    from dataclasses import replace
+
+    from dexmani_real.config.control import StaticCollisionBox
     from dexmani_real.config.real import RealConfig
     from dexmani_real.robot.home import HomePathRejected, home_robot
 
     robot, _, _, _ = robot_with_mock_arm
-    robot.home_collision_model = Mock(arm_radii=np.ones(7))
-    robot.home_collision_model.rejection.return_value = "self collision"
+    environment = replace(RealConfig().environment, table_plane_path=None)
     row = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)
     row["qpos"] = robot.arm_config.home_qpos
-    row["qpos"][0, 0] += 0.1
+    if reason == "self_collision":
+        row["qpos"][0, 1] = 1.21  # link5 intersects the base at the starting pose.
+    else:
+        # link7 intersects the box midway through a joint-1 sweep.
+        row["qpos"][0, 0] = -1.5
+        box = StaticCollisionBox(center_xyz_m=(0.2913, -0.2686, 0.1890), size_xyz_m=(0.025,) * 3)
+        environment = replace(environment, static_boxes=(box,))
 
     def snapshot():
         import time
@@ -399,10 +421,14 @@ def test_home_path_rejected_before_arm_execution(robot_with_mock_arm):
 
     robot.arm.snapshot = snapshot
     robot.arm.home = Mock()
-    with pytest.raises(HomePathRejected, match="self collision"):
-        home_robot(robot, environment=RealConfig().environment, cancel_epoch=robot.motion.cancel_epoch)
+    with pytest.raises(HomePathRejected, match=reason):
+        home_robot(robot, environment=environment, cancel_epoch=robot.motion.cancel_epoch)
     robot.arm.home.assert_not_called()
-    robot.home_collision_model.rejection.assert_called_once()
+    if reason == "environment_collision":
+        model = robot.home_collision_model
+        hand = robot.hand_config.home_qpos_rad
+        assert model.rejection(row["qpos"][0], hand) is None
+        assert model.rejection(robot.arm_config.home_qpos, hand) is None
     assert robot.arm.physical_stop_confirmed
 
 
@@ -466,3 +492,54 @@ def test_owner_diagnostic_interrupt_preserves_sdk_error(arm_owner, mailbox, cloc
     with pytest.raises(OSError) as caught:
         operation()
     assert caught.value is failure and mailbox.emergency.is_set()
+
+
+@pytest.mark.parametrize("at_home", [False, True])
+def test_prepare_and_home_need_continuous_standstill_feedback(arm_owner, clock, monkeypatch, at_home):
+    from dexmani_real.robot.commands import FeedbackUnavailable
+
+    owner = arm_owner
+    q = np.asarray(owner.cfg.home_qpos)
+    owner.driver.read = Mock(return_value=(q, np.zeros(7)))
+    owner.driver.prepare_motion = Mock()
+    sdk = owner.driver.api
+    sdk.set_state.return_value = 0
+    deadline = clock.now + 10**9
+    request = (HomeRequest(deadline, np.stack([q, q]), None) if at_home
+               else protocol.PrepareRequest(deadline))
+
+    def delayed_wait(seconds):
+        # Keep the HOME servo schedule intact, then stall between two fresh dwell samples.
+        if seconds >= 1 / owner.cfg.feedback_hz:
+            seconds = STANDSTILL_DWELL_S + owner.cfg.feedback_max_age_s
+        clock.now += round(seconds * 1e9)
+
+    monkeypatch.setattr(owner.io.stop, "wait", delayed_wait)
+    failure = owner.motion_operation(request)
+    assert isinstance(failure, FeedbackUnavailable) and "feedback gap" in str(failure)
+    assert owner.io.stop.is_set() and owner.reference is None
+    sdk.set_state.assert_called_once_with(4)
+    assert sdk.set_servo_angle_j.call_count == (2 if at_home else 0)
+
+
+def test_close_rejects_expired_stop_observation_if_owner_has_exited(robot_with_mock_arm):
+    robot, _, _, advance = robot_with_mock_arm
+    arm = robot.arm
+    robot.stop()
+    advance(robot.arm_config.feedback_max_age_s)
+    arm.io.closing.set()
+    arm.process.is_alive.return_value = False
+    arm.process.exitcode = 0
+
+    with pytest.raises(RobotError, match="physical stop.*stale"):
+        robot.close()
+    assert arm.is_closed and robot.arm is None
+
+
+def test_interrupted_feedback_query_invalidates_published_sample(arm_owner, mailbox, clock):
+    owner = arm_owner
+    owner.driver.read = Mock(side_effect=KeyboardInterrupt)
+    assert owner.status["timestamp_ns"] == clock.now
+    with pytest.raises(KeyboardInterrupt):
+        owner.read_feedback()
+    assert mailbox.read_status(timeout_s=0.1)["timestamp_ns"] == 0

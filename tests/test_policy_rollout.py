@@ -423,3 +423,52 @@ def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_s
         write, = event["hand_writes"]
         assert (write["reply_ns"] >= event["hand_deadline_ns"]) == (stage == "late")
         assert write["return_code"] == (COMMUNICATION_CRC_ERROR_CODE if stage == "crc" else 0)
+
+
+@pytest.mark.parametrize("mode", ["joint", "eef", "eef_outside"])
+def test_policy_maps_and_publishes_only_accepted_targets(control, connected_robot, mailbox, mode):
+    from dexmani_real.config.real import RealConfig
+    from dexmani_real.control.actions import ActionMapper
+    from dexmani_real.geometry.pose import encode_eef_pose
+
+    rollout, clock, _ = control
+    robot = connected_robot
+    cfg = RealConfig()
+    if mode == "eef_outside":
+        cfg = replace(cfg, environment=replace(
+            cfg.environment, workspace=replace(cfg.environment.workspace, x_min=0.70),
+        ))
+    rollout.runtime = cfg
+    rollout.robot = robot
+    del rollout.prepare_command  # Exercise the real mapper through step_control.
+    action_mode = "joint" if mode == "joint" else "eef"
+    rollout.policy_info.action_mode = action_mode
+    rollout.action_mapper = ActionMapper.for_mode(
+        action_mode, arm=cfg.arm, hand=cfg.hand, motion=cfg.motion, environment=cfg.environment,
+    )
+    row = robot.read_state()
+    q = np.asarray(cfg.arm.home_qpos)
+    row.arm["qpos"] = q
+    rollout.sample_observation = lambda: (row, row)
+    if mode == "joint":
+        target = q.copy()
+        target[0] = cfg.arm.joint_limit_upper[0] + 1
+    else:
+        target = encode_eef_pose(rollout.action_mapper.solver.fk.forward(q))
+        target[0] += 0.01
+    action = np.r_[target, cfg.hand.home_qpos_rad]
+    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS)
+    rollout.step_control()
+    goal = mailbox.take_goal()
+    if mode == "eef_outside":
+        assert goal is None and rollout.cursor == 0 and rollout.ik_reference is None
+        assert "final_eef_workspace" in rollout.result.termination_details
+        robot.hand.send_position.assert_not_called()
+    else:
+        assert rollout.cursor == 1
+        robot.hand.send_position.assert_called_once()
+        if mode == "joint":
+            assert goal["q_goal"][0] == cfg.arm.joint_limit_upper[0]
+        else:
+            np.testing.assert_array_equal(rollout.ik_reference.command, goal["q_goal"])
+            assert rollout.ik_reference.submitted_ns == goal["published_ns"]

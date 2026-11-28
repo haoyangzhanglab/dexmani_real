@@ -41,21 +41,21 @@ PRESET_QPOS_DEG = {
         11.85, 74.58, 40, -3.08, 106.02, 109.5,
         109.75, 107.56, 107.66, 109.5, 109.1, 109.15,
     ),
-    "v": (38.32, 90, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23),
+    "V": (38.32, 90, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23),
     # 简化 OK：拇指、食指轻弯，其余手指张开，远端关节保留配置要求的 5° 下限。
-    "ok": (49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0),
+    "OK": (49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0),
 }
 
 
 def action_sequence(config: HandConfig) -> list[tuple[str, np.ndarray]]:
+    config.validate_home()
+    home = config.home_qpos_rad
     targets = {}
-    for name in ("HOME", "fist", "V", "OK"):
+    for name, degrees in PRESET_QPOS_DEG.items():
         try:
-            qpos = config.home_qpos_rad if name == "HOME" else np.deg2rad(PRESET_QPOS_DEG[name.lower()])
-            targets[name] = validate_hand_target(qpos, config.qpos_min_rad, config.qpos_max_rad)
+            targets[name] = validate_hand_target(np.deg2rad(degrees), config.qpos_min_rad, config.qpos_max_rad)
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
-    home = targets["HOME"]
     return [
         ("HOME", home), ("fist", targets["fist"]), ("palm", home.copy()),
         ("V", targets["V"]), ("OK", targets["OK"]), ("HOME", home.copy()),
@@ -195,10 +195,6 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
     config.validate()
     if not config.enabled:
         raise ValueError("hand.enabled=False; enable the hand in CONFIG.hand first")
-    if not read_only and (
-        not np.isfinite(config.home_tolerance_deg) or config.home_tolerance_deg <= 0
-    ):
-        raise ValueError("diagnostic position tolerance must be finite and positive")
     # 连接前验证全部姿态，避免执行到中途才发现实验范围不允许后续目标。
     actions = [] if read_only else action_sequence(config)
     configure_logging()

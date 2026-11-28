@@ -171,11 +171,9 @@ class XHand:
             raise RuntimeError("XHand still owns a device handle; disconnect the old connection before reconnecting")
         from xhand_controller import xhand_control
 
-        self.sdk = xhand_control
         try:
             if cancel_requested():
                 raise OperationCancelled("XHand connection cancelled")
-            self.command = None
             self.consecutive_read_crc = 0
             self.consecutive_write_crc = 0
             self.next_warning_ns.clear()
@@ -184,10 +182,11 @@ class XHand:
             self._tactile_bias = self._tactile_bias_time_ns = None
             self._tactile_bias_applied = False
             self._tactile_calibration_issue = "not calibrated"
-            self.control = self.sdk.XHandControl()
+            self.control = xhand_control.XHandControl()
             device_name = self.open_device()
             self.is_connected = True
             deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
+            hand_ids: list[int] = []
             while time.monotonic_ns() < deadline_ns:
                 if cancel_requested():
                     raise OperationCancelled("XHand connection cancelled")
@@ -200,7 +199,7 @@ class XHand:
                 if remaining_ns <= 0:
                     break
                 if sample is not None:
-                    self.command = self._make_command(sample.qpos)
+                    self.command = self._make_command(xhand_control, sample.qpos)
                     logger.info("XHand connected via %s on %s; device_id=%d, discovered=%s",
                                 self.cfg.comm_type, device_name, self.cfg.device_id, hand_ids)
                     return sample
@@ -247,24 +246,26 @@ class XHand:
         connected_ethercat = self.is_connected and self.cfg.comm_type == "ethercat"
         errors = []
         try:
-            if self.control is not None:
-                if connected_ethercat:
-                    try:
-                        self.request_ethercat_init()
-                    except BaseException as exc:
-                        errors.append(exc)
+            if self.control is None:
+                return
+            if connected_ethercat:
                 try:
-                    self.control.close_device()
-                    self.control = None
-                except BaseException as exc:
+                    self.request_ethercat_init()
+                except BaseException as exc:  # noqa: BLE001 — INIT 中断也须继续关闭设备。
                     errors.append(exc)
-                if connected_ethercat:
-                    try:
-                        time.sleep(POST_EC_DISCONNECT_S)
-                    except BaseException as exc:
-                        errors.append(exc)
+            try:
+                self.control.close_device()
+                self.control = None
+            except BaseException as exc:  # noqa: BLE001 — 关闭失败保留句柄，完成退出等待后再传播。
+                errors.append(exc)
+            if connected_ethercat:
+                try:
+                    time.sleep(POST_EC_DISCONNECT_S)
+                except BaseException as exc:  # noqa: BLE001 — 保留等待中断，与前序清理异常一并处理。
+                    errors.append(exc)
         finally:
             self.is_connected = False
+            self.command = None
         if errors:
             failure = next((error for error in errors if isinstance(error, KeyboardInterrupt)), errors[0])
             for error in errors:
@@ -597,9 +598,9 @@ class XHand:
             logger.warning("XHand 过流告警：%s code=%d msg=%s", operation, OVERCURRENT_WARNING_CODE, message)
             self._overcurrent_warned = True
 
-    def _make_command(self, qpos: np.ndarray) -> Any:
+    def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
         """用首帧已校验的关节位置初始化命令。"""
-        command = self.sdk.HandCommand_t()
+        command = sdk.HandCommand_t()
         joints = command.finger_command
         if len(joints) != HAND_DOF:
             raise ValueError(f"XHand SDK command must provide {HAND_DOF} joint slots, got {len(joints)}")

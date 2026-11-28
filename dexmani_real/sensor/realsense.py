@@ -150,8 +150,8 @@ class RealSenseCamera:
 
     def receive_frame(self, queued):
         """SDK 回调入口；帧和首次主机接收时间一起进入有界最新帧槽。"""
-        received = time.monotonic_ns()
         try:
+            received = time.monotonic_ns()
             frames = queued.as_frameset()
             channels = [frames.get_color_frame()]
             if self.depth_enabled:
@@ -178,13 +178,12 @@ class RealSenseCamera:
                 self.pending_frame = frames, identity, tuple(self.received_ns)
                 self.last_identity = identity
                 self.condition.notify()
-        except Exception as error:
-            # Python 回调异常不能留在 SDK 线程中；交给设备 owner 的 read() 报告。
+        except Exception as error:  # noqa: BLE001 — SDK 回调须唤醒读端，由 read() 传播首个异常。
             with self.condition:
                 if self.callback_error is None:
                     self.callback_error = error
-                self.pending_frame = None
-                self.condition.notify()
+                    self.pending_frame = None
+                    self.condition.notify()
 
     def read(self, *, timeout_s: float = 0.3) -> CameraFrame | None:
         with self.condition:

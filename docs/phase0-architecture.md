@@ -49,28 +49,28 @@ flowchart TD
 
 | 入口 | 实际执行边界 |
 |---|---|
-| VR / 键盘 | `scripts/collect_teleop.py → run_teleop → TeleopLoop`。有效腕部与手部观测形成候选目标，提交成功后更新控制参考。键盘单独由 `scripts/keyboard_teleop.py → KeyboardTeleop → CartesianJog` 点动，可发仅含臂目标或 hold 的命令。[VR 提交](../dexmani_real/teleop/loop.py#L473) · [点动](../dexmani_real/teleop/keyboard.py#L246) |
-| Policy | `scripts/run_policy.py → PolicySession → Rollout`。会话管理设备、模型与试次；每段拥有历史、预测窗口和游标。策略线程串行预热、预测、关闭；主线程轮询就绪结果。joint 路径检查关节目标，eef 路径还要做 IK。HOI 暂停清空历史、动作及 IK 参考。[准备](../dexmani_real/deployment/session.py#L208) · [模型线程](../dexmani_real/deployment/inference.py#L18) · [动作转换](../dexmani_real/deployment/rollout.py#L517) |
-| Replay / HOME | `scripts/replay_episode.py → run_replay → load_trajectory` 先校验 Raw 段与限位，再连接设备、检查起点差、逐行提交。播放末尾停稳后留驻，操作者可另行选择 HOME。组合回位经碰撞检查及独立取消流程。[回放](../dexmani_real/replay/run.py#L42) · [起点校验](../dexmani_real/replay/run.py#L93) · [HOME](../dexmani_real/robot/home.py#L10) |
-| Data | `EpisodeRecorder.append → RawWriter → finish → publish`。Raw 分列存储实测状态与完整提交目标。Teleop 记录成功提交行，Policy 在等待预测时可写无新目标的行。`scripts/export_zarr.py → export_zarr → RawReader` 在每段内以最近完整目标填充，缺目标的段首取该行实测值；Replay 要求所选段的每行目标完整。[编码](../dexmani_real/data/raw.py#L104) · [分段填充](../dexmani_real/data/export.py#L293) · [原始目标回放](../dexmani_real/replay/trajectory.py#L33) |
+| VR / 键盘 | `scripts/collect_teleop.py → run_teleop → TeleopLoop`。有效腕部与手部观测形成候选目标，提交成功后更新控制参考。键盘单独由 `scripts/keyboard_teleop.py → KeyboardTeleop → CartesianJog` 点动，可发仅含臂目标或 hold 的命令。[VR 提交](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/teleop/loop.py#L473) · [点动](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/teleop/keyboard.py#L246) |
+| Policy | `scripts/run_policy.py → PolicySession → Rollout`。会话管理设备、模型与试次；每段拥有历史、预测窗口和游标。策略线程串行预热、预测、关闭；主线程轮询就绪结果。joint 路径检查关节目标，eef 路径还要做 IK。HOI 暂停清空历史、动作及 IK 参考。[准备](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/session.py#L208) · [模型线程](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/inference.py#L18) · [动作转换](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L517) |
+| Replay / HOME | `scripts/replay_episode.py → run_replay → load_trajectory` 先校验 Raw 段与限位，再连接设备、检查起点差、逐行提交。播放末尾停稳后留驻，操作者可另行选择 HOME。组合回位经碰撞检查及独立取消流程。[回放](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/replay/run.py#L42) · [起点校验](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/replay/run.py#L93) · [HOME](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/home.py#L10) |
+| Data | `EpisodeRecorder.append → RawWriter → finish → publish`。Raw 分列存储实测状态与完整提交目标。Teleop 记录成功提交行，Policy 在等待预测时可写无新目标的行。`scripts/export_zarr.py → export_zarr → RawReader` 在每段内以最近完整目标填充，缺目标的段首取该行实测值；Replay 要求所选段的每行目标完整。[编码](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/data/raw.py#L104) · [分段填充](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/data/export.py#L293) · [原始目标回放](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/replay/trajectory.py#L33) |
 
-相机使用生产者首次接收各通道帧的主机单调时刻，组合帧取较早值。VR 保留接收时间与序列；臂、手使用主动查询起点，触觉缓存保留逐指最后有效的查询时间，Raw 记录每类触觉最老来源时间。控制 tick 与观测组装另有时间列。当前证据支持主机时钟上的新鲜度判断，硬件曝光与多设备同步误差仍未知。[相机](../dexmani_real/sensor/realsense.py#L151) · [VR](../dexmani_real/sensor/vr.py#L234) · [臂](../dexmani_real/robot/xarm7/worker.py#L74) · [手](../dexmani_real/robot/xhand/driver.py#L440) · [Raw 时间编码](../dexmani_real/data/raw.py#L123)
+相机使用生产者首次接收各通道帧的主机单调时刻，组合帧取较早值。VR 保留接收时间与序列；臂、手使用主动查询起点，触觉缓存保留逐指最后有效的查询时间，Raw 记录每类触觉最老来源时间。控制 tick 与观测组装另有时间列。当时的证据支持主机时钟上的新鲜度判断，硬件曝光与多设备同步误差仍未知。[相机](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/sensor/realsense.py#L151) · [VR](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/sensor/vr.py#L234) · [臂](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xarm7/worker.py#L74) · [手](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xhand/driver.py#L440) · [Raw 时间编码](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/data/raw.py#L123)
 
-关节列按 xArm 7 轴与 XHand SDK 12 轴顺序存储，单位 rad；Raw 目标保留 float64，Canonical 的 joint_state 与 action 为 19 维 float32。末端位姿编码为 XYZ 加列序 rot6d。相机深度保留 uint16 计数与每计数米数，点云按相机尺度转换为米，再变换至 xArm 基座系。在线与离线对照使用同一快照比较字段、shape、dtype 与逐元素数值；该测试没有覆盖真实 checkpoint 内部的后续归一化。[动作与状态](../dexmani_real/data/export.py#L224) · [位姿编码](../dexmani_real/geometry/pose.py#L95) · [点云](../dexmani_real/perception/pointcloud.py#L124)
+关节列按 xArm 7 轴与 XHand SDK 12 轴顺序存储，单位 rad；Raw 目标保留 float64，Canonical 的 joint_state 与 action 为 19 维 float32。末端位姿编码为 XYZ 加列序 rot6d。相机深度保留 uint16 计数与每计数米数，点云按相机尺度转换为米，再变换至 xArm 基座系。在线与离线对照使用同一快照比较字段、shape、dtype 与逐元素数值；该测试没有覆盖真实 checkpoint 内部的后续归一化。[动作与状态](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/data/export.py#L224) · [位姿编码](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/geometry/pose.py#L95) · [点云](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/perception/pointcloud.py#L124)
 
-取消代次阻止旧试次在普通 stop 清除后再次提交；急停信号独立锁存。Robot.stop 首先置位停止，主进程在需要时提交手部保持，臂 owner 另行处理 SDK 停止并以连续新鲜反馈的速度、位置漂移及驻留时长确认停稳。XHand hold 以新鲜实测位置为目标并检查写入回执。对手指的后续静止状态，当前接口没有等价的驻留测量。[取消状态](../dexmani_real/runtime/state.py#L44) · [Robot.stop](../dexmani_real/robot/system.py#L408) · [臂停稳条件](../dexmani_real/robot/xarm7/worker.py#L125) · [手部保持](../dexmani_real/robot/xhand/driver.py#L560)
+取消代次阻止旧试次在普通 stop 清除后再次提交；急停信号独立锁存。Robot.stop 首先置位停止，主进程在需要时提交手部保持，臂 owner 另行处理 SDK 停止并以连续新鲜反馈的速度、位置漂移及驻留时长确认停稳。XHand hold 以新鲜实测位置为目标并检查写入回执。对手指的后续静止状态，当前接口没有等价的驻留测量。[取消状态](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/runtime/state.py#L44) · [Robot.stop](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/system.py#L408) · [臂停稳条件](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xarm7/worker.py#L125) · [手部保持](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xhand/driver.py#L560)
 
 ## B. 架构问题与假设裁决
 
 | 问题 | 文件及行号 | 证据 | 影响 | 建议 | 优先级 |
 |---|---|---|---|---|---|
-| 已复现：预测期限在提交边界丢失 | [rollout.py:684](../dexmani_real/deployment/rollout.py#L684) · [protocol.py:73](../dexmani_real/robot/xarm7/protocol.py#L73) | 三种模式在映射后检查计划，再传递独立的两秒租期。选取动作后推进模拟时钟，真实邮箱在预测截止时和截止后 1 ns 均接纳 | 旧目标可能首次进入 owner 执行链。测试观测到邮箱发布，未观察机械运动 | 首个独立修复见 E | 高 |
-| 已复现：部分提交无法从常规录制结果还原 | [system.py:286](../dexmani_real/robot/system.py#L286) · [loop.py:563](../dexmani_real/teleop/loop.py#L563) · [rollout.py:687](../dexmani_real/deployment/rollout.py#L687) | 手写入前超时、手回执未知、双设备提交后服务检查失败均能发生在臂发布后；Robot 锁存停止并传播原错。调用方仅在正常返回后取得臂发布时间。手回执未知的测试中，两类调用方都未追加完整 Raw 行 | 终段原因可见，最后一次分设备目标及提交阶段缺少常规记录。可选 timing 能补充臂发布证据 | 单独设计故障记录，分别保留臂发布、手写入前拒绝、手结果未知和已获手回执。训练与回放继续只消费完整动作 | 高 |
+| 已复现：预测期限在提交边界丢失 | [rollout.py:684](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L684) · [protocol.py:73](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xarm7/protocol.py#L73) | 三种模式在映射后检查计划，再传递独立的两秒租期。选取动作后推进模拟时钟，真实邮箱在预测截止时和截止后 1 ns 均接纳 | 旧目标可能首次进入 owner 执行链。测试观测到邮箱发布，未观察机械运动 | 首个独立修复见 E | 高 |
+| 已复现：部分提交无法从常规录制结果还原 | [system.py:286](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/system.py#L286) · [loop.py:563](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/teleop/loop.py#L563) · [rollout.py:687](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L687) | 手写入前超时、手回执未知、双设备提交后服务检查失败均能发生在臂发布后；Robot 锁存停止并传播原错。调用方仅在正常返回后取得臂发布时间。手回执未知的测试中，两类调用方都未追加完整 Raw 行 | 终段原因可见，最后一次分设备目标及提交阶段缺少常规记录。可选 timing 能补充臂发布证据 | 单独设计故障记录，分别保留臂发布、手写入前拒绝、手结果未知和已获手回执。训练与回放继续只消费完整动作 | 高 |
 | 已确认：基准提交删除项目测试 | Git `7bb6c4f → 1294eff` 的 `tests/` | 同一次提交删除九个文件。原用例直接对当前代码运行，121 通过、9 失败 | 仅检出基准无法重跑已有实验保障 | 本阶段恢复并适配，见 D | 高，已建立基线 |
-| 已确认：Recorder 收尾协议重复 | [loop.py:156](../dexmani_real/teleop/loop.py#L156) · [rollout.py:170](../dexmani_real/deployment/rollout.py#L170) | 两处冻结 discard、轮询 finish、读 writer_pending、释放 recorder、传播首错 | 超时或部分关闭的处置需要成对维护 | Phase 2 首选合并此协议，Teleop 声音和 Policy 结果归属各自业务 | 中 |
-| 已确认耦合；移出服务检查的安全性待验证 | [system.py:88](../dexmani_real/robot/system.py#L88) · [xhand/driver.py:515](../dexmani_real/robot/xhand/driver.py#L515) · [replay/run.py:84](../dexmani_real/replay/run.py#L84) | Robot 接收会话健康回调，臂发布前、手写入及 CRC 重试时均可中止。runtime 使用设备异常和反馈，Robot 也读取会话信号 | 仅上移至 tick 开头会扩大副作用之间的故障响应窗口 | Phase 1 另项核实最晚中断点；现阶段保留回调 | 中 |
-| 已确认：调度、HOI 恢复和录制共享 Rollout 状态 | [rollout.py:421](../dexmani_real/deployment/rollout.py#L421) · [rollout.py:569](../dexmani_real/deployment/rollout.py#L569) · [rollout.py:651](../dexmani_real/deployment/rollout.py#L651) | 接续依赖时钟与提交进度，恢复还涉及物理 hold、观测准入、Raw 分段 | 测接续必须组装试次对象；直接拆开容易错算 RTC 进度 | Phase 3 以选中动作、已提交步数、过期和清空为边界提取调度 | 中 |
-| 已核查：普通策略强制依赖 HOI 的假设未成立 | [session.py:227](../dexmani_real/deployment/session.py#L227) · [session.py:332](../dexmani_real/deployment/session.py#L332) · [runtime/observation.py:144](../dexmani_real/runtime/observation.py#L144) | 屏蔽 CordViP 模块且不提供 task_dir，joint/RGB 模拟 checkpoint 均完成资源准备。worker 启动有 needs.hoi 条件 | 通用流程仍含 HOI 分支，试次隔离有独立行为价值 | 保留按需启动与旧结果过滤，Phase 5 再收拢恢复逻辑 | 低 |
+| 已确认：Recorder 收尾协议重复 | [loop.py:156](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/teleop/loop.py#L156) · [rollout.py:170](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L170) | 两处冻结 discard、轮询 finish、读 writer_pending、释放 recorder、传播首错 | 超时或部分关闭的处置需要成对维护 | Phase 2 首选合并此协议，Teleop 声音和 Policy 结果归属各自业务 | 中 |
+| 已确认耦合；移出服务检查的安全性待验证 | [system.py:88](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/system.py#L88) · [xhand/driver.py:515](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xhand/driver.py#L515) · [replay/run.py:84](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/replay/run.py#L84) | Robot 接收会话健康回调，臂发布前、手写入及 CRC 重试时均可中止。runtime 使用设备异常和反馈，Robot 也读取会话信号 | 仅上移至 tick 开头会扩大副作用之间的故障响应窗口 | Phase 1 另项核实最晚中断点；现阶段保留回调 | 中 |
+| 已确认：调度、HOI 恢复和录制共享 Rollout 状态 | [rollout.py:421](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L421) · [rollout.py:569](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L569) · [rollout.py:651](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L651) | 接续依赖时钟与提交进度，恢复还涉及物理 hold、观测准入、Raw 分段 | 测接续必须组装试次对象；直接拆开容易错算 RTC 进度 | Phase 3 以选中动作、已提交步数、过期和清空为边界提取调度 | 中 |
+| 已核查：普通策略强制依赖 HOI 的假设未成立 | [session.py:227](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/session.py#L227) · [session.py:332](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/session.py#L332) · [runtime/observation.py:144](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/runtime/observation.py#L144) | 屏蔽 CordViP 模块且不提供 task_dir，joint/RGB 模拟 checkpoint 均完成资源准备。worker 启动有 needs.hoi 条件 | 通用流程仍含 HOI 分支，试次隔离有独立行为价值 | 保留按需启动与旧结果过滤，Phase 5 再收拢恢复逻辑 | 低 |
 
 ## C. 复杂度与规则
 
@@ -120,7 +120,7 @@ python -m pytest -q -p no:cacheprovider --tb=line
 
 ## E. Phase 1 首个独立任务与验收
 
-在 [deployment/rollout.py:687](../dexmani_real/deployment/rollout.py#L687) 对模型动作使用 `min(plan.deadline_ns, now + COMMAND_LEASE_NS)`。复用 [Robot.send_action](../dexmani_real/robot/system.py#L272)、[ArmChannels.publish_goal](../dexmani_real/robot/xarm7/protocol.py#L73) 和 [owner 伺服前检查](../dexmani_real/robot/xarm7/worker.py#L308)。对端已接受绝对单调时钟期限，这个问题可在现有接口内修正。
+在 [deployment/rollout.py:687](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/deployment/rollout.py#L687) 对模型动作使用 `min(plan.deadline_ns, now + COMMAND_LEASE_NS)`。复用 [Robot.send_action](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/system.py#L272)、[ArmChannels.publish_goal](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xarm7/protocol.py#L73) 和 [owner 伺服前检查](https://github.com/haoyangzhanglab/dexmani_real/blob/1294effef1fc31b4854758bc5b6b554cb3c26019/dexmani_real/robot/xarm7/worker.py#L308)。对端已接受绝对单调时钟期限，这个问题可在现有接口内修正。
 
 | 风险 | 独立验收条件 |
 |---|---|
@@ -139,3 +139,108 @@ python -m pytest -q -p no:cacheprovider --tb=line
 ## F. 审查结论
 
 基准最严重的三项依次为预测期限在设备提交边界丢失、部分提交的最后一次设备副作用难以追溯、历史回归门槛随测试目录被删除。第三项已在本工作树建立可运行基线，前两项保留供人工审查。优先可合并的是录制收尾协议。单 owner、Ruckig、SharedRing、来源时间、独立推理、取消代次、臂的实测停稳与可追溯发布具有明确的运行职责。
+
+## Phase 1D 控制契约与验收
+
+审查起点是干净的 `main`，HEAD 与本地 `origin/main` 均为 `60557a2b32038eec347fb2a30e5b23758254bda3`。以下是当前实现；上文 A–F 保留历史基准。入口表给出业务特有检查及适用的公共边界，下一表给出这些边界检查的对象、位置、失败行为和离线证据。各入口调用 `send_action` 时继承公共提交、授权与时效检查；只有臂位置命令和臂保持进入流式 Ruckig，只有请求手位置的分支进入手写入/CRC 重试。单执行器入口的臂手部分提交为 N/A，但单设备交付仍可能未知。流式动作成功返回时没有逐目标实测到位确认；有专项到位或驻留判据的入口在表中单列。所有到位、停稳的测试结果均使用合成反馈。
+
+### 从入口到设备
+
+| 控制入口及实际写入路径 | 目标、来源与专有检查 | 失败行为、N/A 及证据 |
+|---|---|---|
+| VR → `TeleopLoop.execute_control_step` → `VRController.compute_target` → `Robot.send_action` → 臂邮箱和启用的手 SDK | 腕相对运动映射到基座系，手部启用时重定向；过期或跨连接观测终段。目标位置投影、局部 IK 速限、最终 FK 验收。新租约始于本次 control tick。 | 首次无解不发布；后续拒解只可复用上一完整命令和原截止。复用成功会登记本次提交，不采用被拒的 EEF 目标。部分提交不更新锚点。普通流式几何检测缺失。[VR 映射](../dexmani_real/teleop/vr.py) · [入口测试](../tests/test_runtime.py) |
+| Keyboard → `CartesianJog.step/propose` → `send_action` → 臂邮箱 | 基于已提交解的 FK 增量点动，位置限制在带命令余量的工作空间。解算前后检查反馈和按键；目标或制动均用本次提交时刻加点动租期。 | 松键、按键改变或无可接受候选时发 arm hold，清点动参考；反馈失效中断。点动位移无手目标、无历史预测时钟；准备/HOME 单独处理。按键快照没有传感器采样时间。[实现](../dexmani_real/teleop/keyboard.py) · [离线点动](../tests/test_motion_control.py) |
+| Camera Calibration → `CameraCalibrator.start` 安装候选检查 → 同一 CartesianJog → 臂邮箱 | 禁用手通信；使用配置 HOME 手型、静态盒、零碰撞余量，未传入桌面。仅检查 IK 候选。相机用于预览和停稳采样。 | 目标相交转为 arm hold。路径中间连杆位置和实物手型未获验证；操作前需拆手或固定至配置姿态。[实现](../dexmani_real/utils/camera_calibrate/interactive.py) · [实际静态盒测试](../tests/test_motion_control.py) |
+| Joint Policy → preflight → `Rollout.prepare_command` → `map_joint` → `send_action` → 臂、手 | preflight 要求手启用、19 维；J1–J7 裁剪至操作范围；12 维绝对手目标校验。模型输入及设备反馈在提交前复核。 | 拒绝越界手目标并终段；EEF 工作空间和 IK 速限 N/A，输入是关节角。关节裁剪只改变映射结果，Raw 记录实际完整提交的目标。[preflight](../dexmani_real/deployment/preflight.py) · [真实映射至邮箱测试](../tests/test_policy_rollout.py) |
+| EEF Policy → 同一 Rollout → `map_eef` → `send_action` → 臂、手 | 21 维，基座系 XYZ 米、列序 rot6d、手部 12 个 rad。旋转基退化会拒绝。位置按 workspace 投影；IK 在操作范围和上一提交的步长界内求局部解，用 FK 与工作空间容差验收。 | 无合格解终段，臂手均无新提交。完整成功后才可提交 IK 参考。对关节路径中间的 EEF、其他连杆无工作空间保证。[映射](../dexmani_real/control/actions.py) · [IK](../dexmani_real/control/ik.py) · [入口测试](../tests/test_policy_rollout.py) |
+| 两类 Policy 的 Sync / Async / RTC → `Rollout.step_control` | 预测沿用请求槽计算出的绝对截止；选取、映射后检查，以预测截止与本次命令租约的较早者发布。Sync/RTC 使用已提交进度，Async 按槽选取。HOI 暂停可单独请求臂制动。 | 截止边界关闭，过期预测不能继续提交；臂已发布、手失败也不能推进 RTC cursor 或 IK 参考。终段可清理上下文。切换模式无新增运动限位。[调度](../dexmani_real/deployment/rollout.py) · [三模式边界测试](../tests/test_policy_rollout.py) |
+| Replay → `load_trajectory` → `run` → `send_action` → 臂、手 | RawReader 核对时间、段、字段顺序、单位、形状及存储 dtype；逐行拒绝缺失、非有限、操作越界目标。首行与新鲜臂手反馈最大误差各不得超过 10°。按记录控制频率重放，租约从本次行截止与提交时刻的较晚者起算。 | 不补行、不裁剪。预测时效、IK、EEF N/A，来源为已保存绝对目标。末行等待 0.5 s 后 stop；单纯等待不证明逐行到位。[逐行校验](../dexmani_real/replay/trajectory.py) · [执行](../dexmani_real/replay/run.py) · [Raw 测试](../tests/test_data_export.py) · [入口测试](../tests/test_runtime.py) |
+| Hand HOME → `home_robot/home_hand` → `send_hand_home` → `send_position` | 初始臂停稳后，操作限位内 HOME，逐轴输出上限 min(配置值,150)。10 s 绝对期限与手反馈有效期取早；累计读写过流，持续三周期中止。实际位置容差内需递增样本、漂移检查和驻留。 | 告警、超时或取消按原原因退出并执行停止。已尝试写入的保持使用原输出上限。手部动作不经过臂 Ruckig 或几何路径检查；组合模型在其后用于臂规划。[回位](../dexmani_real/robot/home.py) · [测量与过流测试](../tests/test_robot_commands.py) |
+| Arm HOME → `_plan_home` → `ArmProcess.home` → owner → `XArm7.servo` | 初始停稳复核；臂的 60 s 预算含规划与执行。Ruckig 离线轨迹验极值，沿曲线的伺服点及细分点验自碰撞、配置盒、可选桌面。手启用时固定在回位确认的实测锚点，并在臂执行时检查手反馈时间；禁用时使用配置 HOME 手型。已在容差内只验当前姿态。 | 拒绝碰撞在臂写前，先前的手回位可能已执行。owner 再验参考数组、终点、实测起点、手臂反馈和每点时限；超期不追赶。运动段末验实测目标、速度和驻留，父进程复核并最终停止。外部预测及在线 IK N/A。[规划](../dexmani_real/robot/home.py) · [owner 与真实模型测试](../tests/test_xarm_stop.py) |
+| Arm Hold → `RobotCommand(arm_hold=True)` → 邮箱 → `ArmTrajectory.step(None)` → servo | 从当前参考状态独立制动各轴至零速；继续受关节位置极值、速度、加速度、jerk、反馈与租约约束。 | 无新位置目标、IK 和到位验收，流式几何检查缺失。SDK 成功后仍须另行观测实际停稳。[参考轨迹](../dexmani_real/robot/xarm7/trajectory.py) · [换目标与制动测试](../tests/test_motion_control.py) |
+| Hand Hold → `Robot.hold_hand` → `XHand.hold` → SDK | 使用可信反馈，必要时主动刷新；实测参考经过有限值和额定边界处理，不要求落在实验动作范围内。保持沿用待确认输出上限，受保持反馈期限约束。 | 显式保持请求在写前即承担义务；缺反馈、取消或未确认会留待收尾。成功只确认及时写回执。预测、臂轨迹和几何 N/A。[驱动](../dexmani_real/robot/xhand/driver.py) · [保持及部分提交测试](../tests/test_robot_commands.py) |
+| 独立 XHand Diagnostic → `action_sequence/execute_action` → XHand 驱动 | 预设角度转 rad 后验操作限位，读取新反馈，动作期限与反馈期取早。独立监听 SIGINT/SIGTERM；用递增实测样本确认到位，停留中继续读反馈。 | 只从实际尝试写入开始承担退出保持；失败继续尝试断开。N/A 为 Robot 会话授权、臂、EEF、预测及 Episode；单设备仍可能未知交付。`--read-only` 会连接设备。[实现](../scripts/tools/control_xhand.py) · [取消测试](../tests/test_robot_commands.py) |
+| Stop / Close → `Robot.stop/close` → owner `set_state(4)`、读取臂反馈，按义务保持手并释放设备 | stop 先置位，按需保持手，再等 SDK 停止及实测停稳。close 在有臂义务时先确认停稳，再保持手、关闭 owner/管道并断开手。停止后允许反馈服务。 | 失去停稳或保持确认则报告失败；异常不跳过其余资源清理，释放失败时保留句柄。N/A 为新动作输入、IK、预测、流式租约及新轨迹规划。无手或无保持义务时不写手。[Robot](../dexmani_real/robot/system.py) · [停止、急停竞争与释放测试](../tests/test_xarm_stop.py) |
+
+### 公共检查位置与验证边界
+
+| 约束 | 实际位置与检查对象 | 失败行为与证据 |
+|---|---|---|
+| Shape、dtype、finite、顺序与单位 | `RobotCommand` 复制为只读 float64；`Robot._validate_command` 在任一设备发布前验证所有请求目标。臂为 (7,) J1–J7，手为 (12,) SDK ID 顺序，均为绝对 rad；SDK 伺服显式使用 rad。数组按约定解释，无法从数值识别人为调换关节或把度当作 rad。 | 转换、形状、非有限值或操作越界失败，无本次运动写入。配置的实验区间必须在项目型号 XS1305 和右手额定范围内；模型按实际关节名映射。标定和诊断手型另按各自入口处理。[型号与顺序](../dexmani_real/robot/model.py) · [命令与校验](../dexmani_real/robot/commands.py) · [设备测试](../tests/test_robot_commands.py) |
+| IK 目标速率与参考轨迹 | `prepare_reference` 以成功提交时间计算 h，最多一个控制周期；`IKSolver.bounds` 限制相邻关节目标变化。臂 owner 另用 Ruckig 从上一参考状态重新规划。速度、加速度、jerk 是参考约束；新轨迹由 `validate_extrema` 检查制动段和各多项式段内的位置极值，逐点再查有限值与位置。 | 即使终点合法，制动极值越界仍拒绝。设备侧检查 cached mode/state，再以 `set_servo_angle_j` 交付；反馈查询检测控制器错误。真实跟踪误差和执行周期待测。[真实算法测试](../tests/test_motion_control.py) · [owner 测试](../tests/test_xarm_stop.py) |
+| 软件几何、控制器碰撞保护 | HOME 为模型路径采样，标定为候选点。组合模型排除手内几何对及 SRDF 禁用对。桌面只检查运动网格；静态盒来自配置。普通流式控制没有软件几何拒绝。驱动首次准备时仅在显式配置时设置碰撞灵敏度，并检查调用返回码。 | 模型拒绝只约束检查过的姿态。手锚点、模型精度、安装、几何排除和现场障碍限制覆盖范围。没有连续全机器人或动态障碍保证。默认 None 保留控制器现值，0 关闭对应碰撞检测；无实际值回读，现场必须核实。控制器上报错误由 owner 传播。[几何实现](../dexmani_real/control/collision.py) · [驱动](../dexmani_real/robot/xarm7/driver.py) · [厂家对 0 的定义](https://docs.ufactory.cc/zhHans/user_manual/ufactoryStudio/2.glossary.html) |
+| 来源、观测与控制时间 | VR 用主机接收时间，要求腕和 landmarks 时取较早者；相机以所用帧的主机接收时间判龄；臂与手以主动查询起点作为主机来源时间，手触觉逐指保留更新时间。派生视觉数据沿用来源相机身份。读取快照前记 control tick，读取后记 observation time。 | `sample_is_fresh` 要求正的非未来来源时间且年龄严格小于预算。缓存重读不续期；按本入口所需来源拒绝、暂停或终段。设备采样到主机的延迟仍未知。[观测](../dexmani_real/runtime/observation.py) · [缓存与 Raw 时间测试](../tests/test_policy_observations.py) |
+| 预测期限、命令租约、发布与 SDK | 主机单调时钟；邮箱取锁后检查 expires_ns 并记录 published_ns，最新目标覆盖未消费目标。owner 在算轨迹前和 SDK 边界检查停止、期限与臂反馈。手的首次写、CRC 重试及回执处理共用原绝对期限和提交所依据的反馈期限。 | 等于截止即失效。已开始调用仍可能迟到，超期不能撤销该次写入。2 s 公共租约用于 Policy/Replay，其他入口按表中自己的期限；机械停止延迟无法由租约推算。[邮箱](../dexmani_real/robot/xarm7/protocol.py) · [三模式 ±1 ns](../tests/test_policy_rollout.py) · [手部期限](../tests/test_robot_commands.py) |
+| 权限、取消与故障 | `MotionAuthority` 唯一持有父流程取消代次、退出和共享 stop/emergency；SessionState 仅组合授权并持有试次丢弃意图。普通撤权增加代次；当前代次可在普通停止时准备。resume 等 SDK 停止、清邮箱、锁内重查代次；急停独立先锁存。 | 旧代次拒绝，普通停止无法清急停；生命周期普通取消要确认停止并消费本次回复，无法完成即关闭 owner。健康检查优先传播设备或服务故障。独立诊断的本地取消见入口表。[授权](../dexmani_real/runtime/state.py) · [父进程](../dexmani_real/robot/xarm7/process.py) · [代次与迟到回复验证](../tests/test_xarm_stop.py) |
+| 部分提交与科研记录 | Robot 依次验证、发布臂、写手、复查健康，保存本次 sequence、臂发布时间与手逐次回执。写前拒绝保留原有保持/刷新义务，未知写入要求刷新并使用相应输出上限保持。 | 邮箱发布、SDK 回复、到位分别成立。失败回调关联本 Episode 的 Sidecar 或运行结果；部分及未知交付不形成完整 Raw Action，失败不推进控制参考。次级诊断中断锁存急停并保留原控制故障。未录制的工具无 Episode 文件义务。[落盘契约](data.md#提交失败记录) · [录制测试](../tests/test_recorder.py) · [策略实文件测试](../tests/test_policy_rollout.py) |
+| 停稳与保持确认 | `ArmController.wait_settled` 检查连续新鲜的实测位置、速度、相邻样本间隔和驻留；HOME 执行段另有目标容差。前一查询起点到本次查询完成必须仍在反馈预算内。驻留从首个合格查询完成到后续查询开始计量，停稳时间戳取最终合格反馈的查询起点。手保持只确认及时 SDK 回执；手 HOME 有额外实测驻留。 | 停止 SDK 成功但漂移、速度过高、反馈中断或超时均不能确认停稳。PREPARE/HOME 发生反馈间断时结束该操作并停止。该时间戳仅界定观测，物理速度首次降到阈值的时刻仍有采样不确定度。[停稳逻辑](../dexmani_real/robot/xarm7/worker.py) · [回归](../tests/test_xarm_stop.py) |
+
+**证据范围。** 所列路径均已查到 SDK 调用或资源释放点。入口测试在模型服务、VR 设备、键盘、GUI 或 SDK 处使用替身；其中几何拒绝、Ruckig、邮箱/Pipe 和 Raw 文件另有实际算法或数据结构的行为断言。模型排除对、灵敏度设置分支以及 SDK 对返回码的解释来自源码和厂商说明。站位、负载、接触、手型漂移、硬件停稳与实时性仍属待测。离线验证覆盖代表性边界，不能穷举所有姿态。
+
+### 实际修改与验证记录
+
+**已确认并修复的实现错误**
+
+1. `robot/xhand/driver.py` 的发现循环可能一次都不执行。仅初始化局部发现列表。模拟时钟在首次判断时到期，修复前 4 个发现用例中 3 通过、1 失败，异常为 `UnboundLocalError`；修复后得到连接阶段的 `XHandError(code=-1)`、空发现列表以及恰好一次句柄关闭。其他用例验证发现及首帧成功、未发现直至超时、SDK 原异常传播。
+2. `robot/xarm7/worker.py` 的驻留判定此前只在显式停止时检查相邻反馈间隔。默认配置下，两次等位零速的即时查询之间若暂停 460 ms，PREPARE 和 Arm HOME 均可通过 300 ms 的驻留判定，中间没有观测。两个反例在原实现上均失败。去掉该检查的阶段限定后，间隔超出现有反馈时效预算会报告 `FeedbackUnavailable`，owner 终止操作并停止。此改动影响驻留准入；连续反馈、轨迹参数和策略动作映射沿用原值。
+3. 臂 SDK 查询被中断时，owner 的 finally 曾把上一帧的有效来源时间重新发布。现在在开始查询时清零时间戳，位置和速度均取得后才标记有效。若发布锁正被占用，读端可能暂时保留上一快照，仍须检查来源年龄和 owner 故障。
+4. 关闭时臂进程若已退出，父进程曾把旧的停稳完成事件直接当作当前确认。读取结果时现在复核本停止周期的成功状态和末次停稳反馈的年龄，过期会报告失败，设备和 IPC 资源继续回收。
+
+`SessionState` 的试次丢弃锁存、手部保持输出上限、手写未知后的刷新义务和目标/轨迹两层校验都有独立可观测作用。本阶段没有删除这些机制。入口时间、clip/reject 以及是否做几何检查的业务差异见上表；没有引入新的共享状态或碰撞服务。
+
+| 修改文件（相对仓库根） | 增量证据 |
+|---|---|
+| `dexmani_real/robot/xarm7/{worker,process}.py` | 校验驻留连续性，发布时标记中断的查询，在父进程确认停稳结果时复核末次反馈时效。 |
+| `dexmani_real/robot/xhand/driver.py`、`scripts/tools/control_xhand.py` | 发现超时保留发现列表；SDK 模块仅在建立连接时使用，断开后释放命令对象。诊断动作序列复用公共 HOME 位置及到位容差校验。 |
+| `dexmani_real/sensor/realsense.py` | SDK 回调在首个异常时清空待处理帧、通知读端并保留原错。 |
+| `tests/test_robot_commands.py` | 连接四种结果；显式 hold 在写前取消仍须完成保持；CRC 退避期间撤权不重写。复用既有 HOME 输出限制、未知交付、触觉重连和次级诊断测试。 |
+| `tests/test_motion_control.py` | 真实 mapper、FK/IK、Keyboard/Camera Jog 至邮箱、Ruckig 运动中反向换目标及制动保持；即使端点合法，参考制动极值越界也会拒绝。 |
+| `tests/test_xarm_stop.py` | 实际 Pipe 中消费 PREPARE / HOME 的迟到回复，再完成下一次 PREPARE；真实组合模型拒绝起点自碰撞，以及两端无碰撞、中途 link7 与静态盒相交，臂 HOME 未提交且最终停稳；正常 HOME 走真实驻留判定及反馈间断反例。 |
+| `tests/test_policy_rollout.py`、`tests/test_runtime.py` | Joint/EEF 经真实 mapper 到邮箱、EEF 拒解不发布；VR 首次拒解、复用旧命令及原截止边界。已有 Raw、Sidecar、Replay 及三种调度入口继续回归。 |
+| `README.md`、`docs/phase0-architecture.md` | 入口约束、复现方法、实测结果与待人工验收项目。 |
+
+以下结果均为独立运行。三列所含测试重叠，每个已运行的测试组均为 0 失败、0 跳过。
+
+| 工作树阶段 | 核心组通过 | 排除可选跟踪组通过 | 完整通过 |
+|---|---:|---:|---:|
+| Phase 1C 原始 HEAD | 176 | 224 | 244 |
+| 单独修复 XHand，含 4 项新增发现测试 | 未单列 | 228 | 248 |
+| Phase 1D 首轮收官，核心组含 motion_control | 196 | 244 | 264 |
+| 上下游复核后 | **200** | **248** | **268** |
+
+在 Linux x86-64 的 `real_robot` 环境复验。Python 3.10.20、NumPy 1.26.4、Ruckig 0.17.3、Pinocchio 2.7.0、pytest 9.1.1。运行前切换至仓库根目录。
+
+```bash
+conda activate real_robot
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+python -m pytest -q tests/test_{cli_shutdown,runtime,trial_intent,policy_startup,policy_rollout,robot_commands,xarm_stop,motion_control}.py
+python -m pytest -q --ignore=tests/test_pose_tracking.py
+python -m pytest -q
+ruff check dexmani_real scripts tests
+mypy --explicit-package-bases --ignore-missing-imports --check-untyped-defs dexmani_real scripts tests/test_motion_control.py
+python -m pip wheel --no-index --no-deps --no-build-isolation . --wheel-dir "$(mktemp -d)"
+```
+
+- Ruff 0.16.8 在起点报告四项 BLE001。收尾时按仓库惯例逐行注明捕获理由和规则例外（XHand 断开清理三处、RealSense SDK 回调一处），再次运行上列 Ruff 命令通过。SDK 替身回归覆盖 INIT、关闭与等待相继失败后的中断传播、句柄重试释放及相机回调首错转交。mypy 2.3.0 检查生产代码和脚本共 94 个文件通过，加入新增算法测试文件后 95 个通过；缺少第三方类型的导入按上列参数处理。
+- 离线 wheel 构建成功，在独立临时目录从当前源码打包，包内 82 个 Python 模块及标定 JSON 的路径和内容与工作树一致。机器人模型和网格测试从仓库 `assets/` 读取。wheel 构建结果只证明本包可打包；算法复现使用仓库工作树。
+- 已在默认配置下逐个运行 `scripts/{collect_teleop,keyboard_teleop,calibrate_camera,run_policy,replay_episode}.py` 和 `scripts/tools/control_xhand.py` 的 `--help`，并运行 collect_teleop、run_policy、control_xhand 的 `--print-config`。九次均正常退出。CLI 核查到参数解析和配置输出为止。
+- 本次验证使用已配置环境。普通组需要控制、几何及数据依赖，包含 Pinocchio/hpp-fcl 和 fpsample；本机 fpsample 0.3.3 的安装来源是本地 CPython 3.10 wheel。完整组另使用本地可编辑 CordViP、Torch 和 Cutie 等感知依赖。未验证从空白 Linux CPU 环境可靠安装整组依赖，未添加或运行远程 CI。
+
+### 后续人工真机验收
+
+每项另行取得授权。在受控实验区域由有权限的操作者执行，先确认独立硬件急停可用，核对型号、固件、工具、负载、手型、静态障碍和控制器保护的实际设置。记录代码版本、有效配置、负载、模式、采样时钟、试次数、缺失样本与丢包。按经批准的实验姿态和运动范围，先设备反馈与单设备测量，再联动。遇到意外运动、控制器错误、反馈失去可信度或操作员要求停止，立即终止该项；软件无法确认停止时按现场硬件急停程序处置。
+
+| 项目、目的及前置 | 记录与计算 | 判据、停止条件与证据限制 |
+|---|---|---|
+| Arm SDK；已准备的 xArm、有界参考，测提交耗时 | 用可选时序记录 `goal_published_ns / scheduled_ns / sdk_started_ns / sdk_finished_ns`、成功标志、SDK/控制器错误；分别计算邮箱等待和 SDK 往返的中位数、P95、最大值。 | 人工预定可接受尾延迟；SDK 错误或期限失效即停。已有替身检验调用顺序、过期拒写；主机计时只能界定调用区间。 |
+| Servo；同一臂、预先记录有效 `servo_hz` 与主机负载，测实际节拍 | 相邻 SDK 发起时间差、相对 scheduled 的迟到、调用耗时、丢槽与 trace dropped；若要判断控制器执行周期，需控制器侧采样或独立同步仪器。 | 对照运行配置的周期及 HOME 每点 0.8 周期超期判定；普通流式抖动阈值由人工事先确定。连续异常超期或覆盖不足停止本项。离线 Ruckig 只验证参考。 |
+| Tracking；有代表性的经批准臂轨迹、匹配的负载和时钟 | 保存实际发出的逐轴参考、发布标识、反馈查询起止、qpos/qvel；按时间配对，列各轴峰值和 RMS、有效配对率及时间误差。 | 跟踪误差上限需人工确定；误差越限或失去反馈即停。模型和 SDK 回执无法给出实际跟踪精度。 |
+| Stop；可独立停止的受控运动、臂反馈与现场观察 | 同步记录请求、`set_state(4)` 发起/返回、最后一次伺服、查询完成、`stop_observed_ns` 和 q/v。必要时用外部观测校准机械停止时刻。 | 按有效配置复核位置漂移和速度，默认 0.002618 rad、0.03 rad/s，连续驻留 0.30 s。可接受物理停止时间另行确定。无法确认停稳立即终止；日志无独立请求/回执时需同步记录，不能从租约反推。 |
+| XHand；已确认接线、无接触初态，记录负载和输出上限 | 记录动作/hold 请求、write 次数、CRC、返回码/时间、来源时间、逐指 qpos、告警及 HOME 输出；分别量化回执和实测收敛，观察保持后漂移。 | HOME 取有效位置容差（默认 5°）及驻留判据，普通 hold 实际保持误差需人工确定。持续过流、未知交付未能刷新或保持失败即停。离线仅验证提交和模拟收敛。 |
+| Teleop；校准 VR、输入连接稳定、具备同步的采集端时间（如可用） | 记录腕/landmarks 接收、连接代次、tick、obs、IK 结束、邮箱、SDK、首个匹配反馈，列分段延迟和陈旧帧数量。 | 用有效输入年龄预算与目标截止验收拒绝行为，端到端体验阈值人工确定。输入掉线、目标超期或方向不符即停。无同步源时只报告主机接收后的延迟。 |
+| Policy；经授权模型、固定输入字段和模式，分别复核 Sync/Async/RTC | 记录请求槽、模型开始/结束、预测截止、交接槽、选中行、已提交 cursor、邮箱/手回复以及 Episode 失败事件。统计推理和交接延迟、过期数。 | 原截止之后的动作不得新提交，失败不推进参考；延迟和容许过期比例人工确定。出现过期写入或进度与提交不符即停。替身仅验证调度，不预测实机模型性能。 |
+| Feedback；启用的各设备及对应读端，确认时钟域 | 保存 VR 接收、相机帧号与到达、臂手查询起止、逐指触觉来源、派生帧的源序号、control/obs 时间。统计年龄、重复、间断与不同源的偏差。 | 使用当次有效各源 max_age 和严格截止；陈旧数据获准、时间倒退或关联错误即停。缺少硬件同步时间戳时，只能报告主机观测年龄。 |
+
+现有 Teleop/Keyboard/Replay 时序输出可用于匹配臂伺服和反馈；检查环缓冲覆盖窗口与 dropped。对未持久化的 SDK、策略或停止事件，在获准的人工试验中使用同步外部或控制器日志，缺字段的指标标为未测。[现有时序字段与汇总](../dexmani_real/runtime/teleop_timing.py)
+
+**阶段结论。** 在已审查的软件边界内，Robot 控制接口可作为后续实验生命周期工作的基础。复核未发现需要再次重构控制架构的阻塞项。实时调度、控制器实际保护、现场几何、跟踪与机械停止性能须经上述独立验收。Phase 1 在此收官。

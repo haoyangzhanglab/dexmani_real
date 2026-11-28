@@ -66,18 +66,21 @@ class ArmProcess:
 
     @property
     def physical_stop_confirmed(self) -> bool:
+        """本次停止周期已有停稳记录；关闭复用该记录时还须核对时效。"""
         return (
             self.io.stop.is_set() and self.io.stop_observed.is_set()
             and not self.io.stop_failed.is_set()
         )
 
     @property
-    def needs_close_stop_confirmation(self) -> bool:
-        # 同一停止周期内，关闭可以复用刚刚完成的停稳确认。
-        confirmed = self.physical_stop_confirmed and sample_is_fresh(
+    def _has_fresh_stop_observation(self) -> bool:
+        return self.physical_stop_confirmed and sample_is_fresh(
             self.io.stop_observed_ns.value, self.cfg.feedback_max_age_s, time.monotonic_ns(),
         )
-        return self.io.device_claimed.is_set() and not confirmed
+
+    @property
+    def needs_close_stop_confirmation(self) -> bool:
+        return self.io.device_claimed.is_set() and not self._has_fresh_stop_observation
 
     @property
     def stop_reason(self) -> str | None:
@@ -353,6 +356,8 @@ class ArmProcess:
             stage="arm physical stop", service=service,
         )
         self._check_stop_result()
+        if not self._has_fresh_stop_observation:
+            raise RobotError("arm physical stop unconfirmed: observation unavailable or stale")
 
     def close(self) -> None:
         """回收 Owner 和管道，物理停稳确认须在关闭反馈通道前完成。"""

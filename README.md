@@ -52,11 +52,15 @@ flowchart TD
 | `hold_hand(check_abort=…)` | 用新鲜实测位置和待确认的输出上限提交保持，返回是否及时确认 | 停止期间可用；缺少有效姿态可返回 False。SDK 或截止失败传播异常。 |
 | `calibrate_tactile(no_contact=…, cancel_epoch=…, poll_operator=…)` | 在无接触确认及停稳后调用手部校准，返回驱动结果，随后清触觉缓存 | 校准条件或残差不合格返回 False。取消、停稳失败及设备错误传播至调用方。 |
 | `stop(hold_hand=…, service=…)`、`service_idle()` | stop 置位后按需保持手，再等待臂停稳。空闲服务处理未完成的停止并刷新反馈 | 可在停止期间重复调用；臂停稳未确认、应做的手保持未确认均报告失败。 |
-| `close()` | 置位停止，确认臂停稳，按需保持手，回收臂 owner 和管道，最后断开手 | 可清理部分连接，保留释放失败的句柄。继续尝试余下步骤并报告错误。 |
+| `close()` | 置位停止，确认臂停稳，按需保持手，回收臂 owner 和管道，最后断开手 | 只复用本停止周期内仍新鲜的停稳结果。无法取得有效确认时继续清理并报告失败；释放失败的句柄可重试。 |
 
 臂目标从邮箱进入 owner 的 Ruckig 轨迹和 Servo 循环。取邮箱锁后检查绝对单调时钟期限，owner 在轨迹计算与 SDK 写入边界检查目标期限、停止和反馈时效。停止请求经 SDK 处理后，还须用连续新鲜反馈检查速度、位置漂移与驻留时间。组合 HOME 另做初始停稳、手部低输出回位和过流检查、臂路径碰撞检查、实测到位与最终停止。[HOME 实现](dexmani_real/robot/home.py)
 
 手部首次提交与 CRC 重试使用同一绝对期限，并受用于提交的反馈有效期限制。主线程在每次 SDK 调用边界登记写入，保存返回码和返回时间，只有按时完成回执处理才确认。写前拒绝保留已有保持和刷新义务；写入后交付未知则须刷新反馈，并按该写入的输出上限保持。独立 XHand 诊断也从实际写入尝试开始承担保持义务。手部保持成功只确认一次位置写入回执。释放手部连接后清空反馈缓存，下一次连接从新设备首帧开始积累逐指触觉。最近一次普通命令及其序号由 Robot 持有，录制方通过失败回调保存 Sidecar。[提交失败记录](docs/data.md#提交失败记录)
+
+显式 `hold_hand()` 一经请求就承担保持义务。即使在首次写前取消，下次 stop 仍会尝试保持。PREPARE、Arm HOME 与停止的实测驻留都要求连续有效的关节反馈；从前一查询起点到本次查询完成达到反馈时效上限即中止确认。
+
+Joint 策略裁剪臂目标并拒绝越界手目标；EEF 策略和 VR 限制基座系末端位置并由局部 IK 验收；Replay 逐行拒绝越界的原始绝对目标。普通流式臂控制约束关节参考轨迹，没有在线几何避碰。HOME 对组合模型沿规划曲线采样，交互标定只检查固定 HOME 手型下的候选点。控制器碰撞灵敏度为 `None` 时保留现场设置，显式 `0` 关闭对应检测。SDK 回执、参考轨迹与机械跟踪需分别记录。[各入口约束、证据及真机验收表](docs/phase0-architecture.md#phase-1d-控制契约与验收)
 
 ### 进程与线程
 
@@ -121,7 +125,16 @@ python -m pip install -e './third_party/cordvip_geometry[cloud]'
 
 ## 无硬件验证
 
-在已配置 pytest、控制与几何依赖的项目环境中，从仓库根目录运行 `python -m pytest -q --ignore=tests/test_pose_tracking.py`。该命令包含相机/关节观测、HOI 来源与试次隔离的读端检查。装有 CordViP 与 FoundationPose++/Cutie 测试依赖的环境可运行 `python -m pytest -q` 覆盖跟踪后端。三种策略执行模式均检查预测截止前 1 ns、截止时及截止后 1 ns 的邮箱接纳行为。[Phase 0 架构核查与复现命令](docs/phase0-architecture.md)
+从仓库根目录，在现有 Linux 项目环境运行。第一条 pytest 命令包含真实 Ruckig、IK、组合碰撞模型、实际 IPC 和 Raw 文件测试。完整入口另需 CordViP、Torch 及 FoundationPose++/Cutie 测试依赖。
+
+```bash
+conda activate real_robot
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+python -m pytest -q --ignore=tests/test_pose_tracking.py
+python -m pytest -q
+```
+
+基准、修复后及最终的分阶段结果、核心组命令、静态检查和离线 wheel 构建见[阶段验证记录](docs/phase0-architecture.md#phase-1d-控制契约与验收)。
 
 ## 专题文档
 

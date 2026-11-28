@@ -27,7 +27,7 @@ from dexmani_real.runtime.lifecycle import (
     SensorWorkers,
     close_runtime,
 )
-from dexmani_real.runtime.observation import ObservationNeeds
+from dexmani_real.runtime.observation import ObservationNeeds, read_observation
 from dexmani_real.runtime.state import RunEndReason
 from dexmani_real.teleop.loop import TeleopLoop
 
@@ -773,3 +773,55 @@ def test_replay_endpoint_trace_interrupt_preserves_feedback_failure(connected_ro
     assert caught.value is failure and robot.motion.estop_request
     assert robot.last_submission.outcome == "complete_submission"
     assert not robot.connected
+
+
+def test_vr_rejected_target_reuses_only_unexpired_previous_command(teleop, connected_robot, mailbox, clock):
+    from dexmani_real.control.actions import ActionResult
+
+    robot = connected_robot
+    teleop.sensors.channels.vr_ring.read.return_value = ({"connection_epoch": 1, "recv_ts_ns": clock.now}, 1)
+    row = read_observation(teleop.sensors.channels, robot, needs=teleop.capture_needs)
+    teleop.robot = robot
+    teleop.episode_cancel_epoch = robot.motion.cancel_epoch
+    teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
+    teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
+    rejected = ActionResult(None, None, "final_eef_workspace")
+    compute = teleop.controller.compute_target
+    compute.return_value = rejected, robot.arm_lower, 0
+    teleop.execute_control_step(row)
+    assert mailbox.take_goal() is None
+    teleop.controller.commit.assert_not_called()
+    compute.return_value = ActionResult(robot.arm_lower, robot.hand_upper), robot.arm_lower, 0
+    teleop.execute_control_step(row)
+    previous = mailbox.take_goal()
+    clock.now += 1
+    row = replace(row, control_timestamp_ns=clock.now)
+    compute.return_value = rejected, robot.arm_lower, 0
+    teleop.execute_control_step(row)
+    repeated = mailbox.take_goal()
+    np.testing.assert_array_equal(repeated["q_goal"], previous["q_goal"])
+    assert repeated["expires_ns"] == previous["expires_ns"]
+    assert teleop.controller.commit.call_args.kwargs["eef_pose"] is None
+    clock.now = int(previous["expires_ns"])
+    # Even a fresh control tick cannot renew the rejected target.
+    arm, hand = row.arm.copy(), row.hand.copy()
+    arm["timestamp_ns"] = hand["timestamp_ns"] = clock.now
+    row = replace(row, arm=arm, hand=hand, control_timestamp_ns=clock.now,
+                  vr={**row.vr, "recv_ts_ns": clock.now})
+    teleop.execute_control_step(row)
+    assert mailbox.take_goal() is None
+    assert teleop.termination_details[-1]["reason"] == "target_expired"
+
+
+def test_camera_read_propagates_first_callback_failure():
+    from dexmani_real.sensor.realsense import RealSenseCamera
+
+    camera = RealSenseCamera(RealConfig().camera)
+    first = OSError("camera disconnected")
+    frame = Mock()
+    frame.as_frameset.side_effect = [first, RuntimeError("invalid frameset")]
+    camera.receive_frame(frame)
+    camera.receive_frame(frame)
+    with pytest.raises(OSError) as caught:
+        camera.read(timeout_s=0)
+    assert caught.value is first

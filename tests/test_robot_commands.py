@@ -555,3 +555,103 @@ def test_new_hand_connection_cannot_inherit_tactile_samples(connected_robot, clo
     assert np.isnan(frame["tactile_aggregate"]).all()
     assert not frame["tactile_aggregate_timestamp_ns"].any()
     assert int(frame["timestamp_ns"][0]) == initial.timestamp_ns
+
+
+@pytest.mark.parametrize("result", ["found", "missing", "expired_before_poll", "sdk_error"])
+def test_hand_connect_discovery(monkeypatch, result):
+    import sys
+
+    from dexmani_real.config.xhand import HandConfig
+    from dexmani_real.robot.xhand import driver
+
+    hand = driver.XHand(HandConfig())
+    control = Mock()
+    command = SimpleNamespace(finger_command=[SimpleNamespace() for _ in range(12)])
+    sdk = SimpleNamespace(XHandControl=lambda: control, HandCommand_t=lambda: command)
+    monkeypatch.setitem(sys.modules, "xhand_controller", SimpleNamespace(xhand_control=sdk))
+    monkeypatch.setattr(hand, "open_device", lambda: "test-port")
+    sample = SimpleNamespace(qpos=hand.cfg.home_qpos_rad)
+    read = Mock(return_value=sample)
+    monkeypatch.setattr(hand, "get_state", read)
+    error = OSError("discovery failed")
+    control.list_hands_id.return_value = [hand.cfg.device_id] if result == "found" else [99]
+    if result == "sdk_error":
+        control.list_hands_id.side_effect = error
+    deadline = int(driver.CONNECT_TIMEOUT_S * 1e9)
+    stamps = [0, deadline] if result == "expired_before_poll" else [0, 1, 2, deadline]
+    monkeypatch.setattr(driver, "time", SimpleNamespace(monotonic_ns=iter(stamps).__next__, sleep=lambda _: None))
+
+    if result == "found":
+        assert hand.connect() is sample
+        read.assert_called_once_with(deadline_ns=deadline)
+        assert hand.is_connected and hand.command is command
+        np.testing.assert_array_equal([j.position for j in command.finger_command], sample.qpos)
+        assert [j.id for j in command.finger_command] == list(range(12))
+        control.close_device.assert_not_called()
+        hand.disconnect()
+    elif result == "sdk_error":
+        with pytest.raises(OSError) as caught:
+            hand.connect()
+        assert caught.value is error
+    else:
+        with pytest.raises(driver.XHandError) as caught:
+            hand.connect()
+        assert caught.value.operation == "connect" and caught.value.code == -1
+        ids = [] if result == "expired_before_poll" else [99]
+        assert f"discovered={ids}" in str(caught.value)
+        assert control.list_hands_id.call_count == int(result == "missing")
+        read.assert_not_called()
+    control.close_device.assert_called_once_with()
+    assert not hand.is_connected and hand.control is None and hand.command is None
+
+
+def test_explicit_hold_cancelled_before_write_still_requires_hold(connected_robot, sdk_hand, clock):
+    robot = connected_robot
+    robot.hand = sdk_hand
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=0)
+    assert robot.hold_hand() and not robot.hand_stop_required
+    abort = Mock(side_effect=OperationCancelled("hold cancelled before write"))
+    with pytest.raises(OperationCancelled):
+        robot.hold_hand(check_abort=abort)
+    assert sdk_hand.control.send_command.call_count == 1
+    assert not robot.hand_feedback_pending and robot.hand_stop_required
+    robot.stop()
+    assert sdk_hand.control.send_command.call_count == 2
+    assert not robot.hand_stop_required
+
+
+def test_cancel_during_hand_crc_backoff(connected_robot, sdk_hand, clock, monkeypatch):
+    robot = connected_robot
+    robot.hand = sdk_hand
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE)
+    monkeypatch.setattr(time, "sleep", lambda _: robot.motion.request_stop())
+    with pytest.raises(OperationCancelled):
+        robot.send_action(RobotCommand(hand_qpos=robot.hand_upper), expires_ns=clock.now + 10**8)
+    sdk_hand.control.send_command.assert_called_once()
+    assert robot.hand_feedback_pending and robot.hand_stop_required
+
+
+def test_ethercat_disconnect_preserves_interrupt_and_retries_only_close(monkeypatch):
+    from dexmani_real.config.xhand import HandConfig
+    from dexmani_real.robot.xhand import driver
+
+    hand = driver.XHand(HandConfig(comm_type="ethercat", ethercat_slave_position=0))
+    hand.is_connected = True
+    hand.control = sdk = Mock()
+    hand.command = object()
+    sdk.set_firmware_state.side_effect = OSError("INIT failed")
+    sdk.close_device.side_effect = OSError("close failed")
+    interrupt = KeyboardInterrupt()
+    wait = Mock(side_effect=interrupt)
+    monkeypatch.setattr(driver.time, "sleep", wait)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        hand.disconnect()
+    assert caught.value is interrupt
+    assert hand.control is sdk and hand.command is None and not hand.is_connected
+
+    sdk.close_device.side_effect = None
+    hand.disconnect()
+    assert hand.control is None
+    assert sdk.close_device.call_count == 2
+    sdk.set_firmware_state.assert_called_once()
+    wait.assert_called_once_with(driver.POST_EC_DISCONNECT_S)

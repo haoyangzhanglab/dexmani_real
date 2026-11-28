@@ -84,21 +84,18 @@ class ArmController:
 
     def read_feedback(self):
         started = time.monotonic_ns()
-        succeeded = False
+        self.status["timestamp_ns"] = 0
         try:
             q, v = self.driver.read()
             self.status["qpos"] = q
             self.status["qvel"] = v
             # 来源时间采用查询开始时刻，不能替换为缓存读取时间。
             self.status["timestamp_ns"] = started
-            succeeded = True
-        except Exception:
-            self.status["timestamp_ns"] = 0
-            raise
         finally:
             finished = time.monotonic_ns() if self.timing is not None else 0
             self.io.publish_status(self.status)
             if self.timing is not None:
+                succeeded = bool(self.status["timestamp_ns"])
                 with optional_diagnostic(
                     "arm feedback timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
                 ):
@@ -139,7 +136,7 @@ class ArmController:
             sample_ns = int(self.status["timestamp_ns"])
             if not sample_is_fresh(sample_ns, self.cfg.feedback_max_age_s, completed_ns):
                 raise FeedbackUnavailable(f"{stage}: current arm feedback unavailable/stale")
-            if while_stopped and previous_sample_ns is not None and not sample_is_fresh(
+            if previous_sample_ns is not None and not sample_is_fresh(
                 previous_sample_ns, self.cfg.feedback_max_age_s, completed_ns,
             ):
                 raise FeedbackUnavailable(f"{stage}: arm feedback gap exceeded freshness budget")
