@@ -1,0 +1,170 @@
+"""命令接纳、设备副作用顺序与可观察的反馈状态。"""
+
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from dexmani_real.robot.commands import (
+    CommandExpired,
+    FeedbackUnavailable,
+    HandCommandUnconfirmed,
+    HandTargetRejected,
+    OperationCancelled,
+    PositionLimitError,
+    RobotCommand,
+    arm_reference_from_feedback,
+    hand_reference_from_feedback,
+)
+
+
+def test_command_owns_targets_and_requires_unambiguous_arm_mode():
+    values = np.zeros(7)
+    command = RobotCommand(arm_qpos=values)
+    values[0] = 1
+    np.testing.assert_array_equal(command.arm_qpos, np.zeros(7))
+    assert not command.arm_qpos.flags.writeable
+    with pytest.raises(ValueError):
+        RobotCommand()
+    with pytest.raises(ValueError):
+        RobotCommand(arm_qpos=values, arm_hold=True)
+
+
+@pytest.mark.parametrize("actuator", ["arm", "hand"])
+@pytest.mark.parametrize("invalid", ["shape", "nan", "inf", "below", "above"])
+def test_invalid_combined_target_precedes_both_outputs(connected_robot, mailbox, actuator, invalid):
+    robot = connected_robot
+    arm = robot.arm_lower.copy()
+    hand = robot.hand_upper.copy()
+    target = arm if actuator == "arm" else hand
+    if invalid == "shape":
+        target.shape = (1, -1)
+    elif invalid == "below":
+        target[0] = np.nextafter(getattr(robot, actuator + "_lower")[0], -np.inf)
+    elif invalid == "above":
+        target[0] = np.nextafter(getattr(robot, actuator + "_upper")[0], np.inf)
+    else:
+        target[0] = float(invalid)
+    with pytest.raises(ValueError):
+        robot.send_action(RobotCommand(arm, hand), expires_ns=time.monotonic_ns() + 10**9)
+    assert mailbox.take_goal() is None
+    robot.hand.send_action.assert_not_called()
+
+
+@pytest.mark.parametrize("reference,width,error", [
+    (arm_reference_from_feedback, 7, PositionLimitError),
+    (hand_reference_from_feedback, 12, HandTargetRejected),
+])
+def test_reference_roundoff_preserves_measurement(reference, width, error):
+    lower, upper = np.zeros(width), np.ones(width)
+    measured = upper + 1e-7
+    np.testing.assert_array_equal(reference(measured, lower, upper), upper)
+    np.testing.assert_array_equal(measured, upper + 1e-7)
+    with pytest.raises(error):
+        reference(upper + 1e-4, lower, upper)
+
+
+def test_mailbox_overwrite_expiry_and_cancel(mailbox, monkeypatch):
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 100)
+    first = RobotCommand(arm_qpos=np.zeros(7))
+    second = RobotCommand(arm_qpos=np.ones(7))
+    mailbox.publish_goal(first, expires_ns=101)
+    mailbox.publish_goal(second, expires_ns=101)
+    np.testing.assert_array_equal(mailbox.take_goal()["q_goal"], second.arm_qpos)
+    assert mailbox.take_goal() is None
+    with pytest.raises(CommandExpired):
+        mailbox.publish_goal(first, expires_ns=100)
+    mailbox.publish_goal(second, expires_ns=101)
+    mailbox.stop.set()
+    with pytest.raises(OperationCancelled):
+        mailbox.publish_goal(first, expires_ns=101)
+    mailbox.clear_goal(deadline_ns=101)
+    mailbox.stop.clear()
+    assert mailbox.take_goal() is None
+    mailbox.emergency.set()
+    with pytest.raises(OperationCancelled):
+        mailbox.publish_goal(first, expires_ns=101)
+    assert mailbox.take_goal() is None
+
+
+@pytest.mark.parametrize("already_held", [False, True], ids=["after_connect", "after_hold"])
+@pytest.mark.parametrize("stage", ["before_hand_write", "unknown_hand_delivery", "after_hand_reply"])
+def test_partial_submission_preserves_failure_and_stops(connected_robot, mailbox, stage, already_held):
+    robot = connected_robot
+    command = RobotCommand(robot.arm_lower, robot.hand_upper)
+    assert robot.hand_stop_required
+    if already_held:
+        robot.hand.hold_feedback_max_age_s = robot.hand_config.feedback_max_age_s
+        robot.hand.hold.return_value = True
+        assert robot.hold_hand()
+        assert not robot.hand_stop_required
+    failures = {
+        "before_hand_write": CommandExpired("deadline before write"),
+        "unknown_hand_delivery": HandCommandUnconfirmed("write CRC"),
+        "after_hand_reply": OSError("service failed after SDK reply"),
+    }
+    failure = failures[stage]
+
+    def hand_send(target, **kwargs):
+        goal = mailbox.take_goal()
+        np.testing.assert_array_equal(goal["q_goal"], command.arm_qpos)
+        np.testing.assert_array_equal(target, command.hand_qpos)
+        if stage == "after_hand_reply":
+            def service_failure():
+                raise failure
+            robot.check_services = service_failure
+            return
+        raise failure
+
+    robot.hand.send_action.side_effect = hand_send
+    with pytest.raises(type(failure)) as caught:
+        robot.send_action(command, expires_ns=time.monotonic_ns() + 10**9)
+    assert caught.value is failure
+    assert mailbox.stop.is_set()
+    assert robot.hand_feedback_pending == (stage == "unknown_hand_delivery")
+    assert robot.hand_stop_required == (not already_held or stage != "before_hand_write")
+    robot.hand.send_action.assert_called_once()
+
+
+def test_cached_hand_timestamp_cannot_renew_command(connected_robot, mailbox, monkeypatch):
+    robot = connected_robot
+    stamp = int(robot.hand_feedback.snapshot()["timestamp_ns"][0])
+    now = stamp + round(robot.hand_config.feedback_max_age_s * 1e9)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    assert int(robot.hand_feedback.snapshot()["timestamp_ns"][0]) == stamp
+    with pytest.raises(FeedbackUnavailable):
+        robot.send_action(RobotCommand(robot.arm_lower, robot.hand_upper), expires_ns=now + 10**9)
+    assert mailbox.take_goal() is None
+    robot.hand.send_action.assert_not_called()
+
+
+@pytest.mark.parametrize("reply_offset_ns", [-1, 0])
+def test_hand_hold_requires_timely_sdk_reply(monkeypatch, reply_offset_ns):
+    from dexmani_real.config.xhand import HandConfig
+    from dexmani_real.robot.xhand.driver import XHand
+
+    hand = XHand(HandConfig())
+    hand.connected_flag = True
+    hand.control = Mock()
+    hand.command = SimpleNamespace(finger_command=[SimpleNamespace() for _ in range(12)])
+    stamp = now = 1_000_000_000
+    deadline = stamp + int(hand.hold_feedback_max_age_s * 1e9)
+    measured = (np.array(hand.cfg.qpos_min_rad) + hand.cfg.qpos_max_rad) / 2
+
+    def sdk_write(device_id, command):
+        nonlocal now
+        np.testing.assert_array_equal([joint.position for joint in command.finger_command], measured)
+        now = deadline + reply_offset_ns
+        return SimpleNamespace(error_code=0)
+
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now)
+    hand.control.send_command.side_effect = sdk_write
+    if reply_offset_ns < 0:
+        assert hand.hold(measured, timestamp_ns=stamp, tor_max=hand.cfg.tor_max)
+    else:
+        with pytest.raises(HandCommandUnconfirmed):
+            hand.hold(measured, timestamp_ns=stamp, tor_max=hand.cfg.tor_max)
+    hand.control.send_command.assert_called_once()
+    hand.control.read_state.assert_not_called()

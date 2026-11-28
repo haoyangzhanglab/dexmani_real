@@ -99,6 +99,10 @@ python -m pip install -e './third_party/cordvip_geometry[cloud]'
 | [deployment](dexmani_real/deployment/) / [replay](dexmani_real/replay/) | 策略观测与推理、单段动作调度、多段评估，或按记录顺序回放关节目标。 |
 | [config](dexmani_real/config/) | 组织设备、标定来源与运动约束等实验配置。 |
 
+## 无硬件验证
+
+在已配置 pytest、控制与几何依赖的项目环境中，从仓库根目录运行 `python -m pytest -q --ignore=tests/test_pose_tracking.py`。该命令包含相机/关节观测、HOI 来源与试次隔离的读端检查。装有 CordViP 与 FoundationPose++/Cutie 测试依赖的环境可运行 `python -m pytest -q` 覆盖跟踪后端。当前基线保留六个预测期限失败用例。[架构核查与复现命令](docs/phase0-architecture.md)
+
 ## 专题文档
 
 - [实验数据](docs/data.md)

@@ -1,0 +1,656 @@
+"""验证服务故障、急停与资源收尾；不启动设备或全局键盘监听。"""
+
+import json
+import signal
+import time
+from concurrent.futures import Future
+from dataclasses import replace
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+import yaml
+
+from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real.config.real import RealConfig
+from dexmani_real.data.recorder import RecordingCompletion
+from dexmani_real.deployment.rollout import Rollout
+from dexmani_real.deployment.session import PolicySession
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
+from dexmani_real.robot.xarm7.process import ArmProcess
+from dexmani_real.runtime.keyboard import Keyboard
+from dexmani_real.runtime.lifecycle import (
+    BackgroundShutdownTimeout,
+    SensorWorkers,
+    close_runtime,
+)
+from dexmani_real.runtime.observation import ObservationNeeds
+from dexmani_real.runtime.state import RunEndReason
+from dexmani_real.teleop.loop import TeleopLoop
+
+
+@pytest.fixture
+def keyboard(state):
+    keys = Keyboard(estop_callback=state.request_emergency_stop)
+    keys.active = True
+    keys.listener = Mock(ident=None)
+    keys.listener.is_alive.return_value = True
+    keys.listener.stop.side_effect = lambda: setattr(keys.listener.is_alive, "return_value", False)
+    return keys
+
+
+@pytest.fixture
+def robot(connected_robot, keyboard):
+    session = PolicySession(RealConfig(), "unused")
+    session.keyboard = keyboard
+    connected_robot.check_services = session.check_services
+    return connected_robot, session.sensors
+
+
+def test_successful_service_checks_allow_submission(robot, mailbox, clock):
+    device, _ = robot
+    command = RobotCommand(arm_hold=True)
+    deadline = clock.now + 1_000
+    assert device.send_action(command, expires_ns=deadline) == clock.now
+    goal = mailbox.take_goal()
+    assert goal["hold"] and goal["expires_ns"] == deadline
+
+
+@pytest.mark.parametrize("source", ["keyboard", "camera"])
+def test_service_failure_stops_before_submission(robot, keyboard, state, clock, source):
+    device, sensors = robot
+    keyboard.held_keys.add("w")
+    if source == "keyboard":
+        keyboard.listener.is_alive.return_value = False
+        message = "keyboard listener unavailable"
+    else:
+        process = Mock(exitcode=1)
+        process.name = "camera"
+        sensors.processes.append(process)
+        message = "sensor worker camera exited: exitcode=1"
+
+    with pytest.raises(RobotError, match=message):
+        device.send_action(RobotCommand(arm_hold=True), expires_ns=clock.now + 1_000)
+
+    device.arm.submit.assert_not_called()
+    assert state.stop_signal.is_set()
+    if source == "keyboard":
+        assert state.estop_request
+        assert not keyboard.snapshot()
+        assert list(keyboard.events) == ["esc"]
+
+
+def test_listener_failure_prevents_arm_process_start(state, keyboard):
+    keyboard.listener.is_alive.return_value = False
+    arm = ArmProcess(RealConfig().arm, runtime_state=state)
+    arm.ctx = Mock()
+    try:
+        with pytest.raises(RobotError, match="keyboard listener unavailable"):
+            arm.connect(check_services=keyboard.check_health)
+    finally:
+        arm.close()
+
+    assert state.estop_request
+    arm.ctx.Process.assert_not_called()
+
+
+@pytest.mark.parametrize("failure,expected,message", [
+    ("cancel", OperationCancelled, "startup cancelled"),
+    ("timeout", RuntimeError, "failed to become ready"),
+    ("exit", RobotError, "camera exited: exitcode=1"),
+])
+def test_camera_start_requires_first_frame_and_keeps_worker_for_cleanup(failure, expected, message, monkeypatch):
+    from dexmani_real.runtime import lifecycle
+
+    sensors = SensorWorkers(SimpleNamespace(camera_ring=SimpleNamespace(latest_sequence=0)))
+    ctx = Mock()
+    process = ctx.Process.return_value
+    process.name, process.exitcode = "camera", None
+    may_start = Mock(side_effect=[True, failure != "cancel"])
+    monkeypatch.setattr(lifecycle, "CAMERA_READY_TIMEOUT_S", 0)
+    if failure == "exit":
+        process.start.side_effect = lambda: setattr(process, "exitcode", 1)
+
+    with pytest.raises(expected, match=message):
+        sensors.start_camera(ctx, RealConfig().camera, None, may_start=may_start)
+
+    process.start.assert_called_once_with()
+    assert sensors.processes == [process]
+
+
+def test_sensor_shutdown_continues_after_failure_and_retains_live_worker(state):
+    sensors = SensorWorkers()
+    camera, vr = Mock(pid=1, exitcode=None), Mock(pid=2, exitcode=0)
+    camera.name, vr.name = "camera", "vr"
+    camera.is_alive.return_value = True
+    vr.is_alive.return_value = False
+    failure = OSError("could not signal camera")
+    camera.terminate.side_effect = failure
+    sensors.processes = [camera, vr]
+
+    with pytest.raises(OSError) as error:
+        sensors.shutdown(state)
+
+    assert error.value is failure
+    vr.join.assert_called_once()
+    assert sensors.processes == [camera]
+
+
+@pytest.mark.parametrize("field", ["camera_intrinsic", "camera_extrinsic"])
+def test_static_camera_policy_releases_camera_and_reports_used_calibration(policy_session, tmp_path, field):
+    session, _, _ = policy_session
+    session.process_context = Mock()
+    session.info.observation_fields = (field,)
+    session.info.data_processing = {}
+    session.observations.configure_camera = Mock()
+    path = session.camera_calibration_path = tmp_path / "calibration.json"
+    if field == "camera_extrinsic":
+        path.write_text(json.dumps({"test-camera": {"T_base_from_camera": np.eye(4).tolist()}}))
+    channels = Mock(camera_depth_scale=None)
+    channels.camera_ring.latest_sequence = 0
+    channels.camera_serial.value = b"test-camera"
+    channels.camera_intrinsics.value = json.dumps({
+        "width": 16, "height": 16, "fx": 10., "fy": 10., "ppx": 8., "ppy": 8.,
+        "distortion_model": "none", "distortion_coeffs": [0.] * 5,
+    }).encode()
+    session.sensors = SensorWorkers(channels)
+    process = session.process_context.Process.return_value
+    process.exitcode = None
+    process.start.side_effect = lambda: setattr(channels.camera_ring, "latest_sequence", 1)
+    process.join.side_effect = lambda timeout: setattr(process, "exitcode", 0)
+    process.is_alive.return_value = False
+
+    PolicySession.start_devices(session)
+
+    process.join.assert_called_once()
+    assert not channels.is_running.value
+    assert session.sensors.channels is None and not session.sensors.processes
+    assert session.camera_snapshot.serial == "test-camera"
+    session.observations.configure_camera.assert_called_once_with(session.camera_snapshot)
+    report = yaml.safe_load((tmp_path / "run_config.yaml").read_text())
+    if field == "camera_extrinsic":
+        assert report["camera_calibration_path"] == str(path)
+        assert report["effective_camera"]["camera_T_xarm_base_from_color"] == np.eye(4).ravel().tolist()
+    else:
+        assert report["camera_calibration_path"] is None
+        assert "camera_T_xarm_base_from_color" not in report["effective_camera"]
+
+
+def test_poll_latches_listener_failure_before_raising(state, keyboard):
+    keyboard.listener.is_alive.return_value = False
+    keyboard.held_keys.add("w")
+
+    with pytest.raises(RobotError, match="keyboard listener unavailable"):
+        keyboard.poll(state, timeout=0)
+
+    assert state.estop_request and state.stop_signal.is_set()
+    assert not keyboard.snapshot()
+    # 故障重复检查不重复发送 Esc；关闭后仍可读取终止状态。
+    with pytest.raises(RobotError):
+        keyboard.check_health()
+    assert list(keyboard.events) == ["esc"]
+    keyboard.stop()
+    assert keyboard.poll(state, timeout=0) == ([], True)
+
+
+def test_cleanup_attempts_all_resources_and_preserves_original_errors(state, keyboard, caplog):
+    first = OSError("robot close failed")
+    second = RuntimeError("camera close failed")
+    robot = SimpleNamespace(close=Mock(side_effect=first))
+    sensors = SimpleNamespace(shutdown=Mock(side_effect=second))
+
+    assert close_runtime(state, robot, keyboard=keyboard, sensors=sensors) == [
+        ("robot_close", first), ("sensor_shutdown", second),
+    ]
+    assert state.stop_signal.is_set()
+    assert not keyboard.active and not keyboard.listener.is_alive()
+    sensors.shutdown.assert_called_once_with(state)
+    assert not caplog.records
+
+
+@pytest.fixture
+def teleop(state):
+    return TeleopLoop(
+        state, RealConfig(), Mock(), control_dt_ns=50_000_000, task_label="test",
+        sensors=Mock(), controller=Mock(), recording_dir=None, max_duration_s=1,
+        keyboard=Mock(bindings={}), audio=Mock(),
+    )
+
+
+@pytest.fixture
+def policy_session(state, keyboard, tmp_path, monkeypatch):
+    import dexmani_real.deployment.session as module
+
+    runtime = RealConfig(execution=ExecutionConfig(control_dt_s=.05, action_steps=1))
+    monkeypatch.setattr(module, "SessionState", lambda: state)
+    session = PolicySession(runtime, "unused", output_root=tmp_path)
+    session.output_dir = tmp_path
+    session.prepare_resources = Mock()
+    session.start_devices = Mock()
+    session.info = SimpleNamespace(n_obs_steps=1)
+    session.observations = SimpleNamespace(needs=ObservationNeeds())
+    session.action_mapper = None
+    session.effective_parameters = session.actual_processing = {}
+    session.robot = Mock(feedback_next_ns=0)
+    session.sensors = Mock()
+    session.keyboard.listener = keyboard.listener
+    session.keyboard.active = True
+    session.keyboard.stop = Mock(wraps=session.keyboard.stop)
+    closed = Future()
+    closed.set_result(None)
+    session.model = SimpleNamespace(future=None, close=Mock(return_value=closed))
+    session.poll_operator = Mock(return_value=state.cancel_epoch)
+    episode = Rollout(
+        state, session.runtime, session.info, episode_cancel_epoch=state.cancel_epoch,
+        robot=session.robot, sensors=session.sensors,
+        observations=session.observations, action_mapper=None,
+        model=session.model, max_duration_s=None, index=1, output_dir=tmp_path,
+        record_raw=True, effective_parameters={},
+    )
+
+    def prepare(poll_operator):
+        episode.started_ns = time.monotonic_ns()
+        episode.result.started_utc = "2026-01-01T00:00:00+00:00"
+
+    episode.prepare = Mock(side_effect=prepare)
+    factory = Mock(return_value=episode)
+    monkeypatch.setattr(module, "Rollout", factory)
+    monkeypatch.setattr(module, "configure_logging", lambda: None)
+    return session, episode, factory
+
+
+def recording_completion(*, failure=None, timed_out=False):
+    return RecordingCompletion(
+        save=True, reason="operator", error=failure, timed_out=timed_out,
+        raw={
+            "status": "failed" if failure is not None else "published",
+            "path": "episode_001" if failure is None else None,
+            "staging_path": ".tmp_episode_001" if failure is not None else None,
+            "row_count": 1,
+            "recording_truncated_reason": None,
+            "error": str(failure) if failure is not None else None,
+            "xhand_crc_counts": {},
+        },
+    )
+
+
+@pytest.mark.parametrize("kind", ["teleop", "policy"])
+def test_finished_thread_still_needs_final_recording_publication(teleop, policy_session, kind):
+    owner = teleop if kind == "teleop" else policy_session[1]
+    recorder = SimpleNamespace(
+        # 模拟 finish 返回 None 后线程恰好退出；文件还未发布。
+        writer_pending=False,
+        finish=Mock(side_effect=[None, recording_completion()]),
+    )
+    owner.recorder = recorder
+
+    assert not owner.finish_recording(wait=False)
+    assert owner.recorder is recorder
+    assert owner.finish_recording(wait=False)
+    assert owner.recorder is None
+    assert recorder.finish.call_count == 2
+
+
+@pytest.mark.parametrize("kind", ["teleop", "policy"])
+@pytest.mark.parametrize("pending", [False, True])
+def test_failed_recording_releases_only_exited_writer(teleop, policy_session, kind, pending):
+    owner = teleop if kind == "teleop" else policy_session[1]
+    failure = OSError("write failed")
+    completion = recording_completion(failure=failure, timed_out=pending)
+    recorder = SimpleNamespace(
+        writer_pending=pending, finish=Mock(return_value=completion),
+        result=Mock(return_value={"status": "pending"}),
+    )
+    owner.recorder = recorder
+
+    with pytest.raises(OSError) as caught:
+        owner.finish_recording()
+
+    assert caught.value is failure
+    assert owner.recorder is (recorder if pending else None)
+    if kind == "policy":
+        assert owner.snapshot_result().raw == completion.raw
+    recorder.result.assert_not_called()
+
+
+@pytest.mark.parametrize("stage,failure", [
+    ("control", OSError("write failed")),
+    ("finalize", OSError("close failed")),
+    ("quit", FileExistsError("publish failed")),
+    ("control", KeyboardInterrupt("interrupted")),
+])
+def test_policy_recording_failure_exits_session_and_saves_result(policy_session, stage, failure):
+    session, episode, factory = policy_session
+    completion = recording_completion(failure=failure)
+    episode.recorder = SimpleNamespace(
+        writer_pending=False, finish=Mock(return_value=completion),
+    )
+
+    def step():
+        if stage == "control":
+            raise failure
+        episode.stop("operator", run_end_reason=RunEndReason.OPERATOR)
+        if stage == "quit":
+            session.runtime_state.request_quit()
+
+    episode.step = Mock(side_effect=step)
+    assert session.run() == 1
+
+    factory.assert_called_once()
+    session.robot.stop.assert_called_once()
+    session.robot.close.assert_called_once()
+    session.keyboard.stop.assert_called_once()
+    session.sensors.shutdown.assert_called_once()
+    session.model.close.assert_called_once()
+    assert session.runtime_state.stop_signal.is_set()
+    assert session.runtime_state.estop_request == isinstance(failure, KeyboardInterrupt)
+    assert episode.recorder is None
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    assert saved["termination_reason"] == ("estop" if isinstance(failure, KeyboardInterrupt) else "failed")
+    [result] = saved["episodes"]
+    assert result["termination_reason"] == "failed" and result["raw"] == completion.raw
+    assert result["errors"][0]["exception_type"] == type(failure).__name__
+
+
+def test_policy_recording_wait_interrupt_preserves_finished_trial(policy_session):
+    session, episode, _ = policy_session
+    session.episode = episode
+    session.episodes.append(episode.result)
+    episode.result.termination_reason = "operator"
+
+    def finish(*, on_interrupt, **kwargs):
+        on_interrupt(KeyboardInterrupt())
+        assert session.runtime_state.estop_request
+        return recording_completion()
+
+    episode.recorder = SimpleNamespace(writer_pending=False, finish=finish)
+
+    assert session.close() == 1
+
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    assert saved["termination_reason"] == "estop"
+    assert saved["errors"][0]["stage"] == "recording_wait"
+    [result] = saved["episodes"]
+    assert result["termination_reason"] == "operator" and result["raw"]["status"] == "published"
+
+
+def test_policy_model_close_failure_preserves_finished_trial(policy_session):
+    session, episode, _ = policy_session
+    session.episode = episode
+    session.episodes.append(episode.result)
+    episode.result.termination_reason = "operator"
+    completion = recording_completion()
+    episode.recorder = SimpleNamespace(writer_pending=False, finish=Mock(return_value=completion))
+    close = Future()
+    close.set_exception(RuntimeError("model close failed"))
+    session.model.close.return_value = close
+
+    assert session.close() == 1
+
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    assert saved["termination_reason"] == "failed"
+    assert saved["errors"][0]["stage"] == "model_close"
+    [result] = saved["episodes"]
+    assert result["termination_reason"] == "operator" and result["raw"] == completion.raw
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_shutdown_reports_all_timed_out_background_tasks(policy_session, monkeypatch, pending):
+    import dexmani_real.deployment.session as module
+
+    session, episode, _ = policy_session
+    session.episode = episode
+    session.episodes.append(episode.result)
+    episode.result.termination_reason = "operator"
+    episode.started_ns = 1
+    episode.result.duration_s = 2
+    completion = recording_completion(failure=OSError("recording failed"), timed_out=pending)
+    recorder = SimpleNamespace(
+        writer_pending=pending, finish=Mock(return_value=completion),
+    )
+    episode.recorder = recorder
+    session.model.close.return_value = Future()
+    monkeypatch.setattr(module, "MODEL_SHUTDOWN_TIMEOUT_S", 0)
+
+    message = "recording writer, policy model" if pending else "policy model"
+    with pytest.raises(BackgroundShutdownTimeout, match=f"^still active: {message}$"):
+        session.close()
+    assert episode.recorder is (recorder if pending else None)
+    session.model.close.assert_called_once()
+    assert episode.result.duration_s == 2
+    assert episode.result.termination_reason == "failed"
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    assert saved["termination_reason"] == "failed"
+    assert saved["episodes"][0]["raw"] == completion.raw
+
+
+@pytest.fixture
+def run_vr_session(teleop, state, monkeypatch):
+    import dexmani_real.teleop.run as module
+
+    for name, value in {
+        "SessionState": state, "SensorChannels": teleop.sensors.channels,
+        "SensorWorkers": teleop.sensors, "Robot": teleop.robot,
+        "AudioFeedback": teleop.audio, "TeleopLoop": teleop, "VRController": teleop.controller,
+        "load_vr_transform": None, "initialize_teleop": None, "configure_logging": None,
+    }.items():
+        monkeypatch.setattr(module, name, Mock(return_value=value))
+
+    def build_keyboard(*, estop_callback, bindings):
+        teleop.keyboard.estop_callback = estop_callback
+        teleop.keyboard.bindings.update(bindings)
+        return teleop.keyboard
+
+    monkeypatch.setattr(module, "Keyboard", build_keyboard)
+    monkeypatch.setattr(module, "ActionMapper", Mock())
+    runtime = replace(teleop.runtime, hand=replace(teleop.runtime.hand, enabled=False))
+    return lambda: module.run_teleop(runtime, record=False, episodes_dir="unused", max_duration_s=1)
+
+
+@pytest.mark.parametrize("stage", ["control", "finalize"])
+def test_teleop_recording_failure_exits_session_without_success_audio(teleop, state, monkeypatch, stage, run_vr_session):
+    import dexmani_real.teleop.run as module
+
+    failure = OSError("recording failed")
+    teleop.recorder = SimpleNamespace(
+        finish_request=None, writer_pending=False, finish=Mock(return_value=recording_completion(failure=failure)),
+    )
+
+    def start(epoch):
+        teleop.episode_cancel_epoch = epoch
+        return True
+
+    def service(timeout):
+        if stage == "control":
+            raise failure
+        teleop.request_episode_end("operator", run_end_reason=RunEndReason.OPERATOR)
+        return False
+
+    teleop.start_episode = Mock(side_effect=start)
+    teleop.service_episode = Mock(side_effect=service)
+    teleop.keyboard.accept_operation.return_value = state.cancel_epoch
+    teleop.keyboard.poll.return_value = (["b"], False)
+    final_audio = Mock()
+    monkeypatch.setattr(module, "play_wav", final_audio)
+
+    assert run_vr_session() == 1
+
+    teleop.start_episode.assert_called_once()
+    teleop.robot.close.assert_called_once()
+    teleop.keyboard.stop.assert_called_once()
+    teleop.sensors.shutdown.assert_called_once()
+    teleop.audio.close.assert_called_once()
+    final_audio.assert_not_called()
+    assert state.stop_signal.is_set() and teleop.pending_termination_reason == "failed"
+    assert teleop.recorder is None
+    assert "save" not in [call.args[0] for call in teleop.audio.play.call_args_list]
+
+
+@pytest.fixture
+def make_recording(tmp_path, monkeypatch):
+    from dexmani_real.data import recorder as module
+
+    written = Event()
+    writer = SimpleNamespace(frame_count=0, open=Mock(), finish=Mock(), close=Mock())
+
+    def append_frame(*args):
+        writer.frame_count += 1
+        written.set()
+
+    writer.append_frame = append_frame
+    monkeypatch.setattr(module, "RawWriter", Mock(return_value=writer))
+    hand = SimpleNamespace(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
+    camera = CameraSnapshot(None, CameraIntrinsics(8, 6, 5, 5, 4, 3, "none", (0,) * 5), .001, None)
+    recorder = module.EpisodeRecorder(tmp_path / "raw", control_hz=20, hand=hand)
+
+    def start():
+        recorder.start(
+            task_label="test", collection_source="policy_rollout", camera_snapshot=camera, effective_parameters={},
+        )
+        assert recorder.append(object()) is None
+        assert written.wait(3)
+        return recorder
+
+    yield start
+    if recorder.writer_pending:
+        recorder.finish(save=False, reason="test cleanup")
+
+
+@pytest.mark.parametrize("kind,failed_check,record_raw", [
+    ("policy", "listener", True), ("policy", "device", True),
+    ("teleop", "listener", True), ("teleop", "device", True),
+    ("policy", "listener", False),
+])
+def test_discard_survives_failure_before_event_poll(
+    kind, failed_check, record_raw, state, keyboard, teleop, run_vr_session, policy_session, make_recording,
+):
+    session, rollout, _ = policy_session
+    recorder = make_recording() if record_raw else None
+
+    def press_discard(keys, robot):
+        keys.handle_key("d", True)
+        assert state.stop_signal.is_set()
+        assert list(keys.events) == ["d"]
+        if failed_check == "device":
+            robot.check.side_effect = RobotError("device unavailable")
+            robot.check()
+        keys.listener.is_alive.return_value = False
+
+    if kind == "policy":
+        session.record_raw = rollout.record_raw = record_raw
+        session.poll_operator = PolicySession.poll_operator.__get__(session)
+        keys = session.keyboard
+
+        def prepare(poll_operator):
+            rollout.started_ns = time.monotonic_ns()
+            rollout.recorder = recorder
+            press_discard(keys, session.robot)
+
+        rollout.prepare = prepare
+        run_session = session.run
+    else:
+        keys = teleop.keyboard = keyboard
+        keys.start = Mock()
+
+        def start(epoch):
+            assert state.begin_trial(epoch)
+            teleop.episode_cancel_epoch = epoch
+            teleop.recorder = recorder
+            press_discard(keys, teleop.robot)
+            return True
+
+        teleop.start_episode = start
+        teleop.check_vr_connection = lambda: True
+        run_session = run_vr_session
+
+    keys.allow_start()
+    keys.handle_key("b", True)
+    assert run_session() == 1
+    assert state.estop_request == (failed_check == "listener")
+    assert not keys.events
+    if kind == "policy":
+        saved = json.loads((session.output_dir / "session_result.json").read_text())
+        [result] = saved["episodes"]
+        assert result["discard_requested"] is True
+        assert result["raw"] == (None if recorder is None else recorder.completion.raw)
+    if recorder is not None:
+        assert not recorder.completion.save
+        assert recorder.completion.raw["status"] == "not_published"
+        assert not recorder.writer_pending
+        assert list(recorder.data_dir.iterdir()) == []
+
+
+def test_sigint_during_deferred_error_reporting_preserves_cleanup(
+    teleop, state, run_vr_session, make_recording, monkeypatch,
+):
+    from dexmani_real.teleop import run as module
+
+    recorder = make_recording()
+
+    def start(epoch):
+        assert state.begin_trial(epoch)
+        teleop.episode_cancel_epoch = epoch
+        teleop.recorder = recorder
+        return True
+
+    def quit_session(timeout):
+        state.request_quit()
+        teleop.request_episode_end("operator quit", run_end_reason=RunEndReason.QUIT)
+        return False
+
+    teleop.start_episode = start
+    teleop.service_episode = quit_session
+    teleop.keyboard.accept_operation.return_value = state.cancel_epoch
+    teleop.keyboard.poll.return_value = (["b"], False)
+    failure = OSError("device close failed")
+    teleop.robot.close.side_effect = failure
+    teleop.sensors.shutdown.side_effect = RuntimeError("sensor close failed")
+    logger_log = module.logger.log
+    interrupted = []
+
+    def interrupt_error_log(level, message, *args, **kwargs):
+        if message == "teleop %s failed" and args == ("robot_close",):
+            assert kwargs["exc_info"][1] is failure
+            assert recorder.completion.save and not recorder.writer_pending
+            teleop.keyboard.stop.assert_called_once()
+            teleop.sensors.shutdown.assert_called_once()
+            teleop.audio.close.assert_called_once()
+            interrupted.append(True)
+            signal.raise_signal(signal.SIGINT)
+        return logger_log(level, message, *args, **kwargs)
+
+    monkeypatch.setattr(module.logger, "log", interrupt_error_log)
+
+    assert run_vr_session() == 1
+    assert interrupted == [True]
+    assert state.estop_request and state.stop_signal.is_set()
+    assert recorder.completion.raw["status"] == "published"
+
+
+def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, connected_robot, mailbox):
+    from dexmani_real.control.actions import ActionResult
+    from dexmani_real.robot.commands import HandCommandUnconfirmed
+
+    robot = connected_robot
+    teleop.robot = robot
+    teleop.episode_cancel_epoch = robot.runtime_state.cancel_epoch
+    teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
+    teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
+    teleop.recorder = Mock()
+    teleop.controller.compute_target.return_value = (
+        ActionResult(robot.arm_lower, robot.hand_upper), robot.arm_lower, 0,
+    )
+    robot.hand.send_action.side_effect = HandCommandUnconfirmed("unknown hand delivery")
+    now = time.monotonic_ns()
+    feedback = robot.read_state()
+    row = SimpleNamespace(arm=feedback.arm, hand=feedback.hand, control_timestamp_ns=now,
+                          vr={"connection_epoch": 1, "recv_ts_ns": now})
+    teleop.execute_control_step(row)
+    assert mailbox.take_goal() is not None
+    assert mailbox.stop.is_set()
+    assert teleop.termination_details[-1]["reason"] == "unknown hand delivery"
+    teleop.controller.commit.assert_not_called()
+    teleop.recorder.append.assert_not_called()
