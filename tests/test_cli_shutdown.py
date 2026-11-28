@@ -128,7 +128,7 @@ def _run_cli(entry, confirmed, output_dir):
                     action_mapper=None, model=self.model, max_duration_s=None,
                     index=1, output_dir=output_dir, record_raw=True, effective_parameters={},
                 )
-                episode.recorder = capture(state, "policy_rollout")
+                episode.recording.recorder = capture(state, "policy_rollout")
                 self.episodes.append(episode.result)
                 episode.stop("quit", run_end_reason=RunEndReason.QUIT)
                 state.motion.request_quit()
@@ -142,7 +142,7 @@ def _run_cli(entry, confirmed, output_dir):
         def run_loop(loop):
             state = loop.runtime_state
             loop.episode_cancel_epoch = state.motion.cancel_epoch
-            loop.recorder = capture(state, "teleop")
+            loop.recording.recorder = capture(state, "teleop")
             loop.request_episode_end("quit", run_end_reason=RunEndReason.QUIT)
             state.motion.request_quit()
 

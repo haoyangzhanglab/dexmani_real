@@ -1,4 +1,4 @@
-"""传感进程启停与会话资源回收。"""
+"""试次录制处置、传感进程启停与会话资源回收。"""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ import json
 import logging
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
-from dexmani_real.runtime.state import MotionAuthority
+from dexmani_real.runtime.state import MotionAuthority, SessionState
 
 if TYPE_CHECKING:
     import numpy as np
 
     from dexmani_real.config.sensor import CameraConfig
+    from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
     from dexmani_real.geometry.camera import CameraSnapshot
 
 logger = logging.getLogger(__name__)
@@ -31,6 +33,101 @@ WORKER_STOP_TIMEOUT_S = 1.0
 
 class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
+
+
+class TrialRecording:
+    """主线程持有本段待处置的 Recorder，释放后保留结果供应用读取。"""
+
+    def __init__(self, state: SessionState):
+        self.state = state
+        self.recorder: EpisodeRecorder | None = None
+        self.completion: RecordingCompletion | None = None
+        self.discard_requested: bool | None = None
+
+    @property
+    def writer_pending(self) -> bool:
+        return self.recorder is not None and self.recorder.writer_pending
+
+    def raw_result(self) -> dict | None:
+        if self.completion is not None:
+            return self.completion.raw
+        return self.recorder.result() if self.recorder is not None else None
+
+    @contextmanager
+    def control_tick(
+        self, append_row: Callable[[], None], errors: list[tuple[str, BaseException]],
+    ) -> Iterator[None]:
+        """控制失败先锁存停止。应用仍可录下已提交的动作，追加失败保留为次因。"""
+        try:
+            yield
+        except BaseException as primary:
+            if isinstance(primary, KeyboardInterrupt):
+                self.state.motion.request_emergency_stop()
+            else:
+                self.state.motion.stop_signal.set()
+            try:
+                append_row()
+            except BaseException as exc:  # noqa: BLE001 — 保留原始控制错误并报告追加错误。
+                if exc is not primary:
+                    if isinstance(exc, KeyboardInterrupt):
+                        self.state.motion.request_emergency_stop()
+                    errors.append(("recording_append", exc))
+            raise
+        else:
+            append_row()
+
+    def finish_while_stopped(
+        self, reason: str | None, *, poll_operator: Callable[[], object], service_feedback: Callable[[], None],
+    ) -> bool:
+        """段间继续服务输入和设备。退出时将剩余文件处置交给会话关闭。"""
+        motion = self.state.motion
+        while motion.accepts_operations:
+            poll_operator()
+            if not motion.accepts_operations:
+                break
+            service_feedback()
+            if not motion.accepts_operations:
+                break
+            if self.finish(reason, wait=False):
+                return True
+            time.sleep(0.005)
+        return False
+
+    def finish_on_shutdown(
+        self, reason: str | None, *, session_errors: list[tuple[str, BaseException]],
+    ) -> list[tuple[str, BaseException]]:
+        """按原预算完成文件处置；等待中断归会话，文件错误归试次。"""
+        motion = self.state.motion
+        errors: list[tuple[str, BaseException]] = []
+
+        def interrupted(exc):
+            motion.request_emergency_stop()
+            session_errors.append(("recording_wait", exc))
+
+        with motion.cleanup_stage(errors, "recording_finalize"):
+            self.finish(reason, on_interrupt=interrupted)
+        if self.completion is not None:
+            errors.extend(self.completion.secondary_errors)
+        return errors
+
+    def finish(
+        self, reason: str | None, *, wait: bool = True, on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
+    ) -> bool:
+        if self.discard_requested is None:
+            self.discard_requested = self.state.freeze_trial()
+        recorder = self.recorder
+        if recorder is not None:
+            completion = recorder.finish(
+                save=not self.discard_requested, reason=reason, wait=wait, on_interrupt=on_interrupt,
+            )
+            if completion is None:
+                return False
+            self.completion = completion
+            if not recorder.writer_pending:
+                self.recorder = None
+        if self.completion is not None and self.completion.error is not None:
+            raise self.completion.error
+        return True
 
 
 class SensorWorkers:
@@ -141,8 +238,9 @@ def close_runtime(
     motion: MotionAuthority, robot=None, *, sensors=None, keyboard=None,
 ) -> list[tuple[str, BaseException]]:
     """请求停止并尝试关闭所有运行资源，按执行顺序返回原始异常。"""
-    motion.stop_signal.set()
     errors: list[tuple[str, BaseException]] = []
+    with motion.cleanup_stage(errors, "shutdown_stop"):
+        motion.stop_signal.set()
     if robot is not None:
         with motion.cleanup_stage(errors, "robot_close"):
             robot.close()

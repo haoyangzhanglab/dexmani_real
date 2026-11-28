@@ -131,10 +131,6 @@ def run_teleop(
     keyboard = audio = None
     errors: list[tuple[str, BaseException]] = []
 
-    def recording_interrupted(exc):
-        motion.request_emergency_stop()
-        errors.append(("recording_wait", exc))
-
     try:
         try:
             sensors = SensorWorkers(channels)
@@ -231,20 +227,18 @@ def run_teleop(
             with motion.cleanup_stage(errors, "audio_feedback"):
                 audio.play("emergency")
     finally:
-        runtime_closed = False
-        recording_finishing = loop is not None and loop.recorder is not None
+        recording_finishing = loop is not None and loop.recording.recorder is not None
         try:
-            with motion.cleanup_stage(errors, "runtime_cleanup"):
-                device_errors = close_runtime(motion, robot, sensors=sensors, keyboard=keyboard)
-                errors.extend(device_errors)
-                runtime_closed = not device_errors
+            device_errors: list[tuple[str, BaseException]] = []
+            with motion.cleanup_stage(device_errors, "runtime_cleanup"):
+                device_errors.extend(close_runtime(motion, robot, sensors=sensors, keyboard=keyboard))
+            errors.extend(device_errors)
         finally:
             try:
                 if loop is not None:
-                    if errors:
-                        loop.pending_termination_reason = "failed"
-                    with motion.cleanup_stage(errors, "recording_finalize"):
-                        loop.finish_recording(on_interrupt=recording_interrupted)
+                    errors.extend(loop.recording.finish_on_shutdown(
+                        loop.pending_termination_reason, session_errors=errors,
+                    ))
             finally:
                 if audio is not None:
                     try:
@@ -262,9 +256,9 @@ def run_teleop(
         if timing is not None:
             with motion.cleanup_stage(errors, "timing_output"):
                 timing.write()
-        completion = loop.recording_completion if loop is not None else None
-        if completion is not None:
-            errors.extend(completion.secondary_errors)
+        if loop is not None:
+            errors.extend(loop.errors)
+        completion = loop.recording.completion if loop is not None else None
         with motion.cleanup_stage(errors, "reporting"):
             if completion is not None and (recording_finishing or completion.error is not None):
                 level, description = format_recording_result(completion.raw)
@@ -277,13 +271,11 @@ def run_teleop(
                 level = logging.WARNING if stage == "audio_close" and isinstance(error, Exception) else logging.ERROR
                 logger.log(level, "teleop %s failed", stage, exc_info=(type(error), error, error.__traceback__))
 
-        if (runtime_closed and loop is not None and completion is not None and completion.timed_out
-                and loop.recorder is not None and loop.recorder.writer_pending):
+        if (not device_errors and loop is not None and completion is not None and completion.timed_out
+                and loop.recording.writer_pending):
             raise BackgroundShutdownTimeout("recording writer still active") from errors[0][1]
 
     failed = any(stage != "audio_close" or not isinstance(error, Exception) for stage, error in errors)
-    if failed and loop is not None:
-        loop.pending_termination_reason = "failed"
     return int(not motion.quit_requested or failed or motion.estop_request)
 
 

@@ -134,7 +134,7 @@ python -m pytest -q --ignore=tests/test_pose_tracking.py
 python -m pytest -q
 ```
 
-基准、修复后及最终的分阶段结果、核心组命令、静态检查和离线 wheel 构建见[阶段验证记录](docs/phase0-architecture.md#phase-1d-控制契约与验收)。
+遥操作与策略部署共用试次准入和录制收尾。控制回归与生命周期验收分别见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)和[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)。
 
 ## 专题文档
 

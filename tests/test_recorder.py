@@ -396,3 +396,13 @@ def test_sidecar_survives_raw_disposition_once(recording, monkeypatch, dispositi
                 other.finish(save=False, reason="discard")
     finally:
         release.set()
+
+
+@pytest.mark.parametrize("reason", ["", "recording_incomplete"])
+def test_recorder_cannot_publish_reason_rejected_by_raw_reader(episode_io, reason):
+    _, row, recorder = episode_io("policy_rollout")
+    recorder.append(row)
+    completion = recorder.finish(save=True, reason=reason)
+    assert completion.raw["status"] == "failed" and completion.raw["path"] is None
+    assert "invalid termination_reason" in str(completion.error)
+    assert recorder.staging_path.is_dir()

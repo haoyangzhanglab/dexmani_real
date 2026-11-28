@@ -51,7 +51,7 @@ def preparation(state, monkeypatch):
     def warmup(rows, **kwargs):
         events.append(('warmup', rows, kwargs))
         assert rollout.started_ns == 0
-        assert rollout.recorder is None
+        assert rollout.recording.recorder is None
 
     model.warmup = warmup
     robot = SimpleNamespace(
@@ -126,7 +126,7 @@ def test_failed_warmup_never_starts_motion_or_marks_ready(preparation, failure):
         rollout.prepare(poll_operator)
     assert not rollout.model.warmed_up
     assert rollout.started_ns == 0
-    assert rollout.recorder is None
+    assert rollout.recording.recorder is None
     assert 'streaming' not in events
 
 
@@ -174,7 +174,7 @@ def test_recording_starts_after_warmup_and_before_fresh_admission(preparation, m
             events.append('recorder')
 
         def start(self, **kwargs):
-            assert rollout.recorder is self
+            assert rollout.recording.recorder is self
             assert kwargs == {
                 'task_label': 'test', 'collection_source': 'policy_rollout', 'episode_index': 1,
                 'camera_snapshot': rollout.camera_snapshot, 'effective_parameters': {'seed': 7},
@@ -249,3 +249,27 @@ def test_policy_prepares_without_hoi_assets(fields, monkeypatch):
     finally:
         if session.model is not None:
             session.model.close().result(timeout=3)
+
+
+@pytest.mark.parametrize("key", ["s", "d", "q", "esc"])
+def test_final_admission_observes_stop_during_last_observation(preparation, key):
+    rollout, _, _ = preparation
+    state = rollout.runtime_state
+    epoch = rollout.episode_cancel_epoch
+    assert state.begin_trial(epoch)
+    assert state.motion.stop_signal.is_set()
+    rollout.robot.prepare_streaming = lambda *a, **kw: state.motion.stop_signal.clear()
+    read = rollout.start_observation
+
+    def observe(poll, **kwargs):
+        if not state.motion.stop_signal.is_set():
+            {"s": state.motion.request_stop, "d": state.request_discard,
+             "q": state.motion.request_quit, "esc": state.motion.request_emergency_stop}[key]()
+        return read(poll, **kwargs)
+
+    rollout.start_observation = observe
+    with pytest.raises(OperationCancelled, match="final admission"):
+        rollout.prepare(lambda: None)
+    assert rollout.started_ns == 0 and rollout.result.started_utc is None
+    assert state.motion.stop_signal.is_set()
+    assert state.freeze_trial() == (key == "d")

@@ -63,7 +63,7 @@ def control(state, clock):
     rollout.sample_observation = lambda: (row, raw)
     rollout.recording_issue = lambda row: None
     rollout.prepare_command = lambda action, row: (RobotCommand(action[:7], action[7:]), None)
-    rollout.recorder = SimpleNamespace(
+    rollout.recording.recorder = SimpleNamespace(
         submission_failures=[],
         mark_gap=lambda: events.append(("gap",)),
         append=lambda *args, **kwargs: events.append(("append",)),
@@ -346,7 +346,7 @@ def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_s
 
     robot, row, recorder = episode_io("policy_rollout")
     rollout, clock, _ = control
-    rollout.robot, rollout.recorder = robot, recorder
+    rollout.robot, rollout.recording.recorder = robot, recorder
     rollout.sample_observation = lambda: ({"joint_state": np.ones(19)}, row)
     rollout.execution = replace(rollout.execution, mode="rtc")
     action = np.concatenate((robot.arm_lower, robot.hand_upper))
@@ -393,8 +393,8 @@ def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_s
     assert robot.hand_feedback_pending == (stage in {"crc", "late"})
     if not rollout.finished:
         rollout.stop(stage)
-    assert rollout.finish_recording()
-    raw = rollout.result.raw
+    assert rollout.recording.finish(rollout.result.termination_reason)
+    raw = rollout.snapshot_result().raw
     if stage == "complete":
         assert raw["submission_failure_path"] is None
         with RawReader(raw["path"]) as reader:
@@ -472,3 +472,13 @@ def test_policy_maps_and_publishes_only_accepted_targets(control, connected_robo
         else:
             np.testing.assert_array_equal(rollout.ik_reference.command, goal["q_goal"])
             assert rollout.ik_reference.submitted_ns == goal["published_ns"]
+
+
+def test_callers_handled_error_does_not_stop_or_skip_control_row(control):
+    rollout, _, events = control
+    try:
+        raise ValueError("already handled by caller")
+    except ValueError:
+        rollout.step_control()
+    assert not rollout.runtime_state.motion.stop_signal.is_set()
+    assert events == [("append",)]

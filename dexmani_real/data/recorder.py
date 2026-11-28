@@ -66,7 +66,7 @@ def format_recording_result(raw: dict | None) -> tuple[int, str]:
 @dataclass(frozen=True)
 class _FinishRequest:
     save: bool
-    reason: str
+    reason: str | None
     deadline: float
     xhand_crc_counts: dict[str, int]
 
@@ -74,7 +74,7 @@ class _FinishRequest:
 @dataclass(frozen=True)
 class RecordingCompletion:
     save: bool
-    reason: str
+    reason: str | None
     raw: dict
     error: BaseException | None
     timed_out: bool
@@ -264,9 +264,13 @@ class EpisodeRecorder:
             logger.exception("Could not persist submission failures in %s: %s", path, self.submission_failures)
 
     def finish(
-        self, *, save, reason, wait=True, on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
+        self, *, save: bool, reason: str | None, wait: bool = True,
+        on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
     ) -> RecordingCompletion | None:
-        """原期限内未就绪返回 None。最终结果和处置决定只提交一次。"""
+        """wait=False 仅跳过等待 writer；Sidecar、目录发布和删除均同步执行。
+
+        原期限内 writer 未就绪返回 None。最终结果和处置决定只提交一次。
+        """
         if self.completion is not None:
             return self.completion
         if self.finish_request is None:

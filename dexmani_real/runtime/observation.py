@@ -95,6 +95,14 @@ def read_observation(
     )
 
 
+def joints_sampled_since(row: Observation, after_ns: int | None, *, hand_enabled: bool) -> bool:
+    """要求启用的关节来源在 writer 初始化后实际重新采样。"""
+    return after_ns is None or (
+        int(row.arm["timestamp_ns"][0]) >= after_ns
+        and (not hand_enabled or row.hand is not None and int(row.hand["timestamp_ns"][0]) >= after_ns)
+    )
+
+
 def check_device_feedback(row, runtime, *, now_ns=None):
     """设备事实；长计算后使用新的当前时间重新检查。"""
     now = time.monotonic_ns() if now_ns is None else now_ns

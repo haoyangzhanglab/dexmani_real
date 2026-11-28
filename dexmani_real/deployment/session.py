@@ -165,9 +165,15 @@ class PolicySession:
         }
         write_yaml(payload, self.output_dir / "run_config.yaml")
 
+    @staticmethod
+    def log_episode(result: EpisodeResult) -> None:
+        logger.info("第 %03d 段控制结束\nDuration: %.1f s\nEnd reason: %s\nDetails: %s\nSkipped slots: %d",
+                    result.index, result.duration_s, result.termination_reason,
+                    result.termination_details, result.skipped_slots)
+        level, text = format_recording_result(result.raw)
+        logger.log(level, "%s", text)
+
     def save_results(self):
-        if self.episode is not None:
-            self.episode.snapshot_result()
         if self.output_dir is None:
             return
         payload = dict(self.summary, errors=self.errors,
@@ -370,23 +376,19 @@ class PolicySession:
         errors = [] if failure is None else [("session", failure)]
         recording_errors: list[tuple[str, BaseException]] = []
         episode = self.episode
-        runtime_closed = False
         pending_model_close = None
 
-        def interrupted(stage, exc):
-            motion.request_emergency_stop()
-            errors.append((stage, exc))
-
         try:
-            with motion.cleanup_stage(errors, "shutdown"):
-                device_errors = close_runtime(motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
-                errors.extend(device_errors)
-                runtime_closed = not device_errors
+            device_errors: list[tuple[str, BaseException]] = []
+            with motion.cleanup_stage(device_errors, "runtime_cleanup"):
+                device_errors.extend(close_runtime(motion, self.robot, sensors=self.sensors, keyboard=self.keyboard))
+            errors.extend(device_errors)
         finally:
             try:
                 if episode is not None:
-                    with motion.cleanup_stage(recording_errors, "recording_finalize"):
-                        episode.finish_recording(on_interrupt=lambda exc: interrupted("recording_wait", exc))
+                    recording_errors = episode.recording.finish_on_shutdown(
+                        episode.result.termination_reason, session_errors=errors,
+                    )
             finally:
                 if self.model is not None:
                     with motion.cleanup_stage(errors, "model_close"):
@@ -400,30 +402,24 @@ class PolicySession:
                             try:
                                 wait((model_close,), timeout=remaining)
                             except KeyboardInterrupt as exc:
-                                interrupted("model_wait", exc)
+                                motion.request_emergency_stop()
+                                errors.append(("model_wait", exc))
                         model_close.result()
 
-        completion = episode.recording_completion if episode is not None else None
-        if completion is not None:
-            recording_errors.extend(completion.secondary_errors)
-        with motion.cleanup_stage(errors, "reporting"):
-            seen = set()
-            for stage, error in errors + recording_errors:
-                if id(error) in seen:
-                    continue
-                seen.add(id(error))
-                logger.error("policy %s failed", stage, exc_info=(type(error), error, error.__traceback__))
-            if completion is not None and completion.error is not None:
-                level, description = format_recording_result(completion.raw)
-                logger.log(level, "%s", description)
-
-        for stage, error in errors:
-            self.errors.append(error_detail(stage, error))
+        completion = episode.recording.completion if episode is not None else None
         if episode is not None:
             for stage, error in recording_errors:
                 episode.fail(stage, error)
+        trial_errors = episode.errors if episode is not None else []
+        errors = [(stage, exc) for stage, exc in errors if all(exc is not item for _, item in trial_errors)]
+        with motion.cleanup_stage(errors, "reporting"):
+            if episode is not None:
+                self.log_episode(episode.snapshot_result())
+            for stage, error in trial_errors + errors:
+                logger.error("policy %s failed", stage, exc_info=(type(error), error, error.__traceback__))
 
-        failed = bool(self.errors or any(result.errors for result in self.episodes) or motion.estop_request)
+        self.errors.extend(error_detail(stage, error) for stage, error in errors)
+        failed = bool(self.errors or trial_errors or any(result.errors for result in self.episodes) or motion.estop_request)
         self.summary["termination_reason"] = (
             "estop" if motion.estop_request else "failed" if failed
             else self.summary["termination_reason"] or "quit"
@@ -441,7 +437,7 @@ class PolicySession:
             with motion.cleanup_stage(errors, "reporting"):
                 logger.exception("policy results_write failed")
 
-        writer_pending = episode is not None and episode.recorder is not None and episode.recorder.writer_pending
+        writer_pending = episode is not None and episode.recording.writer_pending
         writer_timed_out = completion is not None and completion.timed_out
         timed_out = []
         if writer_pending and writer_timed_out:
@@ -449,10 +445,10 @@ class PolicySession:
         if pending_model_close is not None and not pending_model_close.done():
             timed_out.append("policy model")
         # 仍在排空的 writer 有自己的收尾期限。
-        if runtime_closed and timed_out and (not writer_pending or writer_timed_out):
+        if not device_errors and timed_out and (not writer_pending or writer_timed_out):
             cause = failure or (recording_errors or errors)[0][1]
             raise BackgroundShutdownTimeout(f"still active: {', '.join(timed_out)}") from cause
-        for _, error in errors + recording_errors:
+        for _, error in errors + trial_errors:
             if isinstance(error, SystemExit):
                 raise error
         return int(failed)
@@ -555,7 +551,7 @@ class PolicySession:
 
     def run_control_loop(self):
         robot = cast(Robot, self.robot)
-        while not self.runtime_state.motion.quit_requested:
+        while self.runtime_state.motion.accepts_operations:
             self.keyboard.allow_start()
             cancel_epoch = self.poll_operator()
             robot.service_idle()
@@ -566,34 +562,31 @@ class PolicySession:
             if cancel_epoch is None:
                 time.sleep(0.005)
                 continue
-            episode = self.episode = Rollout(
-                self.runtime_state, self.runtime, self.info, episode_cancel_epoch=cancel_epoch,
-                robot=self.robot, sensors=self.sensors, observations=self.observations,
-                action_mapper=self.action_mapper, model=self.model,
-                max_duration_s=self.max_duration_s,
-                index=len(self.episodes) + 1, output_dir=self.output_dir, record_raw=self.record_raw,
-                effective_parameters={**self.effective_parameters, "actual_processing": self.actual_processing},
-                camera_snapshot=self.camera_snapshot,
-            )
             try:
-                episode.run(poll_operator=self.poll_operator)
-            finally:
-                self.episodes.append(episode.result)
-            self.finish_episode()
-            result = episode.snapshot_result()
-            level, text = format_recording_result(result.raw)
-            status = "结束" if self.episode is None else "控制结束，资源收尾未完成"
-            logger.info("第 %03d 段%s\nDuration: %.1f s\nEnd reason: %s\nDetails: %s\nSkipped slots: %d",
-                        result.index, status, result.duration_s, result.termination_reason,
-                        result.termination_details, result.skipped_slots)
-            logger.log(level, "%s", text)
-            if result.started_utc is not None:
-                completed = sum(item.started_utc is not None for item in self.episodes)
-                if self.num_episodes is not None and completed >= self.num_episodes:
-                    self.runtime_state.motion.request_quit()
-            if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
+                episode = self.episode = Rollout(
+                    self.runtime_state, self.runtime, self.info, episode_cancel_epoch=cancel_epoch,
+                    robot=self.robot, sensors=self.sensors, observations=self.observations,
+                    action_mapper=self.action_mapper, model=self.model,
+                    max_duration_s=self.max_duration_s,
+                    index=len(self.episodes) + 1, output_dir=self.output_dir, record_raw=self.record_raw,
+                    effective_parameters={**self.effective_parameters, "actual_processing": self.actual_processing},
+                    camera_snapshot=self.camera_snapshot,
+                )
+            except BaseException:
+                self.runtime_state.freeze_trial()
+                raise
+            self.episodes.append(episode.result)
+            episode.run(poll_operator=self.poll_operator)
+            if self.num_episodes is not None and sum(e.started_utc is not None for e in self.episodes) >= self.num_episodes:
+                self.runtime_state.motion.request_quit()
                 break
-            if self.episode is None:
+            self.finish_episode()
+            if self.episode is not None:
+                break  # 退出或急停，最终关闭负责本段结果。
+            result = episode.snapshot_result()
+            self.save_results()
+            self.log_episode(result)
+            if self.runtime_state.motion.accepts_operations:
                 print("停止流程已完成；本轮观测历史与动作计划已清空。检查上方结束原因及录制结果后按 B 开始新轮，按需 H 回初始位；Q 退出。", flush=True)
 
     def finish_episode(self):
@@ -601,23 +594,16 @@ class PolicySession:
         episode = cast(Rollout, self.episode)
         model = cast(PolicyWorker, self.model)
         robot = cast(Robot, self.robot)
-        self.poll_operator()
-        if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
-            return
         try:
-            while True:
-                self.poll_operator()
-                robot.service_feedback()
-                if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
-                    return
-                if episode.finish_recording(wait=False):
-                    break
-                time.sleep(0.005)
+            if not episode.recording.finish_while_stopped(
+                episode.result.termination_reason, poll_operator=self.poll_operator, service_feedback=robot.service_feedback,
+            ):
+                return
             deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
             while model.future is not None:
                 self.poll_operator()
                 robot.service_feedback()
-                if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
+                if not self.runtime_state.motion.accepts_operations:
                     return
                 episode.poll_model()
                 if model.future is None:
@@ -626,10 +612,9 @@ class PolicySession:
                     raise TimeoutError("episode model task remains pending")
                 time.sleep(0.005)
         except BaseException as exc:
-            episode.fail("episode_finalize", exc)
+            episode.record_error("episode_finalize", exc)
             raise
         self.poll_operator()
-        if self.runtime_state.motion.quit_requested or self.runtime_state.motion.estop_request:
+        if not self.runtime_state.motion.accepts_operations:
             return
         self.episode = None
-        self.save_results()

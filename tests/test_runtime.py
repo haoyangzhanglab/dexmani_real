@@ -25,6 +25,7 @@ from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
     BackgroundShutdownTimeout,
     SensorWorkers,
+    TrialRecording,
     close_runtime,
 )
 from dexmani_real.runtime.observation import ObservationNeeds, read_observation
@@ -279,42 +280,39 @@ def recording_completion(*, failure=None, timed_out=False):
     )
 
 
-@pytest.mark.parametrize("kind", ["teleop", "policy"])
-def test_finished_thread_still_needs_final_recording_publication(teleop, policy_session, kind):
-    owner = teleop if kind == "teleop" else policy_session[1]
+def test_finished_thread_still_needs_final_recording_publication(state):
+    recording = TrialRecording(state)
     recorder = SimpleNamespace(
         # 模拟 finish 返回 None 后线程恰好退出；文件还未发布。
         writer_pending=False,
         finish=Mock(side_effect=[None, recording_completion()]),
     )
-    owner.recorder = recorder
+    recording.recorder = recorder
 
-    assert not owner.finish_recording(wait=False)
-    assert owner.recorder is recorder
-    assert owner.finish_recording(wait=False)
-    assert owner.recorder is None
+    assert not recording.finish("operator", wait=False)
+    assert recording.recorder is recorder
+    assert recording.finish("operator", wait=False)
+    assert recording.recorder is None
     assert recorder.finish.call_count == 2
 
 
-@pytest.mark.parametrize("kind", ["teleop", "policy"])
 @pytest.mark.parametrize("pending", [False, True])
-def test_failed_recording_releases_only_exited_writer(teleop, policy_session, kind, pending):
-    owner = teleop if kind == "teleop" else policy_session[1]
+def test_failed_recording_releases_only_exited_writer(policy_session, pending):
+    _, episode, _ = policy_session
     failure = OSError("write failed")
     completion = recording_completion(failure=failure, timed_out=pending)
     recorder = SimpleNamespace(
         writer_pending=pending, finish=Mock(return_value=completion),
         result=Mock(return_value={"status": "pending"}),
     )
-    owner.recorder = recorder
+    episode.recording.recorder = recorder
 
     with pytest.raises(OSError) as caught:
-        owner.finish_recording()
+        episode.recording.finish("operator")
 
     assert caught.value is failure
-    assert owner.recorder is (recorder if pending else None)
-    if kind == "policy":
-        assert owner.snapshot_result().raw == completion.raw
+    assert episode.recording.recorder is (recorder if pending else None)
+    assert episode.snapshot_result().raw == completion.raw
     recorder.result.assert_not_called()
 
 
@@ -327,7 +325,7 @@ def test_failed_recording_releases_only_exited_writer(teleop, policy_session, ki
 def test_policy_recording_failure_exits_session_and_saves_result(policy_session, stage, failure):
     session, episode, factory = policy_session
     completion = recording_completion(failure=failure)
-    episode.recorder = SimpleNamespace(
+    episode.recording.recorder = SimpleNamespace(
         writer_pending=False, finish=Mock(return_value=completion),
     )
 
@@ -349,7 +347,7 @@ def test_policy_recording_failure_exits_session_and_saves_result(policy_session,
     session.model.close.assert_called_once()
     assert session.runtime_state.motion.stop_signal.is_set()
     assert session.runtime_state.motion.estop_request == isinstance(failure, KeyboardInterrupt)
-    assert episode.recorder is None
+    assert episode.recording.recorder is None
     saved = json.loads((session.output_dir / "session_result.json").read_text())
     assert saved["termination_reason"] == ("estop" if isinstance(failure, KeyboardInterrupt) else "failed")
     [result] = saved["episodes"]
@@ -368,7 +366,7 @@ def test_policy_recording_wait_interrupt_preserves_finished_trial(policy_session
         assert session.runtime_state.motion.estop_request
         return recording_completion()
 
-    episode.recorder = SimpleNamespace(writer_pending=False, finish=finish)
+    episode.recording.recorder = SimpleNamespace(writer_pending=False, finish=finish)
 
     assert session.close() == 1
 
@@ -385,7 +383,7 @@ def test_policy_model_close_failure_preserves_finished_trial(policy_session):
     session.episodes.append(episode.result)
     episode.result.termination_reason = "operator"
     completion = recording_completion()
-    episode.recorder = SimpleNamespace(writer_pending=False, finish=Mock(return_value=completion))
+    episode.recording.recorder = SimpleNamespace(writer_pending=False, finish=Mock(return_value=completion))
     close = Future()
     close.set_exception(RuntimeError("model close failed"))
     session.model.close.return_value = close
@@ -413,14 +411,14 @@ def test_shutdown_reports_all_timed_out_background_tasks(policy_session, monkeyp
     recorder = SimpleNamespace(
         writer_pending=pending, finish=Mock(return_value=completion),
     )
-    episode.recorder = recorder
+    episode.recording.recorder = recorder
     session.model.close.return_value = Future()
     monkeypatch.setattr(module, "MODEL_SHUTDOWN_TIMEOUT_S", 0)
 
     message = "recording writer, policy model" if pending else "policy model"
     with pytest.raises(BackgroundShutdownTimeout, match=f"^still active: {message}$"):
         session.close()
-    assert episode.recorder is (recorder if pending else None)
+    assert episode.recording.recorder is (recorder if pending else None)
     session.model.close.assert_called_once()
     assert episode.result.duration_s == 2
     assert episode.result.termination_reason == "failed"
@@ -457,8 +455,8 @@ def test_teleop_recording_failure_exits_session_without_success_audio(teleop, st
     import dexmani_real.teleop.run as module
 
     failure = OSError("recording failed")
-    teleop.recorder = SimpleNamespace(
-        finish_request=None, writer_pending=False, finish=Mock(return_value=recording_completion(failure=failure)),
+    teleop.recording.recorder = SimpleNamespace(
+        writer_pending=False, finish=Mock(return_value=recording_completion(failure=failure)),
     )
 
     def start(epoch):
@@ -487,7 +485,7 @@ def test_teleop_recording_failure_exits_session_without_success_audio(teleop, st
     teleop.audio.close.assert_called_once()
     final_audio.assert_not_called()
     assert state.motion.stop_signal.is_set() and teleop.pending_termination_reason == "failed"
-    assert teleop.recorder is None
+    assert teleop.recording.recorder is None
     assert "save" not in [call.args[0] for call in teleop.audio.play.call_args_list]
 
 
@@ -548,7 +546,7 @@ def test_discard_survives_failure_before_event_poll(
 
         def prepare(poll_operator):
             rollout.started_ns = time.monotonic_ns()
-            rollout.recorder = recorder
+            rollout.recording.recorder = recorder
             press_discard(keys, session.robot)
 
         rollout.prepare = prepare
@@ -560,7 +558,7 @@ def test_discard_survives_failure_before_event_poll(
         def start(epoch):
             assert state.begin_trial(epoch)
             teleop.episode_cancel_epoch = epoch
-            teleop.recorder = recorder
+            teleop.recording.recorder = recorder
             press_discard(keys, teleop.robot)
             return True
 
@@ -595,7 +593,7 @@ def test_sigint_during_deferred_error_reporting_preserves_cleanup(
     def start(epoch):
         assert state.begin_trial(epoch)
         teleop.episode_cancel_epoch = epoch
-        teleop.recorder = recorder
+        teleop.recording.recorder = recorder
         return True
 
     def quit_session(timeout):
@@ -616,7 +614,7 @@ def test_sigint_during_deferred_error_reporting_preserves_cleanup(
     def interrupt_error_log(level, message, *args, **kwargs):
         if message == "teleop %s failed" and args == ("robot_close",):
             assert kwargs["exc_info"][1] is failure
-            assert recorder.completion.save and not recorder.writer_pending
+            assert recorder.completion.save and recorder.completion.reason == "quit" and not recorder.writer_pending
             teleop.keyboard.stop.assert_called_once()
             teleop.sensors.shutdown.assert_called_once()
             teleop.audio.close.assert_called_once()
@@ -641,7 +639,7 @@ def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, conn
     teleop.episode_cancel_epoch = robot.motion.cancel_epoch
     teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
     teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
-    teleop.recorder = Mock(submission_failures=[])
+    teleop.recording.recorder = Mock(submission_failures=[])
     teleop.controller.compute_target.return_value = (
         ActionResult(robot.arm_lower, robot.hand_upper), robot.arm_lower, 0,
     )
@@ -656,7 +654,7 @@ def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, conn
     assert mailbox.stop.is_set()
     assert teleop.termination_details[-1]["reason"] == "XHand command delivery unconfirmed after write CRC replies"
     teleop.controller.commit.assert_not_called()
-    teleop.recorder.append.assert_not_called()
+    teleop.recording.recorder.append.assert_not_called()
 
 
 @pytest.mark.parametrize("disk_failure", [False, True])
@@ -666,7 +664,7 @@ def test_teleop_submission_failure_record(teleop, episode_io, mailbox, monkeypat
     from dexmani_real.control.actions import ActionResult
 
     robot, row, recorder = episode_io("teleop")
-    teleop.robot, teleop.recorder = robot, recorder
+    teleop.robot, teleop.recording.recorder = robot, recorder
     teleop.episode_cancel_epoch = robot.motion.cancel_epoch
     teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
     teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
@@ -686,8 +684,8 @@ def test_teleop_submission_failure_record(teleop, episode_io, mailbox, monkeypat
     if disk_failure:
         monkeypatch.setattr("dexmani_real.data.recorder.write_json", Mock(side_effect=PermissionError("read-only")))
     teleop.request_episode_end("episode_failed", run_end_reason=RunEndReason.FAILED)
-    assert teleop.finish_recording()
-    raw = teleop.recording_completion.raw
+    assert teleop.recording.finish(teleop.pending_termination_reason)
+    raw = teleop.recording.completion.raw
     assert raw["status"] == "published" and raw["row_count"] == 1
     if disk_failure:
         assert raw["submission_persistence_error"]["message"] == "read-only"
@@ -825,3 +823,151 @@ def test_camera_read_propagates_first_callback_failure():
     with pytest.raises(OSError) as caught:
         camera.read(timeout_s=0)
     assert caught.value is first
+
+
+def test_policy_constructor_failure_closes_discard_window(policy_session):
+    session, _, factory = policy_session
+    factory.side_effect = ValueError("invalid episode metadata")
+
+    assert session.run() == 1
+    session.runtime_state.request_discard()
+    assert not session.runtime_state.freeze_trial()
+    assert not session.episodes
+    session.robot.prepare_streaming.assert_not_called()
+    assert session.errors[0]["message"] == "invalid episode metadata"
+
+
+def test_policy_stop_confirmation_failure_after_operator_end(policy_session):
+    session, episode, factory = policy_session
+    episode.step = lambda: episode.stop("operator input", run_end_reason=RunEndReason.OPERATOR)
+    duration_at_stop = []
+
+    def stop():
+        duration_at_stop.append(episode.result.duration_s)
+        raise RobotError("standstill unconfirmed")
+
+    session.robot.stop.side_effect = stop
+    assert session.run() == 1
+    factory.assert_called_once()
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    result, = saved["episodes"]
+    assert saved["errors"] == [] and saved["termination_reason"] == "failed"
+    assert result["termination_reason"] == "failed"
+    assert result["termination_details"] == "operator input"
+    assert duration_at_stop == [result["duration_s"]]
+    assert result["errors"] == [{"stage": "stop", "exception_type": "RobotError", "message": "standstill unconfirmed"}]
+
+
+def test_model_task_drains_before_idle_and_cannot_restore_old_episode(policy_session):
+    session, episode, _ = policy_session
+    state = session.runtime_state
+    assert state.begin_trial(state.motion.cancel_epoch)
+    session.episode = episode
+    session.episodes.append(episode.result)
+    episode.stop("operator input", run_end_reason=RunEndReason.OPERATOR)
+    model = session.model
+    model.future = Future()
+    session.keyboard.allow_start()
+    session.poll_operator = Mock(return_value=None)
+
+    def poll_model():
+        assert session.episode is episode
+        assert session.handle_command_batch(["b"]) is None
+        assert episode.recording.discard_requested is False
+        state.request_discard()
+        future = model.future
+        model.future = None
+        future.set_result(np.ones((2, 19)))
+        return future
+
+    model.poll = poll_model
+    session.finish_episode()
+    assert session.episode is None and model.future is None
+    assert episode.plan is None and episode.query is None
+    assert episode.result.raw is None and not episode.result.discard_requested
+
+
+def test_policy_failed_recorder_start_finalizes_before_session_exits(policy_session, monkeypatch):
+    session, episode, _ = policy_session
+    episode.prepare = Rollout.prepare.__get__(episode)
+    episode.start_observation = Mock(return_value=object())
+    episode.policy_info.task_name = "test"
+    session.model.warmed_up = True
+    error = OSError("writer open failed")
+    recorder = SimpleNamespace(
+        start=Mock(side_effect=error), writer_pending=False,
+        finish=Mock(return_value=recording_completion(failure=error)),
+    )
+    monkeypatch.setattr("dexmani_real.deployment.rollout.EpisodeRecorder", lambda *a, **kw: recorder)
+    assert session.run() == 1
+    session.robot.prepare_streaming.assert_not_called()
+    recorder.finish.assert_called_once()
+    assert episode.recording.recorder is None
+    assert episode.result.started_utc is None and episode.result.termination_reason == "preparation_failed"
+    assert episode.result.errors == [{"stage": "preparation", "exception_type": "OSError", "message": str(error)}]
+    session.runtime_state.request_discard()
+    assert not session.runtime_state.freeze_trial()
+
+
+def test_policy_control_fault_survives_hoi_teardown_and_physical_stop_failure(policy_session):
+    session, episode, _ = policy_session
+    episode.observations.needs = ObservationNeeds(hoi=True)
+    episode.step = Mock(side_effect=RobotError("device lost"))
+    episode._request_hoi = Mock(side_effect=OSError("HOI channel unavailable"))
+    session.robot.stop.side_effect = RobotError("stop unconfirmed")
+    assert session.run() == 1
+    saved = json.loads((session.output_dir / "session_result.json").read_text())
+    result, = saved["episodes"]
+    assert result["termination_reason"] == "failed"
+    assert saved["errors"] == []
+    assert [(e["stage"], e["message"]) for e in result["errors"]] == [
+        ("control", "device lost"), ("episode_stop", "HOI channel unavailable"), ("stop", "stop unconfirmed"),
+    ]
+    session.model.close.assert_called_once()
+
+
+def test_episode_limit_closes_devices_before_final_recording(policy_session):
+    session, episode, factory = policy_session
+    session.num_episodes = 1
+    episode.step = lambda: episode.stop("time budget", run_end_reason=RunEndReason.DURATION_COMPLETE)
+
+    def finish(**kwargs):
+        session.robot.close.assert_called_once()
+        session.keyboard.stop.assert_called_once()
+        session.sensors.shutdown.assert_called_once()
+        return recording_completion()
+
+    episode.recording.recorder = SimpleNamespace(writer_pending=False, finish=finish)
+    assert session.run() == 0
+    factory.assert_called_once()
+    result, = json.loads((session.output_dir / "session_result.json").read_text())["episodes"]
+    assert result["termination_reason"] == "duration_complete" and result["raw"]["status"] == "published"
+
+
+@pytest.mark.parametrize("app", ["teleop", "policy"])
+def test_stop_failure_propagates_inside_callers_exception_handler(app, teleop, policy_session, state):
+    _, episode, _ = policy_session
+    failure = RobotError("physical stop failed")
+    if app == "teleop":
+        def prepare(epoch):
+            teleop.episode_cancel_epoch = epoch
+            return False
+
+        teleop.start_episode = prepare
+        teleop.robot.stop.side_effect = failure
+
+        def run():
+            teleop.run_episode(state.motion.cancel_epoch)
+    else:
+        episode.step = lambda: episode.stop("operator input", run_end_reason=RunEndReason.OPERATOR)
+        episode.robot.stop.side_effect = failure
+
+        def run():
+            episode.run(poll_operator=lambda **kwargs: None)
+
+    try:
+        raise ValueError("already handled by caller")
+    except ValueError:
+        with pytest.raises(RobotError) as caught:
+            run()
+    assert caught.value is failure

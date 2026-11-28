@@ -244,3 +244,29 @@ python -m pip wheel --no-index --no-deps --no-build-isolation . --wheel-dir "$(m
 现有 Teleop/Keyboard/Replay 时序输出可用于匹配臂伺服和反馈；检查环缓冲覆盖窗口与 dropped。对未持久化的 SDK、策略或停止事件，在获准的人工试验中使用同步外部或控制器日志，缺字段的指标标为未测。[现有时序字段与汇总](../dexmani_real/runtime/teleop_timing.py)
 
 **阶段结论。** 在已审查的软件边界内，Robot 控制接口可作为后续实验生命周期工作的基础。复核未发现需要再次重构控制架构的阻塞项。实时调度、控制器实际保护、现场几何、跟踪与机械停止性能须经上述独立验收。Phase 1 在此收官。
+
+## Phase 2 试次生命周期
+
+基线为 `350574327bc5a219263be34416b61fff9f24ce3c`，实施前工作树干净。原先 TeleopLoop 与 Rollout 各自冻结 D、轮询 writer、保存完成结果和释放句柄。现在两条路径均由 SessionState 接纳试次并在最终运动准入时检查取消代次和停止信号。设备停稳后，TrialRecording 负责轮询操作员、服务反馈与调用 EpisodeRecorder.finish。最终退出时先经过 close_runtime 关闭 Robot、Keyboard 和 SensorWorkers，再完成剩余录制及模型或音频收尾。
+
+EpisodeRecorder 固定首次处置请求、CRC 和原截止时间，负责 Sidecar 和 Raw 文件。TrialRecording 保留尚须收尾的句柄和返回的完成结果。TeleopLoop 根据结果播放音频，Rollout 固定控制时长和停止详情，PolicySession 等 PolicyWorker 回收在途任务后才重新开放 B。
+
+设备替身复现了两个基线缺陷。已接纳试次的 Rollout 构造失败后，D 登记仍开放。已收到操作员停止后若物理停稳确认失败，会话失败但试次原因仍为 `operator`。现在构造异常直接冻结意图，停稳失败保留原始停止详情与控制时长并将试次标为失败。传播到会话的同一个试次异常只在试次结果中登记。另有故障组合回归验证控制错误、HOI 解除请求错误和停稳错误能同时追溯。Teleop 的退出清理错误反映在会话退出码和日志中，Raw 保留原试次结束原因。
+
+在现有 Conda `real_robot` 环境关闭 pytest 插件自动加载后实测。各行是独立运行，测试范围有重叠。
+
+| 工作树与命令范围 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 基线完整组 | 268 | 0 | 0 |
+| A，recorder、runtime、trial_intent、policy_rollout | 108 | 0 | 0 |
+| B，runtime、trial_intent、policy_startup、policy_rollout、motion_control、robot_commands、xarm_stop | 199 | 0 | 0 |
+| C，cli_shutdown、runtime、recorder、policy_startup、policy_rollout | 136 | 0 | 0 |
+| Phase 2 首轮，排除 test_pose_tracking.py | 257 | 0 | 0 |
+| Phase 2 首轮，含可选跟踪后端 | 277 | 0 | 0 |
+| 上下游复核后，排除 test_pose_tracking.py | 260 | 0 | 0 |
+| 上下游复核后，含可选跟踪后端 | 280 | 0 | 0 |
+
+最终 Ruff 通过，mypy 按 `--explicit-package-bases --ignore-missing-imports --check-untyped-defs dexmani_real scripts` 检查 94 个文件通过。collect_teleop 与 run_policy 各自的 `--help` 和 `--print-config` 均返回 0。另在独立临时目录构建离线 wheel，核对其中 82 个 Python 模块及标定文件与当前工作树的内容，解包后成功导入两个应用入口。物理运动及实际停稳效果仍属前述真机验收范围。
+
+
+上下游复核新增 6 个回归用例，合并了 3 个仅更换应用夹具、实际执行相同共享录制方法的重复用例。调用方已捕获的异常曾导致控制 tick 误置停止、漏记 Raw 行或试次停稳失败未向上传播。现在只处理本次控制或停稳操作产生的异常。达到策略试次数上限后直接进入设备优先的会话关闭。Raw writer 和 reader 共用最终结束原因检查，空原因或尚未完成的标记会保留在暂存目录并报告失败。

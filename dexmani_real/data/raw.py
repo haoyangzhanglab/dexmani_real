@@ -92,6 +92,12 @@ CAMERA_TIMING_FIELDS = ("camera_ns", "camera_sequence")
 CAMERA_TIMING_DTYPE = np.dtype([(name, TIMING_ROW_DTYPE[name]) for name in CAMERA_TIMING_FIELDS])
 
 
+def _termination_reason(reason: object, path: Path) -> str:
+    if not isinstance(reason, str) or not reason or reason == "recording_incomplete":
+        raise RawDataError(f"Raw {path}: invalid termination_reason {reason!r}")
+    return reason
+
+
 def validate_task_label(task_label) -> None:
     if (
         not isinstance(task_label, str)
@@ -374,7 +380,8 @@ class RawWriter:
         self.row_times[self.frame_count : end] = cast(np.ndarray, self.timing_rows)[:count]
         self.frame_count = end
 
-    def finish(self, reason, *, recording_truncated_reason=None, xhand_crc_counts: dict[str, int]):
+    def finish(self, reason: str | None, *, recording_truncated_reason=None, xhand_crc_counts: dict[str, int]):
+        reason = _termination_reason(reason, self.path)
         self.flush()
         if recording_truncated_reason is not None:
             self.meta.attrs["recording_truncated_reason"] = recording_truncated_reason
@@ -475,9 +482,7 @@ class RawReader:
         self._hoi_file = None
         self.data_file = h5py.File(self.path / "data.h5", "r")
         try:
-            reason = self.meta.get("termination_reason")
-            if not isinstance(reason, str) or not reason or reason == "recording_incomplete":
-                raise RawDataError(f"Raw {self.path}: invalid termination_reason {reason!r}")
+            _termination_reason(self.meta.get("termination_reason"), self.path)
             rows = self.data_file["timing/rows"]
             if not isinstance(rows, h5py.Dataset) or rows.ndim != 1 or rows.dtype != TIMING_ROW_DTYPE:
                 raise RawDataError(
