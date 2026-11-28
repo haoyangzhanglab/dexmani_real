@@ -571,7 +571,8 @@ def test_repeated_hoi_hold_drains_worker_before_reset_and_new_segment(control, m
         SimpleNamespace(hoi={"timestamp_ns": clock.now} if available else None), object(),
     )
     rollout.observations.project = lambda row: row.hoi["timestamp_ns"]
-    model = Mock()
+    model = Mock(info=SimpleNamespace(observation_fields=("object_pointcloud",)))
+    model.agent.normalization_dims = {"object_pointcloud": 3}
     gate = Event()
     histories = []
 

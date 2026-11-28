@@ -32,7 +32,17 @@ class PolicyWorker:
 
     def _load(self):
         self.model = self.factory()
-        return self.model.info
+        info = self.model.info
+        for field, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
+            if field in info.observation_fields:
+                required = self.model.agent.normalization_dims[field]
+                if required > available:
+                    raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
+        if "point_cloud" in info.observation_fields:
+            cloud = (info.data_processing or {}).get("point_cloud")
+            if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
+                raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
+        return info
 
     def load(self):
         self._submit(self._load)

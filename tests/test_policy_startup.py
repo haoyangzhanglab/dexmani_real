@@ -22,7 +22,7 @@ from dexmani_real.runtime.observation import ObservationNeeds
 
 
 def test_invalid_raw_task_label_stops_before_device_setup(tmp_path, monkeypatch):
-    model = Mock(info=SimpleNamespace(task_name=' '))
+    model = Mock(info=SimpleNamespace(task_name=' ', observation_fields=()))
     monkeypatch.setitem(sys.modules, 'dexmani_policy.deployment', SimpleNamespace(load_policy=lambda *a, **kw: model))
     session = PolicySession(RealConfig(), 'model.pt', record_raw=True, output_root=tmp_path)
     session.keyboard = Mock()
@@ -134,7 +134,7 @@ def test_failed_warmup_never_starts_motion_or_marks_ready(preparation, failure):
 def test_policy_worker_first_prediction_still_resets_episode():
     events = []
     runtime = SimpleNamespace(
-        info=SimpleNamespace(n_obs_steps=1),
+        info=SimpleNamespace(n_obs_steps=1, observation_fields=()),
         warmup=lambda obs, **kw: events.append('warmup'),
         reset_episode=lambda: events.append('reset'),
         predict=lambda obs, **kw: events.append('predict'),
@@ -287,3 +287,90 @@ def test_zero_monotonic_origin_starts_duration_budget(preparation):
     assert rollout.duration_expired()
     assert rollout.result.duration_s == .25
     assert rollout.result.termination_reason == "duration_complete"
+
+
+def test_processing_notes_distinguish_calibration_distribution_and_missing():
+    from dexmani_real.deployment.preflight import processing_notes
+    from dexmani_real.perception.pointcloud import pointcloud_metadata
+
+    info = SimpleNamespace(observation_fields=("point_cloud", "hand_pointcloud"), data_processing=None)
+    config = RealConfig()
+    actual = pointcloud_metadata(info.observation_fields, config.pointcloud, config.hand_pointcloud, (0, 0, 1, 0))
+    assert all("无法确认" in line for line in processing_notes(info, actual))
+    info.data_processing = {"point_cloud": {**actual["point_cloud"], "table_plane_abcd": [0, 0, 1, .01],
+                                            "config": {**actual["point_cloud"]["config"], "num_points": 16}}}
+    notes = processing_notes(info, actual)
+    assert any("num_points" in line and "观测分布" in line for line in notes)
+    assert any("table_plane_abcd" in line and "现场标定" in line for line in notes)
+    assert any("hand_pointcloud" in line and "无法确认" in line for line in notes)
+
+
+@pytest.mark.parametrize(("field", "channels", "processing", "message"), [
+    ("hand_pointcloud", 6, None, "requires 6 channels"),
+    ("point_cloud", 3, {"point_cloud": {"xyz_unit": "cm"}}, "checkpoint=cm, Real=m"),
+])
+def test_incompatible_cloud_model_stops_before_devices(monkeypatch, field, channels, processing, message):
+    model = Mock(info=SimpleNamespace(observation_fields=(field,), data_processing=processing))
+    model.agent.normalization_dims = {field: channels}
+    monkeypatch.setitem(sys.modules, "dexmani_policy.deployment", SimpleNamespace(load_policy=lambda *a, **kw: model))
+    session = PolicySession(RealConfig(), "unused.pt")
+    session.keyboard = Mock()
+    session.start_devices = Mock()
+    assert session.run() == 1
+    [failure] = session.errors
+    assert message in failure["message"]
+    session.start_devices.assert_not_called()
+    model.close.assert_called_once()
+
+
+@pytest.mark.parametrize("hoi", [False, True], ids=["scene", "hoi"])
+def test_recorded_camera_can_be_newer_than_paired_model_rgb(hoi, state):
+    from dexmani_real.data.raw import TIMING_ROW_DTYPE, encode_timing_row
+    from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+    from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
+
+    channels = SensorChannels(get_context("spawn"), camera=CameraConfig(width=16, height=16),
+                              pointcloud_num_points=None if hoi else 4, hoi=hoi, include_derived_rgb=True)
+    rgb = np.full((16, 16, 3), 11, np.uint8)
+    depth = np.ones((16, 16), np.uint16)
+    channels.camera_ring.write(rgb=rgb, depth=depth, timestamp_ns=100)
+    packet = {'timestamp_ns': 100, 'source_camera_sequence': 1, 'rgb': rgb}
+    if hoi:
+        channels.hoi_request.write(episode_id=1, after_sequence=0, after_ns=0)
+        channels.hoi_ring.write(**packet, episode_id=1, object_pointcloud=np.ones((1024, 3)))
+    else:
+        channels.pointcloud_ring.write(**packet, point_cloud=np.ones((4, 6)))
+    channels.camera_ring.write(rgb=rgb+1, depth=depth+1, timestamp_ns=200)
+    config = RealConfig(execution=ExecutionConfig(control_dt_s=.05, action_steps=1))
+    feedback = SimpleNamespace(arm=np.zeros(1, ARM_STATE_DTYPE), hand=np.zeros(1, HAND_STATE_DTYPE))
+    robot = SimpleNamespace(read_state=Mock(return_value=feedback), hand_config=config.hand)
+    needs = ObservationNeeds(camera_fields=("rgb",), hoi=hoi, point_cloud=not hoi)
+    rollout = Rollout(state, config, SimpleNamespace(n_obs_steps=1, future_steps=4),
+                      episode_cancel_epoch=0, robot=robot, sensors=SimpleNamespace(channels=channels),
+                      observations=SimpleNamespace(needs=needs), action_mapper=None, model=None,
+                      max_duration_s=None, index=1, output_dir=None, record_raw=True, effective_parameters={})
+    model, raw = rollout.read_observations()
+    robot.read_state.assert_called_once()
+    assert model.arm is raw.arm and model.camera["ring_sequence"] == 1
+    assert model.camera["timestamp_ns"] == 100
+    assert np.all((model.hoi["object_pointcloud"] if hoi else model.point_cloud) == 1)
+    np.testing.assert_array_equal(model.camera["rgb"], rgb)
+    np.testing.assert_array_equal(raw.camera["rgb"], rgb+1)
+    timing = np.array(encode_timing_row(raw), dtype=TIMING_ROW_DTYPE)
+    assert timing["camera_sequence"] == 2 and timing["camera_ns"] == 200
+
+
+@pytest.mark.parametrize("train_removes,live_removes", [(False, True), (True, False), (False, False)])
+def test_only_active_table_processing_is_compared(train_removes, live_removes):
+    from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
+    from dexmani_real.deployment.preflight import processing_notes
+    from dexmani_real.perception.pointcloud import pointcloud_metadata
+
+    fields = ("point_cloud",)
+    hand = HandCloudConfig()
+    training = pointcloud_metadata(fields, PointCloudConfig(remove_table=train_removes, table_margin_m=.05),
+                                   hand, (0, 0, 1, -.1))
+    actual = pointcloud_metadata(fields, PointCloudConfig(remove_table=live_removes), hand, (0, 0, 1, 0))
+    notes = processing_notes(SimpleNamespace(observation_fields=fields, data_processing=training), actual)
+    assert len(notes) == int(train_removes != live_removes)
+    assert all("remove_table" in note for note in notes)

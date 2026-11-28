@@ -31,12 +31,13 @@ from dexmani_real.deployment.inference import (
 )
 from dexmani_real.deployment.observation import ObservationBuilder
 from dexmani_real.deployment.preflight import (
-    collect_data_processing,
+    processing_notes,
     resolve_deployment_config,
 )
 from dexmani_real.deployment.rollout import EpisodeResult, Rollout, utc_now
 from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.perception.hoi import build_tracking_config, load_hoi_task
+from dexmani_real.perception.pointcloud import pointcloud_metadata
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HomeTimeout,
@@ -139,6 +140,7 @@ class PolicySession:
                 "d": self.runtime_state.request_discard, "q": self.runtime_state.motion.request_quit,
             },
         )
+        self.processing_notes: list[str] = []
         self.robot: Robot | None = None
         self.model: PolicyWorker | None = None
         self.episode: Rollout | None = None
@@ -154,6 +156,7 @@ class PolicySession:
             "effective_parameters": self.effective_parameters,
             "training_processing": self.info.data_processing,
             "actual_processing": self.actual_processing,
+            "processing_notes": self.processing_notes,
             "camera_calibration_path": (str(self.camera_calibration_path or CAMERAS_PATH)
                                         if camera is not None and camera.T_xarm_base_from_color is not None else None),
             "effective_camera": camera_metadata(camera) if camera is not None else None,
@@ -237,9 +240,12 @@ class PolicySession:
             self.hoi_tracking = build_tracking_config(self.runtime.hoi_tracking)
         if needs.point_cloud and self.runtime.pointcloud.remove_table:
             self.table_plane_abcd = load_table_plane(self.runtime.environment.table_plane_path)
-        self.actual_processing = collect_data_processing(
-            self.info, self.runtime, table_plane_abcd=self.table_plane_abcd,
+        self.actual_processing = pointcloud_metadata(
+            self.info.observation_fields, self.runtime.pointcloud, self.runtime.hand_pointcloud, self.table_plane_abcd,
         )
+        self.processing_notes = processing_notes(self.info, self.actual_processing)
+        for note in self.processing_notes:
+            logger.warning("%s", note)
         camera_required = needs.camera_worker or self.record_raw or self.observations.camera_static
         if camera_required:
             self.runtime.camera.validate()

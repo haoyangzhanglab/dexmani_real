@@ -13,7 +13,6 @@ from typing import cast
 
 os.environ.setdefault("RUST_LOG", "error")
 
-import cv2
 import numpy as np
 
 from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
@@ -22,7 +21,7 @@ from dexmani_real.data.raw import (
     TACTILE_FINGER_ORDER,
     RawReader,
 )
-from dexmani_real.geometry.camera import init_undistort_maps, remap_image
+from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pinhole_rgb
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
 from dexmani_real.perception.pointcloud import PointCloudProcessor
@@ -264,8 +263,8 @@ class EpisodeVisualizer:
         depth = self.depth[step_idx]
         depth_scale_m = cast(float, self.camera_model.depth_scale_m)
         log_rgbd(
-            remap_image(rgb, self.image_maps, interpolation=cv2.INTER_LINEAR),
-            remap_image(depth, self.image_maps, interpolation=cv2.INTER_NEAREST),
+            pinhole_rgb(rgb, self.image_maps),
+            pinhole_depth(depth, self.image_maps),
             depth_scale_m=depth_scale_m,
             depth_range_m=(0, 10000 * depth_scale_m),
         )

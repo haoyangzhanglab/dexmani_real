@@ -111,15 +111,24 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
     )
 
 
-def remap_image(
-    image: np.ndarray,
-    maps: tuple[np.ndarray, np.ndarray] | None,
-    *,
-    interpolation: int,
-) -> np.ndarray:
-    if maps is None:
-        return image
-    return cv2.remap(image, maps[0], maps[1], interpolation)
+def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    return rgb if maps is None else cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
+
+
+def pinhole_depth(depth: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
+    """按最近邻保留原始 uint16 计数。"""
+    return depth if maps is None else cv2.remap(depth, *maps, interpolation=cv2.INTER_NEAREST)
+
+
+def camera_features(
+    *, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None,
+) -> dict[str, np.ndarray]:
+    values = {}
+    if intrinsic is not None:
+        values["camera_intrinsic"] = np.asarray(intrinsic, dtype=np.float32).ravel()
+    if base_from_color is not None:
+        values["camera_extrinsic"] = camera_extrinsic_cv(base_from_color)
+    return values
 
 
 def camera_extrinsic_cv(T_xarm_base_from_color: np.ndarray) -> np.ndarray:

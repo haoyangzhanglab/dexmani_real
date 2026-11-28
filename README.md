@@ -77,7 +77,7 @@ Joint 策略裁剪臂目标并拒绝越界手目标；EEF 策略和 VR 限制基
 
 1. **标定与示教**。标定相机外参与 VR 朝向，遥操作采集 Raw 示教。
 2. **构建训练数据**。需要手物交互（HOI）观测时，准备物体模板并对 Raw 进行离线标注。按训练所需的模态导出 Zarr。
-3. **训练与评估**。配套项目从 Zarr 训练策略。本仓库按 Checkpoint 构建观测，调度预测动作并进行真机闭环评估。
+3. **训练与评估**。各字段的来源、单位、点序和编解码误差见[模型输入契约](docs/data.md#图像与模型输入)。配套项目从 Zarr 训练策略。本仓库按 Checkpoint 构建观测，调度预测动作并进行真机闭环评估。
 4. **检查与回放**。通过可视化检查记录，也可选择目标完整的 Raw 连续段，在机器人上重发原始关节目标。
 
 ### 安装与入口
@@ -118,7 +118,7 @@ python -m pip install -e './third_party/cordvip_geometry[cloud]'
 | [control](dexmani_real/control/) | 动作映射、IK 及其提交参考计算、碰撞检查。 |
 | [teleop](dexmani_real/teleop/) | VR 重定向、键盘点动和示教录制流程。 |
 | [geometry](dexmani_real/geometry/) | 相机几何、运动学、位姿和表面采样。 |
-| [perception](dexmani_real/perception/) | 场景与手部点云、HOI 任务模板、跟踪和坐标变换。 |
+| [perception](dexmani_real/perception/) | 在线与导出共用的实测关节特征、场景与手部点云，以及 HOI 模板和跟踪。 |
 | [data](dexmani_real/data/) | 记录与读取 Raw，关联 HOI 标注，导出 Zarr。 |
 | [deployment](dexmani_real/deployment/) / [replay](dexmani_real/replay/) | 策略观测与推理、单段动作调度、多段评估，或按记录顺序回放关节目标。 |
 | [config](dexmani_real/config/) | 组织设备、标定来源与运动约束等实验配置。 |

@@ -16,6 +16,10 @@
 
 两次完整运行均为 0 失败、0 跳过。环境为 Linux x86-64、Conda `real_robot`、Python 3.10.20、pytest 9.1.1、NumPy 1.26.4、Ruckig 0.17.3、h5py 3.16.0，使用下文 D 的 pytest 环境变量与参数。Ruff 0.16.8 在两阶段的修改文件中均报告 XHand 断开清理的三处既有 BLE001；已与 `9ae13a2` 逐项核对。Phase 1B 复核还对生产代码及脚本运行了 mypy（含未标注函数体，94 个文件通过），离线构建 wheel 并逐文件核对了 82 个包内模块与标定文件。验证使用模拟 SDK、真实邮箱和文件输出，物理运动与停稳仍需真机测量。[提交失败记录](data.md#提交失败记录)
 
+### Phase 4 特征计算与文件边界
+
+模型线程堆叠历史，导出端读取有界块，两者均调用 `measured_features`；每个执行入口独占其 FK 实例。动作目标的 FK 在离线分段保持后单独计算。RGB 映射与相机模型字段共用 geometry.camera，在线缓存由 ObservationBuilder 持有。场景点云由 worker 或导出循环逐帧调用 PointCloudProcessor。导出和部署通过 `pointcloud_metadata` 记录实际使用的点云配置和滤波参数。64 MiB 是分块估算预算，进程内存还包含算子临时数组及库资源。[字段和真实文件验证](data.md#图像与模型输入)
+
 ## A. 实际调用链及所有权
 
 ```mermaid

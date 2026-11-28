@@ -58,7 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Defaults to all Raw-derived fields, plus object_pointcloud if every selected episode "
             "has hoi.h5. RGB/depth use the fixed-K pinhole grid. "
-            "action and action_ee hold confirmed joint targets within each segment and fill "
+            "action and action_ee hold fully submitted joint targets within each segment and fill "
             "leading rows from the segment's first joint feedback. Joint observations and their FK "
             "geometry use measured joints from each Raw row. HOI clouds use annotations for those rows."
         ),

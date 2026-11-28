@@ -11,9 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
-from typing import Any
 
-import cv2
 import numpy as np
 import zarr
 
@@ -31,17 +29,22 @@ from dexmani_real.data.raw import (
     validate_task_label,
 )
 from dexmani_real.geometry.camera import (
-    camera_extrinsic_cv,
+    camera_features,
     depth_scales_match,
     init_undistort_maps,
     parse_camera_matrix,
-    remap_image,
+    pinhole_depth,
+    pinhole_rgb,
     validate_distortion_model,
 )
-from dexmani_real.geometry.kinematics import ArmFK, HandFK, eef_poses
+from dexmani_real.geometry.kinematics import eef_poses
 from dexmani_real.geometry.pose import EEF_POSE_DIM, encode_eef_pose
-from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
-from dexmani_real.perception.pointcloud import PointCloudProcessor, processing_metadata
+from dexmani_real.perception.features import (
+    ARM_OBSERVATION_FK_FIELDS,
+    create_geometry,
+    measured_features,
+)
+from dexmani_real.perception.pointcloud import PointCloudProcessor, pointcloud_metadata
 from dexmani_real.robot.model import (
     ARM_DOF,
     HAND_DOF,
@@ -86,9 +89,6 @@ FIELD_INPUTS = {
     "object_pointcloud": ("object_pointcloud",),
 }
 
-HAND_FK_FIELDS = {"fingertip_xyz", "hand_pointcloud"}
-ARM_OBSERVATION_FK_FIELDS = {"eef_pose", *HAND_FK_FIELDS}
-
 
 def resolve_fields(fields, episodes):
     if fields is None:
@@ -105,7 +105,7 @@ def resolve_fields(fields, episodes):
 def export_camera(reader, fields):
     """读取所选字段需要的相机参数，并为图像输出初始化映射。"""
     names = set(fields)
-    parameters = {}
+    matrix = transform = None
     snapshot = None
     image_maps = None
     if names & {"rgb", "depth", "point_cloud"}:
@@ -122,13 +122,12 @@ def export_camera(reader, fields):
             validate_distortion_model(snapshot.color.distortion_model)
     if "camera_intrinsic" in names:
         if snapshot is not None:
-            matrix = snapshot.color.matrix(dtype=np.float32)
+            matrix = snapshot.color.matrix()
         else:
-            matrix = parse_camera_matrix(reader.meta["camera_color_intrinsics"]).astype(np.float32)
-        parameters["camera_intrinsic"] = matrix.ravel()
+            matrix = parse_camera_matrix(reader.meta["camera_color_intrinsics"])
     if "camera_extrinsic" in names:
         transform = snapshot.T_xarm_base_from_color if snapshot is not None else decode_camera_extrinsic(reader.meta)
-        parameters["camera_extrinsic"] = camera_extrinsic_cv(transform)
+    parameters = camera_features(intrinsic=matrix, base_from_color=transform)
     return {"snapshot": snapshot, "image_maps": image_maps, "parameters": parameters}
 
 
@@ -166,11 +165,15 @@ def iter_canonical_blocks(
 ):
     frames = reader.num_frames
     fields = specs.keys()
-    observation_fk = bool(ARM_OBSERVATION_FK_FIELDS.intersection(fields))
-    fk_joint_fields = ["arm_qpos"] if observation_fk else []
+    fk_joint_fields = ["arm_qpos"] if ARM_OBSERVATION_FK_FIELDS.intersection(fields) else []
     if hand_fk is not None:
         fk_joint_fields.append("hand_qpos")
     row_bytes = sum(int(np.prod(shape)) * dtype.itemsize for shape, dtype in specs.values())
+    # 这些 Raw 列已经具有模型尺度，只需按所选字段转交。
+    direct_inputs = {
+        name: FIELD_INPUTS[name][0]
+        for name in fields & {"finger_tactile_force", "taxel_tactile_force", "object_pointcloud"}
+    }
     processor = None
     if "point_cloud" in fields:
         snapshot = camera["snapshot"]
@@ -198,7 +201,7 @@ def iter_canonical_blocks(
             if invalid.any():
                 row = start + int(np.flatnonzero(invalid)[0])
                 raise RawDataError(f"{name}: nonfinite values at row {row}")
-        block: dict[str, np.ndarray] = {}
+        block: dict[str, np.ndarray] = {name: raw[source] for name, source in direct_inputs.items()}
         if images is not None:
             if "rgb" in fields:
                 block["rgb"] = np.empty((count, *specs["rgb"][0]), dtype=np.uint8)
@@ -208,9 +211,7 @@ def iter_canonical_blocks(
                 with raw_input():
                     raw_rgb = next(images)
                 if "rgb" in fields:
-                    block["rgb"][offset] = remap_image(
-                        raw_rgb, camera["image_maps"], interpolation=cv2.INTER_LINEAR,
-                    )
+                    block["rgb"][offset] = pinhole_rgb(raw_rgb, camera["image_maps"])
                 if processor is not None:
                     cloud = processor.process(raw["depth"][offset], raw_rgb)
                     if not len(cloud):
@@ -218,10 +219,7 @@ def iter_canonical_blocks(
                     block["point_cloud"][offset] = cloud
                     del cloud
                 del raw_rgb
-        if "object_pointcloud" in fields:
-            block["object_pointcloud"] = raw["object_pointcloud"]
-        if "joint_state" in fields:
-            block["joint_state"] = np.concatenate((raw["arm_qpos"], raw["hand_qpos"]), axis=1, dtype=np.float32)
+        block.update(measured_features(fields, raw, arm_fk=arm_fk, hand_fk=hand_fk, hand_cloud=hand_cloud))
         if action_targets is not None:
             targets = action_targets[start:end]
             if "action" in fields:
@@ -231,19 +229,6 @@ def iter_canonical_blocks(
                 block["action_ee"] = np.concatenate(
                     (encode_eef_pose(poses), targets[:, ARM_DOF:]), axis=1, dtype=np.float32,
                 )
-        if observation_fk:
-            poses = eef_poses(raw["arm_qpos"], arm_fk=arm_fk)
-            if "eef_pose" in fields:
-                block["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
-            if hand_fk is not None:
-                block.update(hand_geometry(
-                    poses, raw["hand_qpos"], arm_fk=arm_fk, hand_fk=hand_fk,
-                    hand_cloud=hand_cloud, include_fingertips="fingertip_xyz" in fields,
-                ))
-        for name, source in (("finger_tactile_force", "hand_contact"), ("taxel_tactile_force", "hand_tactile_force")):
-            if name in fields:
-                # Raw 已为 SDK / 255；导出只复制，不再次缩放。
-                block[name] = raw[source]
         for name, values in camera["parameters"].items():
             block[name] = np.broadcast_to(values, (count, values.size))
         if "depth" in fields:
@@ -251,9 +236,7 @@ def iter_canonical_blocks(
             if maps is not None:
                 # 点云已消费原始 depth，现在可以复用独占块。
                 for index in range(count):
-                    raw["depth"][index] = remap_image(
-                        raw["depth"][index], maps, interpolation=cv2.INTER_NEAREST,
-                    )
+                    raw["depth"][index] = pinhole_depth(raw["depth"][index], maps)
             block["depth"] = raw["depth"]
         yield block
         del raw, block
@@ -357,12 +340,7 @@ def export_zarr(
         processing.pointcloud.validate()
         if processing.pointcloud.remove_table:
             processing = replace(processing, table_plane_abcd=normalize_table_plane(processing.table_plane_abcd))
-    arm_fk = ArmFK() if "action_ee" in fields or ARM_OBSERVATION_FK_FIELDS.intersection(fields) else None
-    hand_fk = hand_cloud = None
-    if HAND_FK_FIELDS.intersection(fields):
-        hand_fk = HandFK()
-        if "hand_pointcloud" in fields:
-            hand_cloud = HandPointCloud(hand_fk, processing.hand_pointcloud.num_points)
+    arm_fk, hand_fk, hand_cloud = create_geometry(fields, processing.hand_pointcloud.num_points)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
     ends: list[int] = []
@@ -417,11 +395,7 @@ def export_zarr(
                 logger.warning("Rejected Raw %s: %s", episode, exc)
         if not ends:
             raise ValueError(f"all Raw episodes rejected: {rejected}")
-        metadata: dict[str, dict[str, Any]] = {}
-        if "point_cloud" in fields:
-            metadata["point_cloud"] = processing_metadata(processing.pointcloud, processing.table_plane_abcd)
-        if "hand_pointcloud" in fields:
-            metadata["hand_pointcloud"] = {"num_points": processing.hand_pointcloud.num_points}
+        metadata = pointcloud_metadata(fields, processing.pointcloud, processing.hand_pointcloud, processing.table_plane_abcd)
         if "object_pointcloud" in fields and {"arm_qpos", "hand_qpos"}.intersection(inputs):
             metadata["object_pointcloud"] = {"joint_state_source": "raw_observation_row"}
         selection = {"rejected_episodes": rejected, "excluded_episodes": sorted(excluded)}

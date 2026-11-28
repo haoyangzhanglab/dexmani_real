@@ -54,7 +54,41 @@ python -m json.tool episode_001.submission-failures.json
 
 ## 图像与模型输入
 
-场景点云从原始 RGB-D 生成。策略中的 RGB 与 Zarr 中的 RGB、深度统一使用针孔图像几何。
+下表给出单行数组。在线历史与 Zarr 在最前面增加时间轴。除 RGB 和 depth 外，输出均为 float32。关节 FK 直接使用 float64 实测值或目标值。
+
+| 字段 | 每行 shape | 来源、顺序和单位 | 入口 |
+|---|---|---|---|
+| `joint_state` | [19] | 实测 xArm J1–J7 后接 XHand SDK 12 轴，rad | 在线、导出 |
+| `eef_pose` | [9] | 实测臂 FK，基座系 custom_eef_link 的 XYZ（米）、旋转矩阵第一列、第二列 | 在线、导出 |
+| `fingertip_xyz` | [5,3] | 实测臂手 FK，含手基座安装变换，依拇、食、中、无名、小指排列，基座系米 | 在线、导出 |
+| `hand_pointcloud` | [N_hand,3] | 各 link 的局部模板经实测 FK 变换；保留分段与点序，基座系米 | 在线、导出 |
+| `finger_tactile_force` | [5,3] | 五指 SDK calc_force，fx/fy/fz，反馈缓存已除以 255 | 在线、导出 |
+| `taxel_tactile_force` | [5,120,3] | 同一指序，每指按 SDK raw_force 的 taxel 顺序，fx/fy/fz，同一尺度 | 在线、导出 |
+| `rgb` | [H,W,3] uint8 | 彩色相机 RGB，固定 K 的针孔网格，线性插值 | 在线、导出 |
+| `depth` | [H,W] uint16 | 对齐彩色相机的深度计数，最近邻映射至针孔网格；每计数对应米数见 depth_scale_m_per_unit | 导出 |
+| `camera_intrinsic` | [9] | 针孔 K 按行展开，焦距与主点为像素 | 在线、导出 |
+| `camera_extrinsic` | [12] | 记录的 color optical→base 刚体变换取逆，base→color optical 的 3×4 按行展开，平移为米 | 在线、导出 |
+| `point_cloud` | [N_scene,6] | 同一原始畸变网格的对齐 RGB-D，深度计数乘一次尺度，基座系 XYZ 米及 RGB [0,1] | 在线场景云 worker、导出 |
+| `object_pointcloud` | [1024,3] | 模板按物体姿态变换，基座系 XYZ 米，保留物体分段及点序 | 在线有效跟踪结果、离线逐行 HOI |
+| `action` | [19] | 最近完整提交的分段保持臂手目标，顺序同 joint_state，rad | 训练标签 |
+| `action_ee` | [21] | 保持目标的臂 FK（同 eef_pose 编码）后接 12 个手关节目标，rad | 训练标签 |
+
+触觉读取可应用已验证的无接触偏置。反馈缓存为两种通道分别保存逐指来源时刻，录制行保存各通道最早指时刻。过期指失效，所需触觉须五指均有效；SDK / 255 仅表示设备数值尺度。关节、触觉和点云在导出时要求所选浮点字段有限，场景云为空或 HOI 存在无效行会拒绝整条示教。在线 worker 仅发布有效派生结果，最近一次发布的使用期限由原始来源时刻决定。
+
+### 真实文件对照
+
+`tests/test_feature_roundtrip.py` 写入五行、两个连续段的 Raw，实际编码和解码视频，再导出 Zarr。非单位外参、非零畸变和 0.00025 m/count 深度尺度下，以解码后的 RGB-D 运行在线特征计算，全部共同字段与 Zarr 逐元素相等。安装版策略在关闭训练增强的 CPU 对照中，从同一文件读取的训练样本与部署预处理的字段相等。
+
+可视化回放与导出使用相同的 RGB 线性映射与深度最近邻映射。两者均从原始配对的 RGB-D 计算场景点云。
+
+以下为固定随机种子 42、64×48 合成图像的一次实测。比较前后两条路径仅替换 RGB 为 libx264 / yuv444p / CRF 18 往返后的像素。数值随画面内容及编解码实现变化。
+
+| 编码影响 | 平均绝对误差 | 最大绝对误差 |
+|---|---:|---:|
+| 原始网格 RGB，0–255 | 5.05820 | 33 |
+| 针孔网格 RGB，0–255 | 3.19703 | 30 |
+| 场景云 XYZ，米 | 0 | 0 |
+| 场景云 RGB，0–1 | 0.0153370 | 0.0823529 |
 
 ## 按需导出
 
@@ -82,4 +116,4 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --output datasets/pnp_ap
 
 省略 `--output` 时，任务目录名决定 `datasets/<任务目录名>.zarr`。直接传入一个 episode 时使用传入路径的父目录名，符号链接可用于组织实验目录。训练数据中的任务名取自 Raw 的 `task_label`。
 
-以上使用绝对关节目标 `action`。使用末端动作的训练配置应选择 `action_ee`。预处理有调整时导出到新目录，保留旧实验数据。训练和部署使用同一配置。
+以上使用绝对关节目标 `action`。使用末端动作的训练配置应选择 `action_ee`。预处理有调整时导出到新目录，保留旧实验数据。部署时应核对训练记录与现场处理参数。

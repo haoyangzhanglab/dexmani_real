@@ -1,11 +1,13 @@
 """对齐 RGB-D 到 xArm 基座系的 float32[N,6] XYZRGB；无有效点时返回 (0,6)。"""
 
-from typing import cast
+from collections.abc import Collection
+from dataclasses import asdict
+from typing import Any, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from dexmani_real.config.perception import PointCloudConfig
+from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
 from dexmani_real.geometry.camera import CameraIntrinsics, deproject_depth, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 from dexmani_real.utils.table_plane import normalize_table_plane
@@ -216,12 +218,18 @@ class PointCloudProcessor:
         return np.column_stack((points, colors))
 
 
-def processing_metadata(config, table_plane_abcd):
-    """记录实际配置和固定滤波常量；与处理实现共用权威值。"""
-    from dataclasses import asdict
-
-    metadata = {
-        "config": {**asdict(config), "workspace": list(config.workspace)},
+def pointcloud_metadata(
+    fields: Collection[str], scene: PointCloudConfig, hand: HandCloudConfig,
+    table_plane_abcd: tuple[float, float, float, float] | None,
+) -> dict[str, dict[str, Any]]:
+    """导出和部署共用的实际点云配置及固定滤波参数。"""
+    metadata: dict[str, dict[str, Any]] = {}
+    if "hand_pointcloud" in fields:
+        metadata["hand_pointcloud"] = {"num_points": hand.num_points}
+    if "point_cloud" not in fields:
+        return metadata
+    metadata["point_cloud"] = {
+        "config": {**asdict(scene), "workspace": list(scene.workspace)},
         "depth_range_m": list(DEPTH_RANGE_M),
         "edge_jump_m": EDGE_JUMP_M,
         "edge_surface_band_m": EDGE_SURFACE_BAND_M,
@@ -232,6 +240,8 @@ def processing_metadata(config, table_plane_abcd):
         "outlier_min_neighbors": OUTLIER_MIN_NEIGHBORS,
         "outlier_min_component_points": OUTLIER_MIN_COMPONENT_POINTS,
     }
-    if config.remove_table:
-        metadata["table_plane_abcd"] = list(table_plane_abcd)
+    if scene.remove_table:
+        if table_plane_abcd is None:
+            raise ValueError("remove_table requires a table plane")
+        metadata["point_cloud"]["table_plane_abcd"] = list(table_plane_abcd)
     return metadata

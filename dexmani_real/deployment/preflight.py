@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real.config.perception import HOI_NUM_POINTS
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.robot.commands import COMMAND_LEASE_NS
 from dexmani_real.robot.model import ARM_DOF, HAND_DOF
@@ -16,6 +17,8 @@ from dexmani_real.robot.system import (
 )
 
 if TYPE_CHECKING:
+    from dexmani_policy.deployment import PolicyInfo
+
     from dexmani_real.config.real import RealConfig
 
 
@@ -96,14 +99,48 @@ def resolve_deployment_config(info, runtime: RealConfig) -> RealConfig:
     return runtime
 
 
-def collect_data_processing(info, runtime, *, table_plane_abcd=None):
-    """记录实际使用的场景点云和手部点云处理参数。"""
-    from dexmani_real.perception.pointcloud import processing_metadata
+def processing_notes(info: PolicyInfo, actual: dict) -> list[str]:
+    """按已选择的观测比较可识别的训练元数据，返回终端与 YAML 共用的说明。"""
+    training = info.data_processing or {}
+    notes = []
+    for field, used in actual.items():
+        recorded = training.get(field)
+        if not isinstance(recorded, dict):
+            notes.append(f"{field}: 无法确认，checkpoint 缺少可比较的处理参数")
+            continue
+        expected = dict(recorded)
+        current = dict(used)
+        if field == "point_cloud":
+            unit = expected.pop("xyz_unit", None)
+            if unit not in (None, "m"):
+                notes.append(f"point_cloud.xyz_unit: 训练={unit}，现场=m，无法确认兼容性")
 
-    actual = {}
-    fields = info.observation_fields
-    if "point_cloud" in fields:
-        actual["point_cloud"] = processing_metadata(runtime.pointcloud, table_plane_abcd)
-    if "hand_pointcloud" in fields:
-        actual["hand_pointcloud"] = {"num_points": runtime.hand_pointcloud.num_points}
-    return actual
+            # Real 的用户参数在 config 内；模拟数据可直接声明采样点数。
+            config = current.pop("config")
+            current.update(config)
+            trained_config = expected.pop("config", {})
+            if isinstance(trained_config, dict):
+                for key, value in trained_config.items():
+                    expected[key if key in config else f"config.{key}"] = value
+            if not config["remove_table"] or expected.get("remove_table") is False:
+                for key in ("table_margin_m", "table_plane_abcd"):
+                    current.pop(key, None)
+                    expected.pop(key, None)
+        missing = current.keys() - expected.keys()
+        if missing:
+            notes.append(f"{field}: 无法确认训练值 {', '.join(sorted(missing))}")
+        for key, value in current.items():
+            if key in expected and expected[key] != value:
+                impact = "现场标定" if key == "table_plane_abcd" else "观测分布"
+                notes.append(f"{field}.{key}: 训练={expected[key]}，现场={value}（{impact}）")
+        for key in sorted(expected.keys() - current.keys()):
+            notes.append(f"{field}.{key}: 训练={expected[key]}，缺少可直接比较的现场元数据")
+        if field == "hand_pointcloud":
+            notes.append("hand_pointcloud: 点数以外的模板点序和 FK 模型身份无法由现有元数据确认")
+    if "object_pointcloud" in info.observation_fields:
+        recorded = training.get("object_pointcloud")
+        source = recorded if isinstance(recorded, dict) else {}
+        notes.append(f"object_pointcloud: 训练关节来源={source.get('joint_state_source', '无法确认')}，"
+                     f"训练点数={source.get('num_points', '无法确认')}，"
+                     f"现场为实时跟踪的基座系 {HOI_NUM_POINTS} 点，配当前关节快照")
+    return notes

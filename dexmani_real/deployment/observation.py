@@ -1,20 +1,13 @@
 """从已校验的传感快照构造策略观测。"""
 
-import cv2
 import numpy as np
 
 from dexmani_real.geometry.camera import (
-    camera_extrinsic_cv,
+    camera_features,
     init_undistort_maps,
-    remap_image,
+    pinhole_rgb,
 )
-from dexmani_real.geometry.kinematics import (
-    ArmFK,
-    HandFK,
-    eef_poses,
-)
-from dexmani_real.geometry.pose import encode_eef_pose
-from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
+from dexmani_real.perception.features import create_geometry, measured_features
 from dexmani_real.runtime.observation import ObservationNeeds
 
 OBSERVATION_FIELDS = {
@@ -43,23 +36,14 @@ class ObservationBuilder:
         )
         self.camera_static = bool({"camera_intrinsic", "camera_extrinsic"}.intersection(fields))
         self.camera_parameters = {}
-        self.hand_fk = self.hand_cloud = None
-        if {"fingertip_xyz", "hand_pointcloud"}.intersection(fields):
-            self.hand_fk = HandFK()
-            if "hand_pointcloud" in fields:
-                self.hand_cloud = HandPointCloud(self.hand_fk, runtime.hand_pointcloud.num_points)
-        self.arm_fk = ArmFK() if self.hand_fk is not None or "eef_pose" in fields else None
-        self.joint_devices = []
-        if self.arm_fk is not None or "joint_state" in fields:
-            self.joint_devices.append("arm")
-        if self.hand_fk is not None or "joint_state" in fields:
-            self.joint_devices.append("hand")
+        self.arm_fk, self.hand_fk, self.hand_cloud = create_geometry(fields, runtime.hand_pointcloud.num_points)
 
     def project(self, row):
         values = {}
-        for device in self.joint_devices:
-            qpos = getattr(row, device)["qpos"][0]
-            values[f"{device}_qpos"] = qpos.copy()
+        if self.arm_fk is not None or "joint_state" in self.fields:
+            values["arm_qpos"] = row.arm["qpos"][0].copy()
+        if self.hand_fk is not None or "joint_state" in self.fields:
+            values["hand_qpos"] = row.hand["qpos"][0].copy()
         # Ring 快照独立持有原始大数组，RGB 矫正结果单独进入模型历史。
         for name in self.fields:
             if name == "finger_tactile_force":
@@ -74,9 +58,7 @@ class ObservationBuilder:
             elif name == "rgb":
                 sequence = row.camera["ring_sequence"]
                 if sequence != self.last_rgb_sequence:
-                    self.last_rgb = remap_image(
-                        row.camera["rgb"], self.rgb_maps, interpolation=cv2.INTER_LINEAR,
-                    )
+                    self.last_rgb = pinhole_rgb(row.camera["rgb"], self.rgb_maps)
                     self.last_rgb_sequence = sequence
                 values[name] = self.last_rgb
         for value in values.values():
@@ -84,41 +66,27 @@ class ObservationBuilder:
         return values
 
     def configure_camera(self, camera) -> None:
-        self.camera_parameters.clear()
         self.rgb_maps = init_undistort_maps(camera.color) if "rgb" in self.fields else None
         self.last_rgb_sequence = None
         self.last_rgb = None
-        for name in self.fields:
-            if name == "camera_intrinsic":
-                values = camera.color.matrix(dtype=np.float32).ravel()
-            elif name == "camera_extrinsic":
-                values = camera_extrinsic_cv(camera.T_xarm_base_from_color)
-            else:
-                continue
+        extrinsic = camera.T_xarm_base_from_color if "camera_extrinsic" in self.fields else None
+        if "camera_extrinsic" in self.fields and extrinsic is None:
+            raise ValueError("camera_extrinsic requires camera extrinsics")
+        self.camera_parameters = camera_features(
+            intrinsic=camera.color.matrix() if "camera_intrinsic" in self.fields else None,
+            base_from_color=extrinsic,
+        )
+        for values in self.camera_parameters.values():
             values.setflags(write=False)
-            self.camera_parameters[name] = values
 
     def build(self, rows):
         fields = self.fields
         # project 已选好所需载荷；每个字段只拼接一次，关节批次同时服务状态与 FK。
         arrays = {name: np.stack([row[name] for row in rows]) for name in rows[0]}
-        if "joint_state" in fields:
-            arrays["joint_state"] = np.concatenate(
-                (arrays["arm_qpos"], arrays["hand_qpos"]), axis=1, dtype=np.float32,
-            )
+        arrays.update(measured_features(
+            fields, arrays, arm_fk=self.arm_fk, hand_fk=self.hand_fk, hand_cloud=self.hand_cloud,
+        ))
         for name, values in self.camera_parameters.items():
             arrays[name] = np.broadcast_to(values, (len(rows), values.size)).copy()
-
-        if self.arm_fk is not None:
-            poses = eef_poses(arrays["arm_qpos"], arm_fk=self.arm_fk)
-            if "eef_pose" in fields:
-                arrays["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
-            if self.hand_fk is not None:
-                arrays.update(hand_geometry(
-                    poses, arrays["hand_qpos"],
-                    arm_fk=self.arm_fk, hand_fk=self.hand_fk,
-                    hand_cloud=self.hand_cloud,
-                    include_fingertips="fingertip_xyz" in fields,
-                ))
 
         return {name: arrays[name] for name in fields}

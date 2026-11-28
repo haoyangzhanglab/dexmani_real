@@ -17,8 +17,7 @@ from dexmani_real.data.export import (
 from dexmani_real.data.raw import camera_metadata
 from dexmani_real.deployment.observation import ObservationBuilder
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
-from dexmani_real.geometry.kinematics import ArmFK, HandFK
-from dexmani_real.perception.hand_cloud import HandPointCloud
+from dexmani_real.perception.features import create_geometry
 from dexmani_real.perception.pointcloud import PointCloudProcessor
 
 
@@ -80,13 +79,12 @@ def test_export_matches_live_observations(fields):
     reader = Reader()
     processing = ExportConfig(pointcloud=runtime.pointcloud)
     camera = export_camera(reader, fields)
-    hand_fk = HandFK() if {'hand_pointcloud', 'fingertip_xyz'}.intersection(fields) else None
-    hand_cloud = HandPointCloud(hand_fk, 1024) if 'hand_pointcloud' in fields else None
+    arm_fk, hand_fk, hand_cloud = create_geometry(fields, processing.hand_pointcloud.num_points)
     specs = canonical_array_specs(fields, processing, camera)
     blocks = list(iter_canonical_blocks(
         reader, processing, specs=specs,
         inputs={name for field in fields for name in FIELD_INPUTS[field]},
-        arm_fk=ArmFK() if hand_fk is not None or 'eef_pose' in fields else None,
+        arm_fk=arm_fk,
         hand_fk=hand_fk, hand_cloud=hand_cloud, camera=camera, action_targets=None,
     ))
     offline = {key: np.concatenate([block[key] for block in blocks]) for key in fields}
