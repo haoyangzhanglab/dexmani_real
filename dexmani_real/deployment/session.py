@@ -36,7 +36,7 @@ from dexmani_real.deployment.preflight import (
 )
 from dexmani_real.deployment.rollout import EpisodeResult, Rollout, utc_now
 from dexmani_real.ipc.sensors import SensorChannels
-from dexmani_real.perception.hoi import build_tracking_config, load_hoi_task
+from dexmani_real.perception.hoi import load_hoi_task, prepare_tracking_config
 from dexmani_real.perception.pointcloud import pointcloud_metadata
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
@@ -237,7 +237,9 @@ class PolicySession:
                 raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
             self.task_dir = Path(self.task_dir).expanduser().resolve()
             self.hoi_inputs = load_hoi_task(self.task_dir)
-            self.hoi_tracking = build_tracking_config(self.runtime.hoi_tracking)
+            self.hoi_tracking = prepare_tracking_config(
+                self.runtime.hoi_tracking, Path(__file__).resolve().parents[2], self.hoi_inputs[2],
+            )
         if needs.point_cloud and self.runtime.pointcloud.remove_table:
             self.table_plane_abcd = load_table_plane(self.runtime.environment.table_plane_path)
         self.actual_processing = pointcloud_metadata(

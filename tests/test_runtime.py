@@ -60,7 +60,7 @@ def test_successful_service_checks_allow_submission(robot, mailbox, clock):
     assert goal["hold"] and goal["expires_ns"] == deadline
 
 
-@pytest.mark.parametrize("source", ["keyboard", "camera"])
+@pytest.mark.parametrize("source", ["keyboard", "camera", "hoi"])
 def test_service_failure_stops_before_submission(robot, keyboard, state, clock, source):
     device, sensors = robot
     keyboard.held_keys.add("w")
@@ -69,9 +69,9 @@ def test_service_failure_stops_before_submission(robot, keyboard, state, clock, 
         message = "keyboard listener unavailable"
     else:
         process = Mock(exitcode=1)
-        process.name = "camera"
+        process.name = source
         sensors.processes.append(process)
-        message = "sensor worker camera exited: exitcode=1"
+        message = f"sensor worker {source} exited: exitcode=1"
 
     with pytest.raises(RobotError, match=message):
         device.send_action(RobotCommand(arm_hold=True), expires_ns=clock.now + 1_000)

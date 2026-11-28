@@ -310,15 +310,27 @@ def test_training_and_runtime_consume_same_file_features(recording, tmp_path):
         ("eef_pose", "arm_qpos", "nonfinite values at row 1"),
         ("joint_state", "hand_qpos", "hand_qpos"),
         ("object_pointcloud", "invalid_hoi", "invalid rows"),
+        ("object_pointcloud", "missing_offsets", "template/offsets"),
+        ("object_pointcloud", "camera_sequence", "camera_timing differs"),
+        ("object_pointcloud", "hoi_extrinsics", "conflicts with Raw"),
     ],
 )
 def test_rejected_feature_inputs(recording, tmp_path, field, damage, detail):
     import h5py
 
     path, _, config, _ = recording
-    if damage == "invalid_hoi":
+    if field == "object_pointcloud":
         with h5py.File(path / "hoi.h5", "r+") as f:
-            f["object_valid"][1, 0] = False
+            if damage == "missing_offsets":
+                del f["template/offsets"]
+            elif damage == "camera_sequence":
+                timing = f["camera_timing"][:]
+                timing["camera_sequence"][1] += 1
+                f["camera_timing"][:] = timing
+            elif damage == "hoi_extrinsics":
+                f["base_from_camera"][1, 3] += 1
+            else:
+                f["object_valid"][1, 0] = False
     else:
         with h5py.File(path / "data.h5", "r+") as f:
             if damage == "empty":
@@ -374,3 +386,101 @@ def test_joint_only_export_avoids_camera_hoi_and_geometry(recording, tmp_path, m
         monkeypatch.setattr(features, name, unexpected)
     ObservationBuilder(SimpleNamespace(observation_fields=("joint_state",)), config)
     export_zarr(path, tmp_path / "joints.zarr", processing=ExportConfig(), fields=["joint_state"])
+
+
+@pytest.fixture
+def annotation_task(recording, tmp_path):
+    import h5py
+
+    path, _, _, _ = recording
+    task = tmp_path / "assets"
+    (task / "hoi").mkdir(parents=True)
+    with h5py.File(path / "hoi.h5") as saved:
+        group = saved["template"]
+        np.savez(task / "hoi/template.npz", object_names=group["object_names"].asstr()[:].astype(str),
+                 offsets=group["offsets"][:], points_local=group["points_local"][:])
+    return task
+
+
+def test_existing_annotation_reuse_without_backend(recording, annotation_task, monkeypatch):
+    import sys
+
+    from dexmani_real.config.perception import HOITrackingConfig
+    from scripts.cordvip.annotate_episodes import annotate_episodes
+
+    path, _, _, _ = recording
+    stamp = (path / "hoi.h5").stat().st_mtime_ns
+    monkeypatch.setitem(sys.modules, "cordvip_geometry", None)
+    annotate_episodes([path], annotation_task, tracking_config=HOITrackingConfig(cutie_checkpoint="absent"))
+    assert (path / "hoi.h5").stat().st_mtime_ns == stamp
+
+
+def test_annotation_reuse_rejects_changed_task_points(recording, annotation_task):
+    from dexmani_real.config.perception import HOITrackingConfig
+    from dexmani_real.perception.hoi import load_task_template
+    from scripts.cordvip.annotate_episodes import annotate_episodes
+
+    path, _, _, _ = recording
+    template = load_task_template(annotation_task)
+    template["points_local"][0, 0] += 1
+    np.savez(annotation_task / "hoi/template.npz", **template)
+    with pytest.raises(ValueError, match="template/points_local"):
+        annotate_episodes([path], annotation_task, tracking_config=HOITrackingConfig())
+
+
+def test_annotation_records_direct_held_and_repaired_sources(recording, annotation_task, monkeypatch):
+    import json
+    import os
+    import sys
+
+    from dexmani_real.config.perception import HOITrackingConfig
+    from scripts.cordvip import annotate_episodes as annotation
+
+    path, _, _, camera = recording
+    mesh = annotation_task / "cup/mesh/mesh_m.obj"
+    mesh.parent.mkdir(parents=True)
+    mesh.touch()
+    os.link(mesh, mesh.with_name("mesh_tracking.obj"))
+    (annotation_task / "task.json").write_text('{"objects":[{"name":"cup"}]}')
+
+    class Tracker:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def initialize(self, frame, prompts):
+            assert frame.source_sequence == 1
+            return self.track(frame)
+
+        def track(self, frame):
+            pose = np.eye(4)
+            pose[0, 3] = frame.source_sequence
+            return SimpleNamespace(poses={} if frame.source_sequence in (2, 5) else {"cup": pose},
+                                   failures={}, quality={"cup": {"mask_source": 1}})
+
+        def refine_from_pose(self, name, frame, seed, stamp):
+            assert frame.source_sequence == 2
+            pose = np.eye(4)
+            pose[0, 3] = 2
+            return pose, {"mask_source": 0}
+
+    monkeypatch.setitem(sys.modules, "cordvip_geometry", SimpleNamespace(
+        SceneTracker=Tracker, RGBDFrame=SimpleNamespace(
+            from_camera=lambda camera, data, **kwargs: SimpleNamespace(**kwargs, **data),
+        ),
+    ))
+    monkeypatch.setattr(annotation, "prepare_tracking_config", lambda config, root, prompts: config)
+    annotation.annotate_episodes([path], annotation_task, tracking_config=HOITrackingConfig(),
+                                 repair_gaps=True, overwrite=True)
+    with RawReader(path) as reader:
+        saved = reader.hoi_file
+        settings = json.loads(saved.attrs["tracking_config"])
+        assert settings["offline_backtrack"] == {"cup": [2]}
+        assert settings["short_hold"]["held_rows"] == {"4": 4}
+        assert saved["object_valid"][:].all()
+        np.testing.assert_equal(saved["quality/mask_source"][:, 0], [1, 0, 1, 1, np.nan])
+        np.testing.assert_array_equal(saved["object_pose_camera"][:, 0, 0, 3], [1, 2, 3, 4, 4])
+        np.testing.assert_array_equal(saved["camera_timing"]["camera_sequence"], [1, 2, 3, 4, 5])
+        expected = saved["template/points_local"][()] + [2, 0, 0]
+        transform = camera.T_xarm_base_from_color
+        np.testing.assert_allclose(saved["object_pointcloud"][1], expected @ transform[:3, :3].T + transform[:3, 3],
+                                   atol=1e-6)

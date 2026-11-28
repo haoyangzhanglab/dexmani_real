@@ -1,5 +1,6 @@
 """结合可见轮廓与实测深度的多物体位姿跟踪。"""
 
+import json
 import logging
 from dataclasses import dataclass, field
 from numbers import Real
@@ -18,7 +19,7 @@ from .foundationpose import (
 from .kalman import KalmanPose
 from .mesh import MeshRaycaster
 from .segmentation import SAM2Segmenter, normalize_prompt
-from .weights import DEFAULT_MODELS_DIR, resolve_sam_model
+from .weights import DEFAULT_MODELS_DIR, GROUNDING_WEIGHTS_DIR, resolve_sam_model
 
 logger = logging.getLogger(__name__)
 PIXEL_STRIDE = 4
@@ -235,6 +236,49 @@ class ObjectState:
     recovering: bool = False
 
 
+def normalized_prompts(prompts):
+    values = {name: normalize_prompt(prompt) for name, prompt in prompts.items()}
+    if len(set(values.values())) != len(values):
+        raise ValueError("Prompts must uniquely identify every object")
+    return values
+
+
+def check_tracking_resources(workspace, config, prompts):
+    """预检安装脚本固定的源码和权重布局，以及用户选择的 Cutie 权重。"""
+    normalized_prompts(prompts)
+    workspace = Path(workspace)
+    backend = workspace / "third_party/FoundationPose-plus-plus"
+    models = workspace / DEFAULT_MODELS_DIR
+    sam, sam_config = resolve_sam_model(models)
+    sam_directory = workspace / "third_party/Grounded-SAM-2/sam2"
+    grounding = models / GROUNDING_WEIGHTS_DIR
+    configs = [
+        backend / "Cutie/cutie/config/eval_config.yaml", backend / "Cutie/cutie/config/model/base.yaml",
+        sam_directory / sam_config, grounding / "config.json", grounding / "preprocessor_config.json",
+    ]
+    files = [workspace / Path(config.cutie_checkpoint).expanduser(), sam, grounding / "model.safetensors"]
+    for version in ("2023-10-28-18-33-37", "2024-01-11-20-02-45"):
+        directory = backend / "FoundationPose/weights" / version
+        configs.append(directory / "config.yml")
+        files.append(directory / "model_best.pth")
+    if config.kalman_enabled:
+        files.append(backend / "src/utils/kalman_filter_6d.py")
+    for path in files + configs:
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing tracking resource: {path}")
+
+    import yaml
+
+    for path in configs:
+        try:
+            with path.open(encoding="utf-8") as stream:
+                settings = json.load(stream) if path.suffix == ".json" else yaml.safe_load(stream)
+        except (ValueError, yaml.YAMLError) as exc:
+            raise ValueError(f"Invalid tracking configuration {path}: {exc}") from exc
+        if not isinstance(settings, dict):
+            raise TypeError(f"Expected a configuration mapping in {path}")
+
+
 class SceneTracker:
     source_sequence: int
     timestamp_ns: int
@@ -305,11 +349,7 @@ class SceneTracker:
         """重置 episode 并处理首帧；未成功对象由后续 track 继续初始化。"""
         if set(prompts) != set(self.trackers):
             raise ValueError("Prompts must cover every object")
-        self.prompts = {
-            name: normalize_prompt(prompt) for name, prompt in prompts.items()
-        }
-        if len(set(self.prompts.values())) != len(self.prompts):
-            raise ValueError("Prompts must uniquely identify every object")
+        self.prompts = normalized_prompts(prompts)
         self.states: dict[str, ObjectState] = {}
         self._set_frame_time(frame, first=True)
         self.cutie.clear()

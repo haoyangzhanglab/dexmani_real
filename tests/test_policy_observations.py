@@ -191,7 +191,10 @@ def test_hoi_reader_rejects_previous_episode_and_stale_publication(monkeypatch):
     data["episode_id"] = 2
     channels.hoi_ring.write(**data)
     assert module.check_hoi_status(channels, runtime) == ["hoi_stale"]
-    data["timestamp_ns"] = 1_300_000_000
+    data["timestamp_ns"] = 1_150_000_000
+    channels.hoi_ring.write(**data)
+    assert module.check_hoi_status(channels, runtime) == ["hoi_stale"]
+    data["timestamp_ns"] += 1
     channels.hoi_ring.write(**data)
     assert module.check_hoi_status(channels, runtime) == []
     data["source_camera_sequence"] = command["after_sequence"]

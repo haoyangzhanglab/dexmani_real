@@ -145,11 +145,12 @@ def track_hoi_frame(
     return HOIFrameResult(poses, valid, tuple(scene.quality[name] for name in names), scene.failures)
 
 
-def build_tracking_config(config: HOITrackingConfig) -> TrackingConfig:
-    """将实验参数传入后端，其余阈值沿用后端默认值。"""
+def prepare_tracking_config(config: HOITrackingConfig, workspace: Path, prompts: dict[str, str]) -> TrackingConfig:
+    """转换实验配置并检查所选跟踪器的本地输入。"""
+    from cordvip_geometry.tracking import TrackingConfig, check_tracking_resources
+
     if not isinstance(config, HOITrackingConfig):
         raise TypeError("tracking_config must be HOITrackingConfig")
-
-    from cordvip_geometry import TrackingConfig
-
-    return TrackingConfig(**asdict(config))
+    effective = TrackingConfig(**asdict(config))
+    check_tracking_resources(workspace, effective, prompts)
+    return effective

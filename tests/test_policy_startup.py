@@ -215,7 +215,7 @@ def test_prepare_reads_only_model_payloads_with_shared_recording_camera(camera_f
     assert set(recording.camera) == {'timestamp_ns', 'ring_sequence', 'rgb', 'depth'}
 
 
-@pytest.mark.parametrize("fields", [("joint_state",), ("rgb", "joint_state")])
+@pytest.mark.parametrize("fields", [("joint_state",), ("rgb", "joint_state"), ("point_cloud",), ("hand_pointcloud",)])
 def test_policy_prepares_without_hoi_assets(fields, monkeypatch):
     from dataclasses import dataclass, field
 
@@ -233,6 +233,7 @@ def test_policy_prepares_without_hoi_assets(fields, monkeypatch):
         data_processing: dict = field(default_factory=dict)
 
     model = Mock(info=Checkpoint())
+    model.agent.normalization_dims = {"point_cloud": 6, "hand_pointcloud": 3}
     monkeypatch.setitem(sys.modules, "dexmani_policy.deployment",
                         SimpleNamespace(load_policy=lambda *args, **kwargs: model))
     monkeypatch.setitem(sys.modules, "cordvip_geometry", None)
@@ -242,7 +243,8 @@ def test_policy_prepares_without_hoi_assets(fields, monkeypatch):
         session.prepare_resources()
         assert not session.observations.needs.hoi
         assert session.robot.arm is None and session.robot.hand is None
-        if "rgb" in fields:
+        if "rgb" in fields or "point_cloud" in fields:
+            assert (session.sensors.channels.pointcloud_ring is not None) == ("point_cloud" in fields)
             assert session.sensors.channels.camera_ring is not None
             assert session.sensors.channels.hoi_ring is None
         else:

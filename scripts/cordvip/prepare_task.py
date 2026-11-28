@@ -8,18 +8,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from cordvip_geometry.mesh import (
-    MAX_MESH_FACES,
-    load_mesh,
-    scale_mesh,
-    simplify_mesh,
-    validate_scale,
-)
-from cordvip_geometry.reconstruction import validate_reconstruction_parameters
-from cordvip_geometry.weights import (
-    DEFAULT_MODELS_DIR,
-    resolve_sam_model,
-)
 
 from dexmani_real.perception.hoi import (
     METRIC_MESH_PATH,
@@ -38,6 +26,8 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     axis = scaling.get("size_axis")
     if current and axis is None:
         return
+    from cordvip_geometry.mesh import MAX_MESH_FACES, load_mesh, simplify_mesh
+
     mesh = load_mesh(mesh_path)
     if axis is not None:
         size = scaling["size_meters"]
@@ -78,6 +68,8 @@ def prepare_task(task):
             key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if key in obj
         }
         if not existing or any(value is not None for value in scaling.values()):
+            from cordvip_geometry.mesh import validate_scale
+
             try:
                 validate_scale(**scaling)
             except ValueError as error:
@@ -95,6 +87,8 @@ def prepare_task(task):
         instance = obj.get("instance")
         if instance is not None and (type(instance) is not int or instance < 0):
             raise ValueError(f"{name}: instance 必须为非负整数")
+        from cordvip_geometry.reconstruction import validate_reconstruction_parameters
+
         parameters = {
             key: obj[key] for key in ("seed", "steps", "octree_resolution", "num_chunks") if key in obj
         }
@@ -109,9 +103,11 @@ def prepare_task(task):
         return
 
     import torch
+    from cordvip_geometry.mesh import scale_mesh
     from cordvip_geometry.reconstruction import load_shape_model, reconstruct_mesh
     from cordvip_geometry.segmentation import SAM2Segmenter
     from cordvip_geometry.visualization import choose, load_rgb_image, save_selection
+    from cordvip_geometry.weights import DEFAULT_MODELS_DIR, resolve_sam_model
     from PIL import Image
 
     models_dir = ROOT / DEFAULT_MODELS_DIR

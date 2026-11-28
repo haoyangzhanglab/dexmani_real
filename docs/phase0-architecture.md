@@ -16,6 +16,27 @@
 
 两次完整运行均为 0 失败、0 跳过。环境为 Linux x86-64、Conda `real_robot`、Python 3.10.20、pytest 9.1.1、NumPy 1.26.4、Ruckig 0.17.3、h5py 3.16.0，使用下文 D 的 pytest 环境变量与参数。Ruff 0.16.8 在两阶段的修改文件中均报告 XHand 断开清理的三处既有 BLE001；已与 `9ae13a2` 逐项核对。Phase 1B 复核还对生产代码及脚本运行了 mypy（含未标注函数体，94 个文件通过），离线构建 wheel 并逐文件核对了 82 个包内模块与标定文件。验证使用模拟 SDK、真实邮箱和文件输出，物理运动与停稳仍需真机测量。[提交失败记录](data.md#提交失败记录)
 
+### Phase 5 可选感知边界
+
+主仓库基线 `926a075b20bed10787e25371734de8543c13a24a`，修改前独立复跑 317 项通过。实际调用链仍由 checkpoint 观测字段决定。通用场景云使用 RGB-D 和场景点云 worker，手云使用实测关节、FK 和手模板。只有 `object_pointcloud` 进入任务资产和跟踪预检。模型构造及预热归 HOI worker，来源准入归 runtime，实验暂停与恢复归 Rollout。[部署协议](policy_deployment.md#hoi-暂停与恢复)
+
+复现并修复三处边界问题。原标注脚本在复用检查前导入后端；现在全复用批次只比较任务模板和 Raw 标注。原部署准备可接受不存在的 Cutie 权重；现在在设备分配前报告具体路径。原读端允许缺失 `template/offsets` 的标注成功导出；现在读写端共用任务模板校验。离线逐行跟踪、短时保持与双向修补已集中到 perception.annotation，仍通过原有质量字段、保持行和修补序列记录来源。[标注与坐标](object_reconstruction.md)
+
+在现有 Conda `real_robot` 中关闭 pytest 插件自动加载，各组独立运行。
+
+| 验证组 | 通过 | 失败 | 跳过 | 未选中 |
+|---|---:|---:|---:|---:|
+| 基础无硬件 | 312 | 0 | 0 | 1 |
+| 跨仓库 CPU 对照 | 1 | 0 | 0 | 0 |
+| 可选感知后端 | 20 | 0 | 0 | 0 |
+| 完整回归 | 333 | 0 | 0 | 0 |
+
+另在独立 Python 进程及其子进程屏蔽 cordvip_geometry、Torch、dexmani_policy、Cutie、SAM2、FoundationPose 估计器和 Hunyuan 入口，基础组复跑 312 项通过。设备与策略模型使用替身，Ring、子进程退出、Raw/HDF5、Zarr、FK、点云变换及 CAD 采样使用实际实现。两份历史任务的标注在屏蔽后端时通过复用检查。复用与导出共用 HDF5 读取校验；每次复用只解码一次模板。复核 pnp_apple_banana 行索引 147 时，实测行相机时刻比保持点云来源晚 66.58776 ms，可视化现使用序列 1783 的原始时刻计算偏移。导入隔离仅覆盖本机已有安装。五个指定 CLI 和 visualize_episode 的帮助、run_policy 配置打印、两份历史标注的 visualize_episode --info 均通过；Ruff、主项目 mypy（97 个文件）及两处修改的后端模块静态检查通过。主项目与 cordvip_geometry 均完成离线 wheel 构建，分别核对 85 个和 13 个源码或标定文件，解包后成功导入 annotation 和 SceneTracker。[测试命令](../README.md)
+
+环境为 Python 3.10.20、Torch 2.4.1+cu124、Transformers 4.48.0、SAM-2 1.0、nvdiffrast 0.4.0、trimesh 4.12.2、Open3D 0.19.0。cordvip_geometry 0.1.0 为当前仓库 editable 安装。FoundationPose++ 位于 `58aa7154`，内含 Cutie 1.0.0；12 个上游文件含本地修改，包括 Cutie、refinement、scoring 和 Kalman。Grounded-SAM-2 位于 `b7a9c29f`，Hunyuan3D 位于 `82920d64`，两者均保留本地补丁。跨仓库对照使用 editable dexmani_policy 0.1.0（`008a5329`）的 datasets/demonstration.py 和 deployment.py；验收时外部工作树另有 InteractionFlow 相关修改，上述两个对照文件与该 HEAD 一致。
+
+当前进程的 `torch.cuda.is_available()` 为假，nvidia-smi 无法连接驱动。本阶段未执行真实 GPU 跟踪或机器人运动，跟踪精度、实时速度、现场停稳和闭环任务成功率仍需对应实验。
+
 ### Phase 4 特征计算与文件边界
 
 模型线程堆叠历史，导出端读取有界块，两者均调用 `measured_features`；每个执行入口独占其 FK 实例。动作目标的 FK 在离线分段保持后单独计算。RGB 映射与相机模型字段共用 geometry.camera，在线缓存由 ObservationBuilder 持有。场景点云由 worker 或导出循环逐帧调用 PointCloudProcessor。导出和部署通过 `pointcloud_metadata` 记录实际使用的点云配置和滤波参数。64 MiB 是分块估算预算，进程内存还包含算子临时数组及库资源。[字段和真实文件验证](data.md#图像与模型输入)

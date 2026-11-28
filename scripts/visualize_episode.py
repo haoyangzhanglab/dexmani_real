@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -73,6 +74,21 @@ def print_episode_info(episode_path: str, *, hoi: bool = True) -> None:
         if hoi and (reader.path / "hoi.h5").is_file():
             print("HOI: hoi.h5")
             reader.hoi_file.visititems(describe)
+
+
+def hoi_source_timestamps(timing: np.ndarray, held_rows: dict[str, int]) -> np.ndarray:
+    """返回预览行中物体观测的来源时间；保持行引用更早的相机序列。"""
+    stamps = timing["camera_ns"].copy()
+    sequences = timing["camera_sequence"]
+    for key, source in held_rows.items():
+        row = int(key)
+        if row >= len(timing):
+            continue  # --max-frames 只选择前缀。
+        index = int(np.searchsorted(sequences, source))
+        if row < 0 or index >= row or sequences[index] != source:
+            raise ValueError(f"HOI held row {row} has invalid source camera sequence {source}")
+        stamps[row] = timing["camera_ns"][index]
+    return stamps
 
 
 class EpisodeVisualizer:
@@ -205,12 +221,15 @@ class EpisodeVisualizer:
         if hoi_timing is None:
             return []
 
-        diagnostics = {"hoi/valid": self.hoi_valid}
-        camera_ns = hoi_timing["camera_ns"]
-        for device in ("arm", "hand"):
-            diagnostics[f"hoi/{device}_source_offset_ms"] = (hoi_timing[f"{device}_ns"] - camera_ns) / 1e6
-
         annotations = self.reader.hoi_file
+        settings = json.loads(annotations.attrs["tracking_config"])
+        held_rows = settings.get("short_hold", {}).get("held_rows", {})
+        source_ns = hoi_source_timestamps(hoi_timing, held_rows)
+        diagnostics = {"hoi/valid": self.hoi_valid}
+        for device in ("arm", "hand"):
+            offset_ms = (hoi_timing[f"{device}_ns"] - source_ns) / 1e6
+            diagnostics[f"hoi/{device}_source_offset_ms"] = np.where(self.hoi_valid, offset_ms, np.nan)
+
         for name, dataset in annotations["quality"].items():
             for index, values in enumerate(dataset[: self.frame_count].T):
                 # 跟踪后端以 -1 标记未计算的指标。

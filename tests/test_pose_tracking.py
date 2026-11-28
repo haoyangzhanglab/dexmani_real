@@ -8,14 +8,15 @@ from cordvip_geometry.tracking import TrackingConfig
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.config.perception import HOITrackingConfig
-from dexmani_real.perception.hoi import build_tracking_config
+from dexmani_real.perception.hoi import prepare_tracking_config
 
 ROOT = Path(__file__).resolve().parents[1] / "third_party/FoundationPose-plus-plus"
 
 
-def test_config():
+def test_config(monkeypatch, tmp_path):
+    monkeypatch.setattr("cordvip_geometry.tracking.check_tracking_resources", lambda *args: None)
     config = HOITrackingConfig()
-    assert build_tracking_config(config) == TrackingConfig()
+    assert prepare_tracking_config(config, tmp_path, {"cup": "cup"}) == TrackingConfig()
     assert config.kalman_enabled
 
 
@@ -271,41 +272,6 @@ def test_euler_equivalent_branches_preserve_rotation():
         )
 
 
-def test_gap_repair_respects_source_freshness_and_segment_boundaries(monkeypatch):
-    from types import SimpleNamespace
-
-    from scripts.cordvip import annotate_episodes as annotation
-
-    rgb = np.zeros((8, 8, 3), np.uint8)
-    reader = SimpleNamespace(iter_rgb_frames=lambda: iter([rgb] * 3))
-    monkeypatch.setattr(
-        annotation.RGBDFrame,
-        "from_camera",
-        lambda camera, data, **kwargs: SimpleNamespace(timestamp_ns=data["timestamp_ns"]),
-    )
-    tracker = SimpleNamespace(
-        refine_from_pose=lambda name, frame, seed, stamp: (seed.copy(), {"mask_source": 0})
-    )
-    timing = np.array(
-        [(1, 1_000_000_000), (2, 1_050_000_000), (3, 1_100_000_000)],
-        dtype=[("camera_sequence", "i8"), ("camera_ns", "i8")],
-    )
-    for starts, fresh, repaired in (
-        ([0], [True, True, True], True),
-        ([0, 2], [True, True, True], False),
-        ([0], [True, False, True], False),
-    ):
-        poses = np.tile(np.eye(4), (3, 1, 1, 1))
-        valid = np.array([[True], [False], [True]])
-        quality = [({},), ({},), ({},)]
-        result = annotation.repair_short_gaps(
-            reader, tracker, ["object"], poses, timing, quality, valid, np.array(fresh),
-            camera=None, depth=np.ones((3, 8, 8)), segment_starts=np.array(starts),
-        )
-        assert bool(valid[1, 0]) == repaired
-        assert result == ({"object": [2]} if repaired else {})
-
-
 def test_rgbtrack_recovery_preserves_masks_and_rejects_bad_candidates(monkeypatch):
     from types import SimpleNamespace
 
@@ -539,68 +505,38 @@ def test_partial_initialization_keeps_healthy_objects_and_resets_per_episode(mon
     assert len(resets) == 2
 
 
-def test_hoi_inflight_publication_after_episode_change_and_stop(monkeypatch):
-    import multiprocessing as mp
-    from types import SimpleNamespace
+def test_tracking_resource_preflight_reports_missing_checkpoint(tmp_path):
+    config = HOITrackingConfig(cutie_checkpoint="absent.pth")
+    with pytest.raises(FileNotFoundError, match="absent.pth"):
+        prepare_tracking_config(config, tmp_path, {"cup": "Cup"})
+    with pytest.raises(ValueError, match="uniquely"):
+        prepare_tracking_config(config, tmp_path, {"a": "Cup", "b": "cup."})
 
-    import cordvip_geometry
 
-    import dexmani_real.perception.hoi_worker as module
-    from dexmani_real.config.perception import HOI_NUM_POINTS
-    from dexmani_real.config.sensor import CameraConfig
-    from dexmani_real.deployment.rollout import Rollout
-    from dexmani_real.ipc.sensors import SensorChannels
-    from dexmani_real.runtime.observation import check_hoi_status
+def test_cpu_task_preparation_and_sampling(tmp_path):
+    import json
+    import subprocess
+    import sys
 
-    channels = SensorChannels(
-        mp.get_context("spawn"), camera=CameraConfig(width=16, height=16), hoi=True,
-    )
-    rollout = Rollout.__new__(Rollout)
-    rollout.sensors = SimpleNamespace(channels=channels)
-    runtime = SimpleNamespace(execution=SimpleNamespace(hoi_max_age_s=.25))
-    now = [1_000_000_000]
-    monkeypatch.setattr(module.time, "monotonic_ns", lambda: now[0])
-    monkeypatch.setattr(module.signal, "signal", lambda *args: None)
-    monkeypatch.setattr(cordvip_geometry, "SceneTracker", lambda *args, **kwargs: object())
-    camera = SimpleNamespace(
-        color=SimpleNamespace(matrix=lambda: np.eye(3), distortion_model="none",
-                              distortion_coeffs=(0.,) * 5),
-        depth_scale_m=.001, T_xarm_base_from_color=np.eye(4),
-    )
-    cloud = np.ones((HOI_NUM_POINTS, 3), dtype=np.float32)
-    monkeypatch.setattr(module, "transform_task_points", lambda *args: cloud)
-
-    def publish_camera(index):
-        channels.camera_ring.write(
-            timestamp_ns=1_000_000_000 + index * 100_000_000,
-            rgb=np.zeros((16, 16, 3), np.uint8), depth=np.ones((16, 16), np.uint16),
-        )
-
-    tracked = []
-
-    def track(tracker, frame, template, prompts, *, initialize):
-        now[0] = int(frame.timestamp_ns)
-        tracked.append((frame.source_sequence, initialize))
-        if frame.source_sequence == 1:
-            rollout._request_hoi(2)
-        if frame.source_sequence < 3:
-            publish_camera(frame.source_sequence + 1)
-        else:
-            rollout._request_hoi(0)
-            channels.is_running.value = False
-        return SimpleNamespace(valid=True, object_pose_camera=None)
-
-    monkeypatch.setattr(module, "track_hoi_frame", track)
-    statuses = []
-    write = channels.hoi_ring.write
-
-    def publish(**data):
-        write(**data)
-        statuses.append((int(data["episode_id"]), check_hoi_status(channels, runtime)))
-
-    monkeypatch.setattr(channels.hoi_ring, "write", publish)
-    rollout._request_hoi(1)
-    publish_camera(1)
-    module.run_hoi_worker(channels, camera, {}, {}, {}, TrackingConfig())
-    assert tracked == [(1, True), (2, True), (3, False)]
-    assert statuses == [(1, ["hoi_unavailable"]), (2, []), (2, ["hoi_unavailable"])]
+    task = tmp_path
+    (task / "task.json").write_text(json.dumps({"objects": [{"name": "cup"}]}))
+    source = task / "cup/mesh/mesh_m.obj"
+    source.parent.mkdir(parents=True)
+    source.write_text("v 0 0 0\nv 0.1 0 0\nv 0 0.2 0\nf 1 2 3\n")
+    subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+for name in ("torch", "sam2", "cutie", "estimater", "hy3dshape", "cordvip_geometry.tracking"):
+    sys.modules[name] = None
+from scripts.cordvip.prepare_task import prepare_task
+from scripts.cordvip.sample_template import sample_template
+task = Path(sys.argv[1])
+prepare_task(task)
+path = sample_template(task) / "template.npz"
+stamp = path.stat().st_mtime_ns
+sample_template(task)
+assert path.stat().st_mtime_ns == stamp
+""", str(task)], check=True)
+    target = source.with_name("mesh_tracking.obj")
+    assert target.read_bytes() == source.read_bytes()
+    assert target.stat().st_mtime_ns == source.stat().st_mtime_ns

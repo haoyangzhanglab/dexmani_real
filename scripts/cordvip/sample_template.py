@@ -6,7 +6,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from cordvip_geometry.mesh import load_mesh
 
 from dexmani_real.config.perception import (
     HOI_MAX_OBJECTS,
@@ -40,6 +39,8 @@ def sample_template(task, *, overwrite=False):
             f"{HOI_NUM_POINTS} 点、每物体至少 {HOI_MIN_POINTS_PER_OBJECT} 点，"
             f"最多支持 {HOI_MAX_OBJECTS} 个物体"
         )
+    from cordvip_geometry.mesh import load_mesh
+
     meshes = [load_mesh(tracking_mesh_path(task, name)) for name in names]
     counts = allocate_surface_counts(
         [mesh.area for mesh in meshes], HOI_NUM_POINTS, minimum=HOI_MIN_POINTS_PER_OBJECT,

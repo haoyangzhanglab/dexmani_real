@@ -88,7 +88,7 @@ Joint 策略裁剪臂目标并拒绝越界手目标；EEF 策略和 VR 限制基
 python -m pip install -e '.[geometry]'
 ```
 
-使用米制 CAD 准备 HOI 任务时，可单独安装 CPU 网格依赖。生成或重算 HOI 标注时，按感知后端说明安装 CUDA 扩展和模型权重。[感知安装](third_party/cordvip_geometry/README.md#跟踪依赖)
+已有 HOI 标注的读取、复用校验和导出只需主项目的数据依赖。使用米制 CAD 准备网格、采样模板时，加装下列 CPU 网格依赖。在线跟踪或离线重算标注需要 GPU 跟踪环境；从参考图生成缺失网格还需要 Hunyuan3D。[感知安装](third_party/cordvip_geometry/README.md#跟踪依赖)
 
 ```bash
 python -m pip install -e './third_party/cordvip_geometry[cloud]'
@@ -135,8 +135,8 @@ cross=tests/test_feature_roundtrip.py::test_training_and_runtime_consume_same_fi
 # 基础无硬件组
 python -m pytest -q --ignore=tests/test_pose_tracking.py --deselect="$cross"
 
-# 加上 dexmani_policy、Torch 和模型预处理依赖后，运行基础组及跨仓库 CPU 对照
-python -m pytest -q --ignore=tests/test_pose_tracking.py
+# 跨仓库 CPU 对照需要 dexmani_policy、Torch 和模型预处理依赖
+python -m pytest -q "$cross"
 
 # 可选感知后端组使用 CordViP、Torch、FoundationPose++ 和 Cutie 测试依赖
 python -m pytest -q tests/test_pose_tracking.py
@@ -145,7 +145,7 @@ python -m pytest -q tests/test_pose_tracking.py
 python -m pytest -q
 ```
 
-遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)、[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)和[Phase 4 特征计算与文件边界](docs/phase0-architecture.md#phase-4-特征计算与文件边界)。
+遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)、[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)、[Phase 4 特征计算与文件边界](docs/phase0-architecture.md#phase-4-特征计算与文件边界)和[Phase 5 可选感知边界](docs/phase0-architecture.md#phase-5-可选感知边界)。
 
 ## 专题文档
 

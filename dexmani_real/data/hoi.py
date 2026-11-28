@@ -11,7 +11,7 @@ import numpy as np
 from dexmani_real.config.perception import HOI_NUM_POINTS
 from dexmani_real.data.raw import CAMERA_TIMING_DTYPE
 from dexmani_real.geometry.pose import validate_rigid_transform
-from dexmani_real.perception.hoi import transform_task_points
+from dexmani_real.perception.hoi import transform_task_points, validate_task_template
 from dexmani_real.utils.io import publish
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,8 @@ def write_hoi(
     """原子发布 HOI 标注并返回实际写入的路径。"""
     import h5py
 
+    template = {key: np.asarray(value) for key, value in template.items()}
+    validate_task_template(template)
     base_from_camera = validate_rigid_transform(base_from_camera, label="HOI base_from_camera")
     poses = np.array(poses, dtype=np.float32, copy=True)
     frames = len(poses)
@@ -62,7 +64,6 @@ def write_hoi(
             data.create_dataset("camera_timing", data=camera_timing)
             saved_template = data.create_group("template")
             for key, value in template.items():
-                value = np.asarray(value)
                 if value.dtype.kind == "U":
                     value = value.astype(h5py.string_dtype("utf-8"))
                 saved_template.create_dataset(key, data=value)

@@ -398,23 +398,43 @@ class RawWriter:
             self.timing_rows = None
 
 
-def open_hoi_file(path: Path, raw_meta, raw_timing):
-    """校验标注的可读结构及其与 Raw 的相机对应关系。"""
+def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray] | None = None):
+    """打开已与 Raw 对齐的标注，可同时核对任务模板。调用方负责关闭文件。"""
     import h5py
 
+    from dexmani_real.perception.hoi import validate_task_template
+
+    path = reader.path / "hoi.h5"
+    raw_timing = reader["timing/rows"]
     annotations = h5py.File(path, "r")
     try:
         transform = annotations.get("base_from_camera")
         if not isinstance(transform, h5py.Dataset) or transform.shape != (4, 4):
             raise RawDataError("HOI base_from_camera must be a (4, 4) dataset")
-        recorded = decode_camera_extrinsic(raw_meta)
+        recorded = decode_camera_extrinsic(reader.meta)
         annotated = validate_rigid_transform(transform[()], label="HOI base_from_camera")
         if not np.allclose(recorded, annotated, atol=ROTATION_ATOL, rtol=0):
             raise RawDataError("HOI base_from_camera conflicts with Raw camera_T_xarm_base_from_color")
-        names = annotations.get("template/object_names")
-        if not isinstance(names, h5py.Dataset) or names.ndim != 1 or not len(names):
-            raise RawDataError("HOI template/object_names must be a nonempty one-dimensional dataset")
-        frames, objects = len(raw_timing), len(names)
+        template: dict[str, np.ndarray] = {}
+        for key in ("object_names", "offsets", "points_local"):
+            dataset = annotations.get(f"template/{key}")
+            if not isinstance(dataset, h5py.Dataset):
+                raise RawDataError(f"{path}: missing HOI template/{key}")
+            if key == "object_names":
+                if h5py.check_string_dtype(dataset.dtype) is None:
+                    raise RawDataError(f"{path}: HOI template/object_names must contain strings")
+                template[key] = np.asarray(dataset.asstr()[()], dtype=str)
+            else:
+                template[key] = np.asarray(dataset[()])
+        try:
+            validate_task_template(template)
+        except ValueError as exc:
+            raise RawDataError(f"{path}: {exc}") from exc
+        if expected_template is not None:
+            for key, saved in template.items():
+                if not np.array_equal(saved, expected_template[key]):
+                    raise RawDataError(f"{path}: template/{key} 与指定任务不一致，请核对 --task-dir")
+        frames, objects = len(raw_timing), len(template["object_names"])
         for name, shape, dtype in (
             ("object_pose_camera", (frames, objects, 4, 4), np.float32),
             ("object_valid", (frames, objects), bool),
@@ -589,7 +609,7 @@ class RawReader:
     @property
     def hoi_file(self):
         if self._hoi_file is None:
-            self._hoi_file = open_hoi_file(self.path / "hoi.h5", self.meta, self["timing/rows"])
+            self._hoi_file = open_hoi_file(self)
         return self._hoi_file
 
     def read_hoi_validity(self, stop: int | None = None) -> np.ndarray:

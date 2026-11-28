@@ -64,7 +64,7 @@ python -m cordvip_geometry download
 将 FoundationPose 官方权重的 `2023-10-28-18-33-37` 和 `2024-01-11-20-02-45`
 两个目录放入 `third_party/FoundationPose-plus-plus/FoundationPose/weights/`，各目录包含
 `config.yml` 和 `model_best.pth`。下载位置见固定版本上游的 `Install.md`。
-Cutie 权重由下载命令保存到 `third_party/weights/cutie/cutie-base-mega.pth`。
+在线部署和离线重算按安装布局预检：SAM2 配置取自 Grounded-SAM-2 工作树，Grounding DINO 使用下载清单中的单文件 `grounding-dino-base/model.safetensors`。Cutie 权重由下载命令保存到 `third_party/weights/cutie/cutie-base-mega.pth`。
 推理不自动下载模型；完整 Cutie checkpoint 直接初始化网络，无需另下载 ResNet 权重。
 
 默认启用 `kalman_enabled`，测量噪声比例为 `0.05`，注册／跟踪迭代数为 `3/3`。
