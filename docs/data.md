@@ -54,4 +54,6 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --output datasets/pnp_ap
   --fields hand_pointcloud object_pointcloud joint_state action
 ```
 
-以上使用绝对关节目标 `action`；使用末端动作的训练配置应选择 `action_ee`。预处理有调整时导出到新目录，保留旧实验数据，训练和部署使用同一配置。
+省略 `--output` 时，任务目录名决定 `datasets/<任务目录名>.zarr`。直接传入一个 episode 时使用传入路径的父目录名，符号链接可用于组织实验目录。训练数据中的任务名取自 Raw 的 `task_label`。
+
+以上使用绝对关节目标 `action`。使用末端动作的训练配置应选择 `action_ee`。预处理有调整时导出到新目录，保留旧实验数据。训练和部署使用同一配置。

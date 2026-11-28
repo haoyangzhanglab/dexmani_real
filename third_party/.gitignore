@@ -1,11 +1,10 @@
-# Local upstream checkouts. See cordvip_geometry/README.md for installation.
-/Grounded-SAM-2/
-/Hunyuan3D-2.1/
-/FoundationPose/
-/nvdiffrast/
-/OSTrack/
-
-# Local pretrained model weights
-/weights/
-
+# 本地跟踪依赖，安装见 cordvip_geometry/README.md。
 /FoundationPose-plus-plus/
+/Grounded-SAM-2/
+/nvdiffrast/
+
+# 可选网格重建依赖
+/Hunyuan3D-2.1/
+
+# 本地模型权重
+/weights/

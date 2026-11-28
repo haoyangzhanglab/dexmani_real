@@ -56,7 +56,21 @@ flowchart TD
 3. **训练与评估**。配套项目从 Zarr 训练策略。本仓库按 Checkpoint 构建观测，调度预测动作并进行真机闭环评估。
 4. **检查与回放**。通过可视化检查记录，也可选择目标完整的 Raw 连续段，在机器人上重发原始关节目标。
 
-在已安装本仓库及对应设备依赖的 Python 环境中，从仓库根目录运行。以下任务、数据和 Checkpoint 路径按实验替换：
+### 安装与入口
+
+在项目环境中，从仓库根目录可编辑安装主项目。以下命令同时安装离线导出所需的正运动学依赖。
+
+```bash
+python -m pip install -e '.[geometry]'
+```
+
+使用米制 CAD 准备 HOI 任务时，可单独安装 CPU 网格依赖。生成或重算 HOI 标注时，按感知后端说明安装 CUDA 扩展和模型权重。[感知安装](third_party/cordvip_geometry/README.md#跟踪依赖)
+
+```bash
+python -m pip install -e './third_party/cordvip_geometry[cloud]'
+```
+
+真机操作需在具备对应设备 SDK 的环境中加装 `control` 和 `interactive` 额外依赖。以下命令从仓库根目录运行，路径按实验替换。
 
 | 操作 | 命令 |
 | --- | --- |

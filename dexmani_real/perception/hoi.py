@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,7 +17,18 @@ if TYPE_CHECKING:
     from cordvip_geometry import RGBDFrame, SceneTracker, TrackingConfig
 
 
-TASK_MESH_PATH = Path("mesh/mesh_m.obj")
+METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
+TRACKING_MESH_NAME = "mesh_tracking.obj"
+
+
+def tracking_mesh_path(task: Path, name: str) -> Path:
+    source = task / name / METRIC_MESH_PATH
+    path = source.with_name(TRACKING_MESH_NAME)
+    if not path.is_file():
+        raise FileNotFoundError(f"缺少跟踪网格 {path}，请先运行 prepare_task.py")
+    if path.stat().st_mtime_ns != source.stat().st_mtime_ns:
+        raise ValueError(f"跟踪网格已过期 {path}，请重新运行 prepare_task.py")
+    return path
 
 
 def task_objects(task):
@@ -43,20 +54,33 @@ def task_objects(task):
     return objects
 
 
+def load_task_template(task: str | Path) -> dict[str, np.ndarray]:
+    """读取固定点序的任务模板。"""
+    with np.load(Path(task) / "hoi/template.npz", allow_pickle=False) as saved:
+        template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
+    validate_task_template(template)
+    return template
+
+
+def load_tracking_inputs(
+    task: Path, names: Sequence[str],
+) -> tuple[dict[str, Path], dict[str, str]]:
+    """按模板顺序读取跟踪网格与提示词。"""
+    prompts_by_name = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
+    if set(names) != prompts_by_name.keys():
+        raise ValueError("模板对象与任务对象不对应")
+    mesh_paths = {name: tracking_mesh_path(task, name) for name in names}
+    prompts = {name: prompts_by_name[name] for name in names}
+    return mesh_paths, prompts
+
+
 def load_hoi_task(
     task: str | Path,
 ) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
     """加载已校验的模板及按模板顺序排列的跟踪输入。"""
     task = Path(task)
-    with np.load(task / "hoi/template.npz", allow_pickle=False) as saved:
-        template = {key: saved[key] for key in ("points_local", "offsets", "object_names")}
-    validate_task_template(template)
-    names = template["object_names"].tolist()
-    prompts_by_name = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
-    if set(names) != prompts_by_name.keys():
-        raise ValueError("模板对象与任务对象不对应")
-    mesh_paths = {name: task / name / TASK_MESH_PATH for name in names}
-    prompts = {name: prompts_by_name[name] for name in names}
+    template = load_task_template(task)
+    mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
     return template, mesh_paths, prompts
 
 

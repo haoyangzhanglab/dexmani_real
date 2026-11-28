@@ -40,11 +40,21 @@ DINO＋SAM2 只处理尚未初始化的对象。恢复没有重检测回退；Cu
 
 任务资产管理、固定点云模板和 HOI 标注由主项目负责。 [主项目实验流程](../../docs/object_reconstruction.md#实验流程) · [后端安装脚本](scripts/install_perception.sh)
 
-## FoundationPose++ 安装
+## 目录与安装
+
+| `third_party/` 下的目录 | 内容 |
+| --- | --- |
+| `cordvip_geometry/` | 感知后端、安装脚本和上游补丁，由本仓库维护。 |
+| `FoundationPose-plus-plus/`、`Grounded-SAM-2/`、`nvdiffrast/` | 安装脚本按固定版本检出的跟踪依赖。 |
+| `Hunyuan3D-2.1/` | 可选的单图网格重建源码。 |
+| `weights/` | Grounding DINO、SAM2、Cutie 和可选 Hunyuan3D 的本地权重。 |
+
+### 跟踪依赖
 
 源码固定为 [teal024/FoundationPose-plus-plus 的 58aa7154](https://github.com/teal024/FoundationPose-plus-plus/tree/58aa7154de23ae86d542366858fc6bcca3b747b0)。
 已验证的 `real_robot` 基础环境使用 PyTorch 2.4.1（CUDA 12.4）、torchvision 0.19.1、NumPy 1.26.4 与 Transformers 4.48.0。
-在该环境激活后运行：
+旋转候选聚类使用 NumPy。跟踪安装只编译 nvdiffrast，需要 C++ 编译器和 conda CUDA 工具链。
+激活该环境后，从项目根目录运行以下命令。脚本将感知后端安装为可编辑包，供离线脚本和部署 worker 导入。
 
 ```bash
 bash third_party/cordvip_geometry/scripts/install_perception.sh
@@ -66,11 +76,18 @@ Cutie 共用模型与同帧特征，帧处理结束即释放特征缓存。每�
 推理补丁保留项目原有合批裁剪及网络优化；另外关闭 Cutie 骨干隐式下载，
 并为上游 Kalman 处理零角度噪声与按秒计算的时间步。无需 Qwen、SAM-HQ 或 Amodal 服务。
 
-## 验证
+### 可选网格重建
 
-在项目根目录运行 `python -m pytest -p no:cacheprovider tests/test_pose_tracking.py -q`。
-测试覆盖 Cutie 阈值处理与循环状态隔离、Euler 等价表示及奇异点、变帧间隔、
-候选接受／拒绝、部分初始化与晚出现对象、episode 重置、旧发布时效、非居中网格的坐标转换，以及掩码消失、深度不足、连续恢复失败、恢复后滤波重置和候选采样恢复。
+完成跟踪依赖安装后，在同一环境中运行以下命令安装 Hunyuan3D 并下载重建权重。
+
+```bash
+bash third_party/cordvip_geometry/scripts/install_perception.sh reconstruction
+python -m cordvip_geometry download --models shape
+```
+
+`python -m cordvip_geometry reconstruct` 从参考图分割并生成 `mesh_unscaled.obj`。提供 `--scale-to-meters` 或一对 `--size-axis` 与 `--size-meters` 后，还会生成米制的 `mesh_m.obj`。
+
+## 验证
 
 在线验收从录像第 0 帧开始，按记录的相机时间连续送入真实 HOI worker；
 初始化期间不冻结图像，不预选成功帧。除有效发布的延迟外，同时记录首次有效输出、
@@ -135,3 +152,9 @@ close_bucket 26.99／24.03 ms、pnp_apple_banana 30.18／22.73 ms；这是录制
 最长不可用时段均发生在初始化阶段，分别为 1.54、2.08 秒；首次新鲜输出后未再出现超时缺口。
 两任务均达到本轮首次新鲜输出不超过 3 秒、发布年龄 P95 不超过 100 ms 的目标。
 时效按约 10 ms 采样统计；单轮连续回放不能证明真实位姿精度或实机部署通过，未执行机器人动作。
+
+### 当前资产与启动耗时
+
+跟踪只读取任务准备阶段发布的网格。五件任务资产的采样直径与原计算一致，125 组旋转网格的候选矩阵和顺序逐项一致。模板采样、离线标注与部署使用相同的任务资产。[任务准备步骤](../../docs/object_reconstruction.md#实验流程)
+
+RTX 4090 单 worker 回放中，准备好跟踪网格并卸载可选训练日志库 `wandb` 后，关桶盖和水果任务启动至就绪分别约 4.2 秒。就绪后按录像时间送帧，五轮首次新鲜输出中位数分别为 1.565 秒和 2.110 秒。

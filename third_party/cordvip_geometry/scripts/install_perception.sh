@@ -19,8 +19,7 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
       bash third_party/cordvip_geometry/scripts/install_perception.sh [--workspace PATH] [reconstruction]
 
 默认安装跟踪依赖，获取 Grounded-SAM-2、FoundationPose++（含 Cutie）和 nvdiffrast，
-应用推理补丁并编译扩展。需要 conda CUDA 编译器及头文件、CMake、C++、
-系统 Boost（system/program_options）和 OpenMP 开发文件。
+应用推理补丁并编译 nvdiffrast。需要 conda CUDA 编译器、头文件和 C++ 编译器。
 
 reconstruction：在已完成跟踪安装的同一环境中获取 Hunyuan3D，
 应用分层解码补丁并安装重建依赖。
@@ -54,12 +53,10 @@ if ! command -v git >/dev/null; then
     exit 1
 fi
 if [[ "$cordvip_operation" == tracking ]]; then
-    for cordvip_command in cmake c++; do
-        if ! command -v "$cordvip_command" >/dev/null; then
-            printf 'Missing build tool: %s\n' "$cordvip_command" >&2
-            exit 1
-        fi
-    done
+    if ! command -v c++ >/dev/null; then
+        printf 'Missing build tool: c++\n' >&2
+        exit 1
+    fi
     if [[ ! -x "$CONDA_PREFIX/bin/nvcc" || ! -d "$CONDA_PREFIX/targets/x86_64-linux/include" ]]; then
         printf 'The conda prefix must contain the CUDA compiler and target headers.\n' >&2
         exit 1
@@ -142,9 +139,7 @@ else
         kornia==0.7.3 \
         warp-lang==1.8.1 \
         ruamel.yaml==0.18.6 \
-        transformations==2024.5.24 \
-        cmeel-eigen==3.4.1 \
-        pybind11==2.13.1
+        transformations==2024.5.24
 
     # 使用现有 conda CUDA 编译，保留基础 Torch/CUDA 版本。
     export CUDA_HOME="$CONDA_PREFIX"
@@ -155,18 +150,6 @@ else
         --constraint "$cordvip_constraints" -e "${cordvip_library}[cloud,vision]"
     "$cordvip_python" -m pip install --no-build-isolation --no-deps third_party/nvdiffrast
 
-    cordvip_pybind_dir="$("$cordvip_python" -m pybind11 --cmakedir)"
-    cordvip_cmeel_prefix="$("$cordvip_python" - <<'PY'
-import sysconfig
-from pathlib import Path
-print(Path(sysconfig.get_path('purelib')) / 'cmeel.prefix')
-PY
-    )"
-    cmake -S third_party/FoundationPose-plus-plus/FoundationPose/mycpp -B third_party/FoundationPose-plus-plus/FoundationPose/mycpp/build \
-        -DPYTHON_EXECUTABLE="$cordvip_python" \
-        -Dpybind11_DIR="$cordvip_pybind_dir" \
-        -DCMAKE_PREFIX_PATH="$cordvip_cmeel_prefix"
-    cmake --build third_party/FoundationPose-plus-plus/FoundationPose/mycpp/build -j"$MAX_JOBS"
     printf '跟踪依赖编译完成。下载模型：python -m cordvip_geometry download\n'
     printf 'FoundationPose 权重另放于 third_party/FoundationPose-plus-plus/FoundationPose/weights/，见后端 README。\n'
 fi

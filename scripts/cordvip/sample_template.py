@@ -2,15 +2,10 @@
 
 import argparse
 import os
-import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "third_party/cordvip_geometry/src"), str(ROOT)]
-
 from cordvip_geometry.mesh import load_mesh
 
 from dexmani_real.config.perception import (
@@ -23,9 +18,9 @@ from dexmani_real.geometry.sampling import (
     sample_surface_points,
 )
 from dexmani_real.perception.hoi import (
-    TASK_MESH_PATH,
     load_hoi_task,
     task_objects,
+    tracking_mesh_path,
     validate_task_template,
 )
 from dexmani_real.utils.io import publish
@@ -35,24 +30,17 @@ def sample_template(task, *, overwrite=False):
     task = Path(task).expanduser().resolve()
     output = task / "hoi"
     path = output / "template.npz"
-    reuse = path.exists() and not overwrite
-    if reuse:
-        _, mesh_paths, _ = load_hoi_task(task)
-    else:
-        names = [obj["name"] for obj in task_objects(task)]
-        if len(names) > HOI_MAX_OBJECTS:
-            raise ValueError(
-                f"{HOI_NUM_POINTS} 点、每物体至少 {HOI_MIN_POINTS_PER_OBJECT} 点，"
-                f"最多支持 {HOI_MAX_OBJECTS} 个物体"
-            )
-        mesh_paths = {name: task / name / TASK_MESH_PATH for name in names}
-    for mesh_path in mesh_paths.values():
-        if not mesh_path.is_file():
-            raise FileNotFoundError(f"对象网格缺失或不是文件：{mesh_path}")
-    if reuse:
+    if path.exists() and not overwrite:
+        load_hoi_task(task)
         return output
 
-    meshes = [load_mesh(mesh_path, simplify=True) for mesh_path in mesh_paths.values()]
+    names = [obj["name"] for obj in task_objects(task)]
+    if len(names) > HOI_MAX_OBJECTS:
+        raise ValueError(
+            f"{HOI_NUM_POINTS} 点、每物体至少 {HOI_MIN_POINTS_PER_OBJECT} 点，"
+            f"最多支持 {HOI_MAX_OBJECTS} 个物体"
+        )
+    meshes = [load_mesh(tracking_mesh_path(task, name)) for name in names]
     counts = allocate_surface_counts(
         [mesh.area for mesh in meshes], HOI_NUM_POINTS, minimum=HOI_MIN_POINTS_PER_OBJECT,
     )
@@ -61,7 +49,7 @@ def sample_template(task, *, overwrite=False):
     ]
     template = {
         "points_local": np.concatenate(points),
-        "object_names": np.asarray(tuple(mesh_paths)),
+        "object_names": np.asarray(names),
         "offsets": np.r_[0, np.cumsum(counts)],
     }
     validate_task_template(template)

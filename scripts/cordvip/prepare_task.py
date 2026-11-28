@@ -1,28 +1,69 @@
-"""复用模型完成任务物体的分割、重建与米制尺度调整。"""
+"""从米制 CAD 或参考图准备任务跟踪网格。"""
 
 import argparse
 import gc
 import os
-import sys
+import shutil
 import tempfile
 from pathlib import Path
 
 import numpy as np
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "third_party/cordvip_geometry/src"), str(ROOT)]
-
-from cordvip_geometry.mesh import load_mesh, scale_mesh, validate_scale
+from cordvip_geometry.mesh import (
+    MAX_MESH_FACES,
+    load_mesh,
+    scale_mesh,
+    simplify_mesh,
+    validate_scale,
+)
 from cordvip_geometry.reconstruction import validate_reconstruction_parameters
 from cordvip_geometry.weights import (
     DEFAULT_MODELS_DIR,
-    GROUNDING_WEIGHTS_DIR,
-    SHAPE_WEIGHTS_DIR,
     resolve_sam_model,
 )
 
-from dexmani_real.perception.hoi import TASK_MESH_PATH, task_objects
+from dexmani_real.perception.hoi import (
+    METRIC_MESH_PATH,
+    TRACKING_MESH_NAME,
+    task_objects,
+)
 from dexmani_real.utils.io import publish
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
+    target = mesh_path.with_name(TRACKING_MESH_NAME)
+    source_mtime_ns = mesh_path.stat().st_mtime_ns
+    current = target.is_file() and target.stat().st_mtime_ns == source_mtime_ns
+    axis = scaling.get("size_axis")
+    if current and axis is None:
+        return
+    mesh = load_mesh(mesh_path)
+    if axis is not None:
+        size = scaling["size_meters"]
+        if not np.isclose(mesh.extents["xyz".index(axis)], size, rtol=1e-4, atol=1e-6):
+            raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size} m 不一致")
+    if current:
+        return
+    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            if len(mesh.faces) <= MAX_MESH_FACES:
+                # 原样复制，保留 OBJ 的顶点顺序和同目录材质引用。
+                with mesh_path.open("rb") as source:
+                    shutil.copyfileobj(source, stream)
+            else:
+                reduced = simplify_mesh(mesh)
+                # OBJ 的 17 位有效数字可往返 float64，同时保留简化后的顶点颜色与面序。
+                rgb = reduced.visual.vertex_colors[:, :3] / 255.0
+                vertices_rgb = np.column_stack((reduced.vertices, rgb))
+                np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
+                np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
+        os.utime(temporary, ns=(source_mtime_ns, source_mtime_ns))
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    print(f"已准备跟踪网格：{target}")
 
 
 def prepare_task(task):
@@ -31,7 +72,7 @@ def prepare_task(task):
     for obj in task_objects(task):
         name = obj["name"]
         directory = task / name
-        mesh_path = directory / TASK_MESH_PATH
+        mesh_path = directory / METRIC_MESH_PATH
         existing = mesh_path.exists()
         scaling = {
             key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if key in obj
@@ -42,16 +83,7 @@ def prepare_task(task):
             except ValueError as error:
                 raise ValueError(f"{name}: {error}") from error
         if existing:
-            mesh = load_mesh(mesh_path)
-            axis = scaling.get("size_axis")
-            if axis is not None:
-                size = scaling["size_meters"]
-                if not np.isclose(mesh.extents["xyz".index(axis)], size, rtol=1e-4, atol=1e-6):
-                    raise ValueError(
-                        f"{name}: 米制 Mesh 的 {axis} 尺寸与实测 {size} m 不一致。"
-                        "请核对或重新缩放 Mesh"
-                    )
-            del mesh
+            prepare_tracking_mesh(mesh_path, scaling)
             continue
 
         image = obj.get("image", "reference.jpg")
@@ -85,10 +117,10 @@ def prepare_task(task):
     models_dir = ROOT / DEFAULT_MODELS_DIR
     checkpoint, config = resolve_sam_model(models_dir)
     segmenter = SAM2Segmenter(
-        ROOT / "third_party/Grounded-SAM-2",
+        ROOT,
         checkpoint,
         config,
-        models_dir / GROUNDING_WEIGHTS_DIR,
+        models_dir,
     )
     for obj, image_path, _, output, _, _ in pending:
         rgb = load_rgb_image(image_path)
@@ -101,7 +133,7 @@ def prepare_task(task):
     gc.collect()
     torch.cuda.empty_cache()
 
-    model = load_shape_model(ROOT / "third_party/Hunyuan3D-2.1", models_dir / SHAPE_WEIGHTS_DIR)
+    model = load_shape_model(ROOT, models_dir)
     for _, _, mesh_path, output, scaling, parameters in pending:
         with Image.open(output / "foreground_rgba.png") as image:
             mesh = reconstruct_mesh(model, image, **parameters)
@@ -115,6 +147,7 @@ def prepare_task(task):
             publish(temporary, mesh_path)
         finally:
             Path(temporary).unlink(missing_ok=True)
+        prepare_tracking_mesh(mesh_path, scaling)
         print(f"已保存米制 Mesh：{mesh_path}")
 
 

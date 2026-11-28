@@ -8,15 +8,11 @@ import numpy as np
 
 
 def mask_to_xyxy(mask):
-    rows, columns = np.nonzero(mask)
-    if not rows.size:
+    columns = np.flatnonzero(mask.any(axis=0))
+    if not columns.size:
         return None
-    return (
-        int(columns.min()),
-        int(rows.min()),
-        int(columns.max()) + 1,
-        int(rows.max()) + 1,
-    )
+    rows = np.flatnonzero(mask.any(axis=1))
+    return int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1
 
 
 class CutieAdapter:
@@ -81,18 +77,19 @@ class CutieAdapter:
             )
         self.objects[name] = core
 
-    def track(self, name):
+    def track(self, names):
         import torch
 
-        core = self.objects[name]
-        core.curr_ti = self.frame_index - 1
+        if not names:
+            return {}
+        masks = []
         with torch.inference_mode():
-            probabilities = core.step(self.image, delete_buffer=False)
-            # 上游阈值函数原地修改概率；输出与下一帧使用的 last_mask 共享存储。
-            mask = (
-                core.output_prob_to_mask(probabilities.clone(), segment_threshold=0.1)
-                .cpu()
-                .numpy()
-                == 1
-            )
-        return mask, mask_to_xyxy(mask)
+            for name in names:
+                core = self.objects[name]
+                core.curr_ti = self.frame_index - 1
+                probabilities = core.step(self.image, delete_buffer=False)
+                # 阈值函数原地修改输入，保留下一帧需要的概率。
+                labels = core.output_prob_to_mask(probabilities.clone(), segment_threshold=0.1)
+                masks.append(labels.eq(1))
+            host_masks = torch.stack(masks).cpu().numpy()
+        return {name: (mask, mask_to_xyxy(mask)) for name, mask in zip(names, host_masks, strict=True)}

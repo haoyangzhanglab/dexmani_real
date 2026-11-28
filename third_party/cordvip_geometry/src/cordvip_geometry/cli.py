@@ -6,9 +6,7 @@ from pathlib import Path
 from .mesh import validate_scale
 from .weights import (
     DEFAULT_MODELS_DIR,
-    GROUNDING_WEIGHTS_DIR,
     SAM_MODELS,
-    SHAPE_WEIGHTS_DIR,
     resolve_sam_model,
 )
 
@@ -86,7 +84,7 @@ def parse_args(argv=None, *, workspace=None):
     add_models_directory(generate, workspace)
     add_generate_arguments(generate)
 
-    reconstruct = commands.add_parser("reconstruct", help="分割、生成，并按显式尺度准备资产")
+    reconstruct = commands.add_parser("reconstruct", help="分割与重建，给定尺度时保存米制网格")
     add_segment_arguments(reconstruct, workspace)
     add_generate_arguments(reconstruct)
     add_scale_arguments(reconstruct)
@@ -204,10 +202,10 @@ def main(argv=None):
             if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
                 raise ValueError("RGB-D NPZ 的 rgb 必须为 uint8 [H,W,3]")
         segmenter = SAM2Segmenter(
-            args.workspace / "third_party/Grounded-SAM-2",
+            args.workspace,
             args.sam_checkpoint,
             args.sam_config,
-            args.models_dir / GROUNDING_WEIGHTS_DIR,
+            args.models_dir,
         )
         candidates = segmenter.predict(rgb, args.prompt, args.box_threshold, args.text_threshold)
         if not candidates:
@@ -231,8 +229,8 @@ def main(argv=None):
     from .reconstruction import load_shape_model, reconstruct_mesh
 
     model = load_shape_model(
-        args.workspace / "third_party/Hunyuan3D-2.1",
-        args.models_dir / SHAPE_WEIGHTS_DIR,
+        args.workspace,
+        args.models_dir,
     )
     with (Image.open(args.image) if command == "generate" else rgba) as image:
         mesh = reconstruct_mesh(

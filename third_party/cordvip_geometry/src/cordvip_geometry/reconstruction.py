@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from .mesh import simplify_mesh
-from .weights import SHAPE_CHECKPOINT_PATH, SHAPE_CONFIG_PATH
+from .weights import SHAPE_CHECKPOINT_PATH, SHAPE_CONFIG_PATH, SHAPE_WEIGHTS_DIR
 
 
 def validate_reconstruction_parameters(*, seed=0, steps=50, octree_resolution=384, num_chunks=8000):
@@ -20,9 +20,9 @@ def validate_reconstruction_parameters(*, seed=0, steps=50, octree_resolution=38
             raise ValueError(f"{name} 必须是大于等于 {minimum} 的整数")
 
 
-def load_shape_model(source_root, weights_dir):
-    root = Path(source_root).expanduser().resolve()
-    weights = Path(weights_dir).expanduser().resolve()
+def load_shape_model(workspace, models_dir):
+    root = (Path(workspace).expanduser() / "third_party/Hunyuan3D-2.1").resolve()
+    weights = (Path(models_dir).expanduser() / SHAPE_WEIGHTS_DIR).resolve()
     config_path = weights / SHAPE_CONFIG_PATH
     checkpoint_path = weights / SHAPE_CHECKPOINT_PATH
 

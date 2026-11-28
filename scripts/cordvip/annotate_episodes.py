@@ -7,18 +7,14 @@ python scripts/cordvip/annotate_episodes.py \
 
 import argparse
 import math
-import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict
 from itertools import pairwise
 from pathlib import Path
 from typing import cast
 
+import h5py
 import numpy as np
-
-ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "third_party/cordvip_geometry/src"), str(ROOT)]
-
 from cordvip_geometry import RGBDFrame, SceneTracker
 
 from dexmani_real.config.deployment import ExecutionConfig
@@ -35,12 +31,31 @@ from dexmani_real.data.raw import (
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.perception.hoi import (
     build_tracking_config,
-    load_hoi_task,
+    load_task_template,
+    load_tracking_inputs,
     track_hoi_frame,
 )
 from dexmani_real.utils.timing import sample_is_fresh
 
+ROOT = Path(__file__).resolve().parents[2]
 GAP_WINDOW_NS = 1_000_000_000
+
+
+def check_saved_template(reader: RawReader, template: Mapping[str, np.ndarray]) -> None:
+    try:
+        annotations = reader.hoi_file
+        for key, expected in template.items():
+            dataset = annotations.get(f"template/{key}")
+            if not isinstance(dataset, h5py.Dataset):
+                raise RawDataError(f"缺少模板字段 template/{key}")
+            saved = dataset.asstr()[()] if key == "object_names" else dataset[()]
+            if not np.array_equal(saved, expected):
+                raise RawDataError(f"模板字段 template/{key} 与指定任务不一致")
+    except (ValueError, TypeError) as error:
+        raise RawDataError(
+            f"{reader.path / 'hoi.h5'} 的标注无法复用。{error}。"
+            "请核对 --task-dir，使用 --overwrite 可重算标注。"
+        ) from error
 
 
 def annotate_episodes(
@@ -54,6 +69,8 @@ def annotate_episodes(
 ) -> None:
     if type(hoi_max_age_s) not in (int, float) or not math.isfinite(hoi_max_age_s) or hoi_max_age_s <= 0:
         raise ValueError("hoi_max_age_s requires a finite positive value")
+    task = Path(task).expanduser().resolve()
+    template = load_task_template(task)
     config = build_tracking_config(tracking_config)
     tracker = None
 
@@ -61,7 +78,7 @@ def annotate_episodes(
         with RawReader(episode) as reader:
             output = reader.path / "hoi.h5"
             if output.exists() and not overwrite:
-                _ = reader.hoi_file
+                check_saved_template(reader, template)
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
             if reader.num_frames == 0:
@@ -74,7 +91,7 @@ def annotate_episodes(
                 raise RawDataError(f"Raw {reader.path}: HOI 必须有记录的相机外参")
             depth = reader["depth"]
             if tracker is None:
-                template, mesh_paths, prompts = load_hoi_task(Path(task).expanduser().resolve())
+                mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
                 tracker = SceneTracker(mesh_paths, workspace=ROOT, config=config)
             poses, quality, valid = track_episode(
                 reader, tracker, template, prompts, timing, camera=camera, depth=depth,

@@ -6,6 +6,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .weights import GROUNDING_WEIGHTS_DIR
+
 
 def normalize_prompt(text):
     """统一检测与跟踪的描述格式，拒绝空白或纯标点输入。"""
@@ -17,8 +19,8 @@ def normalize_prompt(text):
 
 
 class SAM2Segmenter:
-    def __init__(self, root, checkpoint, config, dino_weights):
-        root = Path(root).expanduser().resolve()
+    def __init__(self, workspace, checkpoint, config, models_dir):
+        root = (Path(workspace).expanduser() / "third_party/Grounded-SAM-2").resolve()
         checkpoint = Path(checkpoint).expanduser().resolve()
         if not checkpoint.is_file():
             raise FileNotFoundError(f"SAM2 checkpoint not found: {checkpoint}")
@@ -39,9 +41,11 @@ class SAM2Segmenter:
         self.image_predictor = SAM2ImagePredictor(model)
 
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
+
+        # timm 会在此尝试导入训练日志库 wandb，推理环境省去该包可缩短冷启动时间。
         from transformers.models.grounding_dino import modeling_grounding_dino
 
-        directory = str(Path(dino_weights).expanduser().resolve())
+        directory = str((Path(models_dir).expanduser() / GROUNDING_WEIGHTS_DIR).resolve())
         self.processor = AutoProcessor.from_pretrained(
             directory, local_files_only=True, trust_remote_code=False
         )

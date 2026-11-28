@@ -52,7 +52,7 @@ def prepare_tracking_frame(rgb, depth_m, intrinsics, render_size, cache):
 
 class FoundationPoseTracker:
     def __init__(self, root, mesh_path, *, shared_with=None):
-        self.mesh = load_mesh(mesh_path, simplify=True)
+        self.mesh = load_mesh(mesh_path)
 
         if shared_with is None:
             import torch

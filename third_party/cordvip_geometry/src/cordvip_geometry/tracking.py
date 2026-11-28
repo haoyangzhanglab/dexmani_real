@@ -18,7 +18,7 @@ from .foundationpose import (
 from .kalman import KalmanPose
 from .mesh import MeshRaycaster
 from .segmentation import SAM2Segmenter, normalize_prompt
-from .weights import DEFAULT_MODELS_DIR, GROUNDING_WEIGHTS_DIR, resolve_sam_model
+from .weights import DEFAULT_MODELS_DIR, resolve_sam_model
 
 logger = logging.getLogger(__name__)
 PIXEL_STRIDE = 4
@@ -228,6 +228,13 @@ def pose_motion(previous, current, tracker, dt):
     }
 
 
+@dataclass
+class ObjectState:
+    last_pose: tuple[np.ndarray, int]
+    prior: KalmanPose | None = None
+    recovering: bool = False
+
+
 class SceneTracker:
     source_sequence: int
     timestamp_ns: int
@@ -256,10 +263,10 @@ class SceneTracker:
         models_dir = workspace / DEFAULT_MODELS_DIR
         checkpoint, sam_config = resolve_sam_model(models_dir)
         self.segmenter = SAM2Segmenter(
-            workspace / "third_party/Grounded-SAM-2",
+            workspace,
             checkpoint,
             sam_config,
-            models_dir / GROUNDING_WEIGHTS_DIR,
+            models_dir,
         )
         self.trackers = {}
         self.renderers = {}
@@ -303,9 +310,7 @@ class SceneTracker:
         }
         if len(set(self.prompts.values())) != len(self.prompts):
             raise ValueError("Prompts must uniquely identify every object")
-        self.recovering: set[str] = set()
-        self.last_pose: dict[str, tuple[np.ndarray, int]] = {}
-        self.motion_priors: dict[str, KalmanPose] = {}
+        self.states: dict[str, ObjectState] = {}
         self._set_frame_time(frame, first=True)
         self.cutie.clear()
         self.frame_index = 0
@@ -472,22 +477,6 @@ class SceneTracker:
                 return False
             return True
 
-        def accept(name, pose, *, registered=False):
-            if name in self.recovering:
-                self.recovering.remove(name)
-                logger.info("%s: REACQUIRE -> TRACKING", name)
-            self.last_pose[name] = pose, self.timestamp_ns
-            centered = pose @ self.trackers[name].object_from_center
-            if self.config.kalman_enabled:
-                if registered:
-                    self.motion_priors[name] = KalmanPose(
-                        self.backend_root, centered, self.timestamp_ns,
-                        self.config.kf_measurement_noise_scale,
-                    )
-                else:
-                    self.motion_priors[name].accept(centered, self.timestamp_ns, predictions[name])
-            result.poses[name] = pose
-
         def register(name, mask, *, recovering=False):
             tracker = self.trackers[name]
             if (
@@ -505,7 +494,7 @@ class SceneTracker:
             except TrackingFailure as error:
                 result.failures[name] = str(error)
                 return
-            reference = self.last_pose[name] if recovering else None
+            reference = self.states[name].last_pose if recovering else None
             for pose in poses:
                 result.quality[name] = {
                     key: value for key, value in result.quality[name].items()
@@ -518,11 +507,18 @@ class SceneTracker:
                     continue
                 if not recovering:
                     self.cutie.initialize(name, mask)
-                accept(name, pose, registered=True)
+                else:
+                    logger.info("%s: REACQUIRE -> TRACKING", name)
+                prior = KalmanPose(
+                    self.backend_root, pose @ tracker.object_from_center, self.timestamp_ns,
+                    self.config.kf_measurement_noise_scale,
+                ) if self.config.kalman_enabled else None
+                self.states[name] = ObjectState((pose, self.timestamp_ns), prior)
+                result.poses[name] = pose
                 return
 
         with self.cutie.frame(rgb, self.frame_index):
-            pending = [name for name in self.trackers if name not in self.last_pose]
+            pending = [name for name in self.trackers if name not in self.states]
             if pending:
                 boxes, failures = self._detect_boxes(rgb, pending)
                 result.failures.update(failures)
@@ -533,32 +529,34 @@ class SceneTracker:
             # RGBTrack RGB-D：失效期间持续传播掩码，重现后以少量旋转候选注册。
             masks, recovery_masks, seeds, predictions = {}, {}, {}, {}
 
-            for name, tracker in self.trackers.items():
-                if name in pending:
-                    continue
-                mask, box = self.cutie.track(name)
-                area = int(mask.sum())
+            active = [name for name in self.trackers if name not in pending]
+            for name, (mask, box) in self.cutie.track(active).items():
+                tracker = self.trackers[name]
+                area = int(np.count_nonzero(mask))
                 result.quality[name]["mask_area_pixels"] = area
                 if area <= self.config.mask_area_threshold_px:
                     result.failures[name] = "insufficient Cutie foreground"
                     continue
-                valid_depth = mask & depth_valid
-                if np.count_nonzero(valid_depth[PIXEL_GRID]) < self.config.min_depth_pixels:
+                if np.count_nonzero(mask[PIXEL_GRID] & sampled_valid) < self.config.min_depth_pixels:
                     result.failures[name] = "insufficient segmented depth"
                     continue
                 # bbox 上界不含前景末像素；粗中心与跟踪种子共用同一条相机射线。
                 pixel = np.array([(box[0] + box[2] - 1) / 2,
                                   (box[1] + box[3] - 1) / 2, 1.0])
                 ray = np.linalg.solve(K, pixel)
-                centers[name] = ray * np.median(depth_m[valid_depth])
-                if name in self.recovering:
+                x0, y0, x1, y1 = box
+                roi = np.s_[y0:y1, x0:x1]
+                valid_depth = mask[roi] & depth_valid[roi]
+                centers[name] = ray * np.median(depth_m[roi][valid_depth])
+                if self.states[name].recovering:
                     recovery_masks[name] = mask
                     continue
                 masks[name] = mask
-                centered = self.last_pose[name][0] @ tracker.object_from_center
+                centered = self.states[name].last_pose[0] @ tracker.object_from_center
                 xy = ray[:2] * centered[2, 3]
-                if self.config.kalman_enabled:
-                    centered, predictions[name] = self.motion_priors[name].predict(self.timestamp_ns, xy)
+                prior = self.states[name].prior
+                if prior is not None:
+                    centered, predictions[name] = prior.predict(self.timestamp_ns, xy)
                 else:
                     centered = centered.copy()
                     centered[:2, 3] = xy
@@ -569,13 +567,18 @@ class SceneTracker:
             seed_poses=seeds, iteration=self.config.track_refine_iter,
         ) if seeds else {}
         for name, pose in candidates.items():
-            geometry = pose_geometry(name, pose, self.last_pose[name])
+            geometry = pose_geometry(name, pose, self.states[name].last_pose)
             if geometry is None or not center_matches(name, pose):
                 if self.config.recovery_enabled:
-                    self.recovering.add(name)
+                    self.states[name].recovering = True
                     logger.info("%s: TRACKING -> REACQUIRE", name)
             elif evaluate(name, masks[name], geometry, registering=False):
-                accept(name, pose)
+                state = self.states[name]
+                if state.prior is not None:
+                    centered = pose @ self.trackers[name].object_from_center
+                    state.prior.accept(centered, self.timestamp_ns, predictions[name])
+                state.last_pose = pose, self.timestamp_ns
+                result.poses[name] = pose
         # 本帧新失效的对象从下一帧开始尝试恢复。
         for name, mask in recovery_masks.items():
             register(name, mask, recovering=True)
@@ -583,7 +586,7 @@ class SceneTracker:
         for name in self.trackers:
             if name not in result.poses:
                 reason = result.failures.get(name, "awaiting sufficient observation")
-                state = ("INITIALIZING" if name not in self.last_pose
-                         else "REACQUIRE" if name in self.recovering else "TRACKING")
-                result.failures[name] = f"{state}; {reason}"
+                status = ("INITIALIZING" if name not in self.states
+                         else "REACQUIRE" if self.states[name].recovering else "TRACKING")
+                result.failures[name] = f"{status}; {reason}"
         return result

@@ -29,13 +29,15 @@ def simplify_mesh(mesh):
         vertex_colors=np.rint(np.asarray(reduced.vertex_colors) * 255).astype(np.uint8),
         process=False,
     )
+    if len(simplified.faces) > MAX_MESH_FACES:
+        raise ValueError(f"Mesh simplification exceeded {MAX_MESH_FACES} faces")
     if not 0 < simplified.area < np.inf:
         raise ValueError("Mesh simplification produced no finite, nonzero surface area")
     return simplified
 
 
-def load_mesh(path, *, simplify=False):
-    """按文件单位加载三角网格，可选简化并检查实际使用的表面。"""
+def load_mesh(path):
+    """按文件单位加载并检查三角网格。"""
     import trimesh
 
     mesh = trimesh.load(str(path), process=False)
@@ -51,11 +53,6 @@ def load_mesh(path, *, simplify=False):
         raise ValueError("Mesh has invalid vertex indices")
     if not 0 < mesh.area < np.inf:
         raise ValueError(f"Mesh has no finite, nonzero surface area: {path}")
-    if simplify:
-        try:
-            mesh = simplify_mesh(mesh)
-        except ValueError as error:
-            raise ValueError(f"{path}: {error}") from error
     degenerate = int(np.count_nonzero(~mesh.nondegenerate_faces()))
     if degenerate:
         logger.warning("%s: %d/%d degenerate faces", path, degenerate, len(mesh.faces))

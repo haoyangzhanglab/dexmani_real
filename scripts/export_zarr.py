@@ -7,6 +7,7 @@ python scripts/export_zarr.py episodes/pick_place_toy --fields point_cloud actio
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -41,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Alternative canonical Zarr output path for this task "
-            "(default: datasets/<input-directory>.zarr, using the parent for a single episode). "
+            "(default: datasets/<supplied-task-directory>.zarr, using the parent for a single episode). "
             "Stored task_name metadata comes from Raw meta.task_label. "
             "The destination must be new; a new target inside the input directory is allowed."
         ),
@@ -73,12 +74,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def default_output_path(input_root: Path) -> Path:
-    input_root = input_root.expanduser().resolve()
-    output_stem = (
-        input_root.parent.name
-        if (input_root / "data.h5").is_file()
-        else input_root.name
-    )
+    input_root = input_root.expanduser()
+    supplied_path = Path(os.path.abspath(input_root))
+    task_dir = supplied_path.parent if (input_root / "data.h5").is_file() else supplied_path
+    output_stem = task_dir.name
     if not output_stem:
         raise ValueError("input_root must name one task directory, e.g. episodes/pick_place_toy")
     return Path("datasets") / f"{output_stem}.zarr"
