@@ -102,7 +102,7 @@ def _run_cli(entry, confirmed, output_dir):
         from dexmani_real.runtime.observation import ObservationNeeds
 
         class Model:
-            info = SimpleNamespace(n_obs_steps=1)
+            info = SimpleNamespace(n_obs_steps=1, future_steps=4)
 
             def close(self):
                 print("model entered close", flush=True)

@@ -14,6 +14,7 @@ import numpy as np
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
 from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
+from dexmani_real.deployment.scheduler import ActionScheduler
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.commands import (
@@ -51,30 +52,6 @@ def utc_now():
 
 
 @dataclass
-class Prediction:
-    slot: int
-    handoff_slot: int
-    deadline_ns: int
-    result: np.ndarray | None = None
-    request_cursor: int = 0
-
-
-@dataclass
-class ActionChunk:
-    actions: np.ndarray
-    anchor_slot: int  # async 切片首步的槽号。
-    deadline_ns: int  # 沿用原预测的截止。
-
-
-def control_slot(*, now_ns, next_step_ns, last_slot, dt_ns):
-    if now_ns < next_step_ns:
-        return None, 0
-    skipped = (now_ns - next_step_ns) // dt_ns
-    slot = last_slot + 1 + skipped
-    return slot, skipped
-
-
-@dataclass
 class EpisodeResult:
     index: int
     started_utc: str | None = None
@@ -98,7 +75,6 @@ class Rollout:
         self.runtime_state = runtime_state
         self.runtime = runtime
         self.policy_info = policy_info
-        self.execution = runtime.execution
         self.robot, self.sensors = robot, sensors
         model_needs = observations.needs
         self.observations = observations
@@ -114,21 +90,11 @@ class Rollout:
         self.max_duration_ns = int(max_duration_s * 1e9) if max_duration_s is not None else None
         self.episode_cancel_epoch = episode_cancel_epoch
         self.history: deque[dict[str, np.ndarray]] = deque(maxlen=policy_info.n_obs_steps)
-        self.plan: ActionChunk | None = None
-        self.query: Prediction | None = None
-        self.cursor = 0
+        self.scheduler = ActionScheduler(self.runtime.execution, policy_info.future_steps)
         self.preparation_issue: str | None = None
-        self.last_slot = -1
-        self.dt_ns = round(self.execution.control_dt_s * 1e9)
-        self.started_ns = 0
         self.ik_reference: IKReference | None = None
-        self.reset_pending = True
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
         self.next_hoi_hold_ns = 0
-
-    @property
-    def next_step_ns(self):
-        return self.started_ns + (self.last_slot + 1) * self.dt_ns
 
     @property
     def finished(self):
@@ -152,9 +118,10 @@ class Rollout:
             return
         ended_ns = time.monotonic_ns()
         self.runtime_state.motion.stop_signal.set()
-        self.result.duration_s = (ended_ns - self.started_ns) / 1e9 if self.started_ns else 0.0
+        started_ns = self.scheduler.started_ns
+        self.result.duration_s = (ended_ns - started_ns) / 1e9 if started_ns is not None else 0.0
         self.result.termination_reason = (
-            run_end_reason.value if self.started_ns
+            run_end_reason.value if started_ns is not None
             else "preparation_failed" if self.preparation_issue or run_end_reason is RunEndReason.FAILED
             else "start_cancelled"
         )
@@ -181,7 +148,7 @@ class Rollout:
         self.record_error(stage, error)
         with self.runtime_state.motion.cleanup_stage(self.errors, "episode_stop"):
             self.stop(None, run_end_reason=RunEndReason.FAILED)
-        self.result.termination_reason = "failed" if self.started_ns else "preparation_failed"
+        self.result.termination_reason = "failed" if self.scheduler.started_ns is not None else "preparation_failed"
 
     def run(self, *, poll_operator):
         """运行结束先停设备；段间及最终资源收尾由 Session 编排。"""
@@ -190,7 +157,7 @@ class Rollout:
             try:
                 self.prepare(poll_operator)
                 while not self.finished:
-                    due_ns = min(self.next_step_ns, self.robot.feedback_next_ns)
+                    due_ns = min(self.scheduler.next_step_ns, self.robot.feedback_next_ns)
                     timeout = min(0.005, max(0, due_ns - time.monotonic_ns()) / 1e9)
                     poll_operator(timeout=timeout)
                     self.robot.service_feedback()
@@ -199,13 +166,13 @@ class Rollout:
                 # 取消不能掩盖同时发生的设备或 worker 故障。
                 self.robot.check_health()
                 poll_operator()
-                if (not isinstance(exc, FeedbackUnavailable) and not self.started_ns
+                if (not isinstance(exc, FeedbackUnavailable) and self.scheduler.started_ns is None
                         and self.runtime_state.motion.operation_current(self.episode_cancel_epoch)):
                     raise
                 self.stop(str(exc))
         except BaseException as exc:
             primary_error = exc
-            self.fail("control" if self.started_ns else "preparation", exc)
+            self.fail("control" if self.scheduler.started_ns is not None else "preparation", exc)
             raise
         finally:
             try:
@@ -317,8 +284,9 @@ class Rollout:
             self.stop(self.preparation_issue)
             return
         if warmup_needed:
-            kwargs = ({"rtc_delay": self.execution.prefetch_steps, "rtc_guidance_cap": self.execution.rtc_guidance_cap}
-                      if self.execution.mode == "rtc" else {})
+            execution = self.runtime.execution
+            kwargs = ({"rtc_delay": execution.prefetch_steps, "rtc_guidance_cap": execution.rtc_guidance_cap}
+                      if execution.mode == "rtc" else {})
             self.model.warmup(
                 (self.observations.project(row),) * self.policy_info.n_obs_steps,
                 **kwargs,
@@ -337,7 +305,7 @@ class Rollout:
             if not self.preparation_valid():
                 raise OperationCancelled("cancelled before recorder start")
             self.recording.recorder = EpisodeRecorder(
-                self.output_dir, control_hz=1 / self.execution.control_dt_s, hand=self.robot.hand,
+                self.output_dir, control_hz=1 / self.runtime.execution.control_dt_s, hand=self.robot.hand,
             )
             self.recording.recorder.start(
                 task_label=self.policy_info.task_name, collection_source="policy_rollout",
@@ -359,7 +327,7 @@ class Rollout:
         if started_ns is None:
             self.robot.check_health()
             raise OperationCancelled("final admission declined")
-        self.started_ns = started_ns
+        self.scheduler.started_ns = started_ns
         self.result.started_utc = utc_now()
         logger.info("Policy control loop started; waiting for the first prediction")
 
@@ -367,94 +335,35 @@ class Rollout:
         future = self.model.poll()
         if future is None:
             return
-        actions = future.result()
-        # 已清除的请求仍需传播推理异常。
-        if self.query is not None:
-            self.query.result = actions
+        self.scheduler.receive(future.result())
 
-    def _submit_prediction(self, slot: int, *, handoff_slot=None, prefix=None) -> bool:
-        kwargs = {} if prefix is None else {
-            "rtc_prefix": prefix,
-            "delay_steps": min(self.execution.prefetch_steps, len(prefix)),
-            "rtc_guidance_cap": self.execution.rtc_guidance_cap,
-        }
-        rows = tuple(self.history)
-        # sync 和无前缀 RTC 的首动作在下一槽。
-        first_action_offset = int(self.execution.mode != "async" and prefix is None)
-        deadline_ns = self.started_ns + (
-            slot + first_action_offset + self.policy_info.future_steps
-        ) * self.dt_ns
-        self.check_motion()
-        if time.monotonic_ns() >= deadline_ns:
-            return False
-        self.model.predict(rows, reset_episode=self.reset_pending, **kwargs)
-        self.reset_pending = False
-        self.query = Prediction(
-            slot=slot,
-            handoff_slot=slot + first_action_offset if handoff_slot is None else handoff_slot,
-            deadline_ns=deadline_ns,
-            request_cursor=self.cursor,
-        )
-        return True
-
-    def _adopt_prediction(self, slot: int, now_ns: int) -> None:
-        query = self.query
-        if (
-            query is None or query.result is None
-            or slot < query.handoff_slot or now_ns >= query.deadline_ns
-        ):
-            return
-        mode, plan = self.execution.mode, self.plan
-        if mode == "async":
-            offset = slot - query.slot
-        elif mode == "rtc":
-            if (plan is not None and now_ns < plan.deadline_ns
-                    and self.cursor < min(self.execution.action_steps, len(plan.actions))):
-                return
-            offset = self.cursor - query.request_cursor
-        else:
-            offset = 0
-        self.plan = ActionChunk(query.result[offset:], slot, query.deadline_ns)
-        self.query = None
-        self.cursor = 0
-
-    def _expire_plan(self, now_ns: int) -> bool:
-        plan = self.plan
-        if plan is None or now_ns < plan.deadline_ns:
-            return False
-        # 保留仍有效的接续，并让下一控制槽选动作。
+    def _finish_expired_window(self, now_ns: int) -> None:
         self.poll_model()
-        self._adopt_prediction((now_ns - self.started_ns) // self.dt_ns, now_ns)
-        if self.plan is plan:
+        if not self.scheduler.replace_expired(now_ns):
             self.stop("prediction_expired")
-        return True
 
-    def select_action(self, slot: int) -> tuple[ActionChunk, np.ndarray] | None:
+    def _select_action(self) -> tuple[np.ndarray, int] | None:
         now = time.monotonic_ns()
-        self._adopt_prediction(slot, now)
-        if self._expire_plan(now):
-            return None
-        plan = self.plan
-        query = self.query
-        if plan is None:
-            expired = not self._submit_prediction(slot) if query is None else now >= query.deadline_ns
-            if expired:
+        decision = self.scheduler.select(now)
+        if decision.stop_reason == "prediction_expired":
+            self._finish_expired_window(now)
+        elif decision.stop_reason is not None:
+            self.stop(decision.stop_reason)
+        request = decision.request
+        if request is not None:
+            prefix = request.prefix
+            kwargs = {} if prefix is None else {
+                "rtc_prefix": prefix, "delay_steps": request.delay_steps,
+                "rtc_guidance_cap": self.runtime.execution.rtc_guidance_cap,
+            }
+            rows = tuple(self.history)
+            self.check_motion()
+            if time.monotonic_ns() < request.deadline_ns:
+                self.model.predict(rows, reset_episode=self.scheduler.reset_pending, **kwargs)
+                self.scheduler.accept_request(request)
+            elif decision.selected is None:
                 self.stop("prediction_expired")
-            return None
-        mode = self.execution.mode
-        index = slot - plan.anchor_slot if mode == "async" else self.cursor
-        limit = min(self.execution.action_steps, len(plan.actions))
-        if index >= limit:
-            if query is None:
-                self.stop("prediction exhausted")
-            return None
-        if query is None and mode != "sync" and index >= limit - self.execution.prefetch_steps:
-            # 预取未入队时，仍由当前计划决定本槽动作。
-            if mode == "rtc":
-                self._submit_prediction(slot, prefix=plan.actions[index:].copy())
-            else:
-                self._submit_prediction(slot, handoff_slot=plan.anchor_slot + limit)
-        return plan, plan.actions[index]
+        return decision.selected
 
     def check_motion(self):
         if (not self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
@@ -484,10 +393,10 @@ class Rollout:
 
     def duration_expired(self):
         if (
-            self.started_ns
+            self.scheduler.started_ns is not None
             and not self.finished
             and self.max_duration_ns is not None
-            and time.monotonic_ns() >= self.started_ns + self.max_duration_ns
+            and time.monotonic_ns() >= self.scheduler.started_ns + self.max_duration_ns
         ):
             self.stop("duration_timeout", run_end_reason=RunEndReason.DURATION_COMPLETE)
             return True
@@ -503,7 +412,7 @@ class Rollout:
                 reference = prepare_reference(
                     self.action_mapper.solver, self.ik_reference, row.arm["qpos"][0],
                     control_ns=time.monotonic_ns(),
-                    period_s=self.execution.control_dt_s,
+                    period_s=self.runtime.execution.control_dt_s,
                 )
                 _, _, anchor, _ = reference
                 decoded = self.action_mapper.map_eef(pose, action[EEF_POSE_DIM:], reference)
@@ -540,10 +449,8 @@ class Rollout:
     def _clear_policy_context(self):
         """清除控制侧上下文，等在途推理回收后再重置模型。"""
         self.history.clear()
-        self.plan = self.query = None
-        self.cursor = 0
+        self.scheduler.clear()
         self.ik_reference = None
-        self.reset_pending = True
 
     def _enter_hoi_hold(self):
         if self.state == "HOI_HOLD":
@@ -600,8 +507,7 @@ class Rollout:
         if self.state != "RUNNING" and not self.robot.hand_feedback_pending:
             self._refresh_hoi_hold()
         if self.robot.hand_feedback_pending:
-            slot, _ = self._advance_control_slot()
-            if slot is not None:
+            if self._advance_control_slot() is not None:
                 self._clear_policy_context()
                 if recorder is not None:
                     recorder.mark_gap()
@@ -626,25 +532,20 @@ class Rollout:
             return
         self.step_control()
 
-    def _advance_control_slot(self):
-        """暂停时也推进原调度，恢复后不补跑历史控制槽。"""
-        slot, skipped = control_slot(
-            now_ns=time.monotonic_ns(), next_step_ns=self.next_step_ns,
-            last_slot=self.last_slot, dt_ns=self.dt_ns,
-        )
-        self.result.skipped_slots += skipped
-        if slot is not None:
-            self.last_slot = slot
-        return slot, skipped
+    def _advance_control_slot(self) -> int | None:
+        skipped = self.scheduler.advance(time.monotonic_ns())
+        if skipped:
+            self.result.skipped_slots += skipped
+        return skipped
 
     def step_control(self):
         recorder = self.recording.recorder
-        slot, skipped = self._advance_control_slot()
-        if slot is None:
+        skipped = self._advance_control_slot()
+        if skipped is None:
             self.poll_model()
             return
         was_running = self.state == "RUNNING"
-        if self.reset_pending and self.model.future is not None:
+        if self.scheduler.reset_pending and self.model.future is not None:
             self.poll_model()
             if self.model.future is not None:
                 # 新段从首个可提交查询的观测开始，与离线起点一致。
@@ -676,18 +577,19 @@ class Rollout:
                     return
                 self.poll_model()
                 # 本 tick 固定选中的目标，映射后重查同一预测窗口。
-                selected = self.select_action(slot)
+                selected = self._select_action()
                 if selected is None:
                     return
-                plan, action = selected
+                action, deadline_ns = selected
                 prepared = self.prepare_command(action, row)
                 if prepared is None:
                     return
                 command, anchor = prepared
                 now = time.monotonic_ns()
-                if self._expire_plan(now):
+                if now >= deadline_ns:
+                    self._finish_expired_window(now)
                     return
-                expires_ns = min(plan.deadline_ns, now + COMMAND_LEASE_NS)
+                expires_ns = min(deadline_ns, now + COMMAND_LEASE_NS)
                 arm_published_ns = self._submit_action(command, expires_ns=expires_ns)
                 submitted_command = command
                 if self.duration_expired():
@@ -696,10 +598,7 @@ class Rollout:
                     self.ik_reference = IKReference(
                         cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns),
                     )
-                if self.execution.mode in {"sync", "rtc"}:
-                    self.cursor += 1
-                    if self.execution.mode == "sync" and self.cursor == min(len(plan.actions), self.execution.action_steps):
-                        self.plan = None
+                self.scheduler.commit()
                 if self.state == "RESUMING":
                     self.state = "RUNNING"
             except HandCommandUnconfirmed as exc:

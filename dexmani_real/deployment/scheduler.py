@@ -1,0 +1,145 @@
+"""按固定的试次时钟选择动作和预测窗口。时间均由调用方提供。"""
+
+from dataclasses import dataclass
+from typing import cast
+
+import numpy as np
+
+from dexmani_real.config.deployment import ExecutionConfig
+
+
+@dataclass
+class Prediction:
+    slot: int
+    handoff_slot: int
+    deadline_ns: int
+    request_cursor: int
+    prefix: np.ndarray | None = None
+    delay_steps: int = 0
+    result: np.ndarray | None = None
+
+
+@dataclass
+class ActionChunk:
+    actions: np.ndarray
+    anchor_slot: int
+    deadline_ns: int
+    cursor: int = 0
+
+
+@dataclass(frozen=True)
+class Decision:
+    selected: tuple[np.ndarray, int] | None = None
+    request: Prediction | None = None
+    stop_reason: str | None = None
+
+
+class ActionScheduler:
+    def __init__(self, execution: ExecutionConfig, future_steps: int):
+        # preflight 已解析 checkpoint 默认值。
+        self.mode = execution.mode
+        self.action_steps = cast(int, execution.action_steps)
+        self.prefetch_steps = execution.prefetch_steps
+        self.future_steps = future_steps
+        self.dt_ns = round(cast(float, execution.control_dt_s) * 1e9)
+        self.started_ns: int | None = None
+        self.last_slot = -1
+        self.plan: ActionChunk | None = None
+        self.query: Prediction | None = None
+        self.reset_pending = True
+
+    def clear(self) -> None:
+        """使动作和在途结果失效，保留试次时间网格。"""
+        self.plan = self.query = None
+        self.reset_pending = True
+
+    def _slot_time(self, slot: int) -> int:
+        # 控制时钟仅在准入后使用。
+        return cast(int, self.started_ns) + slot * self.dt_ns
+
+    @property
+    def next_step_ns(self) -> int:
+        return self._slot_time(self.last_slot + 1)
+
+    def advance(self, now_ns: int) -> int | None:
+        """到槽时返回实际跳过的槽数；未到下一槽时返回 None。"""
+        next_step_ns = self.next_step_ns
+        if now_ns < next_step_ns:
+            return None
+        skipped = (now_ns - next_step_ns) // self.dt_ns
+        self.last_slot += skipped + 1
+        return skipped
+
+    def _request(self, *, handoff: int | None = None, prefix: np.ndarray | None = None) -> Prediction:
+        slot = self.last_slot
+        first = slot + int(self.mode != "async" and prefix is None)
+        deadline = self._slot_time(first + self.future_steps)
+        return Prediction(
+            slot=slot, handoff_slot=first if handoff is None else handoff,
+            deadline_ns=deadline, request_cursor=self.plan.cursor if self.plan else 0, prefix=prefix,
+            delay_steps=min(self.prefetch_steps, len(prefix)) if prefix is not None else 0,
+        )
+
+    def accept_request(self, request: Prediction) -> None:
+        self.query = request
+        self.reset_pending = False
+
+    def receive(self, actions: np.ndarray) -> None:
+        if self.query is not None:
+            self.query.result = actions
+
+    def _adopt(self, slot: int, now_ns: int) -> bool:
+        query = self.query
+        if (query is None or query.result is None or slot < query.handoff_slot
+                or now_ns >= query.deadline_ns):
+            return False
+        offset = 0
+        if self.mode == "async":
+            offset = slot - query.slot
+        elif self.mode == "rtc" and self.plan is not None:
+            plan = self.plan
+            if now_ns < plan.deadline_ns and plan.cursor < min(self.action_steps, len(plan.actions)):
+                return False
+            offset = plan.cursor - query.request_cursor
+        self.plan = ActionChunk(query.result[offset:], slot, query.deadline_ns)
+        self.query = None
+        return True
+
+    def replace_expired(self, now_ns: int) -> bool:
+        """在当前时刻尝试接续；已做过映射的动作只能在下一槽重新选择。"""
+        return self._adopt((now_ns - self._slot_time(0)) // self.dt_ns, now_ns)
+
+    def select(self, now_ns: int) -> Decision:
+        """为 advance 已接纳的槽选择动作，同时给出预取请求。"""
+        slot = self.last_slot
+        self._adopt(slot, now_ns)
+        plan = self.plan
+        if plan is None:
+            if self.query is None:
+                return Decision(request=self._request())
+            if now_ns >= self.query.deadline_ns:
+                return Decision(stop_reason="prediction_expired")
+            return Decision()
+        if now_ns >= plan.deadline_ns:
+            return Decision(stop_reason="prediction_expired")
+        mode = self.mode
+        index = slot - plan.anchor_slot if mode == "async" else plan.cursor
+        limit = min(self.action_steps, len(plan.actions))
+        if index >= limit:
+            return Decision(stop_reason="prediction exhausted" if self.query is None else None)
+        request = None
+        if self.query is None and mode != "sync" and index >= limit - self.prefetch_steps:
+            if mode == "rtc":
+                request = self._request(prefix=plan.actions[index:].copy())
+            else:
+                request = self._request(handoff=plan.anchor_slot + limit)
+        return Decision(selected=(plan.actions[index], plan.deadline_ns), request=request)
+
+    def commit(self) -> None:
+        """本槽选中的动作已完整提交；接续或清空后不能再确认旧动作。"""
+        if self.mode == "async":
+            return
+        plan = cast(ActionChunk, self.plan)
+        plan.cursor += 1
+        if self.mode == "sync" and plan.cursor == min(len(plan.actions), self.action_steps):
+            self.plan = None

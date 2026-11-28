@@ -32,7 +32,7 @@ flowchart TD
 | --- | --- |
 | `collect_teleop.py` | `run_teleop → TeleopLoop`；从 `VRController / ActionMapper` 取得关节目标，交给 `Robot` 提交。 |
 | `keyboard_teleop.py` | `KeyboardTeleop → CartesianJog`；`IKSolver` 求解，`Robot` 提交，相机标定复用此点动流程。 |
-| `run_policy.py` | `PolicySession → Rollout`；观测交给 `ObservationBuilder / PolicyWorker`，预测目标经 `ActionMapper → Robot` 提交。 |
+| `run_policy.py` | `PolicySession → Rollout`；`PolicyWorker` 使用观测历史预测，`ActionScheduler` 选择本槽动作及期限，Rollout 经 `ActionMapper → Robot` 提交。 |
 | `replay_episode.py` | `run_replay → load_trajectory` 校验数据，随后由 `Robot` 按选定连续段重发关节目标。 |
 | `export_zarr.py` | `export_zarr → RawReader`；按所选字段转换并写入 Zarr。 |
 
@@ -134,7 +134,7 @@ python -m pytest -q --ignore=tests/test_pose_tracking.py
 python -m pytest -q
 ```
 
-遥操作与策略部署共用试次准入和录制收尾。控制回归与生命周期验收分别见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)和[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)。
+遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)和[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)。
 
 ## 专题文档
 

@@ -317,7 +317,7 @@ class TeleopLoop:
                 return False
         if cmd == "esc":
             self.runtime_state.motion.request_emergency_stop()
-            self.audio.play("emergency")
+            self.audio.play_emergency()
             if self.episode_cancel_epoch is not None:
                 self.request_episode_end("estop", run_end_reason=RunEndReason.ESTOP)
             return True

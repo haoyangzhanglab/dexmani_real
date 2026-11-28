@@ -36,7 +36,7 @@ def test_invalid_raw_task_label_stops_before_device_setup(tmp_path, monkeypatch)
 
 
 @pytest.fixture
-def preparation(state, monkeypatch):
+def preparation(state, monkeypatch, request):
     import dexmani_real.deployment.rollout as module
 
     events = []
@@ -50,7 +50,7 @@ def preparation(state, monkeypatch):
 
     def warmup(rows, **kwargs):
         events.append(('warmup', rows, kwargs))
-        assert rollout.started_ns == 0
+        assert rollout.scheduler.started_ns is None
         assert rollout.recording.recorder is None
 
     model.warmup = warmup
@@ -60,8 +60,9 @@ def preparation(state, monkeypatch):
         prepare_streaming=lambda *a, **kw: events.append('streaming'),
         check_health=lambda: None,
     )
+    execution = ExecutionConfig(control_dt_s=.0625, action_steps=2, mode=getattr(request, "param", "sync"))
     rollout = Rollout(
-        state, RealConfig(execution=ExecutionConfig(control_dt_s=.0625)), SimpleNamespace(n_obs_steps=3),
+        state, RealConfig(execution=execution), SimpleNamespace(n_obs_steps=3, future_steps=4),
         episode_cancel_epoch=state.motion.cancel_epoch, robot=robot, sensors=None, action_mapper=None, model=model,
         observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: {'joint_state': row}),
         max_duration_s=None, index=1, output_dir=None, record_raw=False, effective_parameters={},
@@ -83,11 +84,11 @@ def preparation(state, monkeypatch):
     ObservationNeeds(point_cloud=True, camera_fields=('rgb',), required_tactile=('aggregate',)),
     ObservationNeeds(hoi=True),
 ])
-@pytest.mark.parametrize('mode', ['sync', 'rtc'])
-def test_prepare_warms_once_and_rechecks_observation(preparation, needs, mode):
+@pytest.mark.parametrize('preparation', ['sync', 'rtc'], indirect=True)
+def test_prepare_warms_once_and_rechecks_observation(preparation, needs):
     rollout, events, _ = preparation
     rollout.observations.needs = needs
-    rollout.execution = ExecutionConfig(control_dt_s=.0625, mode=mode)
+    mode = rollout.runtime.execution.mode
     rollout.prepare(lambda: None)
     assert rollout.model.warmed_up
     warmup = next(e for e in events if isinstance(e, tuple) and e[0] == 'warmup')
@@ -98,8 +99,8 @@ def test_prepare_warms_once_and_rechecks_observation(preparation, needs, mode):
     assert observations == [{'initial_hoi': needs.hoi, 'warmup_payloads': True}, {}]
     assert events.index('streaming') > next(i for i,e in enumerate(events) if e is warmup)
     assert events[-1][0] == 'observation'
-    assert rollout.started_ns > 0
-    rollout.started_ns = 0
+    assert rollout.scheduler.started_ns > 0
+    rollout.scheduler.started_ns = None
     events.clear()
     rollout.prepare(lambda: None)
     assert not any(isinstance(e, tuple) and e[0] == 'warmup' for e in events)
@@ -125,7 +126,7 @@ def test_failed_warmup_never_starts_motion_or_marks_ready(preparation, failure):
     with pytest.raises(expected[failure]):
         rollout.prepare(poll_operator)
     assert not rollout.model.warmed_up
-    assert rollout.started_ns == 0
+    assert rollout.scheduler.started_ns is None
     assert rollout.recording.recorder is None
     assert 'streaming' not in events
 
@@ -169,7 +170,7 @@ def test_recording_starts_after_warmup_and_before_fresh_admission(preparation, m
     class Recorder:
         def __init__(self, data_dir, *, control_hz, hand):
             assert rollout.model.warmed_up
-            assert rollout.started_ns == 0
+            assert rollout.scheduler.started_ns is None
             assert data_dir == tmp_path and control_hz == 16 and hand is rollout.robot.hand
             events.append('recorder')
 
@@ -187,7 +188,7 @@ def test_recording_starts_after_warmup_and_before_fresh_admission(preparation, m
     assert events[position + 1][0] == 'observation'
     assert 'after_ns' in events[position + 1][1]
     assert events.index('streaming') > position
-    assert rollout.started_ns > 0
+    assert rollout.scheduler.started_ns > 0
 
 
 @pytest.mark.parametrize('camera_fields', [(), ('rgb',)])
@@ -201,7 +202,7 @@ def test_prepare_reads_only_model_payloads_with_shared_recording_camera(camera_f
         hand_config=SimpleNamespace(tactile_max_age_s=.25),
     )
     rollout = Rollout(
-        state, RealConfig(execution=ExecutionConfig(control_dt_s=.05)), SimpleNamespace(n_obs_steps=1),
+        state, RealConfig(execution=ExecutionConfig(control_dt_s=.05)), SimpleNamespace(n_obs_steps=1, future_steps=4),
         episode_cancel_epoch=state.motion.cancel_epoch, robot=robot, sensors=SimpleNamespace(channels=channels),
         observations=SimpleNamespace(needs=ObservationNeeds(camera_fields=camera_fields)),
         action_mapper=None, model=None, max_duration_s=None, index=1, output_dir=None,
@@ -270,6 +271,19 @@ def test_final_admission_observes_stop_during_last_observation(preparation, key)
     rollout.start_observation = observe
     with pytest.raises(OperationCancelled, match="final admission"):
         rollout.prepare(lambda: None)
-    assert rollout.started_ns == 0 and rollout.result.started_utc is None
+    assert rollout.scheduler.started_ns is None and rollout.result.started_utc is None
     assert state.motion.stop_signal.is_set()
     assert state.freeze_trial() == (key == "d")
+
+
+def test_zero_monotonic_origin_starts_duration_budget(preparation):
+    rollout, _, clock = preparation
+    clock.now = 0.0
+    rollout.max_duration_ns = 250_000_000
+    rollout.prepare(lambda: None)
+    assert rollout.scheduler.started_ns == 0
+    assert not rollout.duration_expired()
+    clock.now = .25
+    assert rollout.duration_expired()
+    assert rollout.result.duration_s == .25
+    assert rollout.result.termination_reason == "duration_complete"

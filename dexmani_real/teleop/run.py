@@ -225,7 +225,7 @@ def run_teleop(
         errors.append(("session", exc))
         if audio is not None:
             with motion.cleanup_stage(errors, "audio_feedback"):
-                audio.play("emergency")
+                audio.play_emergency()
     finally:
         recording_finishing = loop is not None and loop.recording.recorder is not None
         try:
@@ -240,11 +240,13 @@ def run_teleop(
                         loop.pending_termination_reason, session_errors=errors,
                     ))
             finally:
+                if loop is not None:
+                    errors.extend(loop.errors)
                 if audio is not None:
                     try:
                         with motion.cleanup_stage(errors, "audio_feedback"):
-                            if motion.estop_request or (errors and errors[0][0] != "session"):
-                                audio.play("emergency")
+                            if motion.estop_request or errors:
+                                audio.play_emergency()
                             elif loop is not None and recording_finishing:
                                 loop.play_recording_result()
                     finally:
@@ -256,8 +258,6 @@ def run_teleop(
         if timing is not None:
             with motion.cleanup_stage(errors, "timing_output"):
                 timing.write()
-        if loop is not None:
-            errors.extend(loop.errors)
         completion = loop.recording.completion if loop is not None else None
         with motion.cleanup_stage(errors, "reporting"):
             if completion is not None and (recording_finishing or completion.error is not None):

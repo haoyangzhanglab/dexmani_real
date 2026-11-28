@@ -10,7 +10,8 @@ import pytest
 
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.deployment.preflight import validate_execution_config
-from dexmani_real.deployment.rollout import ActionChunk, Rollout
+from dexmani_real.deployment.rollout import Rollout
+from dexmani_real.deployment.scheduler import ActionChunk
 from dexmani_real.robot.commands import (
     COMMAND_LEASE_NS,
     CommandExpired,
@@ -40,99 +41,92 @@ def test_execution_window_uses_prediction_length(mode):
 
 @pytest.fixture
 def control(state, clock):
-    events = []
-    model = SimpleNamespace(future=None, poll=lambda: None, predict=Mock())
+    def build(*, mode="sync", action_steps=4, prefetch_steps=1):
+        events = []
+        model = SimpleNamespace(future=None, poll=lambda: None, predict=Mock())
 
-    def send_action(command, *, expires_ns, on_failure):
-        events.append(("send", command))
-        return clock.now
+        def send_action(command, *, expires_ns, on_failure):
+            events.append(("send", command))
+            return clock.now
 
-    rollout = Rollout(
-        state,
-        SimpleNamespace(execution=ExecutionConfig(control_dt_s=.05, action_steps=4)),
-        SimpleNamespace(n_obs_steps=2, n_action_steps=2, future_steps=6),
-        episode_cancel_epoch=state.motion.cancel_epoch,
-        robot=SimpleNamespace(send_action=send_action, check_motion_allowed=lambda: None),
-        observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: row),
-        sensors=None, action_mapper=None, model=model, max_duration_s=None,
-        index=1, output_dir=None, record_raw=True, effective_parameters={},
-    )
-    rollout.started_ns = clock.now
-    rollout.history.append({"joint_state": np.zeros(19)})
-    row, raw = {"joint_state": np.ones(19)}, object()
-    rollout.sample_observation = lambda: (row, raw)
-    rollout.recording_issue = lambda row: None
-    rollout.prepare_command = lambda action, row: (RobotCommand(action[:7], action[7:]), None)
-    rollout.recording.recorder = SimpleNamespace(
-        submission_failures=[],
-        mark_gap=lambda: events.append(("gap",)),
-        append=lambda *args, **kwargs: events.append(("append",)),
-    )
-    return rollout, clock, events
+        execution = ExecutionConfig(control_dt_s=.05, mode=mode, action_steps=action_steps, prefetch_steps=prefetch_steps)
+        rollout = Rollout(
+            state, SimpleNamespace(execution=execution),
+            SimpleNamespace(n_obs_steps=2, n_action_steps=2, future_steps=6),
+            episode_cancel_epoch=state.motion.cancel_epoch,
+            robot=SimpleNamespace(send_action=send_action, check_motion_allowed=lambda: None),
+            observations=SimpleNamespace(needs=ObservationNeeds(), project=lambda row: row),
+            sensors=None, action_mapper=None, model=model, max_duration_s=None,
+            index=1, output_dir=None, record_raw=True, effective_parameters={},
+        )
+        rollout.scheduler.started_ns = clock.now
+        rollout.history.append({"joint_state": np.zeros(19)})
+        row, raw = {"joint_state": np.ones(19)}, object()
+        rollout.sample_observation = lambda: (row, raw)
+        rollout.recording_issue = lambda row: None
+        rollout.prepare_command = lambda action, row: (RobotCommand(action[:7], action[7:]), None)
+        rollout.recording.recorder = SimpleNamespace(
+            submission_failures=[],
+            mark_gap=lambda: events.append(("gap",)),
+            append=lambda *args, **kwargs: events.append(("append",)),
+        )
+        return rollout, clock, events
+
+    return build
 
 
 @pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
 def test_first_prediction_uses_observation_history(control, mode):
-    rollout, _, _ = control
-    rollout.execution = replace(rollout.execution, mode=mode)
+    rollout, _, _ = control(mode=mode)
 
-    assert rollout.select_action(0) is None
+    rollout.step_control()
 
     rollout.model.predict.assert_called_once_with(tuple(rollout.history), reset_episode=True)
-    assert rollout.query is not None
-    assert rollout.query.handoff_slot == (0 if mode == "async" else 1)
+    assert rollout.scheduler.query is not None
+    assert rollout.scheduler.query.handoff_slot == (0 if mode == "async" else 1)
 
 
 def test_rtc_prefetch_uses_prefix_and_committed_progress(control):
-    rollout, clock, _ = control
-    rollout.execution = replace(rollout.execution, mode="rtc", prefetch_steps=2)
+    rollout, clock, events = control(mode="rtc", prefetch_steps=2)
+    schedule = rollout.scheduler
     actions = np.arange(6 * 19, dtype=float).reshape(6, 19)
-    rollout.plan = ActionChunk(actions, anchor_slot=0, deadline_ns=clock.now + 6 * rollout.dt_ns)
-    rollout.cursor = 2
-    rollout.reset_pending = False
-    clock.now += 2 * rollout.dt_ns
+    rollout.step_control()
+    schedule.receive(actions)
+    for _ in range(3):
+        clock.now += schedule.dt_ns
+        rollout.step_control()
 
-    plan, action = rollout.select_action(2)
-    np.testing.assert_array_equal(action, actions[2])
-
-    rollout.model.predict.assert_called_once()
+    assert rollout.model.predict.call_count == 2
     call = rollout.model.predict.call_args
     assert call.args == (tuple(rollout.history),)
     assert call.kwargs["reset_episode"] is False
     assert call.kwargs["delay_steps"] == 2
-    assert call.kwargs["rtc_guidance_cap"] == rollout.execution.rtc_guidance_cap
+    assert call.kwargs["rtc_guidance_cap"] == rollout.runtime.execution.rtc_guidance_cap
     np.testing.assert_array_equal(call.kwargs["rtc_prefix"], actions[2:])
     following = actions + 1000
-    rollout.query.result = following
-    rollout.cursor = 3
-    clock.now += rollout.dt_ns
-    current, action = rollout.select_action(3)
-    assert current is plan
-    np.testing.assert_array_equal(action, actions[3])
-    rollout.cursor = 4
-    clock.now += rollout.dt_ns
-    current, action = rollout.select_action(4)
-    assert current is not plan
-    np.testing.assert_array_equal(action, following[2])
+    schedule.receive(following)
+    for _ in range(2):
+        clock.now += schedule.dt_ns
+        rollout.step_control()
+    sent = [event[1].arm_qpos for event in events if event[0] == "send"]
+    np.testing.assert_array_equal(sent, np.vstack([actions[:4], following[2]])[:, :7])
 
 
 @pytest.mark.parametrize("mode,action_index", [("sync", 1), ("async", 2), ("rtc", 1)])
 def test_skipped_slot_preserves_valid_plan_and_records_gap(control, mode, action_index):
-    rollout, clock, events = control
-    rollout.execution = replace(rollout.execution, mode=mode)
+    rollout, clock, events = control(mode=mode)
     actions = np.arange(4 * 19, dtype=float).reshape(4, 19)
-    plan = ActionChunk(actions, anchor_slot=0, deadline_ns=clock.now + 6 * rollout.dt_ns)
-    rollout.plan = plan
-    rollout.last_slot = 0
-    rollout.cursor = 1
-    rollout.reset_pending = False
-    clock.now += 2 * rollout.dt_ns
+    plan = ActionChunk(actions, anchor_slot=0, deadline_ns=clock.now + 6 * rollout.scheduler.dt_ns, cursor=1)
+    rollout.scheduler.plan = plan
+    rollout.scheduler.advance(clock.now)
+    rollout.scheduler.reset_pending = False
+    clock.now += 2 * rollout.scheduler.dt_ns
 
     rollout.step_control()
 
     assert rollout.result.skipped_slots == 1
-    assert rollout.plan is plan
-    assert not rollout.reset_pending
+    assert rollout.scheduler.plan is plan
+    assert not rollout.scheduler.reset_pending
     assert not rollout.finished
     assert len(rollout.history) == 2
     np.testing.assert_array_equal(rollout.history[0]["joint_state"], np.zeros(19))
@@ -146,11 +140,14 @@ def test_skipped_slot_preserves_valid_plan_and_records_gap(control, mode, action
 
 @pytest.mark.parametrize("interrupt", ["request_stop", "request_quit", "request_emergency_stop"])
 def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, mailbox, interrupt):
-    rollout, clock, events = control
-    assert rollout.select_action(0) is None
-    assert rollout.query is not None
-    rollout.plan = ActionChunk(np.zeros((4, 19)), anchor_slot=0, deadline_ns=clock.now + 10 * rollout.dt_ns)
-    rollout.reset_pending = False
+    rollout, clock, events = control(mode="rtc", action_steps=1)
+    rollout.step_control()
+    rollout.scheduler.receive(np.zeros((6, 19)))
+    clock.now += rollout.scheduler.dt_ns
+    rollout.step_control()
+    assert rollout.scheduler.plan is not None and rollout.scheduler.query is not None
+    events.clear()
+    clock.now += rollout.scheduler.dt_ns
     state = rollout.runtime_state
     getattr(state.motion, interrupt)()
     # 后续准备清 stop 也不能让旧操作重新获得提交权限。
@@ -167,8 +164,8 @@ def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, 
     rollout.model.poll = Mock(return_value=late_prediction)
     rollout.poll_model()
     assert rollout.finished
-    assert rollout.plan is None and rollout.query is None
-    assert not rollout.history and rollout.reset_pending
+    assert rollout.scheduler.plan is None and rollout.scheduler.query is None
+    assert not rollout.history and rollout.scheduler.reset_pending
     if interrupt == "request_stop":
         assert state.begin_trial(state.motion.cancel_epoch)
         state.motion.stop_signal.clear()
@@ -176,7 +173,7 @@ def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, 
         assert events == []
         assert mailbox.take_goal() is None
         # 新操作可以发布自己的保持指令。
-        published = connected_robot.send_action(RobotCommand(arm_hold=True), expires_ns=clock.now + rollout.dt_ns)
+        published = connected_robot.send_action(RobotCommand(arm_hold=True), expires_ns=clock.now + rollout.scheduler.dt_ns)
         hold = mailbox.take_goal()
         assert hold["hold"] and hold["published_ns"] == published
 
@@ -185,14 +182,13 @@ def test_interrupted_operation_cannot_resume_old_plan(control, connected_robot, 
 @pytest.mark.parametrize("offset_ns", [-1, 0, 1])
 def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode, offset_ns):
     """模拟选取动作后发生调度延迟，检查实际邮箱是否接纳。"""
-    rollout, clock, events = control
-    rollout.execution = replace(rollout.execution, mode=mode)
+    rollout, clock, events = control(mode=mode)
     deadline = clock.now + 1_000
     robot = connected_robot
     rollout.robot = robot
     action = np.concatenate((robot.arm_lower, robot.hand_upper))
-    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, deadline)
-    rollout.reset_pending = False
+    rollout.scheduler.plan = ActionChunk(np.tile(action, (4, 1)), 0, deadline)
+    rollout.scheduler.reset_pending = False
 
     def publish(command, *, expires_ns):
         clock.now = deadline + offset_ns
@@ -213,15 +209,15 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
         assert mailbox.take_goal() is None
         assert rollout.runtime_state.motion.stop_signal.is_set()
         robot.hand.send_position.assert_not_called()
-        assert rollout.cursor == 0
+        assert rollout.scheduler.plan.cursor == 0
         assert events == []
 
 
 def test_long_prediction_preserves_command_lease_and_hand_feedback_deadline(control, connected_robot, mailbox):
-    rollout, clock, _ = control
+    rollout, clock, _ = control()
     rollout.robot = robot = connected_robot
     action = np.concatenate((robot.arm_lower, robot.hand_upper))
-    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS + 1)
+    rollout.scheduler.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS + 1)
     stamp = int(robot.hand_feedback.snapshot()["timestamp_ns"][0])
 
     rollout.step_control()
@@ -232,7 +228,7 @@ def test_long_prediction_preserves_command_lease_and_hand_feedback_deadline(cont
 
 
 def test_rollout_reports_active_arm_expiry(control, connected_robot):
-    rollout, _, events = control
+    rollout, _, events = control()
     rollout.robot = connected_robot
     connected_robot.arm.stop_reason = "command_expired"
     rollout.runtime_state.motion.stop_signal.set()
@@ -249,10 +245,9 @@ def test_rollout_reports_active_arm_expiry(control, connected_robot):
 
 @pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
 def test_prediction_expires_during_mapping(control, mode):
-    rollout, clock, events = control
-    rollout.execution = replace(rollout.execution, mode=mode)
+    rollout, clock, events = control(mode=mode)
     deadline = clock.now + 1_000
-    rollout.plan = ActionChunk(np.zeros((4, 19)), 0, deadline)
+    rollout.scheduler.plan = ActionChunk(np.zeros((4, 19)), 0, deadline)
     prepare = rollout.prepare_command
 
     def map_at_deadline(action, row):
@@ -269,24 +264,23 @@ def test_prediction_expires_during_mapping(control, mode):
 
 @pytest.mark.parametrize("mode", ["sync", "async", "rtc"])
 def test_valid_prediction_replaces_expired_active_goal(control, connected_robot, arm_owner, mode):
-    rollout, clock, _ = control
+    rollout, clock, _ = control(mode=mode, action_steps=1)
     rollout.robot = robot = connected_robot
-    rollout.execution = replace(rollout.execution, mode=mode, action_steps=1)
     old_action = np.concatenate((robot.arm_config.home_qpos, robot.hand_upper))
-    deadline = clock.now + 2 * rollout.dt_ns
-    rollout.plan = ActionChunk(np.tile(old_action, (4, 1)), 0, deadline)
-    rollout.reset_pending = False
+    deadline = clock.now + 2 * rollout.scheduler.dt_ns
+    rollout.scheduler.plan = ActionChunk(np.tile(old_action, (4, 1)), 0, deadline)
+    rollout.scheduler.reset_pending = False
     rollout.step_control()
     assert arm_owner.tick(clock.now) == clock.now
     assert arm_owner.active["expires_ns"] == deadline
 
     if mode == "sync":
-        clock.now += rollout.dt_ns
+        clock.now += rollout.scheduler.dt_ns
         rollout.step_control()  # Sync requests the successor after consuming the chunk.
     new_action = old_action.copy()
     new_action[0] += 0.1
-    rollout.query.result = np.tile(new_action, (rollout.policy_info.future_steps, 1))
-    new_deadline = rollout.query.deadline_ns
+    rollout.scheduler.receive(np.tile(new_action, (rollout.policy_info.future_steps, 1)))
+    new_deadline = rollout.scheduler.query.deadline_ns
     clock.now = deadline
     rollout.step_control()
 
@@ -300,22 +294,13 @@ def test_valid_prediction_replaces_expired_active_goal(control, connected_robot,
 def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connected_robot, mailbox, sdk_hand):
     from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
 
-    rollout, clock, events = control
+    rollout, clock, events = control(mode="rtc")
     robot = connected_robot
     rollout.robot = robot
-    rollout.execution = replace(rollout.execution, mode="rtc")
     action = np.concatenate((robot.arm_lower, robot.hand_upper))
-    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + rollout.dt_ns * 4)
-    rollout.reset_pending = False
-    rollout.cursor = 1
-    stop = rollout.stop
-
-    def stop_after_partial(detail):
-        # stop 会清空游标与 IK 参考，在收尾入口检查提交是否推进。
-        assert rollout.cursor == 1 and rollout.ik_reference is None
-        stop(detail)
-
-    rollout.stop = stop_after_partial
+    plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + rollout.scheduler.dt_ns * 4, cursor=1)
+    rollout.scheduler.plan = plan
+    rollout.scheduler.reset_pending = False
     rollout.prepare_command = lambda selected, row: (
         RobotCommand(selected[:7], selected[7:]), robot.arm_lower,
     )
@@ -325,7 +310,7 @@ def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connec
     assert mailbox.take_goal() is not None
     assert mailbox.stop.is_set()
     assert rollout.result.termination_details == "XHand command delivery unconfirmed after write CRC replies"
-    assert rollout.cursor == 0 and rollout.ik_reference is None
+    assert plan.cursor == 1 and rollout.scheduler.plan is None and rollout.ik_reference is None
     assert events == []
 
 
@@ -345,15 +330,13 @@ def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_s
     from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
 
     robot, row, recorder = episode_io("policy_rollout")
-    rollout, clock, _ = control
+    rollout, clock, _ = control(mode="rtc")
     rollout.robot, rollout.recording.recorder = robot, recorder
     rollout.sample_observation = lambda: ({"joint_state": np.ones(19)}, row)
-    rollout.execution = replace(rollout.execution, mode="rtc")
     action = np.concatenate((robot.arm_lower, robot.hand_upper))
     deadline = clock.now + 1000
-    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, deadline)
-    rollout.reset_pending = False
-    rollout.cursor = 1
+    rollout.scheduler.plan = ActionChunk(np.tile(action, (4, 1)), 0, deadline, cursor=1)
+    rollout.scheduler.reset_pending = False
     rollout.prepare_command = lambda selected, row: (RobotCommand(selected[:7], selected[7:]), robot.arm_lower)
 
     def publish(command, *, expires_ns):
@@ -379,7 +362,7 @@ def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_s
         with pytest.raises(OSError) as caught:
             rollout.step_control()
         assert caught.value is service_error
-        assert rollout.cursor == 1 and rollout.ik_reference is None
+        assert rollout.scheduler.plan.cursor == 1 and rollout.ik_reference is None
     elif stage == "pre_write":
         with pytest.raises(CommandExpired):
             rollout.step_control()
@@ -431,9 +414,9 @@ def test_policy_maps_and_publishes_only_accepted_targets(control, connected_robo
     from dexmani_real.control.actions import ActionMapper
     from dexmani_real.geometry.pose import encode_eef_pose
 
-    rollout, clock, _ = control
+    rollout, clock, _ = control()
     robot = connected_robot
-    cfg = RealConfig()
+    cfg = RealConfig(execution=rollout.runtime.execution)
     if mode == "eef_outside":
         cfg = replace(cfg, environment=replace(
             cfg.environment, workspace=replace(cfg.environment.workspace, x_min=0.70),
@@ -457,15 +440,16 @@ def test_policy_maps_and_publishes_only_accepted_targets(control, connected_robo
         target = encode_eef_pose(rollout.action_mapper.solver.fk.forward(q))
         target[0] += 0.01
     action = np.r_[target, cfg.hand.home_qpos_rad]
-    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS)
+    plan = ActionChunk(np.tile(action, (4, 1)), 0, clock.now + COMMAND_LEASE_NS)
+    rollout.scheduler.plan = plan
     rollout.step_control()
     goal = mailbox.take_goal()
     if mode == "eef_outside":
-        assert goal is None and rollout.cursor == 0 and rollout.ik_reference is None
+        assert goal is None and rollout.scheduler.plan is None and plan.cursor == 0 and rollout.ik_reference is None
         assert "final_eef_workspace" in rollout.result.termination_details
         robot.hand.send_position.assert_not_called()
     else:
-        assert rollout.cursor == 1
+        assert rollout.scheduler.plan.cursor == 1
         robot.hand.send_position.assert_called_once()
         if mode == "joint":
             assert goal["q_goal"][0] == cfg.arm.joint_limit_upper[0]
@@ -475,10 +459,168 @@ def test_policy_maps_and_publishes_only_accepted_targets(control, connected_robo
 
 
 def test_callers_handled_error_does_not_stop_or_skip_control_row(control):
-    rollout, _, events = control
+    rollout, _, events = control()
     try:
         raise ValueError("already handled by caller")
     except ValueError:
         rollout.step_control()
     assert not rollout.runtime_state.motion.stop_signal.is_set()
     assert events == [("append",)]
+
+
+def test_failed_prediction_submission_keeps_reset(control):
+    rollout, _, _ = control()
+    failure = RuntimeError("worker already closing")
+    rollout.model.predict.side_effect = failure
+    with pytest.raises(RuntimeError) as caught:
+        rollout.step_control()
+    assert caught.value is failure
+    assert rollout.scheduler.reset_pending and rollout.scheduler.query is None
+
+
+@pytest.mark.parametrize("when", ["stopped", "deadline"])
+def test_late_prediction_failure_propagates(control, when):
+    rollout, clock, events = control(mode="async")
+    rollout.step_control()
+    deadline = rollout.scheduler.query.deadline_ns
+    future = Future()
+    failure = RuntimeError("prediction failed")
+    future.set_exception(failure)
+    events.clear()
+    if when == "stopped":
+        rollout.stop("operator")
+        rollout.model.poll = lambda: future
+        with pytest.raises(RuntimeError) as caught:
+            rollout.poll_model()
+    else:
+        clock.now = deadline
+        # The computation fails between the control poll and the final expiry check.
+        rollout.model.poll = Mock(side_effect=[None, future])
+        with pytest.raises(RuntimeError) as caught:
+            rollout.step_control()
+    assert caught.value is failure and rollout.scheduler.plan is None
+    assert events == []
+
+
+def test_successor_arriving_during_mapping_waits_for_remapping(control, connected_robot, mailbox):
+    rollout, clock, _ = control(mode="async", action_steps=1)
+    rollout.robot = connected_robot
+    schedule = rollout.scheduler
+    deadline = clock.now + schedule.dt_ns
+    action = np.r_[connected_robot.arm_lower, connected_robot.hand_upper]
+    schedule.plan = ActionChunk(action[None], 0, deadline)
+    future = Future()
+    successor = np.tile(action, (6, 1))
+    successor[:, 0] += np.arange(6) * .01
+    prepare = rollout.prepare_command
+
+    def map_at_deadline(action, row):
+        clock.now = deadline
+        future.set_result(successor)
+        rollout.model.poll = lambda: future
+        return prepare(action, row)
+
+    rollout.prepare_command = map_at_deadline
+    rollout.step_control()
+    assert mailbox.take_goal() is None and not rollout.finished
+    assert schedule.plan.deadline_ns == schedule.started_ns + 6 * schedule.dt_ns
+    rollout.model.poll = lambda: None
+    rollout.prepare_command = prepare
+    rollout.step_control()
+    goal = mailbox.take_goal()
+    np.testing.assert_array_equal(goal["q_goal"], successor[1, :7])
+    assert goal["expires_ns"] == schedule.plan.deadline_ns
+
+
+def test_duration_reached_after_complete_submission_keeps_raw_action(control):
+    rollout, clock, _ = control()
+    schedule = rollout.scheduler
+    rollout.max_duration_ns = schedule.dt_ns
+    schedule.plan = ActionChunk(np.ones((4, 19)), 0, clock.now + 5 * schedule.dt_ns)
+    append = rollout.recording.recorder.append = Mock(return_value=None)
+
+    def send(command, **kwargs):
+        clock.now += schedule.dt_ns
+        return clock.now
+
+    rollout.robot.send_action = send
+    rollout.step_control()
+    assert rollout.result.termination_reason == "duration_complete"
+    assert schedule.plan is None and schedule.reset_pending
+    append.assert_called_once()
+    np.testing.assert_array_equal(append.call_args.args[1].arm_qpos, np.ones(7))
+
+
+def test_repeated_hoi_hold_drains_worker_before_reset_and_new_segment(control, monkeypatch):
+    from threading import Event
+
+    from dexmani_real.deployment.inference import PolicyWorker
+
+    rollout, clock, events = control()
+    schedule = rollout.scheduler
+    t0 = clock.now
+    rollout.observations.needs = ObservationNeeds(hoi=True)
+    rollout.robot.hand_feedback_pending = False
+    rollout.recording.recorder.check_error = Mock()
+    rollout.sensors = SimpleNamespace(channels=object())
+    rollout._refresh_hoi_hold = Mock()
+    available = True
+    monkeypatch.setattr("dexmani_real.deployment.rollout.check_hoi_status",
+                        lambda *_: [] if available else ["hoi_unavailable"])
+    rollout.sample_observation = lambda **_: (
+        SimpleNamespace(hoi={"timestamp_ns": clock.now} if available else None), object(),
+    )
+    rollout.observations.project = lambda row: row.hoi["timestamp_ns"]
+    model = Mock()
+    gate = Event()
+    histories = []
+
+    def predict(history):
+        histories.append(history)
+        assert gate.wait(3)
+        return np.full((6, 19), len(histories))
+
+    model.predict.side_effect = predict
+    worker = rollout.model = PolicyWorker(lambda: model, build_observation=lambda rows: rows)
+
+    def step(slot):
+        clock.now = t0 + slot * schedule.dt_ns
+        rollout.step()
+
+    try:
+        worker.load()
+        worker.future.result(timeout=3)
+        worker.poll()
+        rollout.history.clear()
+        step(0)
+        old_future = worker.future
+        available = False
+        step(1)
+        assert rollout.state == "HOI_HOLD" and not rollout.history and schedule.query is None
+        available = True
+        step(3)
+        assert rollout.state == "HOI_HOLD" and worker.future is old_future
+        gate.set()
+        old_future.result(timeout=3)
+        step(4)
+        assert rollout.state == "RESUMING" and schedule.plan is None
+        step(5)
+        worker.future.result(timeout=3)
+        available = False
+        step(6)
+        assert rollout.state == "HOI_HOLD" and schedule.query is None
+        available = True
+        step(7)
+        step(8)
+        worker.future.result(timeout=3)
+        assert rollout.state == "RESUMING"
+        step(9)
+        assert rollout.state == "RUNNING" and schedule.started_ns == t0
+        assert rollout.result.skipped_slots == 1
+        assert [event[0] for event in events] == ["append", "gap", "send", "append"]
+        assert histories == [(t0 + i * schedule.dt_ns,) * 2 for i in (0, 5, 8)]
+        assert model.reset_episode.call_count == 3
+        np.testing.assert_array_equal(events[-2][1].arm_qpos, np.full(7, 3))
+    finally:
+        gate.set()
+        worker.close().result(timeout=3)

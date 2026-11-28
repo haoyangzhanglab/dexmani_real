@@ -44,6 +44,7 @@ class AudioFeedback:
         self.condition = threading.Condition()
         self.pending = None
         self.closed = False
+        self._emergency_announced = False
         self.paths: dict[str, Path | None] = {}
         self.player = _find_player()
         self.worker = None
@@ -66,6 +67,11 @@ class AudioFeedback:
                 return
             self.pending = self.paths[event]
             self.condition.notify()
+
+    def play_emergency(self) -> None:
+        if not self._emergency_announced:
+            self.play("emergency")
+            self._emergency_announced = True
 
     def close(self):
         with self.condition:

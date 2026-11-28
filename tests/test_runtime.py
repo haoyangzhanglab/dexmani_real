@@ -213,11 +213,17 @@ def test_cleanup_attempts_all_resources_and_preserves_original_errors(state, key
 
 
 @pytest.fixture
-def teleop(state):
+def teleop(state, monkeypatch):
+    from dexmani_real.teleop import audio
+
+    monkeypatch.setattr(audio, "_find_player", lambda: None)
+    feedback = audio.AudioFeedback()
+    feedback.play = Mock(wraps=feedback.play)
+    feedback.close = Mock(wraps=feedback.close)
     return TeleopLoop(
         state, RealConfig(), Mock(), control_dt_ns=50_000_000, task_label="test",
         sensors=Mock(), controller=Mock(), recording_dir=None, max_duration_s=1,
-        keyboard=Mock(bindings={}), audio=Mock(),
+        keyboard=Mock(bindings={}), audio=feedback,
     )
 
 
@@ -231,7 +237,7 @@ def policy_session(state, keyboard, tmp_path, monkeypatch):
     session.output_dir = tmp_path
     session.prepare_resources = Mock()
     session.start_devices = Mock()
-    session.info = SimpleNamespace(n_obs_steps=1)
+    session.info = SimpleNamespace(n_obs_steps=1, future_steps=4)
     session.observations = SimpleNamespace(needs=ObservationNeeds())
     session.action_mapper = None
     session.effective_parameters = session.actual_processing = {}
@@ -253,7 +259,7 @@ def policy_session(state, keyboard, tmp_path, monkeypatch):
     )
 
     def prepare(poll_operator):
-        episode.started_ns = time.monotonic_ns()
+        episode.scheduler.started_ns = time.monotonic_ns()
         episode.result.started_utc = "2026-01-01T00:00:00+00:00"
 
     episode.prepare = Mock(side_effect=prepare)
@@ -405,7 +411,7 @@ def test_shutdown_reports_all_timed_out_background_tasks(policy_session, monkeyp
     session.episode = episode
     session.episodes.append(episode.result)
     episode.result.termination_reason = "operator"
-    episode.started_ns = 1
+    episode.scheduler.started_ns = 1
     episode.result.duration_s = 2
     completion = recording_completion(failure=OSError("recording failed"), timed_out=pending)
     recorder = SimpleNamespace(
@@ -486,7 +492,7 @@ def test_teleop_recording_failure_exits_session_without_success_audio(teleop, st
     final_audio.assert_not_called()
     assert state.motion.stop_signal.is_set() and teleop.pending_termination_reason == "failed"
     assert teleop.recording.recorder is None
-    assert "save" not in [call.args[0] for call in teleop.audio.play.call_args_list]
+    assert [call.args[0] for call in teleop.audio.play.call_args_list] == ["emergency"]
 
 
 @pytest.fixture
@@ -545,7 +551,7 @@ def test_discard_survives_failure_before_event_poll(
         keys = session.keyboard
 
         def prepare(poll_operator):
-            rollout.started_ns = time.monotonic_ns()
+            rollout.scheduler.started_ns = time.monotonic_ns()
             rollout.recording.recorder = recorder
             press_discard(keys, session.robot)
 
@@ -883,7 +889,7 @@ def test_model_task_drains_before_idle_and_cannot_restore_old_episode(policy_ses
     model.poll = poll_model
     session.finish_episode()
     assert session.episode is None and model.future is None
-    assert episode.plan is None and episode.query is None
+    assert episode.scheduler.plan is None and episode.scheduler.query is None
     assert episode.result.raw is None and not episode.result.discard_requested
 
 
@@ -971,3 +977,62 @@ def test_stop_failure_propagates_inside_callers_exception_handler(app, teleop, p
         with pytest.raises(RobotError) as caught:
             run()
     assert caught.value is failure
+
+
+def test_teleop_startup_failure_announces_emergency_before_loop_exists(teleop, run_vr_session, monkeypatch):
+    from dexmani_real.teleop import run
+
+    monkeypatch.setattr(run, "TeleopLoop", Mock(side_effect=RuntimeError("loop setup failed")))
+    assert run_vr_session() == 1
+    teleop.audio.play.assert_called_once_with("emergency")
+    teleop.audio.close.assert_called_once()
+    teleop.robot.close.assert_called_once()
+
+
+@pytest.mark.parametrize("end", ["save", "discard", "health_failure", "stop_failure", "estop", "loop_error"])
+def test_teleop_shutdown_audio_matches_session_outcome(
+    teleop, state, run_vr_session, make_recording, monkeypatch, end,
+):
+    recorder = make_recording()
+    exit_sound = Mock()
+    monkeypatch.setattr("dexmani_real.teleop.run.play_wav", exit_sound)
+
+    def start(epoch):
+        assert state.begin_trial(epoch)
+        teleop.episode_cancel_epoch = epoch
+        teleop.recording.recorder = recorder
+        return True
+
+    def finish(timeout):
+        if end == "estop":
+            teleop.handle_operator_command("esc")
+        else:
+            if end == "discard":
+                state.request_discard()
+            teleop.handle_quit_key()
+            teleop.handle_quit_key()
+            teleop.handle_operator_command("q")
+        if end == "health_failure":
+            teleop.robot.check_health.side_effect = RuntimeError("final health failure")
+        if end == "stop_failure":
+            teleop.robot.stop.side_effect = RuntimeError("episode stop failed")
+        if end == "loop_error":
+            teleop.robot.check_health.side_effect = lambda: teleop.errors.append(("stop", RuntimeError("stop failed")))
+        return False
+
+    teleop.start_episode = start
+    teleop.service_episode = finish
+    teleop.keyboard.accept_operation.return_value = state.motion.cancel_epoch
+    teleop.keyboard.poll.return_value = (["b"], False)
+    failed = end not in {"save", "discard"}
+    assert run_vr_session() == int(failed)
+    events = [call.args[0] for call in teleop.audio.play.call_args_list]
+    assert events == ([] if end == "estop" else ["quit"]) + (["emergency"] if failed else [end])
+    assert exit_sound.call_count == int(not failed)
+    assert recorder.completion.save == (end != "discard")
+    assert recorder.completion.raw["status"] == ("not_published" if end == "discard" else "published")
+    if end in {"save", "health_failure", "loop_error"}:
+        assert recorder.completion.reason == "quit"
+    assert not recorder.writer_pending
+    for close in (teleop.robot.close, teleop.sensors.shutdown, teleop.keyboard.stop, teleop.audio.close):
+        close.assert_called_once()
