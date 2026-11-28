@@ -24,6 +24,7 @@ from dexmani_real.runtime.lifecycle import close_runtime, collect_shutdown_error
 from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
+from dexmani_real.utils.timing import add_submission_timing
 
 logger = logging.getLogger(__name__)
 
@@ -116,18 +117,20 @@ def run_replay(
             check_input(robot, keyboard)
             submit_now_ns = time.monotonic_ns()
             arm_published_ns = None
+            failure: dict = {}
             try:
                 arm_published_ns = robot.send_action(
                     RobotCommand(arm, hand),
                     expires_ns=max(submit_now_ns, row_deadline_ns) + COMMAND_LEASE_NS,
+                    on_failure=failure.update if timing is not None else None,
                 )
                 sent_count += 1
                 dwell_started_ns = time.monotonic_ns() if last_row else 0
             finally:
                 if timing is not None:
-                    timing.add(
-                        "replay_row", timestamp_ns=submit_now_ns, finished_ns=time.monotonic_ns(),
-                        raw_row=trajectory.raw_start_row + i, arm_published_ns=arm_published_ns,
+                    add_submission_timing(
+                        timing, "replay_row", timestamp_ns=submit_now_ns, finished_ns=time.monotonic_ns(),
+                        raw_row=trajectory.raw_start_row + i, arm_published_ns=failure.get("arm_published_ns", arm_published_ns),
                         accepted=arm_published_ns is not None,
                     )
             if not last_row:

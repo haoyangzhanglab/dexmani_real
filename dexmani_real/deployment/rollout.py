@@ -13,7 +13,10 @@ from typing import Literal, cast
 import numpy as np
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
-from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
+from dexmani_real.data.recorder import (
+    EpisodeRecorder,
+    RecordingCompletion,
+)
 from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.ipc.sensors import read_camera_frame
@@ -82,6 +85,7 @@ class EpisodeResult:
     termination_details: str | None = None
     errors: list[dict] = field(default_factory=list)
     raw: dict | None = None
+    submission_failures: list[dict] = field(default_factory=list)
     skipped_slots: int = 0
     discard_requested: bool = False
 
@@ -577,6 +581,14 @@ class Rollout:
         self.next_hoi_hold_ns = 0
         self._refresh_hoi_hold()
 
+    def _submit_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
+        record = self.recorder.submission_failures.append if self.recorder is not None else self._record_failure
+        return self.robot.send_action(command, expires_ns=expires_ns, on_failure=record)
+
+    def _record_failure(self, event: dict) -> None:
+        self.result.submission_failures.append(event)
+        logger.error("策略试次 %d 提交故障：%s", self.result.index, event)
+
     def _refresh_hoi_hold(self):
         if time.monotonic_ns() < self.next_hoi_hold_ns:
             return
@@ -586,7 +598,7 @@ class Rollout:
         issues = check_device_feedback(state, self.runtime, now_ns=now)
         if issues:
             raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
-        self.robot.send_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
         if self.robot.hand_feedback_pending:
             return
         if not self.robot.hold_hand(check_abort=self.check_motion):
@@ -685,7 +697,7 @@ class Rollout:
             if self._expire_plan(now):
                 return
             expires_ns = min(plan.deadline_ns, now + COMMAND_LEASE_NS)
-            arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns)
+            arm_published_ns = self._submit_action(command, expires_ns=expires_ns)
             submitted_command = command
             if self.duration_expired():
                 return

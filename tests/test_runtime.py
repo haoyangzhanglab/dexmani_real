@@ -273,6 +273,8 @@ def recording_completion(*, failure=None, timed_out=False):
             "recording_truncated_reason": None,
             "error": str(failure) if failure is not None else None,
             "xhand_crc_counts": {},
+            "submission_failure_path": None,
+            "submission_persistence_error": None,
         },
     )
 
@@ -630,20 +632,21 @@ def test_sigint_during_deferred_error_reporting_preserves_cleanup(
     assert recorder.completion.raw["status"] == "published"
 
 
-def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, connected_robot, mailbox):
+def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, connected_robot, mailbox, sdk_hand):
     from dexmani_real.control.actions import ActionResult
-    from dexmani_real.robot.commands import HandCommandUnconfirmed
+    from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
 
     robot = connected_robot
     teleop.robot = robot
     teleop.episode_cancel_epoch = robot.runtime_state.cancel_epoch
     teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
     teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
-    teleop.recorder = Mock()
+    teleop.recorder = Mock(submission_failures=[])
     teleop.controller.compute_target.return_value = (
         ActionResult(robot.arm_lower, robot.hand_upper), robot.arm_lower, 0,
     )
-    robot.hand.send_action.side_effect = HandCommandUnconfirmed("unknown hand delivery")
+    robot.hand = sdk_hand
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE)
     now = time.monotonic_ns()
     feedback = robot.read_state()
     row = SimpleNamespace(arm=feedback.arm, hand=feedback.hand, control_timestamp_ns=now,
@@ -651,6 +654,86 @@ def test_teleop_partial_submission_never_commits_ik_or_complete_raw(teleop, conn
     teleop.execute_control_step(row)
     assert mailbox.take_goal() is not None
     assert mailbox.stop.is_set()
-    assert teleop.termination_details[-1]["reason"] == "unknown hand delivery"
+    assert teleop.termination_details[-1]["reason"] == "XHand command delivery unconfirmed after write CRC replies"
     teleop.controller.commit.assert_not_called()
     teleop.recorder.append.assert_not_called()
+
+
+@pytest.mark.parametrize("disk_failure", [False, True])
+def test_teleop_submission_failure_record(teleop, episode_io, mailbox, monkeypatch, disk_failure):
+    from pathlib import Path
+
+    from dexmani_real.control.actions import ActionResult
+
+    robot, row, recorder = episode_io("teleop")
+    teleop.robot, teleop.recorder = robot, recorder
+    teleop.episode_cancel_epoch = robot.runtime_state.cancel_epoch
+    teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
+    teleop.last_command = teleop.hold_reason = teleop.target_deadline_ns = None
+    teleop.controller.compute_target.return_value = (
+        ActionResult(robot.arm_lower, robot.hand_upper), robot.arm_lower, 0,
+    )
+    # One good action is already part of this episode.
+    teleop.execute_control_step(row)
+    error = OSError("SDK connection lost")
+    robot.hand.control.send_command.side_effect = error
+    previous = teleop.last_command
+    with pytest.raises(OSError) as caught:
+        teleop.execute_control_step(row)
+    assert caught.value is error
+    assert teleop.last_command is previous
+    assert teleop.controller.commit.call_count == 1
+    if disk_failure:
+        monkeypatch.setattr("dexmani_real.data.recorder.write_json", Mock(side_effect=PermissionError("read-only")))
+    teleop.request_episode_end("episode_failed", run_end_reason=RunEndReason.FAILED)
+    assert teleop.finish_recording()
+    raw = teleop.recording_completion.raw
+    assert raw["status"] == "published" and raw["row_count"] == 1
+    if disk_failure:
+        assert raw["submission_persistence_error"]["message"] == "read-only"
+        event, = raw["submission_failures"]
+    else:
+        data = json.loads(Path(raw["submission_failure_path"]).read_text())
+        assert data["collection_source"] == "teleop"
+        event, = data["events"]
+    assert event["message"] == str(error) and event["exception_type"] == "OSError"
+    assert event["attempt_sequence"] == 2
+    assert event["hand_writes"] == [{"return_code": None, "reply_ns": None}]
+    assert event["arm_status"] == "published_to_mailbox" and event["outcome"] == "submission_unknown"
+
+
+def test_policy_session_result_preserves_failure_without_raw(policy_session, connected_robot, sdk_hand, clock):
+    session, rollout, _ = policy_session
+    robot = rollout.robot = connected_robot
+    rollout.record_raw = False
+    robot.hand = sdk_hand
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=12345, error_message="SDK error")
+    with pytest.raises(RobotError) as failure:
+        rollout._submit_action(RobotCommand(hand_qpos=robot.hand_upper), expires_ns=clock.now + 1000)
+    session.episodes.append(rollout.result)
+    session.save_results()
+    episode, = json.loads((session.output_dir / "session_result.json").read_text())["episodes"]
+    event, = episode["submission_failures"]
+    assert episode["index"] == 1 and episode["raw"] is None
+    assert event["arm_status"] == "not_requested" and event["outcome"] == "submission_unknown"
+    assert event["hand_writes"] == [{"reply_ns": clock.now, "return_code": 12345}]
+    assert event["message"] == str(failure.value)
+
+
+def test_replay_timing_uses_only_the_rows_own_publication():
+    from dexmani_real.runtime.teleop_timing import summarize_timing
+
+    # 相邻控制行可以观察到相同的单调时刻，较早行的发布不能归给较晚的拒绝。
+    samples = [
+        {"event": "arm_publish", "timestamp_ns": 100},
+        {"event": "replay_row", "raw_row": 0, "timestamp_ns": 90, "finished_ns": 100,
+         "arm_published_ns": 100, "accepted": False},
+        {"event": "replay_row", "raw_row": 1, "timestamp_ns": 100, "finished_ns": 110,
+         "arm_published_ns": None, "accepted": False},
+    ]
+    empty = {"samples": [], "dropped": 0}
+    trace = {"control": {"samples": samples, "dropped": 0}, "servo": empty, "feedback": empty,
+             "metadata": {"mode": "replay", "servo_hz": 100, "feedback_max_age_s": .2}}
+    rows = summarize_timing(trace)["replay"]["rows"]
+    assert [row["arm_published_ns"] for row in rows] == [100, None]
+    assert all(not row["accepted"] for row in rows)

@@ -1,10 +1,11 @@
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
 from dexmani_real.robot.model import (
     ARM_JOINT_SHAPE,
     HAND_JOINT_SHAPE,
+    XARM7_JOINT_NAMES,
     XHAND_SDK_JOINT_NAMES,
 )
 
@@ -31,6 +32,84 @@ class RobotCommand:
                 value = np.array(value, dtype=np.float64, copy=True)
                 value.flags.writeable = False
                 object.__setattr__(self, name, value)
+
+
+@dataclass
+class HandWrite:
+    """One host SDK invocation. A returned error object can still mean unknown delivery."""
+
+    reply_ns: int | None = None
+    return_code: int | None = None
+
+
+@dataclass
+class CommandSubmission:
+    sequence: int
+    attempt_ns: int
+    expires_ns: int
+    command: RobotCommand
+    stage: str = "validation"
+    arm_published_ns: int | None = None
+    arm_publication_uncertain: bool = False
+    hand_deadline_ns: int | None = None
+    hand_writes: list[HandWrite] = field(default_factory=list)
+    hand_confirmed: bool = False
+    exception_type: str | None = None
+    message: str | None = None
+
+    @property
+    def arm_status(self) -> str | None:
+        if self.arm_publication_uncertain:
+            return None
+        if self.arm_published_ns is not None:
+            return "published_to_mailbox"
+        return "not_submitted" if self.command.arm_qpos is not None or self.command.arm_hold else "not_requested"
+
+    @property
+    def hand_status(self) -> str:
+        if self.command.hand_qpos is None:
+            return "not_requested"
+        if self.hand_confirmed:
+            return "sdk_reply_received"
+        if self.hand_writes:
+            return "write_attempted_unconfirmed"
+        if self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
+            return "rejected_before_write"
+        return "not_attempted"
+
+    @property
+    def outcome(self) -> str:
+        if self.stage == "complete":
+            return "complete_submission"
+        if self.arm_publication_uncertain or self.hand_status == "write_attempted_unconfirmed":
+            return "submission_unknown"
+        if self.arm_published_ns is not None or self.hand_confirmed:
+            return "partial_submission"
+        return "rejected_before_any_submission"
+
+    def failure_event(self) -> dict:
+        def positions(target):
+            if target is None:
+                return None
+            # Preserve malformed shapes and non-finite inputs in strict JSON.
+            if np.isfinite(target).all():
+                return target.tolist()
+            values = target.astype(object)
+            invalid = ~np.isfinite(target)
+            values[invalid] = target[invalid].astype(str)
+            return values.tolist()
+
+        return {
+            "attempt_sequence": self.sequence, "attempt_ns": self.attempt_ns, "expires_ns": int(self.expires_ns),
+            "arm_joint_names": XARM7_JOINT_NAMES, "hand_joint_names": XHAND_SDK_JOINT_NAMES,
+            "requested_arm_rad": positions(self.command.arm_qpos), "arm_hold": bool(self.command.arm_hold),
+            "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": self.arm_status,
+            "arm_published_ns": self.arm_published_ns, "hand_status": self.hand_status,
+            "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
+            "hand_writes": [asdict(write) for write in self.hand_writes],
+            "outcome": self.outcome, "failure_stage": self.stage,
+            "exception_type": self.exception_type, "message": self.message,
+        }
 
 
 class OperationCancelled(RuntimeError):

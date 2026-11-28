@@ -11,6 +11,7 @@ import numpy as np
 
 from dexmani_real.robot.commands import (
     CommandExpired,
+    CommandSubmission,
     FeedbackUnavailable,
     HomeTimeout,
     OperationCancelled,
@@ -21,7 +22,11 @@ from dexmani_real.robot.commands import (
 )
 from dexmani_real.robot.xhand.feedback import XHandFeedback
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S
-from dexmani_real.utils.timing import next_tick_ns, sample_is_fresh
+from dexmani_real.utils.timing import (
+    add_submission_timing,
+    next_tick_ns,
+    sample_is_fresh,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +84,7 @@ class Robot:
         self.defer_hand_crc = defer_hand_crc
         self.arm: ArmProcess | None = None
         self.hand: XHand | None = None
+        self.last_submission: CommandSubmission | None = None
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
         self.hand_feedback = XHandFeedback()
@@ -271,70 +277,102 @@ class Robot:
         cast("ArmProcess", self.arm).prepare(cancel_epoch, service=service)
         self.check_run()
 
-    def send_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
-        """臂手共用主机单调截止时刻；组合提交成功后返回臂邮箱发布时间，纯手部返回 None。"""
-        self.validate_command(command)
-        hand_target = command.hand_qpos
-        if hand_target is not None and self.hand_feedback_pending:
-            raise FeedbackUnavailable("fresh XHand feedback pending after CRC or unconfirmed submission")
-        timing = self.timing
-        arm_published_ns = None
-        accepted = False
+    def send_action(
+        self, command: RobotCommand, *, expires_ns: int, on_failure: Callable[[dict], None] | None = None,
+    ) -> int | None:
+        """完整提交后返回臂邮箱发布时间；失败时将本次事实交给调用方，再传播原异常。"""
+        previous = self.last_submission
+        attempt = CommandSubmission(
+            previous.sequence + 1 if previous is not None else 1, time.monotonic_ns(), expires_ns, command,
+        )
+        self.last_submission = attempt
         try:
-            self.check_run()
-            if hand_target is not None:
-                stamp = self._check_hand_feedback()
-                hand_deadline_ns = min(expires_ns, stamp + int(self.hand_config.feedback_max_age_s * 1e9))
-            if command.arm_qpos is not None or command.arm_hold:
-                arm_published_ns = cast("ArmProcess", self.arm).submit(command, expires_ns=expires_ns)
-            if hand_target is not None:
-                # hand 独占于主线程，arm 发布后仍按该反馈的期限检查真正发送。
-                hand_started_ns = time.monotonic_ns() if timing is not None else 0
-                hand_sent = False
-                try:
-                    cast("XHand", self.hand).send_action(
-                        hand_target, deadline_ns=hand_deadline_ns, check_abort=self.check_run,
+            self._validate_command(attempt)
+            try:
+                self._submit_validated(attempt)
+            except BaseException:
+                self.runtime_state.stop_signal.set()
+                raise
+            finally:
+                if self.timing is not None and attempt.arm_published_ns is not None:
+                    add_submission_timing(
+                        self.timing, "arm_publish", timestamp_ns=attempt.arm_published_ns, expires_ns=expires_ns,
+                        qpos=command.arm_qpos, hold=command.arm_hold,
                     )
-                    hand_sent = True
-                    self._hand_hold_tor_max = self.hand_config.tor_max
-                except CommandExpired:
-                    raise  # SDK 未收到本次写入。
-                except BaseException:
-                    # 其余异常无法排除写入已生效，用新反馈决定保持位置。
-                    self._hand_hold_tor_max = self.hand_config.tor_max
-                    self._hand_refresh_required = True
-                    self.feedback_next_ns = 0
-                    raise
-                finally:
-                    if timing is not None:
-                        timing.add(
-                            "hand_send", timestamp_ns=hand_started_ns, finished_ns=time.monotonic_ns(),
-                            arm_published_ns=arm_published_ns, succeeded=hand_sent,
-                        )
-            self.check_run()
-            accepted = True
-        except BaseException:
-            self.runtime_state.stop_signal.set()
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                self.runtime_state.request_emergency_stop()
+            # 异步中断可能发生在邮箱更新和返回发布时间之间。
+            if attempt.stage == "arm_publication" and attempt.arm_published_ns is None and not isinstance(exc, Exception):
+                attempt.arm_publication_uncertain = True
+            attempt.exception_type, attempt.message = type(exc).__name__, str(exc)
+            if on_failure is not None:
+                try:
+                    on_failure(attempt.failure_event())
+                except Exception:
+                    logger.exception("无法登记第 %d 次命令的提交故障", attempt.sequence)
             raise
-        finally:
-            if timing is not None and arm_published_ns is not None:
-                timing.add(
-                    "arm_publish", timestamp_ns=arm_published_ns, expires_ns=expires_ns,
-                    qpos=command.arm_qpos, hold=command.arm_hold, accepted=accepted,
-                )
-        return arm_published_ns
+        attempt.stage = "complete"
+        return attempt.arm_published_ns
 
-    def validate_command(self, command):
-        """组合命令格式与绝对限位必须先于任一设备副作用。"""
+    def _submit_validated(self, attempt: CommandSubmission) -> None:
+        command, expires_ns = attempt.command, attempt.expires_ns
+        hand_target = command.hand_qpos
+        timing = self.timing
+        attempt.stage = "runtime_precheck"
+        self.check_run()
+        if hand_target is not None:
+            attempt.stage = "hand_feedback"
+            stamp = self._check_hand_feedback()
+            attempt.hand_deadline_ns = min(expires_ns, stamp + int(self.hand_config.feedback_max_age_s * 1e9))
+        if command.arm_qpos is not None or command.arm_hold:
+            attempt.stage = "arm_publication"
+            attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(command, expires_ns=expires_ns)
+        if hand_target is not None:
+            # hand 独占于主线程，arm 发布后仍按该反馈的期限检查真正发送。
+            attempt.stage = "hand_submission"
+            hand_started_ns = time.monotonic_ns() if timing is not None else 0
+            try:
+                cast("XHand", self.hand).send_position(
+                    hand_target, tor_max=self.hand_config.tor_max, deadline_ns=cast(int, attempt.hand_deadline_ns),
+                    check_abort=self.check_run, writes=attempt.hand_writes,
+                )
+                attempt.hand_confirmed = True
+                self._hand_hold_tor_max = self.hand_config.tor_max
+            except BaseException as exc:
+                if isinstance(exc, CommandExpired) and not attempt.hand_writes:
+                    raise
+                # 其余异常无法排除写入已生效，用新反馈决定保持位置。
+                self._hand_hold_tor_max = self.hand_config.tor_max
+                self._hand_refresh_required = True
+                self.feedback_next_ns = 0
+                raise
+            finally:
+                if timing is not None:
+                    add_submission_timing(
+                        timing, "hand_send", timestamp_ns=hand_started_ns, finished_ns=time.monotonic_ns(),
+                        arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
+                    )
+        attempt.stage = "runtime_postcheck"
+        self.check_run()
+        attempt.stage = "submission_return"
+
+    def _validate_command(self, attempt: CommandSubmission) -> None:
+        """组合命令格式、设备可用性和待刷新反馈先于任一设备副作用。"""
+        command = attempt.command
         if command.arm_qpos is not None or command.arm_hold:
             if not self.connected or self.arm is None or not self.arm.is_connected:
                 raise RobotError("arm device unavailable")
             if command.arm_qpos is not None:
                 validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
         if command.hand_qpos is not None:
+            attempt.stage = "hand_validation"
             if not self.connected or self.hand is None or not self.hand.is_connected:
                 raise RobotError("hand device unavailable")
             validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
+            attempt.stage = "hand_feedback"
+            if self.hand_feedback_pending:
+                raise FeedbackUnavailable("fresh XHand feedback pending after CRC or unconfirmed submission")
 
     def send_hand_home(self, qpos, *, deadline_ns, check_abort) -> bool:
         """提交最终 HOME 目标，返回是否收到过流告警。"""

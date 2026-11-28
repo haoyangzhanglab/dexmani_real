@@ -42,7 +42,7 @@ from dexmani_real.runtime.observation import (
 )
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.utils.log import error_detail
-from dexmani_real.utils.timing import next_tick_ns
+from dexmani_real.utils.timing import add_submission_timing, next_tick_ns
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +92,9 @@ class TeleopLoop:
         self.recorder: EpisodeRecorder | None = None
         self.recording_completion: RecordingCompletion | None = None
         self.episode_deadline_ns: int | None = None
+        self.episode_index = 0
         self.pending_termination_reason: str | None = None
-        self.termination_details: list[dict[str, str]] = []
+        self.termination_details: list[dict] = []
 
     def record_error(self, stage, exc):
         if isinstance(exc, KeyboardInterrupt):
@@ -261,6 +262,7 @@ class TeleopLoop:
         logger.info("Teleop preparing")
         self.pending_termination_reason = None
         self.termination_details = []
+        self.episode_index += 1
         try:
             if self.preparation_interrupted():
                 return False
@@ -517,14 +519,23 @@ class TeleopLoop:
                 return
             arm_published_ns = None
             submit_start_ns = time.monotonic_ns() if timing is not None else None
+            def record_failure(event: dict) -> None:
+                nonlocal arm_published_ns
+                arm_published_ns = event["arm_published_ns"]
+                if self.recorder is not None:
+                    self.recorder.submission_failures.append(event)
+                else:
+                    self.termination_details.append(event)
+                    logger.error("遥操作试次 %d 提交故障：%s", self.episode_index, event)
+
             try:
-                arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns)
+                arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
                 submitted_command = command
             finally:
                 submit_end_ns = time.monotonic_ns()
                 if timing is not None:
-                    timing.add(
-                        "arm_submit",
+                    add_submission_timing(
+                        timing, "arm_submit",
                         timestamp_ns=submit_start_ns,
                         finished_ns=submit_end_ns,
                         control_ns=row.control_timestamp_ns,

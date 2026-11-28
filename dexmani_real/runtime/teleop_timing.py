@@ -267,19 +267,11 @@ def _replay_endpoint(event, feedback, *, max_age_s):
 
 
 def _summarize_replay(trace: dict, by_goal: dict[int, list[dict]]) -> dict:
-    last_published_ns = None
     replay_rows = []
     endpoint = None
     for event in trace["control"]["samples"]:
-        if event["event"] == "arm_publish":
-            last_published_ns = event["timestamp_ns"]
-        elif event["event"] == "replay_row":
+        if event["event"] == "replay_row":
             stamp = event["arm_published_ns"]
-            # 臂先发布、手后写入。组合失败时用同一次 send_action 内的发布事件。
-            if stamp is None and last_published_ns is not None and (
-                event["timestamp_ns"] <= last_published_ns <= event["finished_ns"]
-            ):
-                stamp = last_published_ns
             calls = by_goal.get(stamp, []) if stamp is not None else []
             replay_rows.append({
                 "raw_row": event["raw_row"],

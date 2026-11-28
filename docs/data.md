@@ -14,11 +14,35 @@ VR 遥操作和策略运行共用录制链路。Raw Episode 保存实测关节�
 
 观测质量被拒绝或录制队列满时，本段截断，保存此前有效数据并标注原因。丢弃本段或成功收尾的空段会移除暂存目录。
 
+## 提交失败记录
+
+Teleop 与 Policy 通过 `Robot.send_action(..., on_failure=...)` 将当前试次关联到本次调用。提交失败时，Robot 先记录设备事实，再把本次事件交给调用方，随后传播原异常。收尾时，Recorder 将失败事件原子写入与 Raw 目录同级的 `<episode-name>.submission-failures.json`。例如，从策略会话目录运行：
+
+```bash
+python -m json.tool episode_001.submission-failures.json
+```
+
+文件中的 `episode` 和 `collection_source` 标识归属。每条事件的 `attempt_sequence` 在同一个 Robot 实例内递增。请求目标使用 rad，两个 `*_joint_names` 数组给出各轴顺序；`arm_hold` 表示臂保持请求。被拒的非法输入保留原形状，非有限数值在 JSON 中用字符串表示。所有 `*_ns` 均使用主机单调时钟。原始命令截止时刻是 `expires_ns`，手部的有效期限 `hand_deadline_ns` 还受实测反馈新鲜度约束。
+
+| 设备 | 字段含义 |
+|---|---|
+| Arm | `not_requested` 表示未请求臂，`not_submitted` 表示发布前已拒绝，`published_to_mailbox` 表示主机取得邮箱发布时间。异步中断落在邮箱调用中且未取得返回值时，状态和时间均为 `null`。 |
+| Hand | `not_requested` 表示未请求手，`not_attempted` 表示流程在更早阶段退出，`rejected_before_write` 表示手部校验或发送准备在首次写入前拒绝。已调用 SDK 且缺少按期有效回执时为 `write_attempted_unconfirmed`。成功或过流告警回执通过原期限检查后为 `sdk_reply_received`。 |
+| SDK 写入 | `hand_writes` 按调用顺序保存每次尝试，包含 CRC 重试。空数组表示未尝试写入。每项的 `reply_ns` 是主机观察到 SDK 返回的时间，`return_code` 是可取得的 SDK 码。SDK 抛错时该次可无返回时间、无返回码。主机还会在返回码处理后检查有效截止时间；因此回执时间早于期限的写入也可能记录为确认超时。迟到的零码仍保留。 |
+
+`complete_submission` 要求全部所请求的设备达到对应提交边界并通过最终运行检查。失败时，只要交付仍有疑问就记为 `submission_unknown`；已知有提交副作用但整次调用失败时记为 `partial_submission`，包括手已及时回复、最终健康检查失败的情况。双方均未提交的失败记为 `rejected_before_any_submission`。事件同时给出 `failure_stage`、`exception_type` 和 `message`。
+
+成功提交只更新 Robot 当前记录；完整臂手目标沿原 Raw Action 路径写入。训练导出与回放读取原有 HDF5 字段。实测关节值及来源时间来自反馈通道，判断实际位置或停稳仍需测量。
+
+即使首条命令即失败、主动丢弃 Raw、writer 超时或 Raw 发布失败，收尾仍尝试保存诊断文件。可从 Recorder 结果的 `submission_failure_path` 定位。写入失败时，`submission_persistence_error` 单独报告路径及错误，结果中保留 `submission_failures`。控制 tick 仅在内存中登记；进程在首次收尾前被强制终止可能丢失记录。
+
+当前 Recorder 的 XHand 计数中，`unconfirmed_writes` 按位置指令计数：至少尝试一次 SDK 写入且未完成确认即加一。同一指令的 CRC 重试各自计入 `write_errors`，写入前拒绝不计入这两项。此前版本的 `unconfirmed_writes` 仅覆盖最后保留 CRC 码的失败。
+
 ## 时间与动作
 
 相机、机械臂和灵巧手独立采样。控制循环按观测行组合快照，各模态保留自己的来源时间。暂停或采样中断会划分连续段。
 
-动作记录保存主机已确认提交的臂手绝对关节目标，实测关节反馈反映机器人实际运动。VR 录制成功提交的行。策略正常等待时可记录没有新目标的观测行。真机回放直接使用所选连续段的原始目标，要求该段每行都有完整目标。
+动作记录保存主机已确认提交的臂手绝对关节目标，实测关节反馈反映机器人实际运动。VR 录制成功提交的行。策略正常等待时可记录没有新目标的观测行。真机回放直接使用所选连续段的原始目标，要求该段每行都有完整目标。可选时序文件的 `arm_publish` 记录邮箱发布事实。点动、遥操作的 `arm_submit` 和回放的 `replay_row` 分别保存本次调用的发布时间与整次提交标志 `accepted`。汇总仅使用该行实际记录的发布时间。
 
 ### LeRobotDataset 离线对照
 

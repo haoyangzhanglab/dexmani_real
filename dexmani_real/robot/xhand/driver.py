@@ -15,6 +15,7 @@ from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     CommandExpired,
     HandCommandUnconfirmed,
+    HandWrite,
     OperationCancelled,
     RobotError,
     validate_hand_qpos,
@@ -497,14 +498,9 @@ class XHand:
             setattr(state, f"tactile_{name}", values)
         return state
 
-    def send_action(self, target: np.ndarray, *, deadline_ns: int, check_abort) -> None:
-        """提交位置目标，按期返回的过流告警只反映设备状态。"""
-        self.send_position(
-            target, tor_max=self.cfg.tor_max, deadline_ns=deadline_ns, check_abort=check_abort,
-        )
-
     def send_position(
         self, target: np.ndarray, *, tor_max: tuple[int, ...], deadline_ns: int, check_abort=None,
+        writes: list[HandWrite] | None = None,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if self.control is None or self.command is None or not self.connected_flag:
@@ -518,7 +514,7 @@ class XHand:
             joint.position = float(value)
 
         interval_s = self.cfg.crc_retry_interval_s
-        code = None
+        write_attempted = False
         try:
             for attempt in range(self.cfg.crc_retries + 1):
                 if attempt:
@@ -527,21 +523,29 @@ class XHand:
                     if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
                         break
                     time.sleep(interval_s)
+                write = HandWrite()
                 if check_abort is not None:
                     check_abort()
                 if time.monotonic_ns() >= deadline_ns:
                     break
-                code = self._send_command()
+                write_attempted = True
+                if writes is not None:
+                    writes.append(write)
+                code = self._send_command(write)
                 if time.monotonic_ns() >= deadline_ns:
-                    raise HandCommandUnconfirmed(f"XHand SDK reply arrived after the submission deadline (code={code})")
+                    raise HandCommandUnconfirmed(
+                        f"XHand submission confirmation missed deadline (code={code}, "
+                        f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
+                    )
                 if code != COMMUNICATION_CRC_ERROR_CODE:
                     return code
-            if code is None:
+            if not write_attempted:
                 raise CommandExpired("XHand command expired before SDK submission")
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
-        finally:
-            if code == COMMUNICATION_CRC_ERROR_CODE:
+        except BaseException:
+            if write_attempted:
                 self.crc_counts["unconfirmed_writes"] += 1
+            raise
 
     @property
     def hold_feedback_max_age_s(self) -> float:
@@ -567,9 +571,11 @@ class XHand:
         )
         return True
 
-    def _send_command(self) -> int:
+    def _send_command(self, write: HandWrite) -> int:
         error = self.control.send_command(self.cfg.device_id, self.command)
+        write.reply_ns = time.monotonic_ns()
         code = int(error.error_code)
+        write.return_code = code
         if code not in (0, OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         if code == COMMUNICATION_CRC_ERROR_CODE:

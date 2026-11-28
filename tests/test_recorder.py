@@ -357,3 +357,42 @@ def test_full_queue_saves_accepted_rows_as_truncated(recording):
     assert raw["status"] == "published" and raw["error"] is None
     assert raw["row_count"] == 1 + recorder.queue.maxsize
     assert raw["recording_truncated_reason"] == "recording_queue_full"
+
+
+@pytest.mark.parametrize("disposition", ["discard", "writer_failed", "publish_failed", "timeout"])
+def test_sidecar_survives_raw_disposition_once(recording, monkeypatch, disposition):
+    recorder, writer, _ = recording
+    event = {"attempt_sequence": 1, "outcome": "partial_submission"}
+    write_json = Mock(wraps=module.write_json)
+    monkeypatch.setattr(module, "write_json", write_json)
+    if disposition == "publish_failed":
+        monkeypatch.setattr(module, "publish", Mock(side_effect=OSError("publication failed")))
+    if disposition == "writer_failed":
+        writer.finish.side_effect = OSError("flush failed")
+    release = Event()
+    if disposition == "timeout":
+        writer.close.side_effect = lambda: release.wait(3)
+        monkeypatch.setattr(module, "RECORDER_STOP_TIMEOUT_S", 0)
+    try:
+        start_recording(recorder)
+        recorder.append(object())
+        recorder.submission_failures.append(event)
+        result = recorder.finish(save=disposition != "discard", reason="failed")
+        assert recorder.finish(save=True, reason="again") is result
+        assert result.timed_out == (disposition == "timeout")
+        assert result.raw["status"] == ("not_published" if disposition == "discard" else "failed")
+        path = Path(result.raw["submission_failure_path"])
+        assert json.loads(path.read_text())["events"] == [event]
+        write_json.assert_called_once()
+        if disposition == "discard":
+            # The deleted episode still owns its sidecar name.
+            name = path.name.split(".")[0].removeprefix("episode_")
+            monkeypatch.setattr(module.time, "strftime", lambda fmt: name)
+            other = module.EpisodeRecorder(recorder.data_dir, control_hz=10, hand=recorder.hand)
+            try:
+                start_recording(other)
+                assert other.staging_path.name == f".tmp_episode_{name}_1"
+            finally:
+                other.finish(save=False, reason="discard")
+    finally:
+        release.set()

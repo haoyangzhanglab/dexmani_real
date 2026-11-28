@@ -29,7 +29,11 @@ from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import next_tick_ns, sampling_clock_ns
+from dexmani_real.utils.timing import (
+    add_submission_timing,
+    next_tick_ns,
+    sampling_clock_ns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -298,16 +302,18 @@ class CartesianJog:
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
         submit_start_ns = time.monotonic_ns()
         arm_published_ns = None
+        failure: dict = {}
         try:
             arm_published_ns = robot.send_action(
                 command,
                 expires_ns=submit_start_ns + int(self.config.target_max_age_s * 1e9),
+                on_failure=failure.update if timing is not None else None,
             )
         finally:
             if timing is not None:
-                timing.add(
-                    "arm_submit", timestamp_ns=submit_start_ns, control_ns=trace_control_ns,
-                    finished_ns=time.monotonic_ns(), arm_published_ns=arm_published_ns,
+                add_submission_timing(
+                    timing, "arm_submit", timestamp_ns=submit_start_ns, control_ns=trace_control_ns,
+                    finished_ns=time.monotonic_ns(), arm_published_ns=failure.get("arm_published_ns", arm_published_ns),
                     goal_qpos=command.arm_qpos, hold=command.arm_hold,
                     accepted=arm_published_ns is not None, rejection_reason=rejection_reason,
                 )

@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Literal
 from dexmani_real.data.raw import RawWriter, camera_metadata, validate_task_label
 from dexmani_real.robot.commands import RobotCommand
 from dexmani_real.runtime.observation import Observation
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import publish, write_json
+from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
     from dexmani_real.geometry.camera import CameraSnapshot
@@ -54,6 +55,11 @@ def format_recording_result(raw: dict | None) -> tuple[int, str]:
         lines.append(f"XHand CRC: {xhand_crc}")
     if raw["staging_path"] is not None:
         lines.append(f"Staging：{raw['staging_path']}")
+    if raw["submission_failure_path"] is not None:
+        lines.append(f"Submission failures: {raw['submission_failure_path']}")
+    if raw["submission_persistence_error"] is not None:
+        level = logging.ERROR
+        lines.append(f"Submission failure record: {raw['submission_persistence_error']}")
     return level, "\n".join(lines)
 
 
@@ -95,6 +101,10 @@ class EpisodeRecorder:
         self.published_path: Path | None = None
         self.writer: RawWriter | None = None
         self.hand = hand
+        self.submission_failures: list[dict] = []
+        self.submission_failure_path: Path | None = None
+        self.submission_persistence_error: dict | None = None
+        self.collection_source: str | None = None
         self.initial_xhand_crc: dict[str, int] = {}
 
     @property
@@ -141,6 +151,10 @@ class EpisodeRecorder:
     def _snapshot(self, status, error):
         return {
             "status": status,
+            "submission_failure_path": str(self.submission_failure_path) if self.submission_failure_path else None,
+            "submission_persistence_error": self.submission_persistence_error,
+            **({"submission_failures": self.submission_failures.copy()}
+               if self.submission_failures and self.submission_failure_path is None else {}),
             "path": str(self.published_path) if self.published_path is not None else None,
             "staging_path": str(self.staging_path) if self.staging_path is not None else None,
             "row_count": self.written_frames,
@@ -159,6 +173,7 @@ class EpisodeRecorder:
         episode_index: int | None = None,
     ):
         try:
+            self.collection_source = collection_source
             validate_task_label(task_label)
             self.initial_xhand_crc = self.hand.crc_counts.copy()
             metadata = {
@@ -183,12 +198,19 @@ class EpisodeRecorder:
                     self.data_dir / candidate,
                     self.data_dir / f".tmp_{candidate}",
                 )
-                if not os.path.lexists(destination) and not os.path.lexists(staging):
-                    break
+                sidecar = self.data_dir / f"{candidate}.submission-failures.json"
+                try:
+                    staging.mkdir(exist_ok=False)
+                except FileExistsError:
+                    pass
+                else:
+                    # 持有暂存目录期间，Raw 与故障记录共用同一个段名。
+                    if not os.path.lexists(destination) and not os.path.lexists(sidecar):
+                        break
+                    staging.rmdir()
                 if episode_index is not None:
                     raise FileExistsError(f"explicit episode name already exists: {destination}")
                 suffix += 1
-            staging.mkdir(exist_ok=False)
             self.staging_path = staging
             self.thread = threading.Thread(
                 target=self._write_episode,
@@ -224,6 +246,23 @@ class EpisodeRecorder:
         self.recording_truncated_reason = quality_issue
         return quality_issue
 
+    def _persist_submission_failures(self):
+        if not self.submission_failures or self.submission_failure_path or self.submission_persistence_error:
+            return
+        assert self.staging_path is not None
+        episode = self.staging_path.name.removeprefix(".tmp_")
+        path = self.data_dir / f"{episode}.submission-failures.json"
+        try:
+            self.submission_failure_path = write_json(
+                {"episode": episode, "collection_source": self.collection_source,
+                 "events": self.submission_failures},
+                path,
+            )
+        except Exception as exc:
+            self.submission_persistence_error = error_detail("submission_failure_write", exc)
+            self.submission_persistence_error["path"] = str(path)
+            logger.exception("Could not persist submission failures in %s: %s", path, self.submission_failures)
+
     def finish(
         self, *, save, reason, wait=True, on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
     ) -> RecordingCompletion | None:
@@ -238,6 +277,7 @@ class EpisodeRecorder:
         timed_out = False
         while True:
             try:
+                self._persist_submission_failures()
                 if not self.writer_pending:
                     break
                 remaining = request.deadline - time.monotonic()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 
 
@@ -26,3 +27,11 @@ def sampling_clock_ns(control_hz: float) -> int:
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):
     stamp = int(timestamp_ns)
     return 0 < stamp <= now_ns and now_ns - stamp < int(max_age_s * 1e9)
+
+
+def add_submission_timing(timing, event, **fields):
+    """Optional trace storage must preserve the outcome and exception from the device path."""
+    try:
+        timing.add(event, **fields)
+    except Exception:
+        logging.getLogger(__name__).exception("Could not capture %s timing", event)

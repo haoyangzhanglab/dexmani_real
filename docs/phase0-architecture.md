@@ -2,6 +2,20 @@
 
 本报告记录基准 `1294effef1fc31b4854758bc5b6b554cb3c26019` 的审查结果和 Phase 0 的无硬件测试。下文六项预测期限失败已在 Phase 1A 修复。当前的邮箱、伺服和 XHand 提交规则见[策略部署](policy_deployment.md#动作序列接续)。
 
+## 后续阶段的无硬件复核
+
+下文 A–F 保留 Phase 0 当时的代码路径、失败项和修复建议。Phase 1A 已将预测期限传至邮箱、活跃目标、SDK 提交与 XHand CRC 重试，并补齐 HOME 提交前检查。对 `9ffc75d46690a2429b77f4a459f6ac82b615cb43` 独立复跑后，再在该基线上验证 Phase 1B 的提交及失败持久化。
+
+| 测试组 | Phase 1A 通过 | Phase 1B 通过 |
+|---|---:|---:|
+| Policy rollout、Robot commands、xArm stop | 80 | 95 |
+| CLI、runtime、试次意图与策略启动 | 58 | 62 |
+| Recorder、数据导出与模型观测 | 44 | 48 |
+| 跟踪后端 | 20 | 20 |
+| 默认入口独立完整复跑 | **202** | **225** |
+
+两次完整运行均为 0 失败、0 跳过。环境为 Linux x86-64、Conda `real_robot`、Python 3.10.20、pytest 9.1.1、NumPy 1.26.4、Ruckig 0.17.3、h5py 3.16.0，使用下文 D 的 pytest 环境变量与参数。Ruff 0.16.8 在两阶段的修改文件中均报告 XHand 断开清理的三处既有 BLE001；已与 `9ae13a2` 逐项核对。Phase 1B 复核还对生产代码及脚本运行了 mypy（含未标注函数体，94 个文件通过），离线构建 wheel 并逐文件核对了 82 个包内模块与标定文件。验证使用模拟 SDK、真实邮箱和文件输出，物理运动与停稳仍需真机测量。[提交失败记录](data.md#提交失败记录)
+
 ## A. 实际调用链及所有权
 
 ```mermaid

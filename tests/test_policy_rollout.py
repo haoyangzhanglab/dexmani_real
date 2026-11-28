@@ -43,7 +43,7 @@ def control(state, clock):
     events = []
     model = SimpleNamespace(future=None, poll=lambda: None, predict=Mock())
 
-    def send_action(command, *, expires_ns):
+    def send_action(command, *, expires_ns, on_failure):
         events.append(("send", command))
         return clock.now
 
@@ -64,6 +64,7 @@ def control(state, clock):
     rollout.recording_issue = lambda row: None
     rollout.prepare_command = lambda action, row: (RobotCommand(action[:7], action[7:]), None)
     rollout.recorder = SimpleNamespace(
+        submission_failures=[],
         mark_gap=lambda: events.append(("gap",)),
         append=lambda *args, **kwargs: events.append(("append",)),
     )
@@ -203,7 +204,7 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
         goal = mailbox.take_goal()
         assert goal is not None and goal["published_ns"] == deadline - 1
         assert goal["expires_ns"] == deadline
-        assert robot.hand.send_action.call_args.kwargs["deadline_ns"] == deadline
+        assert robot.hand.send_position.call_args.kwargs["deadline_ns"] == deadline
         assert [event[0] for event in events] == ["append"]
     else:
         # 最后一次策略侧检查已通过，过期发生在邮箱接纳处。
@@ -211,7 +212,7 @@ def test_prediction_deadline_at_mailbox(control, connected_robot, mailbox, mode,
             rollout.step_control()
         assert mailbox.take_goal() is None
         assert rollout.runtime_state.stop_signal.is_set()
-        robot.hand.send_action.assert_not_called()
+        robot.hand.send_position.assert_not_called()
         assert rollout.cursor == 0
         assert events == []
 
@@ -227,7 +228,7 @@ def test_long_prediction_preserves_command_lease_and_hand_feedback_deadline(cont
 
     assert mailbox.take_goal()["expires_ns"] == clock.now + COMMAND_LEASE_NS
     feedback_deadline = stamp + int(robot.hand_config.feedback_max_age_s * 1e9)
-    assert robot.hand.send_action.call_args.kwargs["deadline_ns"] == feedback_deadline
+    assert robot.hand.send_position.call_args.kwargs["deadline_ns"] == feedback_deadline
 
 
 def test_rollout_reports_active_arm_expiry(control, connected_robot):
@@ -296,8 +297,8 @@ def test_valid_prediction_replaces_expired_active_goal(control, connected_robot,
     assert not rollout.runtime_state.stop_signal.is_set()
 
 
-def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connected_robot, mailbox):
-    from dexmani_real.robot.commands import HandCommandUnconfirmed
+def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connected_robot, mailbox, sdk_hand):
+    from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
 
     rollout, clock, events = control
     robot = connected_robot
@@ -318,10 +319,107 @@ def test_rtc_partial_submission_never_commits_ik_or_complete_raw(control, connec
     rollout.prepare_command = lambda selected, row: (
         RobotCommand(selected[:7], selected[7:]), robot.arm_lower,
     )
-    robot.hand.send_action.side_effect = HandCommandUnconfirmed("unknown hand delivery")
+    robot.hand = sdk_hand
+    sdk_hand.control.send_command.return_value = SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE)
     rollout.step_control()
     assert mailbox.take_goal() is not None
     assert mailbox.stop.is_set()
-    assert rollout.result.termination_details == "unknown hand delivery"
+    assert rollout.result.termination_details == "XHand command delivery unconfirmed after write CRC replies"
     assert rollout.cursor == 0 and rollout.ik_reference is None
     assert events == []
+
+
+@pytest.mark.parametrize("stage,hand_status,outcome", [
+    ("pre_write", "rejected_before_write", "partial_submission"),
+    ("crc", "write_attempted_unconfirmed", "submission_unknown"),
+    ("late", "write_attempted_unconfirmed", "submission_unknown"),
+    ("postcheck", "sdk_reply_received", "partial_submission"),
+    ("precheck", "not_attempted", "rejected_before_any_submission"),
+    ("complete", "sdk_reply_received", "complete_submission"),
+])
+def test_policy_submission_artifacts(control, episode_io, mailbox, stage, hand_status, outcome):
+    import json
+    from pathlib import Path
+
+    from dexmani_real.data.raw import RawReader
+    from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
+
+    robot, row, recorder = episode_io("policy_rollout")
+    rollout, clock, _ = control
+    rollout.robot, rollout.recorder = robot, recorder
+    rollout.sample_observation = lambda: ({"joint_state": np.ones(19)}, row)
+    rollout.execution = replace(rollout.execution, mode="rtc")
+    action = np.concatenate((robot.arm_lower, robot.hand_upper))
+    deadline = clock.now + 1000
+    rollout.plan = ActionChunk(np.tile(action, (4, 1)), 0, deadline)
+    rollout.reset_pending = False
+    rollout.cursor = 1
+    rollout.prepare_command = lambda selected, row: (RobotCommand(selected[:7], selected[7:]), robot.arm_lower)
+
+    def publish(command, *, expires_ns):
+        stamp = mailbox.publish_goal(command, expires_ns=expires_ns)
+        if stage == "pre_write":
+            clock.now = deadline
+        return stamp
+
+    service_error = OSError(stage)
+    if stage == "precheck":
+        robot.check_services = Mock(side_effect=service_error)
+
+    def write(*args):
+        if stage == "late":
+            clock.now = deadline
+        if stage == "postcheck":
+            robot.check_services = Mock(side_effect=service_error)
+        return SimpleNamespace(error_code=COMMUNICATION_CRC_ERROR_CODE if stage == "crc" else 0)
+
+    robot.arm.submit.side_effect = publish
+    robot.hand.control.send_command.side_effect = write
+    if stage in {"precheck", "postcheck"}:
+        with pytest.raises(OSError) as caught:
+            rollout.step_control()
+        assert caught.value is service_error
+        assert rollout.cursor == 1 and rollout.ik_reference is None
+    elif stage == "pre_write":
+        with pytest.raises(CommandExpired):
+            rollout.step_control()
+    else:
+        rollout.step_control()
+    assert robot.last_submission.outcome == outcome
+    assert robot.last_submission.hand_status == hand_status
+    goal = mailbox.take_goal()
+    assert (goal is None) == (stage == "precheck")
+    assert mailbox.stop.is_set() == (stage != "complete")
+    assert robot.hand_feedback_pending == (stage in {"crc", "late"})
+    if not rollout.finished:
+        rollout.stop(stage)
+    assert rollout.finish_recording()
+    raw = rollout.result.raw
+    if stage == "complete":
+        assert raw["submission_failure_path"] is None
+        with RawReader(raw["path"]) as reader:
+            assert reader.num_frames == 1
+            np.testing.assert_equal(reader["action_arm_joint_target"][0], action[:7])
+            np.testing.assert_equal(reader["action_hand_joint_target"][0], action[7:])
+        return
+    assert raw["row_count"] == 0 and raw["status"] == "not_published"
+    path = Path(raw["submission_failure_path"])
+    data = json.loads(path.read_text())
+    assert data["episode"] + ".submission-failures.json" == path.name
+    assert data["collection_source"] == "policy_rollout"
+    event, = data["events"]
+    assert event["arm_published_ns"] == (None if goal is None else goal["published_ns"])
+    assert event["expires_ns"] == deadline
+    assert event["requested_hand_rad"] == robot.hand_upper.tolist()
+    assert event["requested_arm_rad"] == robot.arm_lower.tolist()
+    assert event["outcome"] == outcome and event["hand_status"] == hand_status
+    assert event["exception_type"] == robot.last_submission.exception_type
+    if stage in {"postcheck", "precheck"}:
+        assert event["failure_stage"] == "runtime_" + stage
+        assert event["message"] == str(service_error)
+    if stage in {"precheck", "pre_write"}:
+        assert event["hand_writes"] == []
+    else:
+        write, = event["hand_writes"]
+        assert (write["reply_ns"] >= event["hand_deadline_ns"]) == (stage == "late")
+        assert write["return_code"] == (COMMUNICATION_CRC_ERROR_CODE if stage == "crc" else 0)
