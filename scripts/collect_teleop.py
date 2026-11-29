@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import signal
 from pathlib import Path
 from pprint import pprint
 
@@ -70,7 +71,18 @@ def main(argv: list[str] | None = None) -> int:
 
     from dexmani_real.teleop.run import run_teleop
 
-    return run_teleop(runtime, record=args.record, **options)
+    terminated = False
+
+    def request_termination(_signum, _frame):
+        nonlocal terminated
+        terminated = True
+
+    previous = signal.signal(signal.SIGTERM, request_termination)
+    try:
+        result = run_teleop(runtime, record=args.record, termination_requested=lambda: terminated, **options)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    return 128 + signal.SIGTERM if terminated and result == 0 else result
 
 
 if __name__ == "__main__":

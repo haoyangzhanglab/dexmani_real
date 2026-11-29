@@ -3,6 +3,7 @@
 import logging
 import multiprocessing as mp
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -55,6 +56,7 @@ def run_teleop(
     vr_transform_path=VR_TRANSFORM_PATH,
     camera_calibration_path=None,
     timing_output: str | Path | None = None,
+    termination_requested: Callable[[], bool] | None = None,
 ) -> int:
     """装配遥操作资源并收尾。"""
     configure_logging()
@@ -131,6 +133,14 @@ def run_teleop(
     keyboard = audio = None
     errors: list[tuple[str, BaseException]] = []
 
+    def check_termination() -> None:
+        if termination_requested is None or not termination_requested() or not motion.accepts_operations:
+            return
+        motion.request_quit()
+        logger.info("收到 SIGTERM，正在结束采集会话。")
+        if loop is not None and loop.episode_cancel_epoch is not None:
+            loop.request_episode_end("SIGTERM")
+
     try:
         try:
             sensors = SensorWorkers(channels)
@@ -144,6 +154,7 @@ def run_teleop(
             )
 
             def check_services() -> None:
+                check_termination()
                 keyboard.check_health()
                 sensors.check()
 
@@ -173,6 +184,7 @@ def run_teleop(
             keyboard.start()
 
             def startup_allowed() -> bool:
+                check_termination()
                 keyboard.check_health()
                 return motion.operation_current(startup_cancel_epoch)
 
@@ -213,7 +225,8 @@ def run_teleop(
                 robot.check_health()
             if motion.operation_current(startup_cancel_epoch):
                 raise
-            motion.request_quit()
+            if not motion.quit_requested:
+                motion.request_quit()
             logger.info("Teleop startup cancelled")
         else:
             loop.run()
