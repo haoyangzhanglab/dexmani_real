@@ -184,8 +184,8 @@ class TeleopLoop:
             return True
         return False
 
-    def wait_for_start_observation(self, *, after_ns=None) -> bool:
-        until = time.monotonic_ns() + int(INITIAL_STATE_TIMEOUT_S * 1e9)
+    def wait_for_start_observation(self, *, after_ns: int | None = None) -> bool:
+        deadline_ns = time.monotonic_ns() + int(INITIAL_STATE_TIMEOUT_S * 1e9)
         while True:
             if self.preparation_interrupted():
                 return False
@@ -195,16 +195,19 @@ class TeleopLoop:
             )
             issues = self.admit_observation(row)
             joints_ready = joints_sampled_since(row, after_ns, hand_enabled=self.runtime.hand.enabled)
-            if not issues and joints_ready and not self.robot.hand_feedback_pending:
-                return True
-            if time.monotonic_ns() >= until:
+            ready = not issues and joints_ready and not self.robot.hand_feedback_pending
+            if time.monotonic_ns() >= deadline_ns:
                 if issues:
                     reason = "initial_observation_unavailable: " + "; ".join(issues)
+                elif ready:
+                    reason = "initial_observation_timeout"
                 else:
                     reason = "initial_joint_feedback_unavailable"
                 logger.warning("本段未开始：%s；等待停止与收尾。", reason)
                 self.request_episode_end(reason)
                 return False
+            if ready:
+                return True
             time.sleep(0.005)
 
     def start_episode(self, expected_cancel_epoch) -> bool:

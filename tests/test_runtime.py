@@ -20,7 +20,10 @@ from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.deployment.session import PolicySession
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
+from dexmani_real.robot.system import RobotState
 from dexmani_real.robot.xarm7.process import ArmProcess
+from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
     BackgroundShutdownTimeout,
@@ -29,7 +32,7 @@ from dexmani_real.runtime.lifecycle import (
     close_runtime,
 )
 from dexmani_real.runtime.observation import ObservationNeeds, read_observation
-from dexmani_real.runtime.state import RunEndReason
+from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.teleop.loop import TeleopLoop
 
 
@@ -225,6 +228,101 @@ def teleop(state, monkeypatch):
         sensors=Mock(), controller=Mock(), recording_dir=None, max_duration_s=1,
         keyboard=Mock(bindings={}), audio=feedback,
     )
+
+
+@pytest.fixture
+def preparing_teleop(teleop, clock, monkeypatch):
+    teleop.keyboard.poll.return_value = ([], False)
+    teleop.episode_cancel_epoch = teleop.runtime_state.motion.cancel_epoch
+    teleop.episode_vr_epoch = teleop.sensors.channels.vr_connection_epoch.value = 1
+    teleop.robot.hand_feedback_pending = False
+
+    def read_feedback():
+        arm, hand = np.zeros(1, ARM_STATE_DTYPE), np.zeros(1, HAND_STATE_DTYPE)
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.now
+        return RobotState(arm, hand)
+
+    teleop.robot.read_state.side_effect = read_feedback
+    teleop.robot.hand_config = teleop.runtime.hand
+    teleop.sensors.channels.vr_ring.read.side_effect = lambda: ({"connection_epoch": 1, "recv_ts_ns": clock.now}, 1)
+    monkeypatch.setattr(time, "sleep", Mock(side_effect=[None]))
+    return teleop
+
+
+@pytest.mark.parametrize("offset_ns", [-1, 0, 1])
+def test_teleop_start_observation_deadline(preparing_teleop, clock, offset_ns, monkeypatch):
+    loop = preparing_teleop
+    deadline = clock.now + int(INITIAL_STATE_TIMEOUT_S * 1e9)
+    loop.robot.service_feedback.side_effect = lambda: setattr(clock, "now", deadline - 1)
+    admit = loop.admit_observation
+
+    def finish_validation(row):
+        issues = admit(row)
+        clock.now = deadline + offset_ns
+        return issues
+
+    monkeypatch.setattr(loop, "admit_observation", finish_validation)
+    assert loop.wait_for_start_observation() is (offset_ns < 0)
+    if offset_ns < 0:
+        assert loop.pending_termination_reason is None
+        assert not loop.runtime_state.motion.stop_signal.is_set()
+    else:
+        assert loop.termination_details[-1]["reason"] == "initial_observation_timeout"
+        assert loop.runtime_state.motion.stop_signal.is_set()
+
+
+def test_teleop_late_start_observation_blocks_admission(preparing_teleop, clock, monkeypatch):
+    loop = preparing_teleop
+    budget = int(INITIAL_STATE_TIMEOUT_S * 1e9)
+    # 首次观测及时。伺服准备后的等待先遇到待刷新的手反馈，再在原截止取得有效观测。
+    samples = iter([(clock.now, False), (clock.now + budget // 2, True), (clock.now + budget, False)])
+
+    def service():
+        clock.now, loop.robot.hand_feedback_pending = next(samples)
+
+    loop.robot.service_feedback.side_effect = service
+    motion = loop.runtime_state.motion
+    loop.robot.prepare_streaming.side_effect = lambda *args, **kwargs: motion.stop_signal.clear()
+    admit = Mock(wraps=loop.runtime_state.admit_control)
+    monkeypatch.setattr(loop.runtime_state, "admit_control", admit)
+    assert not loop.start_episode(motion.cancel_epoch)
+    loop.robot.prepare_streaming.assert_called_once()
+    admit.assert_not_called()
+    assert motion.stop_signal.is_set()
+    assert loop.termination_details[-1]["reason"] == "initial_observation_timeout"
+
+
+@pytest.mark.parametrize("source", ["arm", "hand"])
+def test_teleop_waits_for_joint_sample_after_writer(preparing_teleop, clock, source):
+    loop = preparing_teleop
+    writer_finished_ns = clock.now
+    before, after = loop.robot.read_state(), loop.robot.read_state()
+    getattr(before, source)["timestamp_ns"] = writer_finished_ns - 1
+    loop.robot.read_state = Mock(side_effect=[before, after])
+
+    assert loop.wait_for_start_observation(after_ns=writer_finished_ns)
+    assert loop.robot.read_state.call_count == 2
+
+
+@pytest.mark.parametrize("condition, reason", [
+    ("vr_generation", "initial_observation_unavailable: vr_waiting_for_current_connection"),
+    ("hand_pending", "initial_joint_feedback_unavailable"),
+    ("cancelled", "preparation_cancelled"),
+])
+def test_teleop_start_observation_failure_reason(preparing_teleop, clock, condition, reason):
+    loop = preparing_teleop
+    deadline = clock.now + int(INITIAL_STATE_TIMEOUT_S * 1e9)
+    loop.robot.service_feedback.side_effect = lambda: setattr(clock, "now", deadline)
+    if condition == "vr_generation":
+        loop.episode_vr_epoch = loop.sensors.channels.vr_connection_epoch.value = 2
+    elif condition == "hand_pending":
+        loop.robot.hand_feedback_pending = True
+    else:
+        loop.runtime_state.motion.request_stop()
+    assert not loop.wait_for_start_observation()
+    assert loop.termination_details[-1]["reason"] == reason
+    if condition == "cancelled":
+        loop.robot.service_feedback.assert_not_called()
 
 
 @pytest.fixture
