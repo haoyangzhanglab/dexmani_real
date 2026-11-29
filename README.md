@@ -35,9 +35,11 @@
 
 配置默认来自 [RealConfig](dexmani_real/config/real.py)。需要覆盖时，用可信 Python 文件直接导出 `CONFIG: RealConfig`，通过 `--config experiment.py` 传入。`collect_teleop.py --print-config` 和 `run_policy.py --print-config` 只打印声明配置，不连接设备、读取标定或加载模型；采集入口同时列出本次任务、录制开关、目录、时长、VR 对齐文件、相机标定选项和时序输出路径。策略的有效执行参数在读取 Checkpoint 后确定。各入口的完整参数见 `--help`，HOI 资产准备与标注见[物体重建与 HOI](docs/object_reconstruction.md)。
 
-默认标定位于 `dexmani_real/config/calibration_data/`。相机外参按序列号读取，显式传入 `--camera-calibration` 时文件须包含当前相机。VR 朝向由 `--vr-transform` 指定。去桌面点云所用 `environment.table_plane_path` 的相对路径从仓库根目录解析。相机和 VR 标定命令可用 `--output` 将本次结果保存为独立 JSON。
+默认标定位于 `dexmani_real/config/calibration_data/`。相机外参按序列号读取，显式传入 `--camera-calibration` 时文件须包含当前相机。VR 朝向由 `--vr-transform` 指定。去桌面点云所用 `environment.table_plane_path` 的相对路径从仓库根目录解析。相机和 VR 标定命令均可用 `--output` 指定目标 JSON。相机标定会按序列号写入或更新当前相机的条目，并保留文件中其他相机的条目。
 
-VR 用 B 开始、S 停止并收尾、D 丢弃、两次 Q 退出。键盘点动用 WASD、方向键和 IJKL，松键制动，R 回位，Q 退出。策略用 B 启动每段，S 停止，Q 结束会话。Esc 锁存软件急停。采集的默认目录为当前工作目录下的 `episodes/<任务>/`，Zarr 导出要求新目标路径。部分示教被拒绝时仍可成功发布其余示教，须检查末尾的 Rejected 数及 Zarr 的 rejected_episodes；全部被拒绝时返回失败。部署启用 `--record-raw` 时默认写入 `rollouts/` 下的新会话目录；只需配置和试次结果时传 `--output DIR`。
+VR 采集和策略评估均用 B 开始新段，S 或 C 停止并保存，D 停止并丢弃本段录制。VR 采集按两次 Q 保存并退出，策略评估按一次 Q 保存并退出。键盘点动用 WASD、方向键和 IJKL，松键制动。R 返回配置的 HOME 姿态，启用灵巧手时先手后臂。Q 退出点动，Esc 锁存软件急停。
+
+采集的默认目录为当前工作目录下的 `episodes/<任务>/`，Zarr 导出要求新目标路径。部分示教被拒绝时仍可成功发布其余示教，须检查末尾的 `Rejected` 数及 Zarr 的 `rejected_episodes`。全部被拒绝时返回失败。部署启用 `--record-raw` 时默认写入 `rollouts/` 下的新会话目录。只保存配置和试次结果时传 `--output DIR`。
 
 ### 从示教训练并回到真机
 
@@ -147,7 +149,7 @@ python -m pytest -q tests/test_pose_tracking.py
 python -m pytest -q
 ```
 
-最终的软件证据、源码身份和现场待测项目见 [Phase 6 最终验收](docs/phase0-architecture.md#phase-6-最终验收)。遥操作与策略部署共用试次准入和录制收尾。各阶段的无硬件验收见[Phase 1 控制契约](docs/phase0-architecture.md#phase-1d-控制契约与验收)、[Phase 2 试次生命周期](docs/phase0-architecture.md#phase-2-试次生命周期)、[Phase 3 动作调度](docs/phase0-architecture.md#phase-3-动作调度)、[Phase 4 特征计算与文件边界](docs/phase0-architecture.md#phase-4-特征计算与文件边界)和[Phase 5 可选感知边界](docs/phase0-architecture.md#phase-5-可选感知边界)。
+历史软件验收、源码版本与现场待测项目见 [Phase 6 验收记录](docs/phase0-architecture.md#phase-6-最终验收)和 [F01 初始观测截止复核](docs/phase0-architecture.md#f01-遥操作初始观测截止)。更早的复核可从[阶段记录导航](docs/phase0-architecture.md#阶段记录导航)查阅。
 
 ## 专题文档
 

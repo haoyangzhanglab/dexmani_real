@@ -13,7 +13,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, metavar="PATH", help="导出 CONFIG: RealConfig 的实验配置文件")
     parser.add_argument(
         "--output", type=Path, default=CAMERAS_PATH, metavar="JSON",
-        help=f"标定通过后更新的外参 JSON（默认共享 {CAMERAS_PATH.name}）",
+        help=f"标定通过后按相机序列号写入或更新的外参 JSON（默认 {CAMERAS_PATH.name}）",
     )
     args = parser.parse_args(argv)
 

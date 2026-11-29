@@ -46,12 +46,6 @@ python -m json.tool episode_001.submission-failures.json
 
 动作记录保存主机完整提交的臂手绝对目标。臂发布时间取自邮箱，手部确认来自及时有效的 SDK 回执，机器人实际运动由关节反馈描述。VR 录制成功提交的行。策略正常等待时可记录没有新目标的观测行。真机回放直接使用所选连续段的原始目标，要求该段每行都有完整目标。可选时序文件的 `arm_publish` 记录邮箱发布事实。点动、遥操作的 `arm_submit` 和回放的 `replay_row` 分别保存本次调用的发布时间与整次提交标志 `accepted`。汇总仅使用该行实际记录的发布时间。
 
-### LeRobotDataset 离线对照
-
-每个 Raw 试次独立发布，可包含多个连续段。采集后可单独更新该试次的 `hoi.h5`。离线对照的 LeRobot 0.7.0 使用默认 Parquet 写入流程，独立读者在 `finalize()` 后可打开数据集，新增 HOI 列会生成新的数据集分片。
-
-与 LeRobotDataset 对照时，实测时间需单独保留，标准 `timestamp` 由帧号与 FPS 生成。要重现点云，应无损保存原始深度计数并使用该相机记录的 `depth_scale`。要精确重现回放目标，可用 `dataset.select_columns(...).with_format("arrow")` 读取原始 `float64` 动作列，默认逐帧张量读取会转为 `float32`。
-
 ## 图像与模型输入
 
 下表给出单行数组。在线历史与 Zarr 在最前面增加时间轴。除 RGB 和 depth 外，输出均为 float32。关节 FK 直接使用 float64 实测值或目标值。

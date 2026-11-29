@@ -9,7 +9,6 @@ from typing import Any
 
 import cv2
 import numpy as np
-from numpy.typing import DTypeLike
 
 
 def parse_camera_matrix(values) -> np.ndarray:
@@ -71,10 +70,10 @@ class CameraIntrinsics:
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "distortion_coeffs": list(self.distortion_coeffs)}
 
-    def matrix(self, *, dtype: DTypeLike = np.float64) -> np.ndarray:
+    def matrix(self) -> np.ndarray:
         return np.array(
             [[self.fx, 0.0, self.ppx], [0.0, self.fy, self.ppy], [0.0, 0.0, 1.0]],
-            dtype=dtype,
+            dtype=np.float64,
         )
 
 

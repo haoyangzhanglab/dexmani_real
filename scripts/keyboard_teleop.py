@@ -1,4 +1,4 @@
-"""键盘点动与 R 键回零，机械臂目标由 arm.home_qpos 配置。"""
+"""键盘点动。按 R 返回配置的 HOME 姿态，启用灵巧手时先手后臂。"""
 
 from __future__ import annotations
 

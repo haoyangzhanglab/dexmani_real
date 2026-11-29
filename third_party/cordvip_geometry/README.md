@@ -95,13 +95,16 @@ python -m cordvip_geometry download --models shape
 
 ### 离线复核
 
-以下示例在临时目录生成校验用标注。
+将 `episode_dir` 指向一份已发布的 Raw，将 `task_dir` 指向对应任务资产。以下命令在临时副本上重算标注。
 
 ```bash
-work_dir=$(mktemp -d)
-cp -a episodes/pnp_apple_banana/episode_20261120_193502 "$work_dir/"
-python scripts/cordvip/annotate_episodes.py "$work_dir/episode_20261120_193502" \
-  --task-dir assets/pointcloud_template/object/pnp_apple_banana --repair-gaps --overwrite
+episode_dir=/path/to/raw/episode
+task_dir=/path/to/task-assets
+work_dir="$(mktemp -d)"
+mkdir "$work_dir/episode"
+cp -a -- "$episode_dir/." "$work_dir/episode/"
+python scripts/cordvip/annotate_episodes.py "$work_dir/episode" \
+  --task-dir "$task_dir" --repair-gaps --overwrite
 ```
 
 直接跟踪有效率须在修补与短时保持前统计；后处理后的完整率不能替代在线可用率或真实位姿精度。
@@ -109,11 +112,11 @@ python scripts/cordvip/annotate_episodes.py "$work_dir/episode_20261120_193502" 
 连续跟踪接受不表示初始化或恢复检查也会接受该位姿。
 没有真实位姿标注时，不将任何检查通过率称为位姿精度。
 
-相机与关节保留各自来源时间。两段 Raw 中相机与机械臂／手部时间差绝对值 P95 分别为
+### 2026-11-26 GPU 回放记录
+
+相机与关节保留各自来源时间。本次两段 Raw 中相机与机械臂／手部时间差绝对值 P95 分别为
 close_bucket 26.99／24.03 ms、pnp_apple_banana 30.18／22.73 ms；这是录制快照的异步时间差，
 不包含在线视觉计算延迟，也不代表严格同步。
-
-### 2026-11-26 GPU 回放记录
 
 测试使用 RTX 4090 和 640×480 输入。两段原始录制分别为 360、313 行，初始化和跟踪各细化 3 次。
 
@@ -153,7 +156,7 @@ close_bucket 26.99／24.03 ms、pnp_apple_banana 30.18／22.73 ms；这是录制
 两任务均达到本轮首次新鲜输出不超过 3 秒、发布年龄 P95 不超过 100 ms 的目标。
 时效按约 10 ms 采样统计；单轮连续回放不能证明真实位姿精度或实机部署通过，未执行机器人动作。
 
-### 当前资产与启动耗时
+### 2026-11-28 资产核对与启动耗时
 
 跟踪只读取任务准备阶段发布的网格。五件任务资产的采样直径与原计算一致，125 组旋转网格的候选矩阵和顺序逐项一致。模板采样、离线标注与部署使用相同的任务资产。[任务准备步骤](../../docs/object_reconstruction.md#实验流程)
 

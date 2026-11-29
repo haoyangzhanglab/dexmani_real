@@ -36,13 +36,13 @@ def validate_rigid_transform(value, *, label="transform"):
     return matrix
 
 
-def normalize_quat_wxyz(value, *, name="quaternion"):
+def normalize_quat_wxyz(value):
     quat = np.asarray(value, dtype=np.float64)
     if quat.shape != (4,) or not np.isfinite(quat).all():
-        raise ValueError(f"{name} must be a finite (4,) WXYZ quaternion")
+        raise ValueError("quaternion must be a finite (4,) WXYZ quaternion")
     norm = float(np.linalg.norm(quat))
     if not np.isfinite(norm) or norm <= QUAT_NORM_EPS:
-        raise ValueError(f"{name} quaternion norm is invalid")
+        raise ValueError("quaternion quaternion norm is invalid")
     return quat / norm
 
 

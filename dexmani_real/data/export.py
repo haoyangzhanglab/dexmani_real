@@ -71,7 +71,7 @@ class ExportConfig:
     table_plane_abcd: tuple[float, float, float, float] | None = None
 
 
-# 输出字段直接对应 Raw 输入；FK 和相机计算由下方普通条件启用。
+# 各导出字段依赖的 Raw 数据列。相机内外参来自元数据。
 FIELD_INPUTS = {
     "joint_state": ("arm_qpos", "hand_qpos"),
     "action": ACTION_TARGET_FIELDS,
