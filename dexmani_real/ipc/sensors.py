@@ -15,7 +15,7 @@ VR_DTYPE = np.dtype(
         ("recv_ts_ns", "<u8"),
         ("wrist_recv_ts_ns", "<u8"),
         ("landmarks_recv_ts_ns", "<u8"),
-        ("sequence_id", "<u8"),
+        ("wrist_sequence_id", "<u8"),
         ("landmarks_sequence_id", "<u8"),
         ("connection_epoch", "<u8"),
     ],

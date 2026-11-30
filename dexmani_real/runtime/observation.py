@@ -87,7 +87,7 @@ def read_observation(
         hand=hand,
         hoi=hoi,
         camera=camera,
-        vr=vr_result[0] if vr_result is not None else None,
+        vr=dict(vr_result[0], sequence_id=vr_result[1]) if vr_result is not None else None,
         point_cloud=cloud["point_cloud"] if cloud is not None and include_visual_payloads else None,
         observation_timestamp_ns=observed_ns,
         control_timestamp_ns=control_ns,
@@ -96,7 +96,7 @@ def read_observation(
 
 
 def joints_sampled_since(row: Observation, after_ns: int | None, *, hand_enabled: bool) -> bool:
-    """要求启用的关节来源在 writer 初始化后实际重新采样。"""
+    """检查启用的臂手关节反馈是否已在指定时刻之后采样。"""
     return after_ns is None or (
         int(row.arm["timestamp_ns"][0]) >= after_ns
         and (not hand_enabled or row.hand is not None and int(row.hand["timestamp_ns"][0]) >= after_ns)

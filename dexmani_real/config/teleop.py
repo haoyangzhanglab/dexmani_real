@@ -14,7 +14,7 @@ class TeleopConfig:
     ema_alpha_pos: float = 0.8
     ema_alpha_rot: float = 0.5
     vr_pos_scale: float = 0.7
-    # 暂定的 VR 来源掉线容忍度；生产频率未知，不能由 control_hz 推导。
+    # 最老分量的接收年龄上限，也用作整手数值重复的提示时长。
     vr_stale_threshold_s: float = 0.5
     # 命令目标租约，与来源观测 TTL 独立。
     target_max_age_s: float = 0.25
@@ -24,12 +24,10 @@ class TeleopConfig:
     def validate(self) -> None:
         if not (0.0 <= self.ema_alpha_pos <= 1.0 and 0.0 <= self.ema_alpha_rot <= 1.0):
             raise ValueError("EMA alphas must be in [0, 1]")
-        if not all(
-            np.isfinite(v) and v > 0
-            for v in (self.vr_pos_scale, self.vr_stale_threshold_s, self.target_max_age_s)
+        for name in (
+            "vr_pos_scale", "vr_stale_threshold_s", "target_max_age_s",
+            "vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s",
         ):
-            raise ValueError("VR position scale, source age and target lease must be finite and positive")
-        for name in ("vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s"):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"teleop.{name} must be finite and positive")

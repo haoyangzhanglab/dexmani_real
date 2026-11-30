@@ -33,7 +33,7 @@ class VRController:
         self.ik_reference = None
         self.previous_eef_target = None
 
-    def reset(self, row):
+    def reset(self, row, *, hand_target=None):
         self.clear()
         arm_qpos = self.action_mapper.solver.measured_reference(row.arm["qpos"][0])
         pose = self.action_mapper.solver.compute_eef_pose_base(arm_qpos)
@@ -46,7 +46,8 @@ class VRController:
         rotation_right = (self.rotation * wrist_rotation).inv() * eef_rotation
         if self.hand_retargeter is not None:
             self.hand_retargeter.reset(
-                initial_qpos=row.hand["qpos"][0], timestamp_ns=row.observation_timestamp_ns,
+                initial_qpos=row.hand["qpos"][0] if hand_target is None else hand_target,
+                timestamp_ns=row.observation_timestamp_ns,
             )
 
         # 所有初始化成功后才发布新锚点；首帧 EMA 从同一个实测 FK 位姿开始。

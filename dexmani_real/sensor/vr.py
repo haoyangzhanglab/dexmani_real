@@ -35,7 +35,7 @@ class VRReceiveStatus:
 class VRSample:
     pose: WristPose | HeadPose
     pose_recv_ts_ns: int
-    sequence_id: int
+    wrist_sequence_id: int = 0
     landmarks: HandLandmarks | None = None
     landmarks_recv_ts_ns: int = 0
     landmarks_sequence_id: int = 0
@@ -105,7 +105,7 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
                 recv_ts_ns=recv_ts_ns,
                 wrist_recv_ts_ns=event.pose_recv_ts_ns,
                 landmarks_recv_ts_ns=event.landmarks_recv_ts_ns,
-                sequence_id=event.sequence_id,
+                wrist_sequence_id=event.wrist_sequence_id,
                 landmarks_sequence_id=event.landmarks_sequence_id,
                 connection_epoch=shared.vr_connection_epoch.value,
             )
@@ -118,6 +118,7 @@ def iter_vr_events(
 ) -> Generator[VRSample | TransportDisconnectedError | None, None, None]:
     """每次有限读取后返回采样、断开或 None，保留数据首次接收时刻。"""
     from hand_tracking_sdk import (
+        HandFrame,
         HandFrameAssembler,
         HandSide,
         HeadPosePacket,
@@ -138,6 +139,7 @@ def iter_vr_events(
 
     mode = TransportMode(config.transport)
     client_config = None
+    receiver: UDPLineReceiver | TCPServerLineReceiver | TCPClientLineReceiver
     if mode == TransportMode.UDP:
         receiver = UDPLineReceiver(UDPReceiverConfig(config.host, config.port, timeout_s=1.0))
     elif mode == TransportMode.TCP_SERVER:
@@ -150,7 +152,7 @@ def iter_vr_events(
         )
         receiver = TCPClientLineReceiver(client_config)
     assembler = HandFrameAssembler(include_wall_time=False) if source == "hand" else None
-    sequence_id = landmarks_sequence_id = 0
+    wrist_sequence_id = landmarks_sequence_id = 0
     if not running():
         return
     with receiver:
@@ -208,29 +210,27 @@ def iter_vr_events(
                 continue
             recv_ts_ns = receiver.last_recv_ts_ns
             if source == "head":
-                if isinstance(packet, HeadPosePacket):
-                    sequence_id += 1
-                    yield VRSample(packet.data, recv_ts_ns, sequence_id)
-                else:
-                    yield None
-            elif packet.side != HandSide.RIGHT:
+                yield VRSample(packet.data, recv_ts_ns) if isinstance(packet, HeadPosePacket) else None
+                continue
+            if packet.side != HandSide.RIGHT:
                 yield None
-            elif assembler is None:
-                if isinstance(packet, WristPacket):
-                    sequence_id += 1
-                    yield VRSample(packet.data, recv_ts_ns, sequence_id)
-                else:
-                    yield None
-            else:
-                # 同一个 TCP 块内的不同关键点包可以具有相同接收时间。
-                if isinstance(packet, LandmarksPacket):
-                    landmarks_sequence_id += 1
-                frame = assembler.push_packet(packet, recv_ts_ns=recv_ts_ns)
-                if frame is None:
-                    yield None
+                continue
+            # 同批到达的包可共享接收时刻，按实际更新的分量计数。
+            if isinstance(packet, WristPacket):
+                wrist_sequence_id += 1
+                if assembler is None:
+                    yield VRSample(packet.data, recv_ts_ns, wrist_sequence_id)
                     continue
-                sequence_id += 1
+            elif isinstance(packet, LandmarksPacket) and assembler is not None:
+                landmarks_sequence_id += 1
+            else:
+                yield None
+                continue
+            frame = assembler.push_packet(packet, recv_ts_ns=recv_ts_ns)
+            if isinstance(frame, HandFrame):
                 yield VRSample(
-                    frame.wrist, frame.wrist_recv_ts_ns, sequence_id, frame.landmarks,
+                    frame.wrist, frame.wrist_recv_ts_ns, wrist_sequence_id, frame.landmarks,
                     frame.landmarks_recv_ts_ns, landmarks_sequence_id,
                 )
+            else:
+                yield None

@@ -46,6 +46,8 @@ from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
 
 logger = logging.getLogger(__name__)
 
+VR_RECOVERY_SAMPLES = 3
+
 
 class TeleopLoop:
     def __init__(
@@ -86,7 +88,11 @@ class TeleopLoop:
         self.episode_vr_epoch: int | None = None
         self.next_tick_ns: int | None = None
         self.control_dt_ns = control_dt_ns
-        self.previous_wrist: tuple[int, int, np.ndarray, np.ndarray] | None = None
+        self.previous_vr: dict | None = None
+        self.wrist_control_ns: int
+        self.hand_pose_since_ns: int | None = None
+        self.vr_recovery_samples: int | None = None
+        self.vr_hold_since_ns: int
 
         self.recording = TrialRecording(runtime_state)
         self.episode_deadline_ns: int | None = None
@@ -100,7 +106,8 @@ class TeleopLoop:
         with motion.cleanup_stage(self.errors, "stop"):
             self.robot.stop()
         with motion.cleanup_stage(self.errors, "control_reset"):
-            self.previous_wrist = None
+            self.previous_vr = None
+            self.vr_recovery_samples = None
             self.controller.clear()
 
         try:
@@ -422,7 +429,7 @@ class TeleopLoop:
             if self.handle_operator_command(event):
                 break
 
-    def execute_control_step(self, row):
+    def execute_control_step(self, row, *, tracking=True, begin_hold=False):
         recorder = self.recording.recorder
         timing = self.timing
         episode_cancel_epoch = self.episode_cancel_epoch
@@ -430,6 +437,43 @@ class TeleopLoop:
         compute_start_ns = time.monotonic_ns()
         first_target = self.target_deadline_ns is None
         initializing_anchor = self.controller.anchor is None
+
+        candidate_deadline_ns = row.control_timestamp_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
+        arm_published_ns = None
+
+        def record_failure(event: dict) -> None:
+            nonlocal arm_published_ns
+            arm_published_ns = event["arm_published_ns"]
+            if recorder is not None:
+                recorder.submission_failures.append(event)
+            else:
+                self.termination_details.append(event)
+                logger.error("遥操作试次 %d 提交故障：%s", self.episode_index, event)
+
+        def may_submit() -> bool:
+            if (not self.runtime_state.motion.operation_current(episode_cancel_epoch)
+                    or self.runtime_state.motion.stop_signal.is_set()):
+                raise OperationCancelled("teleop cancelled before submission")
+            now_ns = time.monotonic_ns()
+            if self.record_duration_expired(now_ns):
+                return False
+            if (now_ns >= candidate_deadline_ns or
+                    self.target_deadline_ns is not None and now_ns >= self.target_deadline_ns):
+                self.request_episode_end("target_expired")
+                return False
+            return self.check_vr_connection()
+
+        def send_hold():
+            self.robot.send_action(
+                RobotCommand(arm_hold=True), expires_ns=candidate_deadline_ns, on_failure=record_failure,
+            )
+            self.target_deadline_ns = candidate_deadline_ns
+            if begin_hold:
+                # XHand 自行保持已提交的抓握目标。首条命令之前才需按反馈保持。
+                if (self.last_command is None and self.runtime.hand.enabled
+                        and not self.robot.hold_hand(check_abort=self.robot.check_motion_allowed)):
+                    raise FeedbackUnavailable("VR pause: XHand position hold not confirmed")
+                self.vr_hold_since_ns = time.monotonic_ns()
 
         def append_row():
             if recorder is not None and submitted_command is not None:
@@ -439,27 +483,23 @@ class TeleopLoop:
 
         with self.recording.control_tick(append_row, self.errors):
             try:
+                if not tracking:
+                    if may_submit():
+                        send_hold()
+                    return
                 if initializing_anchor:
-                    self.controller.reset(row)
+                    hand_target = self.last_command.hand_qpos if self.last_command is not None else None
+                    self.controller.reset(row, hand_target=hand_target)
                 result, ik_anchor, discarded_position_m = self.controller.compute_target(
                     row, control_ns=compute_start_ns, on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop,
                 )
                 if recorder is not None:
                     recorder.check_error()
-                if (not self.runtime_state.motion.operation_current(episode_cancel_epoch)
-                        or self.runtime_state.motion.stop_signal.is_set()):
-                    raise OperationCancelled("teleop cancelled before submission")
                 issues = self.admit_observation(row)
                 if issues:
                     self.request_episode_end("control_sources: " + "; ".join(issues))
                     return
-                now_ns = time.monotonic_ns()
-                if self.record_duration_expired(now_ns):
-                    return
-                candidate_deadline_ns = row.control_timestamp_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
-                if (now_ns >= candidate_deadline_ns or
-                        self.target_deadline_ns is not None and now_ns >= self.target_deadline_ns):
-                    self.request_episode_end("target_expired")
+                if not may_submit():
                     return
                 rejected = result.arm_qpos is None
                 reason = result.rejection_reason
@@ -467,28 +507,19 @@ class TeleopLoop:
                     logger.info("Teleop %s", f"保持/等待：{reason}" if rejected else "恢复有效目标")
                     self.hold_reason = reason
                 if rejected:
-                    command = self.last_command
+                    # 等待重新锚定时，旧机械臂目标已失效。
+                    command = self.last_command if self.vr_recovery_samples is None else None
                     if command is None:
                         if initializing_anchor:
                             self.controller.clear()
+                        if self.vr_recovery_samples is not None:
+                            send_hold()
                         return
                     expires_ns = cast(int, self.target_deadline_ns)
                 else:
                     command = RobotCommand(result.arm_qpos, result.hand_qpos)
                     expires_ns = candidate_deadline_ns
-                if not self.check_vr_connection():
-                    return
-                arm_published_ns = None
                 submit_start_ns = time.monotonic_ns() if timing is not None else None
-                def record_failure(event: dict) -> None:
-                    nonlocal arm_published_ns
-                    arm_published_ns = event["arm_published_ns"]
-                    if recorder is not None:
-                        recorder.submission_failures.append(event)
-                    else:
-                        self.termination_details.append(event)
-                        logger.error("遥操作试次 %d 提交故障：%s", self.episode_index, event)
-
                 try:
                     arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
                     submitted_command = command
@@ -514,7 +545,12 @@ class TeleopLoop:
                 )
                 self.last_command = command
                 self.target_deadline_ns = expires_ns
-                if first_target:
+                if self.vr_recovery_samples is not None:
+                    self.vr_recovery_samples = None
+                    logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
+                    if timing is not None:
+                        timing.add("vr_resumed", timestamp_ns=submit_end_ns, vr_sequence_id=row.vr["sequence_id"])
+                elif first_target:
                     logger.info("Teleop first target submitted")
                     self.audio.play("begin")
             except StartPoseRejected as exc:
@@ -538,46 +574,97 @@ class TeleopLoop:
             issues.append("vr_waiting_for_current_connection")
         return issues
 
-    def accept_wrist_observation(self, row: Observation) -> bool:
-        """拦截腕姿跳变，并在首次下发前等待新腕包。"""
-        vr = cast(dict, row.vr)
-        control_ns = row.control_timestamp_ns
-        recv_ns = int(vr["wrist_recv_ts_ns"])
-        position = vr["wrist_pos"]
-        quaternion = vr["wrist_quat_wxyz"]
-        current = control_ns, recv_ns, position, quaternion
-        if self.previous_wrist is None:
-            self.previous_wrist = current
-            return False
-
-        previous_ns, previous_recv_ns, previous_position, previous_quaternion = self.previous_wrist
-        interval_ns = control_ns - previous_ns
-        # 漏拍后仍限制单次允许的位姿变化。
-        budget_s = min(interval_ns, 1.5 * self.control_dt_ns) / 1e9
-        displacement_m = float(np.linalg.norm(position - previous_position))
-        dot = abs(float(np.dot(quaternion, previous_quaternion)))
+    def wrist_pose_jumped(self, previous: dict, vr: dict, control_ns: int) -> bool:
+        control_interval_ns = control_ns - self.wrist_control_ns
+        wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
+        # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
+        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * self.control_dt_ns) / 1e9
+        displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
+        dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
         rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
         config = self.runtime.teleop
-        if (
-            displacement_m > config.vr_max_wrist_speed_m_s * budget_s
-            or rotation_deg > config.vr_max_wrist_angular_speed_deg_s * budget_s
-        ):
-            self.request_episode_end("vr_pose_jump")
-            sequence_id = int(vr["sequence_id"])
-            logger.warning(
-                "VR 腕姿突变，结束本段，序号 %d，位移 %.1f mm，转角 %.1f°，间隔 %.1f ms（限值使用 %.1f ms）",
-                sequence_id, displacement_m * 1e3, rotation_deg, interval_ns / 1e6, budget_s * 1e3,
+        if (displacement_m <= config.vr_max_wrist_speed_m_s * budget_s
+                and rotation_deg <= config.vr_max_wrist_angular_speed_deg_s * budget_s):
+            return False
+        logger.warning(
+            "VR 腕姿突变，暂停跟随，序号 %d，位移 %.1f mm，转角 %.1f°，"
+            "新腕包控制间隔 %.1f ms，接收间隔 %.1f ms（限值使用 %.1f ms）",
+            vr["sequence_id"], displacement_m * 1e3, rotation_deg,
+            control_interval_ns / 1e6, wrist_interval_ns / 1e6, budget_s * 1e3,
+        )
+        if self.timing is not None:
+            self.timing.add(
+                "vr_pose_jump", timestamp_ns=control_ns, vr_sequence_id=vr["sequence_id"],
+                displacement_m=displacement_m, rotation_deg=rotation_deg, budget_s=budget_s,
+                control_interval_ns=control_interval_ns, wrist_recv_interval_ns=wrist_interval_ns,
             )
-            if self.timing is not None:
-                self.timing.add(
-                    "vr_pose_jump", timestamp_ns=control_ns, vr_sequence_id=sequence_id,
-                    displacement_m=displacement_m, rotation_deg=rotation_deg,
-                    interval_ns=interval_ns, budget_s=budget_s,
-                )
+        return True
+
+    def accept_vr_observation(self, row: Observation) -> bool:
+        vr = cast(dict, row.vr)
+        control_ns = row.control_timestamp_ns
+        previous = self.previous_vr
+        if previous is None:
+            self.previous_vr = vr
+            self.wrist_control_ns = self.hand_pose_since_ns = control_ns
+            return False
+        if vr["sequence_id"] == previous["sequence_id"]:
+            if self.vr_recovery_samples is not None:
+                self.vr_recovery_samples = 0
             return False
 
-        self.previous_wrist = current
-        return self.target_deadline_ns is not None or recv_ns > previous_recv_ns
+        new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
+        quaternion = vr["wrist_quat_wxyz"]
+        previous_quaternion = previous["wrist_quat_wxyz"]
+        same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
+            np.array_equal(quaternion, previous_quaternion) or np.array_equal(quaternion, -previous_quaternion)
+        )
+        jumped = new_wrist and not same_wrist and self.wrist_pose_jumped(previous, vr, control_ns)
+        self.previous_vr = vr
+        if new_wrist:
+            self.wrist_control_ns = control_ns
+        if jumped:
+            if self.vr_recovery_samples is None:
+                self.controller.clear()
+                if self.recording.recorder is not None:
+                    self.recording.recorder.mark_gap()
+            self.vr_recovery_samples = 0
+            self.hand_pose_since_ns = control_ns
+            return False
+
+        same_hand = same_wrist and (
+            not self.runtime.hand.enabled or np.array_equal(vr["landmarks"], previous["landmarks"])
+        )
+        if self.vr_recovery_samples is not None:
+            stopped = np.max(np.abs(row.arm["qvel"][0])) <= self.runtime.arm.standstill_velocity_tolerance_rad_s
+            fresh_after_hold = int(vr["recv_ts_ns"]) > self.vr_hold_since_ns and joints_sampled_since(
+                row, self.vr_hold_since_ns, hand_enabled=self.runtime.hand.enabled,
+            )
+            if not new_wrist or same_hand or not stopped or not fresh_after_hold:
+                self.vr_recovery_samples = 0
+                return False
+            self.vr_recovery_samples += 1
+            self.hand_pose_since_ns = control_ns
+            return self.vr_recovery_samples >= VR_RECOVERY_SAMPLES
+
+        if self.runtime.hand.enabled:
+            if not same_hand:
+                self.hand_pose_since_ns = control_ns
+            elif (self.hand_pose_since_ns is not None
+                  and control_ns - self.hand_pose_since_ns >= self.runtime.teleop.vr_stale_threshold_s * 1e9):
+                duration_ns = control_ns - self.hand_pose_since_ns
+                self.hand_pose_since_ns = None
+                logger.warning(
+                    "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d",
+                    duration_ns / 1e9, vr["sequence_id"],
+                )
+                if self.timing is not None:
+                    self.timing.add(
+                        "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=vr["sequence_id"],
+                        duration_ns=duration_ns,
+                    )
+
+        return self.target_deadline_ns is not None or new_wrist
 
     def handle_executor_stop(self, unknown_reason="executor_stopped_unknown"):
         self.robot.check_health()
@@ -604,6 +691,8 @@ class TeleopLoop:
         self.next_tick_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
         timing = self.timing
         missed_slots = (self.next_tick_ns - planned_ns) // self.control_dt_ns - 1
+        if self.vr_recovery_samples is not None and (missed_slots > 0 or self.robot.hand_feedback_pending):
+            self.vr_recovery_samples = 0
         if missed_slots > 0:
             if recorder is not None:
                 recorder.mark_gap()
@@ -633,15 +722,26 @@ class TeleopLoop:
                 wrist_recv_ns=vr["wrist_recv_ts_ns"] if vr is not None else None,
                 vr_recv_ns=vr["recv_ts_ns"] if vr is not None else None,
                 vr_sequence_id=vr["sequence_id"] if vr is not None else None,
+                wrist_sequence_id=vr["wrist_sequence_id"] if vr is not None else None,
                 wrist_pos_m=vr["wrist_pos"] if vr is not None else None,
                 wrist_quat_wxyz=vr["wrist_quat_wxyz"] if vr is not None else None,
                 rejection_reason=", ".join(issues) if issues else None,
             )
-        if issues:
+        paused = self.vr_recovery_samples is not None
+        if paused and issues in (["vr_stale"], ["vr_unavailable"]):
+            self.vr_recovery_samples = 0
+        elif issues:
             self.request_episode_end("control_sources: " + "; ".join(issues))
             return
-        if self.accept_wrist_observation(row):
+        if not issues and self.accept_vr_observation(row):
             self.execute_control_step(row)
+        elif self.vr_recovery_samples is not None:
+            self.execute_control_step(row, tracking=False, begin_hold=not paused)
+        elif self.target_deadline_ns is not None and self.pending_termination_reason is None:
+            if recorder is not None:
+                recorder.mark_gap()
+            if timing is not None:
+                timing.add("control_skip", timestamp_ns=now_ns, scheduled_ns=planned_ns, reason="vr_no_new_observation")
 
     def service_episode(self, timeout):
         if not self.runtime_state.motion.estop_request and not self.check_vr_connection():

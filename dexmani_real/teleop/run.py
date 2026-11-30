@@ -4,6 +4,7 @@ import logging
 import multiprocessing as mp
 import time
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -96,11 +97,7 @@ def run_teleop(
         if timing_output is not None else None
     )
     if timing is not None:
-        timing.add(
-            "config", record=record, vr_pos_scale=runtime.teleop.vr_pos_scale,
-            ema_alpha_pos=runtime.teleop.ema_alpha_pos, ema_alpha_rot=runtime.teleop.ema_alpha_rot,
-            target_max_age_s=runtime.teleop.target_max_age_s, hand_enabled=runtime.hand.enabled,
-        )
+        timing.metadata.update(record=record, hand_enabled=runtime.hand.enabled, **asdict(runtime.teleop))
     hand_retargeter = None
     if runtime.hand.enabled:
         from dexmani_real.teleop.retargeting.solver import HandRetargeter

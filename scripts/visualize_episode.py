@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import sys
@@ -76,21 +75,6 @@ def print_episode_info(episode_path: str, *, hoi: bool = True) -> None:
             reader.hoi_file.visititems(describe)
 
 
-def hoi_source_timestamps(timing: np.ndarray, held_rows: dict[str, int]) -> np.ndarray:
-    """返回预览行中物体观测的来源时间；保持行引用更早的相机序列。"""
-    stamps = timing["camera_ns"].copy()
-    sequences = timing["camera_sequence"]
-    for key, source in held_rows.items():
-        row = int(key)
-        if row >= len(timing):
-            continue  # --max-frames 只选择前缀。
-        index = int(np.searchsorted(sequences, source))
-        if row < 0 or index >= row or sequences[index] != source:
-            raise ValueError(f"HOI held row {row} has invalid source camera sequence {source}")
-        stamps[row] = timing["camera_ns"][index]
-    return stamps
-
-
 class EpisodeVisualizer:
     def __init__(
         self,
@@ -114,9 +98,7 @@ class EpisodeVisualizer:
             if max_frames is not None:
                 self.frame_count = min(self.frame_count, max_frames)
             show_hoi = hoi and (self.reader.path / "hoi.h5").is_file()
-            source_clocks = ("camera_ns", "arm_ns", "hand_ns") if show_hoi else ()
-            timing = self.reader.read_timing(stop=self.frame_count, source_clocks=source_clocks)
-            stamps = timing["observation_ns"]
+            stamps = self.reader.read_timing(stop=self.frame_count)["observation_ns"]
             self.time_ns = stamps - stamps[0]
 
             self.object_cloud = None
@@ -181,9 +163,7 @@ class EpisodeVisualizer:
                     labels = tuple(str(i) for i in range(values.shape[1]))
                 series.append((path, values, labels))
                 series_groups.setdefault(group, []).append(path)
-            hoi_series = self.log_recording_data(series, timing if show_hoi else None)
-            if hoi_series:
-                series_groups["HOI"] = hoi_series
+            self.log_recording_data(series)
             rr.send_blueprint(
                 episode_blueprint(
                     series_groups.items(),
@@ -207,9 +187,7 @@ class EpisodeVisualizer:
 
         return state
 
-    def log_recording_data(
-        self, series: list[tuple[str, np.ndarray, tuple[str, ...]]], hoi_timing: np.ndarray | None,
-    ) -> list[str]:
+    def log_recording_data(self, series: list[tuple[str, np.ndarray, tuple[str, ...]]]) -> None:
         steps = np.arange(self.frame_count)
         indexes = [
             self.rr.TimeSequenceColumn("step", steps),
@@ -218,26 +196,6 @@ class EpisodeVisualizer:
         for path, values, labels in series:
             log_series(path, values, labels=labels, indexes=indexes)
         log_camera_geometry(self.camera_model.color, self.T_xarm_base_from_color)
-        if hoi_timing is None:
-            return []
-
-        annotations = self.reader.hoi_file
-        settings = json.loads(annotations.attrs["tracking_config"])
-        held_rows = settings.get("short_hold", {}).get("held_rows", {})
-        source_ns = hoi_source_timestamps(hoi_timing, held_rows)
-        diagnostics = {"hoi/valid": self.hoi_valid}
-        for device in ("arm", "hand"):
-            offset_ms = (hoi_timing[f"{device}_ns"] - source_ns) / 1e6
-            diagnostics[f"hoi/{device}_source_offset_ms"] = np.where(self.hoi_valid, offset_ms, np.nan)
-
-        for name, dataset in annotations["quality"].items():
-            for index, values in enumerate(dataset[: self.frame_count].T):
-                # 跟踪后端以 -1 标记未计算的指标。
-                diagnostics[f"hoi/object_{index}/{name}"] = np.where(values == -1, np.nan, values)
-
-        for entity, values in diagnostics.items():
-            self.rr.send_columns(entity, indexes=indexes, columns=self.rr.Scalar.columns(scalar=values))
-        return list(diagnostics)
 
     def log_step(self, step_idx: int, rgb: np.ndarray) -> None:
         self.rr.set_time_sequence("step", step_idx)

@@ -67,6 +67,10 @@ VR_DATASET_SPECS: dict[str, tuple[tuple[int, ...], np.dtype]] = {
     "vr_landmarks": ((21, 3), np.dtype(np.float64)),
     "vr_recv_ts_ns": ((), np.dtype(np.uint64)),
     "vr_sequence_id": ((), np.dtype(np.uint64)),
+    "vr_wrist_recv_ts_ns": ((), np.dtype(np.uint64)),
+    "vr_wrist_sequence_id": ((), np.dtype(np.uint64)),
+    "vr_landmarks_recv_ts_ns": ((), np.dtype(np.uint64)),
+    "vr_landmarks_sequence_id": ((), np.dtype(np.uint64)),
 }
 
 

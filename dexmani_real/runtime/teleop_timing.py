@@ -318,9 +318,7 @@ def summarize_timing(trace: dict) -> dict:
         "servo": servo_dropped,
         "feedback": trace["feedback"]["dropped"],
     }
-    hand_retarget = summarize_control(control["samples"]).get("hand_retarget")
-    if hand_retarget is not None:
-        summary["hand_retarget"] = hand_retarget
+    summary.update(summarize_control(control["samples"]))
     if trace["metadata"].get("mode") == "replay":
         summary["replay"] = _summarize_replay(trace, by_goal)
     return summary
