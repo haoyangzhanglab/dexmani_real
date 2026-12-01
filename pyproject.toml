@@ -29,9 +29,6 @@ visualization = [
     "pyarrow==19.0.1",
 ]
 
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-
 [tool.setuptools]
 include-package-data = true
 
