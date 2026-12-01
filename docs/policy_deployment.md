@@ -17,17 +17,6 @@
 
 ## 人工干预 DAgger
 
-在装有策略、VR 和 XHand 依赖的真机环境中运行独立入口。可先运行 `python scripts/run_policy_with_dagger.py --print-config` 查看声明配置。部署时使用 Checkpoint 和实验配置解析出的控制周期，策略和人工共用这个周期。
+使用 `scripts/run_policy_with_dagger.py` 启动策略并采集 VR 纠正。运行中按 **V** 交接控制权：机械臂减速，XHand 按实测指位保持。系统等候最近一次保持后的新鲜反馈与机械臂停稳，再建立人工锚点或从新观测恢复策略。交还时若再次出现运动，系统作废这次恢复预测。首条新策略命令完整提交后结束保持。
 
-```bash
-python scripts/run_policy_with_dagger.py /path/to/checkpoints/latest.pt \
-  --num-episodes 20 --max-duration none --output rollouts/my_task
-```
-
-启动时加载 VR 朝向变换并标定操作者的手形。使用其他朝向标定时传入 `--vr-transform /path/to/vr_transform.json`。相机标定、任务目录和推理参数与普通策略部署一致。
-
-- 按 **B** 开始一轮。在策略运行中按 **V**，机械臂立即请求减速保持，XHand 维持已确认的抓握目标。待机械臂停稳、臂手反馈更新、VR 有效且手形估计稳定后，开始人工控制。[手部重定向](hand_retargeting.md)
-- 人工控制中再按 **V**，系统保持臂手，回收旧推理并等候保持请求后的臂手反馈，再使用新观测重建策略历史。首条新策略命令完整提交后恢复运行。等待接管或交还时，重复按 **V** 会被忽略。
-- 人工控制中遇到 VR 过期、断连或腕姿跳变时，机械臂保持，恢复跟踪后重新锚定。**S/C** 保存结束，**D** 丢弃整轮，**Q** 保存退出，**Esc** 急停。终止键优先于 **V**。
-
-每轮的人工段共用一份 Raw。采集到的纠正是否成功由操作者判断，保存与丢弃以整轮为单位。[DAgger 采集与导出操作指南](dagger.md)
+每轮可多次接管，Raw 只保存完整提交的专家动作和对应观测。连续收到相同腕姿和手形的独立 VR 包时，系统按配置提示一次疑似冻结，操作者可继续静止抓握。启动参数、按键、分段及导出示例见[DAgger 采集与导出操作指南](dagger.md)。

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from pprint import pprint
 
+from dexmani_real.cli_args import duration_budget, nonnegative_int, positive_int
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
@@ -13,11 +14,6 @@ from dexmani_real.config.deployment import (
     POLICY_RUNTIME_SECTIONS,
 )
 from dexmani_real.config.real import load_config
-
-if __package__:
-    from .run_policy import duration_budget, nonnegative_int, positive_int
-else:
-    from run_policy import duration_budget, nonnegative_int, positive_int
 
 
 def build_parser():

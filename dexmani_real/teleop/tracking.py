@@ -20,6 +20,35 @@ logger = logging.getLogger(__name__)
 VR_RECOVERY_SAMPLES = 3
 
 
+class VRPoseRepeatMonitor:
+    """只在新组合观测上计时，同一静止区间告警一次。"""
+
+    def __init__(self, threshold_s: float, timing=None):
+        self.threshold_ns = threshold_s * 1e9
+        self.timing = timing
+        self.since_ns: int | None = None
+
+    def reset(self, control_ns: int | None = None) -> None:
+        self.since_ns = control_ns
+
+    def observe(self, same_hand: bool, control_ns: int, sequence: int) -> None:
+        if not same_hand:
+            self.reset(control_ns)
+        elif self.since_ns is not None:
+            duration_ns = control_ns - self.since_ns
+            if duration_ns >= self.threshold_ns:
+                self.since_ns = None
+                logger.warning(
+                    "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d",
+                    duration_ns / 1e9, sequence,
+                )
+                if self.timing is not None:
+                    self.timing.add(
+                        "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence,
+                        duration_ns=duration_ns,
+                    )
+
+
 def _wrist_pose_jumped(
     previous, vr, control_ns, *, wrist_control_ns, control_dt_ns, config, timing=None
 ) -> bool:

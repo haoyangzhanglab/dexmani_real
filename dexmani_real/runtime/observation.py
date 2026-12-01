@@ -1,14 +1,20 @@
 """按需读取传感器快照，保留各来源时间与相机帧对应关系。"""
 
+from __future__ import annotations
+
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.xhand.feedback import expire_tactile, tactile_validity
 from dexmani_real.utils.timing import sample_is_fresh
+
+if TYPE_CHECKING:
+    from dexmani_real.robot.system import RobotState
 
 _RECOVERABLE_HOI_ISSUES = frozenset({
     "hoi_unavailable",
@@ -95,7 +101,7 @@ def read_observation(
     )
 
 
-def joints_sampled_since(row: Observation, after_ns: int | None, *, hand_enabled: bool) -> bool:
+def joints_sampled_since(row: RobotState | Observation, after_ns: int | None, *, hand_enabled: bool) -> bool:
     """检查启用的臂手关节反馈是否已在指定时刻之后采样。"""
     return after_ns is None or (
         int(row.arm["timestamp_ns"][0]) >= after_ns
@@ -103,11 +109,19 @@ def joints_sampled_since(row: Observation, after_ns: int | None, *, hand_enabled
     )
 
 
+def arm_at_standstill(row: RobotState | Observation, runtime) -> bool:
+    return bool(np.max(np.abs(row.arm["qvel"][0])) <= runtime.arm.standstill_velocity_tolerance_rad_s)
+
+
+def arm_feedback_fresh(row: RobotState | Observation, runtime, now_ns: int) -> bool:
+    return sample_is_fresh(row.arm["timestamp_ns"][0], runtime.arm.feedback_max_age_s, now_ns)
+
+
 def check_device_feedback(row, runtime, *, now_ns=None):
     """设备事实；长计算后使用新的当前时间重新检查。"""
     now = time.monotonic_ns() if now_ns is None else now_ns
     issues = []
-    if not sample_is_fresh(row.arm["timestamp_ns"][0], runtime.arm.feedback_max_age_s, now):
+    if not arm_feedback_fresh(row, runtime, now):
         issues.append("arm_feedback_stale")
     if runtime.hand.enabled:
         if row.hand is None:

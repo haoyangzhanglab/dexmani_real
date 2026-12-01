@@ -32,6 +32,7 @@ from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
     Observation,
+    arm_feedback_fresh,
     check_device_feedback,
     check_hoi_status,
     check_observation,
@@ -378,10 +379,13 @@ class Rollout:
         row, raw = self.read_observations(
             include_visual_payloads=include_visual_payloads, include_raw_payloads=self.record_policy_rows,
         )
-        devices = check_device_feedback(row, self.runtime)
-        if devices:
-            raise FeedbackUnavailable("device feedback: " + "; ".join(devices))
+        self._require_device_feedback(row)
         return row, raw
+
+    def _require_device_feedback(self, row):
+        issues = check_device_feedback(row, self.runtime)
+        if issues:
+            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
 
     def update_history(self, row):
         """收集有效控制采样，历史不足时重复段首。"""
@@ -431,9 +435,7 @@ class Rollout:
         self.check_motion()
         if self.duration_expired():
             return None
-        issues = check_device_feedback(row, self.runtime)
-        if issues:
-            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
+        self._require_device_feedback(row)
         issues = check_observation(row, self.runtime, self.observations.needs)
         if issues:
             self._observation_failure(issues, "model_input before submission")
@@ -466,7 +468,7 @@ class Rollout:
         self.state = "HOI_HOLD"
         self._clear_policy_context()
         self.next_hold_ns = 0
-        self._refresh_hoi_hold()
+        self._refresh_hold(entering=True)
 
     def _submit_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
         recorder = self.recording.recorder
@@ -481,16 +483,17 @@ class Rollout:
         self.check_motion()
         state = self.robot.read_state()
         now = time.monotonic_ns()
-        issues = check_device_feedback(state, self.runtime, now_ns=now)
-        if issues:
-            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
-        published_ns = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
-        return now, published_ns
+        if not arm_feedback_fresh(state, self.runtime, now):
+            raise FeedbackUnavailable("device feedback: arm_feedback_stale")
+        self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        return now
 
-    def _refresh_hoi_hold(self):
+    def _refresh_hold(self, *, entering=False):
+        if not entering and self.robot.hand_feedback_pending:
+            return
         if time.monotonic_ns() < self.next_hold_ns:
             return
-        now, _ = self._submit_arm_hold()
+        now = self._submit_arm_hold()
         if self.robot.hand_feedback_pending:
             return
         if not self.robot.hold_hand(check_abort=self.check_motion):
@@ -513,8 +516,8 @@ class Rollout:
             issues = check_hoi_status(self.sensors.channels, self.runtime)
             if issues:
                 self._enter_hoi_hold()
-        if self.state != "RUNNING" and not self.robot.hand_feedback_pending:
-            self._refresh_hoi_hold()
+        if self.state != "RUNNING":
+            self._refresh_hold()
         if self.robot.hand_feedback_pending:
             if self._advance_control_slot() is not None:
                 self._clear_policy_context()

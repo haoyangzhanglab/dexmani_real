@@ -7,29 +7,12 @@ import os
 from pathlib import Path
 from pprint import pprint
 
+from dexmani_real.cli_args import duration_budget, nonnegative_int, positive_int
 from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
     DEFAULT_NUM_EPISODES,
     POLICY_RUNTIME_SECTIONS,
 )
-
-
-def positive_int(raw: str) -> int:
-    value = int(raw)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return value
-
-
-def nonnegative_int(raw: str) -> int:
-    value = int(raw)
-    if value < 0:
-        raise argparse.ArgumentTypeError("must be a non-negative integer")
-    return value
-
-
-def duration_budget(raw: str) -> float | None:
-    return None if raw.lower() == "none" else float(raw)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -1,5 +1,7 @@
 """Hardware-free handover, Raw export and CLI regression tests."""
 
+import argparse
+import importlib.util
 import subprocess
 import sys
 import time
@@ -13,6 +15,7 @@ import numpy as np
 import pytest
 from dexmani_policy.datasets.demonstration import DemonstrationDataset
 
+from dexmani_real.cli_args import duration_budget, nonnegative_int, positive_int
 from dexmani_real.config.real import RealConfig
 from dexmani_real.control.actions import ActionMapper
 from dexmani_real.data.export import ExportConfig, export_zarr
@@ -22,11 +25,14 @@ from dexmani_real.deployment.dagger import DaggerPolicySession, DaggerRollout
 from dexmani_real.deployment.inference import PolicyWorker
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
 from dexmani_real.replay.trajectory import load_trajectory
-from dexmani_real.robot.commands import HandCommandUnconfirmed
+from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
+from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.xhand.driver import XHand
 from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
 from dexmani_real.runtime.observation import ObservationNeeds
 from dexmani_real.runtime.state import SessionState
+from dexmani_real.teleop.loop import TeleopLoop
 from dexmani_real.teleop.retargeting.landmarks import hand_lengths, prepare_landmarks
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 from dexmani_real.teleop.vr import VRController
@@ -59,6 +65,7 @@ def rig(monkeypatch, tmp_path):
     arm["qpos"] = runtime.arm.home_qpos
     hand["qpos"] = np.deg2rad(runtime.hand.home_qpos_deg)
     robot = Mock(hand_feedback_pending=False, hand_config=runtime.hand)
+    robot.hold_hand.return_value = True
     robot.hand = NS(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
     robot.read_state.side_effect = lambda: NS(arm=arm.copy(), hand=hand.copy())
     robot.send_action.side_effect = lambda *a, **kw: clock.now
@@ -510,7 +517,270 @@ def test_hoi_loss_during_policy_return_uses_confirmed_hand_hold(rig):
     rig.ep.observations.needs = ObservationNeeds(hoi=True)
     rig.channels.hoi_request = Mock()
     rig.channels.hoi_request.read.return_value = None
+    before = rig.robot.hold_hand.call_count
     rig.tick()
     assert rig.ep.state == "HOI_HOLD"
-    rig.robot.hold_hand.assert_called_once()
+    assert rig.robot.hold_hand.call_count == before + 1
     assert not rig.queries
+
+
+def test_handover_holds_measured_hand_after_arm_publication(rig):
+    ep = rig.ep
+    robot = Robot(ep.runtime.arm, ep.runtime.hand, motion=ep.runtime_state.motion)
+    robot.hand = XHand(ep.runtime.hand)
+    robot.hand_feedback.snapshot = lambda: rig.hand.copy()
+    writes = []
+
+    def hand_write(target, **kwargs):
+        kwargs["check_abort"]()
+        assert rig.robot.send_action.call_args.args[0].arm_hold
+        writes.append(target.copy())
+        rig.clock.now += 3_000_000  # hand acknowledgement follows the arm publication
+
+    robot.hand.send_position = hand_write
+    rig.robot.hold_hand.side_effect = robot.hold_hand
+    enter_expert(rig)
+    np.testing.assert_array_equal(writes[0], rig.hand["qpos"][0])
+    # The measured fingers now differ from the last expert command.
+    rig.hand["qpos"][0, 0] += 0.01
+    rig.sample()
+    ep.toggle()
+    np.testing.assert_array_equal(writes[-1], rig.hand["qpos"][0])
+    assert ep.hold_ns == rig.clock.now > rig.hand["timestamp_ns"][0]
+    assert ep.phase == "RETURN_PENDING"
+
+
+@pytest.mark.parametrize("returning", [False, True])
+def test_unconfirmed_hand_hold_aborts_after_arm_publication(rig, returning):
+    if returning:
+        enter_expert(rig)
+    previous_hold = getattr(rig.ep, "hold_ns", None)
+    rig.robot.hold_hand.return_value = False
+    rig.hand["timestamp_ns"] = 0
+    with pytest.raises(FeedbackUnavailable, match="hold not confirmed"):
+        rig.ep.toggle()
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    assert getattr(rig.ep, "hold_ns", None) == previous_hold
+    assert not rig.queries
+
+
+@pytest.mark.parametrize("device", ["arm", "hand"])
+def test_return_stale_feedback_terminates_even_with_inflight_future(rig, device):
+    enter_expert(rig)
+    rig.ep.toggle()
+    rig.model.future = Future()
+    rig.sample()
+    getattr(rig, device)["timestamp_ns"] = 0
+    with pytest.raises(FeedbackUnavailable, match="stale"):
+        rig.ep.step()
+    assert not rig.queries
+
+
+def test_return_requires_standstill_confirmation_and_post_refresh_feedback(rig):
+    enter_expert(rig)
+    ep = rig.ep
+    ep.toggle()
+    previous_hold = ep.hold_ns
+    rig.arm["qvel"][0, 0] = ep.runtime.arm.standstill_velocity_tolerance_rad_s + 0.001
+    rig.tick()
+    assert ep.phase == "RETURN_PENDING"
+    rig.arm["qvel"] = 0.0
+    rig.robot.hand_feedback_pending = True
+    rig.tick()
+    assert ep.phase == "RETURN_PENDING"
+    rig.robot.hand_feedback_pending = False
+    rig.clock.now = ep.next_hold_ns
+    rig.sample()
+    # Both samples are fresh, but precede completion of the periodic hold.
+    def confirm_hold(**kwargs):
+        rig.clock.now += 1
+        return True
+
+    rig.robot.hold_hand.side_effect = confirm_hold
+    rig.ep.step()
+    assert ep.hold_ns > rig.hand["timestamp_ns"][0] > previous_hold
+    assert ep.phase == "RETURN_PENDING"
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    assert not rig.queries
+    rig.tick()
+    assert ep.phase == "POLICY" and ep.state == "RESUMING"
+    # A refresh in RESUMING must also fence off older feedback.
+    rig.clock.now = ep.next_hold_ns
+    rig.tick()
+    assert not rig.queries
+    rig.tick()
+    assert rig.queries[-1][1]
+
+
+@pytest.mark.parametrize("entry", ["teleop", "dagger"])
+def test_fresh_static_pose_warns_once_per_interval(rig, caplog, entry):
+    ep = rig.ep
+    if entry == "teleop":
+        loop = TeleopLoop(ep.runtime_state, ep.runtime, rig.robot, control_dt_ns=ep.scheduler.dt_ns,
+                          task_label="test", sensors=ep.sensors, controller=rig.controller, recording_dir=None,
+                          max_duration_s=None, keyboard=None, audio=None, timing=Mock())
+        loop.target_deadline_ns = rig.clock.now + 10**10
+
+        def step():
+            vr = dict(rig.sample(), sequence_id=rig.clock.sequence)
+            return loop.accept_vr_observation(NS(vr=vr, control_timestamp_ns=rig.clock.now))
+    else:
+        enter_expert(rig)
+
+        def step():
+            count = rig.recorder.append.call_count
+            rig.tick()
+            return rig.recorder.append.call_count == count + 1
+
+    step()
+    for cycle in range(2):
+        rig.points[4, 1] += 0.00001
+        assert step()
+        for _ in range(9):  # 450 ms
+            assert step()
+        assert caplog.text.count("疑似追踪冻结") == cycle
+        assert step()  # 500 ms
+        for _ in range(4):
+            assert step()
+        assert caplog.text.count("疑似追踪冻结") == cycle + 1
+    if entry == "teleop":
+        assert loop.timing.add.call_count == 2
+    else:
+        assert ep.phase == "EXPERT" and not ep.finished
+
+
+def test_cli_argument_types_and_independent_imports(monkeypatch):
+    assert positive_int("1") == 1
+    assert nonnegative_int("0") == 0
+    assert duration_budget("NoNe") is None
+    assert duration_budget("-0.5") == -0.5
+    with pytest.raises(argparse.ArgumentTypeError):
+        positive_int("0")
+    with pytest.raises(argparse.ArgumentTypeError):
+        nonnegative_int("-1")
+    for parse in (positive_int, nonnegative_int, duration_budget):
+        with pytest.raises(ValueError):
+            parse("abc")
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setitem(sys.modules, "run_policy", None)
+    for name in ("run_policy", "run_policy_with_dagger"):
+        spec = importlib.util.spec_from_file_location("standalone_entry", root / "scripts" / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.build_parser().parse_args(["--seed", "0"]).seed == 0
+
+
+def test_repeat_warning_ignores_ring_reread_and_restarts_after_reconnect(rig, caplog):
+    enter_expert(rig)
+    rig.points[4, 1] += 0.00001
+    rig.tick()
+    for _ in range(9):
+        rig.tick()
+    last_packet = rig.channels.vr_ring.read.return_value
+    rig.sample()
+    rig.channels.vr_ring.read.return_value = last_packet
+    rig.ep.step()  # same ring sequence at the 500 ms threshold
+    assert "疑似追踪冻结" not in caplog.text
+
+    rig.channels.vr_connection_epoch.value += 1
+    rig.tick()
+    assert rig.ep.phase == "TAKEOVER_PENDING"
+    for i in range(50):
+        vr = rig.sample()
+        vr["wrist_pos"][0] = i * 0.0001
+        rig.ep.step()
+        if rig.ep.phase == "EXPERT":
+            break
+    assert rig.ep.phase == "EXPERT"
+    assert "疑似追踪冻结" not in caplog.text
+    for _ in range(11):
+        rig.tick()
+    assert caplog.text.count("疑似追踪冻结") == 1
+
+
+@pytest.mark.parametrize("motion_at", ["observation", "mapping"])
+def test_motion_during_resume_discards_prediction(rig, monkeypatch, motion_at):
+    ep = rig.ep
+    enter_expert(rig)
+    ep.toggle()
+    rig.tick()
+    rig.tick()
+    stale = rig.model.future
+    assert stale is not None and rig.queries[-1][1]
+    actions = np.tile(np.r_[rig.arm["qpos"][0], rig.hand["qpos"][0]], (5, 1))
+    actions[:, 0] = 0.123
+
+    def move_arm():
+        rig.arm["qvel"][0, 0] = 2 * ep.runtime.arm.standstill_velocity_tolerance_rad_s
+
+    if motion_at == "observation":
+        move_arm()
+    else:
+        map_joint = ep.action_mapper.map_joint
+
+        def move_while_mapping(*args):
+            move_arm()
+            return map_joint(*args)
+
+        monkeypatch.setattr(ep.action_mapper, "map_joint", move_while_mapping)
+        stale.set_result(actions)
+    rig.tick()
+    assert ep.phase == "RETURN_PENDING"
+    assert not ep.history and ep.scheduler.query is ep.scheduler.plan is None
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+
+    if motion_at == "mapping":
+        monkeypatch.setattr(ep.action_mapper, "map_joint", map_joint)
+    rig.arm["qvel"] = 0
+    if not stale.done():
+        rig.tick()
+        assert ep.phase == "RETURN_PENDING"
+        stale.set_result(actions)
+    rig.tick()
+    rig.tick()
+    assert len(rig.queries) == 2
+    rows, reset = rig.queries[-1]
+    assert reset and all(row["stamp"] == rig.clock.now for row in rows)
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    actions = actions.copy()
+    actions[:, 0] = 0.024
+    rig.model.future.set_result(actions)
+    rig.tick()
+    assert ep.state == "RUNNING"
+    assert rig.robot.send_action.call_args.args[0].arm_qpos[0] == 0.024
+
+
+def test_first_expert_command_waits_if_arm_moves_during_retarget(rig, monkeypatch):
+    ep = rig.ep
+    compute = rig.controller.compute_target
+
+    def move_during_solve(*args, **kwargs):
+        target = compute(*args, **kwargs)
+        rig.arm["qvel"][0, 0] = 2 * ep.runtime.arm.standstill_velocity_tolerance_rad_s
+        return target
+
+    monkeypatch.setattr(rig.controller, "compute_target", move_during_solve)
+    ep.toggle()
+    for _ in range(12):
+        rig.tick()
+    assert rig.arm["qvel"][0, 0] > 0
+    assert ep.phase == "TAKEOVER_PENDING"
+    assert all(call.args[0].arm_hold for call in rig.robot.send_action.call_args_list)
+    rig.recorder.append.assert_not_called()
+    monkeypatch.setattr(rig.controller, "compute_target", compute)
+    rig.arm["qvel"] = 0
+    for _ in range(50):
+        rig.tick()
+        if ep.phase == "EXPERT":
+            break
+    assert ep.phase == "EXPERT"
+    rig.recorder.append.assert_called_once()
+
+
+def test_duration_expiry_takes_priority_over_toggle(rig):
+    rig.ep.max_duration_ns = rig.ep.scheduler.dt_ns
+    rig.sample()
+    rig.ep.toggle()
+    assert rig.ep.finished
+    rig.robot.send_action.assert_not_called()
+    rig.robot.hold_hand.assert_not_called()

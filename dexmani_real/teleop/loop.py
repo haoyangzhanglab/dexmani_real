@@ -6,8 +6,6 @@ from collections.abc import Sequence
 from dataclasses import asdict, replace
 from typing import cast
 
-import numpy as np
-
 from dexmani_real.control.actions import StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import robot_recording_parameters
@@ -34,13 +32,18 @@ from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
     Observation,
     ObservationNeeds,
+    arm_at_standstill,
     check_device_feedback,
     check_observation,
     joints_sampled_since,
     read_observation,
 )
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
-from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES, vr_motion
+from dexmani_real.teleop.tracking import (
+    VR_RECOVERY_SAMPLES,
+    VRPoseRepeatMonitor,
+    vr_motion,
+)
 from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
 
 logger = logging.getLogger(__name__)
@@ -86,7 +89,7 @@ class TeleopLoop:
         self.control_dt_ns = control_dt_ns
         self.previous_vr: dict | None = None
         self.wrist_control_ns: int
-        self.hand_pose_since_ns: int | None = None
+        self.pose_repeat = VRPoseRepeatMonitor(runtime.teleop.vr_stale_threshold_s, timing)
         self.vr_recovery_samples: int | None = None
         self.vr_hold_since_ns: int
 
@@ -103,6 +106,7 @@ class TeleopLoop:
             self.robot.stop()
         with motion.cleanup_stage(self.errors, "control_reset"):
             self.previous_vr = None
+            self.pose_repeat.reset()
             self.vr_recovery_samples = None
             self.controller.clear()
 
@@ -566,7 +570,8 @@ class TeleopLoop:
         previous = self.previous_vr
         if previous is None:
             self.previous_vr = vr
-            self.wrist_control_ns = self.hand_pose_since_ns = control_ns
+            self.wrist_control_ns = control_ns
+            self.pose_repeat.reset(control_ns)
             return False
         if vr["sequence_id"] == previous["sequence_id"]:
             if self.vr_recovery_samples is not None:
@@ -587,11 +592,11 @@ class TeleopLoop:
                 if self.recording.recorder is not None:
                     self.recording.recorder.mark_gap()
             self.vr_recovery_samples = 0
-            self.hand_pose_since_ns = control_ns
+            self.pose_repeat.reset(control_ns)
             return False
 
         if self.vr_recovery_samples is not None:
-            stopped = np.max(np.abs(row.arm["qvel"][0])) <= self.runtime.arm.standstill_velocity_tolerance_rad_s
+            stopped = arm_at_standstill(row, self.runtime)
             fresh_after_hold = int(vr["recv_ts_ns"]) > self.vr_hold_since_ns and joints_sampled_since(
                 row, self.vr_hold_since_ns, hand_enabled=self.runtime.hand.enabled,
             )
@@ -599,25 +604,11 @@ class TeleopLoop:
                 self.vr_recovery_samples = 0
                 return False
             self.vr_recovery_samples += 1
-            self.hand_pose_since_ns = control_ns
+            self.pose_repeat.reset(control_ns)
             return self.vr_recovery_samples >= VR_RECOVERY_SAMPLES
 
         if self.runtime.hand.enabled:
-            if not same_hand:
-                self.hand_pose_since_ns = control_ns
-            elif (self.hand_pose_since_ns is not None
-                  and control_ns - self.hand_pose_since_ns >= self.runtime.teleop.vr_stale_threshold_s * 1e9):
-                duration_ns = control_ns - self.hand_pose_since_ns
-                self.hand_pose_since_ns = None
-                logger.warning(
-                    "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d",
-                    duration_ns / 1e9, vr["sequence_id"],
-                )
-                if self.timing is not None:
-                    self.timing.add(
-                        "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=vr["sequence_id"],
-                        duration_ns=duration_ns,
-                    )
+            self.pose_repeat.observe(same_hand, control_ns, vr["sequence_id"])
 
         return self.target_deadline_ns is not None or new_wrist
 
