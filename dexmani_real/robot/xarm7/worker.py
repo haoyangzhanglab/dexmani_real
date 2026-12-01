@@ -21,11 +21,11 @@ from dexmani_real.robot.xarm7.protocol import (
     EXECUTOR_TIMEOUT_S,
     HOME_POSITION_TOLERANCE_RAD,
     READY_TIMEOUT_S,
-    STANDSTILL_DWELL_S,
     HomeRequest,
     PhysicalStopRequest,
     PrepareRequest,
 )
+from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
 from dexmani_real.robot.xarm7.trajectory import ArmTrajectory
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import (
@@ -114,10 +114,9 @@ class ArmController:
         while_stopped=False,
     ):
         """在绝对期限内确认连续停稳；不合格样本重新累计。"""
-        tolerance = self.cfg.standstill_position_tolerance_rad
+        tracker = ArmStandstillTracker(self.cfg, target=target)
+        arm_state = self.status.reshape(1)
         interval_ns = round(1e9 / self.cfg.feedback_hz)
-        stable: tuple[np.ndarray, int] | None = None
-        previous_sample_ns = None
         # Owner 退出前的最后一次观测不会因 closing 已置位而忙等。
         if check_abort is None:
             wait = time.sleep
@@ -132,26 +131,13 @@ class ArmController:
             completed_ns = time.monotonic_ns()
             if completed_ns >= deadline_ns:
                 break
-            q, v = self.status["qpos"], self.status["qvel"]
             sample_ns = int(self.status["timestamp_ns"])
             if not sample_is_fresh(sample_ns, self.cfg.feedback_max_age_s, completed_ns):
                 raise FeedbackUnavailable(f"{stage}: current arm feedback unavailable/stale")
-            if previous_sample_ns is not None and not sample_is_fresh(
-                previous_sample_ns, self.cfg.feedback_max_age_s, completed_ns,
-            ):
+            if tracker.feedback_gap(completed_ns):
                 raise FeedbackUnavailable(f"{stage}: arm feedback gap exceeded freshness budget")
-            previous_sample_ns = sample_ns
-            valid = np.max(np.abs(v)) <= self.cfg.standstill_velocity_tolerance_rad_s
-            if target is not None:
-                valid = valid and np.max(np.abs(q - target)) <= HOME_POSITION_TOLERANCE_RAD
-            if valid:
-                # SDK 未提供采样时刻；首尾查询的等待时间不能算作已观测到的停稳。
-                if stable is None or np.max(np.abs(q - stable[0])) > tolerance:
-                    stable = q.copy(), completed_ns
-                if sample_ns - stable[1] >= int(STANDSTILL_DWELL_S * 1e9):
-                    return
-            else:
-                stable = None
+            if tracker.observe(arm_state, observed_ns=completed_ns):
+                return
             # 按查询开始时刻限频，查询耗时既不拉长采样间隔，也不充作停稳时长。
             remaining_ns = min(sample_ns + interval_ns, deadline_ns) - time.monotonic_ns()
             wait(max(0, remaining_ns) / 1e9)

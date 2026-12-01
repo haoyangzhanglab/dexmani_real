@@ -468,7 +468,7 @@ class Rollout:
         self.state = "HOI_HOLD"
         self._clear_policy_context()
         self.next_hold_ns = 0
-        self._refresh_hold(entering=True)
+        self._refresh_hold()
 
     def _submit_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
         recorder = self.recording.recorder
@@ -479,28 +479,26 @@ class Rollout:
         self.result.submission_failures.append(event)
         logger.error("策略试次 %d 提交故障：%s", self.result.index, event)
 
-    def _submit_arm_hold(self):
+    def _submit_arm_hold(self) -> int:
         self.check_motion()
         state = self.robot.read_state()
         now = time.monotonic_ns()
         if not arm_feedback_fresh(state, self.runtime, now):
             raise FeedbackUnavailable("device feedback: arm_feedback_stale")
-        self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
-        return now
+        published = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        return cast(int, published)
 
-    def _refresh_hold(self, *, entering=False):
-        if not entering and self.robot.hand_feedback_pending:
-            return
+    def _refresh_hold(self):
         if time.monotonic_ns() < self.next_hold_ns:
             return
-        now = self._submit_arm_hold()
+        published = self._submit_arm_hold()
+        self.next_hold_ns = published + int(HOLD_REFRESH_S * 1e9)
         if self.robot.hand_feedback_pending:
             return
         if not self.robot.hold_hand(check_abort=self.check_motion):
             if self.robot.hand_feedback_pending:
                 return
             raise FeedbackUnavailable("HOI HOLD XHand position hold not confirmed")
-        self.next_hold_ns = now + int(HOLD_REFRESH_S * 1e9)
 
     def step(self):
         """由 run 在反馈服务与健康检查成功后调用。"""
