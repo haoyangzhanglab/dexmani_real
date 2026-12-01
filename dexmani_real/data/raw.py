@@ -304,7 +304,7 @@ class RawWriter:
             hand_tactile_scale_divisor=XHAND_TACTILE_SCALE_DIVISOR,
         )
         specs = ROBOT_DATASET_SPECS
-        if metadata["collection_source"] == "teleop":
+        if metadata["collection_source"] in ("teleop", "dagger_intervention"):
             specs = specs | VR_DATASET_SPECS
         self.datasets = {
             name: data.create_dataset(

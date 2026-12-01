@@ -160,23 +160,44 @@ class HandRetargeter:
             raise StartPoseRejected(f"手部实测参考不满足要求，请先就位后再次按 B。{exc}") from exc
         self.reference = qpos, int(timestamp_ns)
 
-    def retarget(self, landmarks: np.ndarray, *, timestamp_ns: int) -> tuple[np.ndarray, None] | tuple[None, str]:
-        calibration, reference = self.calibration, self.reference
-        if calibration is None or reference is None:
-            raise RuntimeError("hand retargeting requires calibration and a measured reset pose")
+    def retarget(
+        self, landmarks: np.ndarray, *, timestamp_ns: int, anchor: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[np.ndarray, None] | tuple[None, str]:
+        reference = self.reference
+        if reference is None:
+            raise RuntimeError("hand retargeting requires a reset pose")
         q_prev, reference_ns = reference
         if timestamp_ns < reference_ns:
             raise ValueError("hand computation time moved backwards")
         dt_s = (timestamp_ns - reference_ns) * 1e-9
+        return self._solve(landmarks, q_prev, dt_s, anchor=anchor)
+
+    def anchor_step(self, landmarks, previous, period_s):
+        """在保持期间仅细化人手关节估计，不推进已提交控制参考。"""
+        return self._solve(landmarks, previous, period_s)
+
+    def _solve(self, landmarks, q_prev, dt_s, *, anchor=None):
+        calibration = self.calibration
+        if calibration is None:
+            raise RuntimeError("hand retargeting requires calibration")
         if dt_s == 0:
             return q_prev.copy(), None
         tau = self.config.smoothing_tau_s
         alpha = 1.0 if tau == 0 else -expm1(-dt_s / tau)
         try:
             points = prepare_landmarks(landmarks)
+            if anchor is not None:
+                origin, palm_points = anchor
+                if np.allclose(points, palm_points, atol=1e-9, rtol=0):
+                    # 同一掌系手形复用已求得的绝对锚点，回程仍遵守平滑和速度界。
+                    step = self.config.max_joint_speed_rad_s * dt_s
+                    delta = np.clip(alpha * (origin - q_prev), -step, step)
+                    return np.clip(q_prev + delta, *self.limits.T), None
             requested_q = calibration.project_qpos(
                 points, self.geometry, tolerance=self.config.bone_length_tolerance,
             )
+            if q_prev is None:
+                q_prev = np.clip(requested_q, *self.limits.T)
             objective = self._objective(points, requested_q, q_prev, dt_s)
             # 在滤波前放宽速度界，使滤波后的目标仍可达到配置的最大关节速度。
             step = self.config.max_joint_speed_rad_s * dt_s / alpha

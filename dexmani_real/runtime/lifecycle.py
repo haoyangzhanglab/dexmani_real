@@ -17,7 +17,7 @@ from dexmani_real.runtime.state import MotionAuthority, SessionState
 if TYPE_CHECKING:
     import numpy as np
 
-    from dexmani_real.config.sensor import CameraConfig
+    from dexmani_real.config.sensor import CameraConfig, VRConfig
     from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
     from dexmani_real.geometry.camera import CameraSnapshot
 
@@ -154,6 +154,15 @@ class SensorWorkers:
         scale = channels.camera_depth_scale.value if channels.camera_depth_scale is not None else None
         transform = load_extrinsics(serial, calibration_path) if load_extrinsics is not None else None
         return CameraSnapshot(serial, color, scale, transform)
+
+    def start_vr(self, ctx, config: VRConfig, *, hand_enabled: bool, may_start: Callable[[], bool]) -> None:
+        from dexmani_real.sensor.vr import run_vr
+
+        self.start(
+            ctx.Process(name="vr", target=run_vr, args=(self.channels, config),
+                        kwargs={"hand_enabled": hand_enabled}),
+            ring=self.channels.vr_ring, timeout_s=VR_READY_TIMEOUT_S, may_start=may_start,
+        )
 
     def start(self, process, *, may_start, ring=None, timeout_s=None) -> None:
         """传入超时时等待就绪，否则仅启动；失败后仍由本对象回收进程。"""

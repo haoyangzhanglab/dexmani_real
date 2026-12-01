@@ -4,8 +4,6 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, replace
-from importlib.metadata import version
-from math import acos, degrees
 from typing import cast
 
 import numpy as np
@@ -42,12 +40,10 @@ from dexmani_real.runtime.observation import (
     read_observation,
 )
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
+from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES, vr_motion
 from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
 
 logger = logging.getLogger(__name__)
-
-VR_RECOVERY_SAMPLES = 3
-
 
 class TeleopLoop:
     def __init__(
@@ -242,21 +238,12 @@ class TeleopLoop:
                 return False
             if self.recording_dir is not None:
                 runtime = self.runtime
-                retargeter = self.controller.hand_retargeter
-                calibration = retargeter.calibration
                 effective_parameters = {
-                    "teleop": asdict(runtime.teleop),
+                    **self.controller.recording_parameters(),
                     "max_duration_s": self.max_duration_s,
                     **robot_recording_parameters(runtime, action_mode="eef"),
                     "camera_config": asdict(runtime.camera),
                     "vr": asdict(runtime.vr),
-                    "vr_to_robot_rotation": self.controller.rotation.as_matrix().tolist(),
-                    "hand_retargeting": asdict(retargeter.config),
-                    "dex_retargeting_version": version("dex-retargeting"),
-                    "hand_retargeting_calibration": {
-                        "bone_lengths": calibration.bone_lengths.tolist(),
-                        "palm_width": calibration.palm_width,
-                    },
                 }
                 self.recording.recorder = EpisodeRecorder(
                     self.recording_dir, control_hz=runtime.teleop.control_hz, hand=self.robot.hand,
@@ -490,7 +477,7 @@ class TeleopLoop:
                 if initializing_anchor:
                     hand_target = self.last_command.hand_qpos if self.last_command is not None else None
                     self.controller.reset(row, hand_target=hand_target)
-                result, ik_anchor, discarded_position_m = self.controller.compute_target(
+                target = self.controller.compute_target(
                     row, control_ns=compute_start_ns, on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop,
                 )
                 if recorder is not None:
@@ -501,6 +488,7 @@ class TeleopLoop:
                     return
                 if not may_submit():
                     return
+                result = target.action
                 rejected = result.arm_qpos is None
                 reason = result.rejection_reason
                 if reason != self.hold_reason:
@@ -539,9 +527,7 @@ class TeleopLoop:
                             on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop if submitted_command is None else None,
                         )
                 self.controller.commit(
-                    command, ik_anchor=ik_anchor, arm_published_ns=cast(int, arm_published_ns),
-                    submit_end_ns=submit_end_ns, eef_pose=None if rejected else result.eef_pose,
-                    discarded_position_m=discarded_position_m,
+                    command, target, arm_published_ns=cast(int, arm_published_ns), submit_end_ns=submit_end_ns,
                 )
                 self.last_command = command
                 self.target_deadline_ns = expires_ns
@@ -574,32 +560,6 @@ class TeleopLoop:
             issues.append("vr_waiting_for_current_connection")
         return issues
 
-    def wrist_pose_jumped(self, previous: dict, vr: dict, control_ns: int) -> bool:
-        control_interval_ns = control_ns - self.wrist_control_ns
-        wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
-        # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
-        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * self.control_dt_ns) / 1e9
-        displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
-        dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
-        rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
-        config = self.runtime.teleop
-        if (displacement_m <= config.vr_max_wrist_speed_m_s * budget_s
-                and rotation_deg <= config.vr_max_wrist_angular_speed_deg_s * budget_s):
-            return False
-        logger.warning(
-            "VR 腕姿突变，暂停跟随，序号 %d，位移 %.1f mm，转角 %.1f°，"
-            "新腕包控制间隔 %.1f ms，接收间隔 %.1f ms（限值使用 %.1f ms）",
-            vr["sequence_id"], displacement_m * 1e3, rotation_deg,
-            control_interval_ns / 1e6, wrist_interval_ns / 1e6, budget_s * 1e3,
-        )
-        if self.timing is not None:
-            self.timing.add(
-                "vr_pose_jump", timestamp_ns=control_ns, vr_sequence_id=vr["sequence_id"],
-                displacement_m=displacement_m, rotation_deg=rotation_deg, budget_s=budget_s,
-                control_interval_ns=control_interval_ns, wrist_recv_interval_ns=wrist_interval_ns,
-            )
-        return True
-
     def accept_vr_observation(self, row: Observation) -> bool:
         vr = cast(dict, row.vr)
         control_ns = row.control_timestamp_ns
@@ -613,13 +573,11 @@ class TeleopLoop:
                 self.vr_recovery_samples = 0
             return False
 
-        new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
-        quaternion = vr["wrist_quat_wxyz"]
-        previous_quaternion = previous["wrist_quat_wxyz"]
-        same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
-            np.array_equal(quaternion, previous_quaternion) or np.array_equal(quaternion, -previous_quaternion)
+        new_wrist, same_hand, jumped = vr_motion(
+            previous, vr, control_ns, hand_enabled=self.runtime.hand.enabled,
+            wrist_control_ns=self.wrist_control_ns, control_dt_ns=self.control_dt_ns,
+            config=self.runtime.teleop, timing=self.timing,
         )
-        jumped = new_wrist and not same_wrist and self.wrist_pose_jumped(previous, vr, control_ns)
         self.previous_vr = vr
         if new_wrist:
             self.wrist_control_ns = control_ns
@@ -632,9 +590,6 @@ class TeleopLoop:
             self.hand_pose_since_ns = control_ns
             return False
 
-        same_hand = same_wrist and (
-            not self.runtime.hand.enabled or np.array_equal(vr["landmarks"], previous["landmarks"])
-        )
         if self.vr_recovery_samples is not None:
             stopped = np.max(np.abs(row.arm["qvel"][0])) <= self.runtime.arm.standstill_velocity_tolerance_rad_s
             fresh_after_hold = int(vr["recv_ts_ns"]) > self.vr_hold_since_ns and joints_sampled_since(

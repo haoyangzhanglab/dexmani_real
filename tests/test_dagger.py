@@ -1,0 +1,516 @@
+"""Hardware-free handover, Raw export and CLI regression tests."""
+
+import subprocess
+import sys
+import time
+from concurrent.futures import Future
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from dexmani_policy.datasets.demonstration import DemonstrationDataset
+
+from dexmani_real.config.real import RealConfig
+from dexmani_real.control.actions import ActionMapper
+from dexmani_real.data.export import ExportConfig, export_zarr
+from dexmani_real.data.raw import VR_DATASET_SPECS, RawReader
+from dexmani_real.data.recorder import EpisodeRecorder
+from dexmani_real.deployment.dagger import DaggerPolicySession, DaggerRollout
+from dexmani_real.deployment.inference import PolicyWorker
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.replay.trajectory import load_trajectory
+from dexmani_real.robot.commands import HandCommandUnconfirmed
+from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
+from dexmani_real.runtime.observation import ObservationNeeds
+from dexmani_real.runtime.state import SessionState
+from dexmani_real.teleop.retargeting.landmarks import hand_lengths, prepare_landmarks
+from dexmani_real.teleop.retargeting.solver import HandRetargeter
+from dexmani_real.teleop.vr import VRController
+
+
+def hand_points():
+    points = np.zeros((21, 3))
+    for finger in range(5):
+        base = np.array([0.038 - 0.018 * finger, 0.04 if finger == 0 else 0.075, 0.0])
+        direction = np.array([0.011 if finger == 0 else 0.0, 0.021, 0.006])
+        points[1 + finger * 4 : 5 + finger * 4] = base + np.arange(4)[:, None] * direction
+    return points
+
+
+@pytest.fixture
+def rig(monkeypatch, tmp_path):
+    runtime = RealConfig()
+    runtime = replace(runtime, execution=replace(runtime.execution, control_dt_s=0.05, action_steps=2))
+    mapper = ActionMapper.for_mode(
+        "eef", arm=runtime.arm, hand=runtime.hand, motion=runtime.motion, environment=runtime.environment
+    )
+    retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
+    points = hand_points()
+    retargeter.calibrate([hand_lengths(prepare_landmarks(points))] * retargeter.config.calibration_samples)
+    controller = VRController(mapper, retargeter, replace(runtime.teleop, control_hz=20), np.eye(3))
+    clock = NS(now=1_000_000_000, sequence=1)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: clock.now)
+    arm = np.zeros(1, dtype=ARM_STATE_DTYPE)
+    hand = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    arm["qpos"] = runtime.arm.home_qpos
+    hand["qpos"] = np.deg2rad(runtime.hand.home_qpos_deg)
+    robot = Mock(hand_feedback_pending=False, hand_config=runtime.hand)
+    robot.hand = NS(crc_counts={}, tactile_reset_metadata={}, tactile_calibration_metadata={})
+    robot.read_state.side_effect = lambda: NS(arm=arm.copy(), hand=hand.copy())
+    robot.send_action.side_effect = lambda *a, **kw: clock.now
+    channels = NS(vr_connection_epoch=NS(value=0), vr_ring=Mock(), camera_ring=Mock())
+    camera = CameraSnapshot(
+        None, CameraIntrinsics(16, 16, 20.0, 20.0, 8.0, 8.0, "none", (0.0,) * 5), 0.001, None
+    )
+    model = Mock(future=None)
+    model.poll.side_effect = lambda: PolicyWorker.poll(model)
+    queries = []
+
+    def predict(rows, *, reset_episode):
+        queries.append((rows, reset_episode))
+        model.future = Future()
+
+    model.predict.side_effect = predict
+    obs = NS(needs=ObservationNeeds(), project=lambda row: {"stamp": row.control_timestamp_ns})
+    ep = DaggerRollout(
+        SessionState(),
+        runtime,
+        NS(action_mode="joint", n_obs_steps=2, future_steps=5),
+        episode_cancel_epoch=1,
+        robot=robot,
+        sensors=NS(channels=channels),
+        observations=obs,
+        action_mapper=mapper,
+        model=model,
+        max_duration_s=None,
+        index=1,
+        output_dir=tmp_path,
+        record_raw=True,
+        effective_parameters={},
+        camera_snapshot=camera,
+        controller=controller,
+    )
+    ep.scheduler.started_ns = clock.now
+    recorder = ep.recording.recorder = Mock()
+    recorder.append.return_value = None
+
+    def sample():
+        clock.now += ep.scheduler.dt_ns
+        clock.sequence += 1
+        stamp = clock.now
+        arm["timestamp_ns"] = hand["timestamp_ns"] = stamp
+        vr = {
+            "wrist_pos": np.zeros(3),
+            "wrist_quat_wxyz": np.array([1.0, 0.0, 0.0, 0.0]),
+            "landmarks": points.copy(),
+            "wrist_recv_ts_ns": stamp,
+            "landmarks_recv_ts_ns": stamp,
+            "recv_ts_ns": stamp,
+            "wrist_sequence_id": clock.sequence,
+            "landmarks_sequence_id": clock.sequence,
+            "connection_epoch": channels.vr_connection_epoch.value,
+        }
+        channels.vr_ring.read.return_value = (vr, clock.sequence)
+        channels.camera_ring.read.return_value = (
+            {
+                "rgb": np.zeros((16, 16, 3), np.uint8),
+                "depth": np.zeros((16, 16), np.uint16),
+                "timestamp_ns": stamp,
+            },
+            clock.sequence,
+        )
+        return vr
+
+    def tick():
+        sample()
+        ep.step()
+
+    sample()
+    return NS(
+        ep=ep,
+        controller=controller,
+        recorder=recorder,
+        robot=robot,
+        model=model,
+        clock=clock,
+        arm=arm,
+        hand=hand,
+        points=points,
+        channels=channels,
+        tick=tick,
+        sample=sample,
+        queries=queries,
+    )
+
+
+def enter_expert(rig):
+    rig.ep.toggle()
+    for _ in range(50):
+        rig.tick()
+        if rig.ep.phase == "EXPERT":
+            return
+    pytest.fail("stationary calibrated hand did not settle")
+
+
+def test_relative_mapping_and_absolute_teleop(rig):
+    enter_expert(rig)
+    ctrl = rig.controller
+    robot_q, baseline, _ = ctrl.relative_hand_anchor
+    for _ in range(6):
+        rig.points[:] += [0.0001, 0, 0]
+        rig.tick()
+        submitted = rig.recorder.append.call_args.args[1]
+        np.testing.assert_array_equal(submitted.hand_qpos, rig.hand["qpos"][0])
+        np.testing.assert_allclose(submitted.arm_qpos, rig.arm["qpos"][0], atol=1e-7)
+    absolute = baseline.copy()
+    absolute[0] += 0.02
+    absolute[1] = ctrl.hand_retargeter.limits[1, 0 if robot_q[1] < baseline[1] else 1]
+    ctrl.hand_retargeter.retarget = Mock(return_value=(absolute, None))
+    rig.points[4, 1] += 0.0001
+    rig.tick()
+    row, command = rig.recorder.append.call_args.args
+    expected = np.clip(robot_q + (absolute - baseline), *ctrl.hand_retargeter.limits.T)
+    np.testing.assert_array_equal(command.hand_qpos, expected)
+    np.testing.assert_array_equal(ctrl.hand_retargeter.reference[0], absolute)
+    assert expected[0] == pytest.approx(robot_q[0] + 0.02)
+    assert expected[1] == absolute[1]
+    ctrl.reset(row)
+    target = ctrl.compute_target(row, control_ns=rig.clock.now, on_secondary_interrupt=lambda: None)
+    np.testing.assert_array_equal(target.action.hand_qpos, absolute)
+
+
+def start_recorder(rig, root, source):
+    rec = EpisodeRecorder(root, control_hz=20, hand=rig.robot.hand)
+    rec.start(
+        task_label="test",
+        collection_source=source,
+        camera_snapshot=rig.ep.camera_snapshot,
+        effective_parameters={"policy": {"checkpoint_path": "fixture.pt"}},
+    )
+    return rec
+
+
+def test_two_interventions_export_and_resume(rig, tmp_path):
+    ep = rig.ep
+    rec = ep.recording.recorder = start_recorder(rig, tmp_path, ep.collection_source)
+    policy_action = np.tile(np.r_[rig.arm["qpos"][0], rig.hand["qpos"][0]], (5, 1))
+    policy_action[:, 0] = 0.123
+    try:
+        ep.scheduler.mode = "async"
+        rig.tick()
+        rig.model.future.set_result(policy_action)
+        rig.tick()
+        assert ep.scheduler.plan is not None
+        rig.tick()
+        assert ep.scheduler.query is not None and not rig.model.future.done()
+        for intervention in range(2):
+            enter_expert(rig)
+            assert ep.scheduler.plan is ep.scheduler.query is None
+            assert not rig.robot.send_action.call_args.args[0].arm_hold
+            rig.tick()
+            ep.toggle()
+            assert rec.pending_segment_start
+            if intervention == 0:
+                rig.tick()
+                assert ep.phase == "RETURN_PENDING"
+                rig.model.future.set_result(policy_action)
+            rig.tick()
+            assert ep.phase == "POLICY" and ep.state == "RESUMING"
+            assert ep.scheduler.plan is ep.scheduler.query is None
+            rig.tick()
+            rows, reset = rig.queries[-1]
+            assert reset and all(r["stamp"] == rig.clock.now for r in rows)
+            assert rig.robot.send_action.call_args.args[0].arm_hold
+            rig.model.future.set_result(policy_action)
+            rig.tick()
+            assert ep.state == "RUNNING"
+            assert rig.robot.send_action.call_args.args[0].arm_qpos[0] == 0.123
+    finally:
+        completion = rec.finish(save=True, reason="operator")
+    assert completion.error is None
+    with RawReader(rec.published_path) as reader:
+        assert reader.num_frames == 4
+        assert sum(1 for _ in reader.iter_rgb_frames()) == reader.num_frames
+        np.testing.assert_array_equal(reader.segment_starts, [0, 2])
+        assert reader.meta["collection_source"] == "dagger_intervention"
+        assert set(VR_DATASET_SPECS) <= set(reader.data_file)
+        np.testing.assert_allclose(reader["action_arm_joint_target"][:, 0], 0.0, atol=1e-7)
+    replay = load_trajectory(rec.published_path, ep.runtime, segment=1)
+    assert replay.raw_start_row == 2 and len(replay) == 2
+    out = tmp_path / "export.zarr"
+    export_zarr(tmp_path, out, processing=ExportConfig(), fields=["action", "joint_state"])
+    ds = DemonstrationDataset(out, sensor_modalities=["joint_state"], obs_horizon=1, horizon=2)
+    assert len(ds) == 2
+    for sample in ds:
+        np.testing.assert_allclose(sample["action"][:, 0], 0.0, atol=1e-7)
+    np.testing.assert_array_equal(ds.sampler.indices, [[0, 0, 2], [2, 2, 4]])
+
+
+def test_partial_submission_and_tracking_loss(rig):
+    enter_expert(rig)
+    complete = rig.recorder.append.call_count
+    rig.channels.vr_connection_epoch.value += 1
+    rig.tick()
+    assert rig.ep.phase == "TAKEOVER_PENDING"
+    assert rig.recorder.append.call_count == complete
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    # Distinct small wrist movements satisfy Teleop's live recovery requirement.
+    for i in range(50):
+        vr = rig.sample()
+        vr["wrist_pos"][0] += i * 0.0001
+        rig.ep.step()
+        if rig.ep.phase == "EXPERT":
+            break
+    assert rig.ep.phase == "EXPERT"
+    complete = rig.recorder.append.call_count
+    previous = rig.controller.hand_retargeter.reference
+    rig.robot.send_action.side_effect = HandCommandUnconfirmed("partial submission")
+    with pytest.raises(HandCommandUnconfirmed):
+        rig.tick()
+    assert rig.controller.hand_retargeter.reference is previous
+    assert rig.recorder.append.call_count == complete
+
+
+@pytest.mark.parametrize(
+    "source,vr", [("teleop", True), ("policy_rollout", False), ("dagger_intervention", True)]
+)
+def test_empty_raw_and_source_layout(rig, tmp_path, source, vr):
+    rec = start_recorder(rig, tmp_path, source)
+    try:
+        assert ("vr_landmarks" in rec.writer.datasets) == vr
+    finally:
+        completion = rec.finish(save=True, reason="operator")
+    assert completion.error is None and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("terminal", ["esc", "q", "s", "c", "d"])
+def test_terminal_key_priority(rig, terminal):
+    session = DaggerPolicySession(rig.ep.runtime, "fixture.pt")
+    session.episode = Mock()
+    session.handle_command_batch(("v", terminal))
+    session.episode.stop.assert_called_once()
+    session.episode.toggle.assert_not_called()
+
+
+@pytest.mark.parametrize("script,raw", [("run_policy.py", True), ("run_policy_with_dagger.py", False)])
+def test_cli(script, raw):
+    path = Path(__file__).resolve().parents[1] / "scripts" / script
+
+    def run(*args):
+        return subprocess.run([sys.executable, str(path), *args], capture_output=True, text=True, check=False)
+
+    help_result = run("--help")
+    assert help_result.returncode == 0
+    assert ("--record-raw" in help_result.stdout) == raw
+    assert ("--vr-transform" in help_result.stdout) != raw
+    assert "--dagger" not in help_result.stdout
+    assert run("--print-config").returncode == 0
+    assert run().returncode == 2
+
+
+@pytest.mark.parametrize("loss", ["jump", "stale", "missing"])
+def test_invalid_vr_holds_and_ignores_late_policy_result(rig, loss):
+    enter_expert(rig)
+    rig.model.future = Future()
+    rig.model.future.set_result(np.ones((5, 19)))
+    complete = rig.recorder.append.call_count
+    sample = rig.sample()
+    if loss == "jump":
+        sample["wrist_pos"][0] += 1.0
+    elif loss == "stale":
+        sample["recv_ts_ns"] -= 600_000_000
+    else:
+        rig.channels.vr_ring.read.return_value = None
+    rig.ep.step()
+    assert rig.model.future is None
+    assert rig.ep.scheduler.query is rig.ep.scheduler.plan is None
+    assert rig.recorder.append.call_count == complete
+    assert rig.ep.phase == "TAKEOVER_PENDING"
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    rig.recorder.mark_gap.assert_called()
+    rig.ep.toggle()
+    assert rig.ep.phase == "TAKEOVER_PENDING"
+
+
+def test_takeover_requires_new_stationary_confirmed_feedback(rig):
+    ep = rig.ep
+    ep.toggle()
+    rig.robot.hand_feedback_pending = True
+    for _ in range(5):
+        rig.tick()
+    rig.robot.hand_feedback_pending = False
+    rig.arm["qvel"] = ep.runtime.arm.standstill_velocity_tolerance_rad_s + 0.001
+    for _ in range(5):
+        rig.tick()
+    assert ep.phase == "TAKEOVER_PENDING"
+    assert all(call.args[0].arm_hold for call in rig.robot.send_action.call_args_list)
+    rig.recorder.append.assert_not_called()
+    rig.arm["qvel"] = 0.0
+    for _ in range(50):
+        rig.tick()
+        if ep.phase == "EXPERT":
+            break
+    assert ep.phase == "EXPERT"
+
+
+@pytest.mark.parametrize("mode", ["eef", "joint"])
+def test_expert_startup_uses_policy_period_and_vr_calibration(rig, monkeypatch, mode):
+    from dexmani_real.deployment.session import PolicySession
+    from dexmani_real.runtime.lifecycle import VR_READY_TIMEOUT_S, SensorWorkers
+    from dexmani_real.sensor.vr import run_vr
+
+    runtime = replace(
+        rig.ep.runtime, hand_retargeting=replace(rig.ep.runtime.hand_retargeting, calibration_samples=3)
+    )
+    session = DaggerPolicySession(runtime, "fixture.pt")
+    monkeypatch.setattr(PolicySession, "prepare_resources", lambda self: None)
+    monkeypatch.setattr(PolicySession, "start_devices", lambda self: None)
+    session.action_mapper = (
+        rig.controller.action_mapper
+        if mode == "eef"
+        else ActionMapper.for_mode(
+            mode,
+            arm=runtime.arm,
+            hand=runtime.hand,
+            motion=runtime.motion,
+            environment=runtime.environment,
+        )
+    )
+    session.info = NS(action_mode=mode)
+    session.effective_parameters = {"policy": {"checkpoint_path": "fixture.pt"}}
+    session.prepare_resources()
+    assert session.record_raw and session.controller.config.control_hz == 20
+    assert (session.action_mapper is session.controller.action_mapper) == (mode == "eef")
+    session.process_context = Mock()
+    session.sensors = SensorWorkers(rig.channels)
+    session.sensors.start = Mock()
+    session.robot = rig.robot
+    session.robot.service_idle.side_effect = rig.sample
+    session.startup_allowed = Mock(return_value=True)
+    session.check_startup = Mock()
+    session.start_devices()
+    session.process_context.Process.assert_called_once_with(
+        name="vr",
+        target=run_vr,
+        args=(rig.channels, runtime.vr),
+        kwargs={"hand_enabled": True},
+    )
+    assert session.sensors.start.call_args.kwargs["timeout_s"] == VR_READY_TIMEOUT_S
+    assert session.effective_parameters["policy"]["checkpoint_path"] == "fixture.pt"
+    assert session.controller.hand_retargeter.calibration.palm_width > 0.0
+
+
+def test_expired_expert_lease_ends_rollout(rig):
+    enter_expert(rig)
+    submissions = rig.robot.send_action.call_count
+    rig.clock.now = rig.ep.expert_deadline_ns
+    rig.tick()
+    assert rig.ep.finished
+    assert rig.ep.result.termination_details == "target_expired"
+    assert rig.robot.send_action.call_count == submissions
+
+
+def test_policy_reads_camera_metadata_until_expert_control(rig):
+    rig.tick()
+    camera_read = rig.channels.camera_ring.read
+    assert camera_read.call_args.kwargs["fields"] == ("timestamp_ns",)
+    rig.ep.observations.needs = ObservationNeeds(camera_fields=("rgb",))
+    rig.tick()
+    assert camera_read.call_args.kwargs["fields"] == ("timestamp_ns", "rgb")
+    enter_expert(rig)
+    assert camera_read.call_args.kwargs["fields"] == ("timestamp_ns", "rgb", "depth")
+
+
+@pytest.mark.parametrize("when", ["toggle", "retarget"])
+def test_handover_cannot_replace_expired_expert_command(rig, when):
+    enter_expert(rig)
+    ep = rig.ep
+    count = rig.robot.send_action.call_count
+    if when == "toggle":
+        rig.clock.now = ep.expert_deadline_ns
+        ep.toggle()
+    else:
+        compute = rig.controller.compute_target
+
+        def delayed_target(*args, **kwargs):
+            target = compute(*args, **kwargs)
+            rig.clock.now = ep.expert_deadline_ns
+            rig.channels.vr_connection_epoch.value += 1
+            return target
+
+        rig.controller.compute_target = delayed_target
+        rig.tick()
+    assert ep.result.termination_details == "target_expired"
+    assert rig.robot.send_action.call_count == count
+
+
+def test_return_to_same_palm_shape_respects_speed_bound(rig):
+    enter_expert(rig)
+    solver = rig.controller.hand_retargeter
+    robot_origin, human_origin, _ = rig.controller.relative_hand_anchor
+    # A previously committed absolute hand solution away from the anchor.
+    away = human_origin.copy()
+    away[0] = solver.limits[0, int(human_origin[0] < solver.limits[0].mean())]
+    solver.commit(away, timestamp_ns=rig.clock.now)
+    last = away
+    for _ in range(40):
+        rig.tick()
+        current = solver.reference[0]
+        assert np.max(np.abs(current - last)) <= solver.config.max_joint_speed_rad_s * 0.05 + 1e-12
+        last = current
+    np.testing.assert_allclose(last, human_origin, atol=1e-12)
+    command = rig.recorder.append.call_args.args[1]
+    np.testing.assert_allclose(command.hand_qpos, robot_origin, atol=1e-12)
+
+
+def test_reused_hand_packet_is_not_a_new_anchor_sample(rig):
+    rig.ep.toggle()
+    for i in range(80):
+        vr = rig.sample()
+        vr["landmarks_sequence_id"] = i // 2
+        rig.ep.step()
+        if rig.ep.phase == "EXPERT":
+            break
+    assert rig.ep.phase == "EXPERT"
+    rig.recorder.append.assert_called_once()
+
+
+def test_teleop_period_must_fit_expert_lease():
+    cfg = RealConfig().teleop
+    assert replace(cfg, control_hz=20).validate() == 50_000_000
+    with pytest.raises(ValueError, match="target_max_age_s"):
+        replace(cfg, control_hz=1 / cfg.target_max_age_s).validate()
+
+
+def test_policy_return_waits_for_feedback_sampled_after_hold(rig):
+    enter_expert(rig)
+    rig.clock.now += 1  # 返回键发生在最后一个专家反馈样本之后。
+    rig.ep.toggle()
+    for device in (rig.arm, rig.hand):
+        rig.sample()
+        device["timestamp_ns"] = rig.ep.hold_ns - 1
+        rig.ep.step()
+        assert rig.ep.phase == "RETURN_PENDING"
+        assert not rig.queries
+    rig.tick()
+    assert rig.ep.phase == "POLICY" and rig.ep.state == "RESUMING"
+    rig.tick()
+    assert rig.queries[-1][1]
+
+
+def test_hoi_loss_during_policy_return_uses_confirmed_hand_hold(rig):
+    enter_expert(rig)
+    rig.ep.toggle()
+    rig.tick()
+    assert rig.ep.state == "RESUMING"
+    rig.ep.observations.needs = ObservationNeeds(hoi=True)
+    rig.channels.hoi_request = Mock()
+    rig.channels.hoi_request.read.return_value = None
+    rig.tick()
+    assert rig.ep.state == "HOI_HOLD"
+    rig.robot.hold_hand.assert_called_once()
+    assert not rig.queries

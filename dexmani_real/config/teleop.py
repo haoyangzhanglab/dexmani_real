@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.utils.timing import sampling_clock_ns
+
 
 @dataclass(frozen=True)
 class TeleopConfig:
@@ -21,7 +23,8 @@ class TeleopConfig:
     vr_max_wrist_speed_m_s: float = 1.4
     vr_max_wrist_angular_speed_deg_s: float = 650.0
 
-    def validate(self) -> None:
+    def validate(self) -> int:
+        """校验 VR 控制参数并返回实际调度周期（ns）。"""
         if not (0.0 <= self.ema_alpha_pos <= 1.0 and 0.0 <= self.ema_alpha_rot <= 1.0):
             raise ValueError("EMA alphas must be in [0, 1]")
         for name in (
@@ -31,6 +34,10 @@ class TeleopConfig:
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"teleop.{name} must be finite and positive")
+        period_ns = sampling_clock_ns(self.control_hz)
+        if period_ns >= int(self.target_max_age_s * 1e9):
+            raise ValueError("VR control period must be shorter than teleop.target_max_age_s")
+        return period_ns
 
 
 @dataclass(frozen=True)

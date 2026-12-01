@@ -2,7 +2,9 @@
 
 部署将模型预测的动作接入 xArm7 与 XHand 的控制闭环，后续预测持续使用机器人实测反馈。
 
-## 执行流程
+## 常规策略评估
+
+从 `scripts/run_policy.py` 启动。加 `--record-raw` 可以保存完整策略试次。
 
 1. **准备会话。** 读取 Checkpoint，确定所需观测与动作表示，准备对应传感器与标定。
 2. **构建观测。** 按模型需求将实测关节、图像、触觉与点云组织为观测历史，沿用离线导出的特征含义。[实验数据](data.md)
@@ -12,3 +14,20 @@
 ## HOI 观测恢复
 
 需要物体点云的策略沿用离线标注的任务资产。物体观测过期时，系统暂停策略动作并保持臂手位置。重新获得有效观测后，系统重建观测历史并重新预测，再恢复执行。[物体重建与 HOI](object_reconstruction.md)
+
+## 人工干预 DAgger
+
+在装有策略、VR 和 XHand 依赖的真机环境中运行独立入口。可先运行 `python scripts/run_policy_with_dagger.py --print-config` 查看声明配置。部署时使用 Checkpoint 和实验配置解析出的控制周期，策略和人工共用这个周期。
+
+```bash
+python scripts/run_policy_with_dagger.py /path/to/checkpoints/latest.pt \
+  --num-episodes 20 --max-duration none --output rollouts/my_task
+```
+
+启动时加载 VR 朝向变换并标定操作者的手形。使用其他朝向标定时传入 `--vr-transform /path/to/vr_transform.json`。相机标定、任务目录和推理参数与普通策略部署一致。
+
+- 按 **B** 开始一轮。在策略运行中按 **V**，机械臂立即请求减速保持，XHand 维持已确认的抓握目标。待机械臂停稳、臂手反馈更新、VR 有效且手形估计稳定后，开始人工控制。[手部重定向](hand_retargeting.md)
+- 人工控制中再按 **V**，系统保持臂手，回收旧推理并等候保持请求后的臂手反馈，再使用新观测重建策略历史。首条新策略命令完整提交后恢复运行。等待接管或交还时，重复按 **V** 会被忽略。
+- 人工控制中遇到 VR 过期、断连或腕姿跳变时，机械臂保持，恢复跟踪后重新锚定。**S/C** 保存结束，**D** 丢弃整轮，**Q** 保存退出，**Esc** 急停。终止键优先于 **V**。
+
+每轮的人工段共用一份 Raw。采集到的纠正是否成功由操作者判断，保存与丢弃以整轮为单位。[DAgger 采集与导出操作指南](dagger.md)

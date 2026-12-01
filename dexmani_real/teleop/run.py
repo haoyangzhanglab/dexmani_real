@@ -2,7 +2,6 @@
 
 import logging
 import multiprocessing as mp
-import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -26,22 +25,20 @@ from dexmani_real.robot.system import (
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
-    VR_READY_TIMEOUT_S,
     BackgroundShutdownTimeout,
     SensorWorkers,
     close_runtime,
 )
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.runtime.teleop_timing import TeleopTiming
-from dexmani_real.sensor.vr import run_vr
 from dexmani_real.teleop.audio import AudioFeedback, play_wav
 from dexmani_real.teleop.loop import TeleopLoop
+from dexmani_real.teleop.tracking import calibrate_hand
 from dexmani_real.teleop.vr import VRController
 from dexmani_real.utils.camera_calibrate.extrinsics import (
     load_optional_camera_extrinsics,
 )
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import sample_is_fresh, sampling_clock_ns
 from dexmani_real.utils.vr_heading import load_vr_transform
 
 logger = logging.getLogger(__name__)
@@ -62,17 +59,10 @@ def run_teleop(
     """装配遥操作资源并收尾。"""
     configure_logging()
     validate_robot_config(runtime)
-    period_ns = sampling_clock_ns(runtime.teleop.control_hz)
+    period_ns = runtime.teleop.validate()
     if runtime.hand.enabled:
         validate_xhand_target_rate(runtime.teleop.control_hz)
         runtime.hand.validate_home()
-    runtime.teleop.validate()
-    lease_ns = int(runtime.teleop.target_max_age_s * 1e9)
-    if period_ns >= lease_ns:
-        raise ValueError(
-            f"teleop.control_hz gives a {period_ns} ns period, which must be "
-            f"shorter than the teleop.target_max_age_s command lease ({lease_ns} ns)"
-        )
     runtime.vr.validate()
     if record:
         validate_task_label(task_name)
@@ -209,14 +199,7 @@ def run_teleop(
             robot.check_health()
             if not motion.operation_current(startup_cancel_epoch):
                 raise OperationCancelled("startup cancelled")
-            initialize_teleop(
-                loop,
-                ctx.Process(
-                    name="vr", target=run_vr, args=(channels, runtime.vr),
-                    kwargs={"hand_enabled": runtime.hand.enabled},
-                ),
-                cancel_epoch=startup_cancel_epoch,
-            )
+            initialize_teleop(loop, ctx, cancel_epoch=startup_cancel_epoch)
         except OperationCancelled:
             if robot is not None:
                 robot.check_health()
@@ -289,7 +272,7 @@ def run_teleop(
     return int(not motion.quit_requested or failed or motion.estop_request)
 
 
-def initialize_teleop(loop, vr_process, *, cancel_epoch) -> None:
+def initialize_teleop(loop, ctx, *, cancel_epoch) -> None:
     def may_start():
         if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
             return False
@@ -297,13 +280,9 @@ def initialize_teleop(loop, vr_process, *, cancel_epoch) -> None:
         loop.keyboard.check_health()
         return True
 
-    loop.sensors.start(
-        vr_process,
-        ring=loop.sensors.channels.vr_ring,
-        timeout_s=VR_READY_TIMEOUT_S,
-        may_start=may_start,
-    )
-    calibrate_hand(loop, cancel_epoch)
+    loop.sensors.start_vr(ctx, loop.runtime.vr, hand_enabled=loop.runtime.hand.enabled, may_start=may_start)
+    calibrate_hand(loop.controller.hand_retargeter, loop.sensors.channels,
+                   loop.runtime.teleop.vr_stale_threshold_s, may_start)
     if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
         raise OperationCancelled("teleop startup cancelled")
     print(
@@ -312,63 +291,3 @@ def initialize_teleop(loop, vr_process, *, cancel_epoch) -> None:
         "T 空闲且确认五指无接触时校准触觉。",
         flush=True,
     )
-
-
-def calibrate_hand(loop, cancel_epoch) -> None:
-    """只统计新鲜的独立关键点包。"""
-    retargeter = loop.controller.hand_retargeter
-    if retargeter is None:
-        return
-    from dexmani_real.teleop.retargeting.landmarks import (
-        HandGeometryRejected,
-        hand_lengths,
-        prepare_landmarks,
-    )
-
-    config = retargeter.config
-    print("正在标定手部骨长：请保持右手清晰可见；无需保持伸直。S 或 Esc 可取消，按两次 Q 退出。", flush=True)
-    deadline_ns = time.monotonic_ns() + int(config.calibration_timeout_s * 1e9)
-    measurements: list[np.ndarray] = []
-    channels = loop.sensors.channels
-    connection_epoch = channels.vr_connection_epoch.value
-    last_sequence = 0
-    last_error = "no fresh hand frames"
-    while True:
-        if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
-            raise OperationCancelled("hand calibration cancelled")
-        loop.robot.service_idle()
-        current_epoch = channels.vr_connection_epoch.value
-        if current_epoch != connection_epoch:
-            connection_epoch = current_epoch
-            measurements.clear()
-            last_error = "VR transport disconnected"
-        if len(measurements) >= config.calibration_samples:
-            break
-        result = channels.vr_ring.read()
-        if result is not None:
-            frame, _ = result
-            sequence = int(frame["landmarks_sequence_id"])
-            stamp = int(frame["landmarks_recv_ts_ns"])
-            now_ns = time.monotonic_ns()
-            if (
-                int(frame["connection_epoch"]) == connection_epoch
-                and sequence > last_sequence
-                and stamp < deadline_ns
-                and sample_is_fresh(stamp, loop.runtime.teleop.vr_stale_threshold_s, now_ns)
-            ):
-                last_sequence = sequence
-                try:
-                    measurement = hand_lengths(prepare_landmarks(frame["landmarks"]))
-                except HandGeometryRejected as exc:
-                    last_error = str(exc)
-                else:
-                    measurements.append(measurement)
-                    if len(measurements) == config.calibration_samples:
-                        continue  # 不再等待采样，先复核取消状态和连接 epoch。
-        if time.monotonic_ns() >= deadline_ns:
-            raise RuntimeError(
-                f"hand calibration timed out ({len(measurements)}/{config.calibration_samples}): {last_error}"
-            )
-        time.sleep(0.005)
-    retargeter.calibrate(measurements)
-    logger.info("Hand morphology calibrated from %s distinct landmark packets", len(measurements))

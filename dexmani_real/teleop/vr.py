@@ -3,6 +3,8 @@
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from importlib.metadata import version
 from typing import cast
 
 import numpy as np
@@ -15,7 +17,17 @@ from dexmani_real.geometry.pose import (
     XYZW_TO_WXYZ,
     Pose,
 )
+from dexmani_real.robot.commands import hand_reference_from_feedback
+from dexmani_real.teleop.retargeting.landmarks import prepare_landmarks
 from dexmani_real.utils.timing import optional_diagnostic
+
+
+@dataclass(frozen=True)
+class VRTarget:
+    action: ActionResult
+    ik_anchor: np.ndarray
+    discarded_position_m: np.ndarray
+    retarget_qpos: np.ndarray | None
 
 
 class VRController:
@@ -28,12 +40,26 @@ class VRController:
         self.anchor: tuple[np.ndarray, np.ndarray, Rotation] | None
         self.clear()
 
+    def recording_parameters(self):
+        retargeter = self.hand_retargeter
+        calibration = retargeter.calibration
+        return {
+            "teleop": asdict(self.config),
+            "vr_to_robot_rotation": self.rotation.as_matrix().tolist(),
+            "hand_retargeting": asdict(retargeter.config),
+            "dex_retargeting_version": version("dex-retargeting"),
+            "hand_retargeting_calibration": {
+                "bone_lengths": calibration.bone_lengths.tolist(), "palm_width": calibration.palm_width,
+            },
+        }
+
     def clear(self):
+        self.relative_hand_anchor = None
         self.anchor = None
         self.ik_reference = None
         self.previous_eef_target = None
 
-    def reset(self, row, *, hand_target=None):
+    def reset(self, row, *, hand_target=None, relative_hand_reference=None):
         self.clear()
         arm_qpos = self.action_mapper.solver.measured_reference(row.arm["qpos"][0])
         pose = self.action_mapper.solver.compute_eef_pose_base(arm_qpos)
@@ -45,8 +71,13 @@ class VRController:
         # R_target = A W (A W0)^-1 E0，初始腕姿态映射到实测 EEF 姿态。
         rotation_right = (self.rotation * wrist_rotation).inv() * eef_rotation
         if self.hand_retargeter is not None:
+            initial = row.hand["qpos"][0] if hand_target is None else hand_target
+            if relative_hand_reference is not None:
+                initial = relative_hand_reference
+                robot_q = hand_reference_from_feedback(row.hand["qpos"][0], *self.hand_retargeter.limits.T)
+                self.relative_hand_anchor = robot_q, initial, prepare_landmarks(row.vr["landmarks"])
             self.hand_retargeter.reset(
-                initial_qpos=row.hand["qpos"][0] if hand_target is None else hand_target,
+                initial_qpos=initial,
                 timestamp_ns=row.observation_timestamp_ns,
             )
 
@@ -101,7 +132,7 @@ class VRController:
 
     def compute_target(
         self, row, *, control_ns: int, on_secondary_interrupt: Callable[[], None],
-    ) -> tuple[ActionResult, np.ndarray, np.ndarray]:
+    ) -> VRTarget:
         reference = prepare_reference(
             self.action_mapper.solver, self.ik_reference, row.arm["qpos"][0],
             control_ns=control_ns,
@@ -112,16 +143,24 @@ class VRController:
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
             control_ns=row.control_timestamp_ns,
         )
-        hand = None
+        hand = retarget_qpos = None
         retargeter = self.hand_retargeter
         if retargeter is not None:
             with self._solver_timing(
                 "hand_retarget", on_secondary_interrupt, control_ns=row.control_timestamp_ns, succeeded=False,
             ) as trace:
-                hand, reason = retargeter.retarget(row.vr["landmarks"], timestamp_ns=control_ns)
+                relative = self.relative_hand_anchor
+                retarget_qpos, reason = retargeter.retarget(
+                    row.vr["landmarks"], timestamp_ns=control_ns,
+                    anchor=None if relative is None else (relative[1], relative[2]),
+                )
+                hand = retarget_qpos
+                if relative is not None and hand is not None:
+                    robot_origin, human_origin, _ = relative
+                    hand = np.clip(robot_origin + (hand - human_origin), *retargeter.limits.T)
                 trace.update(succeeded=hand is not None, rejection_reason=reason)
             if hand is None:
-                return ActionResult(None, None, reason), anchor, discarded_position_m
+                return VRTarget(ActionResult(None, None, reason), anchor, discarded_position_m, None)
 
         with self._solver_timing(
             "ik", on_secondary_interrupt, control_ns=row.control_timestamp_ns,
@@ -130,16 +169,19 @@ class VRController:
         ) as trace:
             result = self.action_mapper.map_eef(target, hand, reference)
             trace.update(goal_qpos=result.arm_qpos, rejection_reason=result.rejection_reason)
-        return result, anchor, discarded_position_m
+        return VRTarget(result, anchor, discarded_position_m, retarget_qpos)
 
-    def commit(self, command, *, ik_anchor, arm_published_ns, submit_end_ns, eef_pose, discarded_position_m):
+    def commit(self, command, target: VRTarget, *, arm_published_ns, submit_end_ns):
+        accepted = target.action.arm_qpos is not None
         if self.hand_retargeter is not None:
-            self.hand_retargeter.commit(command.hand_qpos, timestamp_ns=submit_end_ns)
-        self.ik_reference = IKReference(command.arm_qpos, ik_anchor, arm_published_ns)
-        if eef_pose is not None:
+            # 普通遥操作拒解时可以重新提交上一条完整命令。
+            q = target.retarget_qpos if accepted else command.hand_qpos
+            self.hand_retargeter.commit(q, timestamp_ns=submit_end_ns)
+        self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
+        if accepted and target.action.eef_pose is not None:
             # 忘掉新目标被裁掉的平移，手势反向时从工作空间边沿立即响应。
             wrist_origin, eef_origin, rotation_right = cast(
                 tuple[np.ndarray, np.ndarray, Rotation], self.anchor,
             )
-            self.anchor = wrist_origin, eef_origin - discarded_position_m, rotation_right
-            self.previous_eef_target = eef_pose
+            self.anchor = wrist_origin, eef_origin - target.discarded_position_m, rotation_right
+            self.previous_eef_target = target.action.eef_pose

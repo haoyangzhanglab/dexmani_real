@@ -70,6 +70,7 @@ from dexmani_real.utils.log import configure_logging, error_detail
 from dexmani_real.utils.table_plane import load_table_plane, resolve_table_plane_path
 
 logger = logging.getLogger(__name__)
+TERMINAL_KEYS = frozenset({"s", "c", "d", "q", "esc"})
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -192,6 +193,8 @@ class PolicySession:
             try:
                 self.prepare_resources()
                 self.start_devices()
+                self.save_run_config()
+                self.check_startup()
             except OperationCancelled:
                 if self.robot is not None:
                     self.robot.check_health()
@@ -304,7 +307,7 @@ class PolicySession:
 
         self.process_context = mp.get_context("spawn")
         self.sensors.channels = (
-            SensorChannels(
+            self._create_sensor_channels(
                 self.process_context, camera=self.runtime.camera,
                 depth_enabled=self.record_raw or needs.hoi or needs.point_cloud,
                 hoi=needs.hoi,
@@ -317,6 +320,12 @@ class PolicySession:
             check_services=self.check_services,
             hand_tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile,
         )
+
+    def _create_sensor_channels(self, ctx, **kwargs):
+        return SensorChannels(ctx, **kwargs)
+
+    def _create_rollout(self, *args, **kwargs):
+        return Rollout(*args, **kwargs)
 
     def check_services(self) -> None:
         self.keyboard.check_health()
@@ -375,8 +384,6 @@ class PolicySession:
                 timeout_s=POINTCLOUD_READY_TIMEOUT_S,
                 may_start=self.startup_allowed,
             )
-        self.check_startup()
-        self.save_run_config()
         self.check_startup()
 
     def close(self, *, failure=None):
@@ -480,7 +487,7 @@ class PolicySession:
 
     def handle_command_batch(self, signals: Sequence[str]) -> int | None:
         robot = cast(Robot, self.robot)
-        stop_keys = {"s", "c", "d", "q", "esc"}.intersection(signals)
+        stop_keys = TERMINAL_KEYS.intersection(signals)
         if stop_keys:
             if self.episode is not None:
                 reason = (RunEndReason.ESTOP if "esc" in stop_keys else
@@ -571,7 +578,7 @@ class PolicySession:
                 time.sleep(0.005)
                 continue
             try:
-                episode = self.episode = Rollout(
+                episode = self.episode = self._create_rollout(
                     self.runtime_state, self.runtime, self.info, episode_cancel_epoch=cancel_epoch,
                     robot=self.robot, sensors=self.sensors, observations=self.observations,
                     action_mapper=self.action_mapper, model=self.model,

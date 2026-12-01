@@ -12,7 +12,7 @@ from typing import Literal, cast
 import numpy as np
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
-from dexmani_real.data.recorder import EpisodeRecorder
+from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.deployment.scheduler import ActionScheduler
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
@@ -44,7 +44,7 @@ from dexmani_real.utils.log import error_detail
 
 logger = logging.getLogger(__name__)
 
-HOI_HOLD_REFRESH_S = 1.0
+HOLD_REFRESH_S = 1.0
 
 
 def utc_now():
@@ -66,6 +66,9 @@ class EpisodeResult:
 
 
 class Rollout:
+    collection_source: CollectionSource = "policy_rollout"
+    record_policy_rows = True
+
     def __init__(
         self, runtime_state, runtime, policy_info, *, episode_cancel_epoch: int, robot,
         observations,
@@ -94,7 +97,7 @@ class Rollout:
         self.preparation_issue: str | None = None
         self.ik_reference: IKReference | None = None
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
-        self.next_hoi_hold_ns = 0
+        self.next_hold_ns = 0
 
     @property
     def finished(self):
@@ -308,7 +311,7 @@ class Rollout:
                 self.output_dir, control_hz=1 / self.runtime.execution.control_dt_s, hand=self.robot.hand,
             )
             self.recording.recorder.start(
-                task_label=self.policy_info.task_name, collection_source="policy_rollout",
+                task_label=self.policy_info.task_name, collection_source=self.collection_source,
                 camera_snapshot=self.camera_snapshot, effective_parameters=self.effective_parameters,
                 episode_index=self.result.index,
             )
@@ -372,7 +375,9 @@ class Rollout:
             raise OperationCancelled("operation cancelled")
 
     def sample_observation(self, *, include_visual_payloads=True) -> tuple[Observation, Observation]:
-        row, raw = self.read_observations(include_visual_payloads=include_visual_payloads)
+        row, raw = self.read_observations(
+            include_visual_payloads=include_visual_payloads, include_raw_payloads=self.record_policy_rows,
+        )
         devices = check_device_feedback(row, self.runtime)
         if devices:
             raise FeedbackUnavailable("device feedback: " + "; ".join(devices))
@@ -460,7 +465,7 @@ class Rollout:
             self.recording.recorder.mark_gap()
         self.state = "HOI_HOLD"
         self._clear_policy_context()
-        self.next_hoi_hold_ns = 0
+        self.next_hold_ns = 0
         self._refresh_hoi_hold()
 
     def _submit_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
@@ -472,23 +477,27 @@ class Rollout:
         self.result.submission_failures.append(event)
         logger.error("策略试次 %d 提交故障：%s", self.result.index, event)
 
-    def _refresh_hoi_hold(self):
-        if time.monotonic_ns() < self.next_hoi_hold_ns:
-            return
+    def _submit_arm_hold(self):
         self.check_motion()
         state = self.robot.read_state()
         now = time.monotonic_ns()
         issues = check_device_feedback(state, self.runtime, now_ns=now)
         if issues:
             raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
-        self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        published_ns = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        return now, published_ns
+
+    def _refresh_hoi_hold(self):
+        if time.monotonic_ns() < self.next_hold_ns:
+            return
+        now, _ = self._submit_arm_hold()
         if self.robot.hand_feedback_pending:
             return
         if not self.robot.hold_hand(check_abort=self.check_motion):
             if self.robot.hand_feedback_pending:
                 return
             raise FeedbackUnavailable("HOI HOLD XHand position hold not confirmed")
-        self.next_hoi_hold_ns = now + int(HOI_HOLD_REFRESH_S * 1e9)
+        self.next_hold_ns = now + int(HOLD_REFRESH_S * 1e9)
 
     def step(self):
         """由 run 在反馈服务与健康检查成功后调用。"""
@@ -555,6 +564,8 @@ class Rollout:
         submitted_command = None
 
         def append_row():
+            if not self.record_policy_rows:
+                return
             still_running = (
                 self.state == "RUNNING" and not self.finished and not self.runtime_state.motion.stop_signal.is_set()
             )

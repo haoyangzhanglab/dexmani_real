@@ -4,9 +4,17 @@
 
 遥操作与策略部署共用 Raw 录制流程。Raw 保存相机 RGB-D、标定信息、实测关节、触觉和已提交的关节目标。各来源保留主机上的查询或接收时间，目标与设备实测状态分别记录。一次录制可包含多个连续段，HOI 标注可按行关联到原始记录。[物体重建与 HOI](object_reconstruction.md)
 
-遥操作只为完整提交的臂手命令写行，同时保存本拍使用的 VR 输入。`vr_sequence_id` 是主机发布组合观测的序号。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识主机收到的右腕包和关键点包。两路接收时刻分别保存在 `vr_wrist_recv_ts_ns` 和 `vr_landmarks_recv_ts_ns`，`vr_recv_ts_ns` 取两者较早值用于判断新鲜度。所有接收时刻均来自主机单调时钟，头显的光学采样时刻未知。
+Raw 元数据中的 `collection_source` 表示采集方式。
 
-首次提交之后，重读同一条 VR 观测或因腕姿跳变暂停跟随都会产生录制间断。暂停期间的保持命令不写入示教动作。下一次提交的行在 `timing/segment_starts` 中开始新的连续段，导出和回放都沿用该边界。
+| 来源 | 写行语义 | VR 数据 |
+| --- | --- | --- |
+| `teleop` | 完整提交的遥操作臂手命令，包含有效租约内重新提交的上一目标 | 有 |
+| `policy_rollout` | 开启全量录制时的策略控制观测，无新提交的行用 NaN 表示动作缺失 | 无 |
+| `dagger_intervention` | 仅人工控制期间完整提交的专家臂手目标及对应观测 | 有 |
+
+两种 VR 采集方式都用 `timing/segment_starts` 标记漏拍、重读同一观测或跟踪中断后的第一条提交。DAgger 交还策略时也会结束当前连续段。保持和策略等待期间不写专家行，整轮没有专家帧时会删除空录制。
+
+`vr_sequence_id` 是主机发布组合观测的序号。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识主机收到的右腕包和关键点包。两路接收时刻分别保存在 `vr_wrist_recv_ts_ns` 和 `vr_landmarks_recv_ts_ns`，`vr_recv_ts_ns` 取两者较早值用于判断新鲜度。所有接收时刻均来自主机单调时钟，头显的光学采样时刻未知。
 
 ## 导出与回放
 

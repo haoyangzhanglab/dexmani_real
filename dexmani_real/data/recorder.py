@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from dexmani_real.geometry.camera import CameraSnapshot
     from dexmani_real.robot.xhand.driver import XHand
 
+CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
+
 logger = logging.getLogger(__name__)
 RECORDER_START_TIMEOUT_S = 10.0
 RECORDER_STOP_TIMEOUT_S = 60.0
@@ -104,7 +106,7 @@ class EpisodeRecorder:
         self.submission_failures: list[dict] = []
         self.submission_failure_path: Path | None = None
         self.submission_persistence_error: dict | None = None
-        self.collection_source: str | None = None
+        self.collection_source: CollectionSource | None = None
         self.initial_xhand_crc: dict[str, int] = {}
 
     @property
@@ -167,7 +169,7 @@ class EpisodeRecorder:
         self,
         *,
         task_label: str,
-        collection_source: Literal["teleop", "policy_rollout"],
+        collection_source: CollectionSource,
         camera_snapshot: CameraSnapshot,
         effective_parameters: Mapping[str, object],
         episode_index: int | None = None,
