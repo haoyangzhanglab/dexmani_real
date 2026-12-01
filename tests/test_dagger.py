@@ -89,8 +89,13 @@ def rig(monkeypatch, tmp_path, request):
         model.future = Future()
 
     model.predict.side_effect = predict
-    obs = NS(needs=ObservationNeeds(), project=lambda row: {"stamp": row.control_timestamp_ns})
-    rollout = getattr(request, "param", DaggerRollout)
+    rollout, needs = getattr(request, "param", (DaggerRollout, ObservationNeeds()))
+    obs = NS(needs=needs, project=lambda row: {"stamp": row.control_timestamp_ns})
+    if needs.hoi:
+        channels.hoi_request = Mock()
+        channels.hoi_request.read.return_value = ({"episode_id": 1, "after_ns": 0, "after_sequence": 0}, 1)
+        channels.hoi_ring = Mock()
+        obs.project = lambda row: {"stamp": row.control_timestamp_ns, "hoi_stamp": row.hoi["timestamp_ns"]}
     ep = rollout(
         SessionState(),
         runtime,
@@ -138,10 +143,15 @@ def rig(monkeypatch, tmp_path, request):
             },
             clock.sequence,
         )
+        if needs.hoi:
+            channels.hoi_ring.read.return_value = ({
+                "episode_id": 1, "timestamp_ns": stamp, "source_camera_sequence": clock.sequence,
+                "object_pointcloud": np.zeros((1, 3)),
+            }, clock.sequence)
         return vr
 
-    def tick():
-        sample()
+    def tick(interval_ns=None):
+        sample(interval_ns)
         ep.step()
 
     sample()
@@ -523,20 +533,133 @@ def test_policy_return_waits_for_feedback_sampled_after_hold(rig):
     assert rig.queries[-1][1]
 
 
+@pytest.mark.parametrize("rig", [(DaggerRollout, ObservationNeeds(hoi=True))], indirect=True)
 def test_hoi_loss_during_policy_return_uses_confirmed_hand_hold(rig):
+    ep, robot = rig.ep, rig.robot
+    actions = np.tile(np.r_[rig.arm["qpos"][0], rig.hand["qpos"][0]], (5, 1))
+    actions[:, 0] = 0.123
+    rig.tick()
+    rig.model.future.set_result(actions)
+    rig.tick()
+    assert ep.history and ep.scheduler.plan is not None
+
     enter_expert(rig)
-    rig.ep.toggle()
-    rig.ep.observations.needs = ObservationNeeds(hoi=True)
-    rig.channels.hoi_request = Mock()
-    rig.channels.hoi_request.read.return_value = None
-    before = rig.robot.hold_hand.call_count
-    for _ in range(20):
+    ep.toggle()
+    assert ep.phase == "RETURN_PENDING"
+    wait_for_policy_resume(rig)
+    assert ep.phase == "POLICY" and ep.state == "RESUMING" and ep.hold_ns is not None
+    assert ep.scheduler.query is not None and ep.scheduler.plan is None
+    stale_prediction = rig.model.future
+    assert len(rig.queries) == 2 and robot.send_action.call_args.args[0].arm_hold
+
+    ep._begin_return = Mock(wraps=ep._begin_return)
+    ep._hold = Mock(wraps=ep._hold)
+    ep.arm_standstill.reset = Mock(wraps=ep.arm_standstill.reset)
+    # A tracking failure leaves the last valid HOI frame in the active episode's ring.
+    hoi_read = rig.channels.hoi_ring.read
+    last_frame = hoi_read.return_value
+    hoi_read.side_effect = lambda **kwargs: last_frame
+    expires_ns = last_frame[0]["timestamp_ns"] + int(ep.runtime.execution.hoi_max_age_s * 1e9)
+    while rig.clock.now + ep.scheduler.dt_ns < expires_ns:
         rig.tick()
-        if rig.ep.state == "HOI_HOLD":
-            break
-    assert rig.ep.state == "HOI_HOLD"
-    assert rig.robot.hold_hand.call_count == before + 1
-    assert not rig.queries
+    assert ep.state == "RESUMING" and ep.phase == "POLICY"
+    send_action = robot.send_action.side_effect
+    robot.send_action.reset_mock()
+    robot.hold_hand.reset_mock()
+
+    def publish_hold(command, **kwargs):
+        assert command.arm_hold
+        if robot.send_action.call_count == 1:
+            robot.hand_feedback_pending = True  # Pending by the time the parent checks the hand.
+        rig.clock.now += 3_000_000
+        published = rig.clock.now
+        rig.clock.now += 1_000_000  # The mailbox write precedes the return from send_action.
+        return published
+
+    robot.send_action.side_effect = publish_hold
+
+    refresh_ns = int(HOLD_REFRESH_S * 1e9)
+
+    def check_refresh(arm_count, hand_count):
+        assert ep.state == "HOI_HOLD" and ep.phase == "POLICY" and ep.hold_ns is None
+        assert robot.send_action.call_count == arm_count and robot.hold_hand.call_count == hand_count
+        assert ep.next_hold_ns == rig.clock.now - 1_000_000 + refresh_ns
+        assert not ep.history and ep.scheduler.query is ep.scheduler.plan is None
+        assert len(rig.queries) == 2
+        ep.arm_standstill.reset.assert_called_once_with()
+
+    rig.tick()
+    check_refresh(1, 0)
+    ep.arm_standstill.observe = Mock(wraps=ep.arm_standstill.observe)
+    rig.tick(ep.next_hold_ns - rig.clock.now)
+    check_refresh(2, 0)
+
+    robot.hand_feedback_pending = False
+    rig.tick(ep.next_hold_ns - rig.clock.now)
+    check_refresh(3, 1)
+    robot.hold_hand.assert_called_once_with(check_abort=ep.check_motion)
+
+    hoi_read.side_effect = None
+    rig.tick()
+    recovered_frame = hoi_read.return_value
+    restored_ns = recovered_frame[0]["timestamp_ns"]
+    hoi_read.side_effect = lambda **kwargs: recovered_frame
+    assert ep.state == "HOI_HOLD"  # Parent waits for the invalidated prediction to drain.
+    stale_prediction.set_result(actions)
+    rig.tick()
+    assert ep.state == "RESUMING" and ep.phase == "POLICY" and ep.hold_ns is None
+    assert not ep.history and ep.scheduler.query is ep.scheduler.plan is None
+    assert len(rig.queries) == 2
+
+    rig.tick()
+    assert ep.state == "RESUMING" and ep.scheduler.query is not None and ep.scheduler.plan is None
+    assert len(rig.queries) == 3
+    rows, reset = rig.queries[-1]
+    assert reset and len(rows) == ep.policy_info.n_obs_steps
+    assert all(row == {"stamp": rig.clock.now, "hoi_stamp": restored_ns} for row in rows)
+    assert robot.send_action.call_count == 3
+    robot.send_action.side_effect = send_action
+    fresh_actions = actions.copy()
+    fresh_actions[:, 0] = 0.024
+    rig.model.future.set_result(fresh_actions)
+    rig.tick()
+    assert robot.send_action.call_count == 4
+    assert robot.send_action.call_args.args[0].arm_qpos[0] == 0.024
+    assert ep.state == "RUNNING" and ep.phase == "POLICY" and ep.hold_ns is None
+    assert rig.clock.now - restored_ns < int(STANDSTILL_DWELL_S * 1e9)
+    ep.arm_standstill.observe.assert_not_called()
+    ep.arm_standstill.reset.assert_called_once_with()
+    ep._begin_return.assert_not_called()
+    ep._hold.assert_not_called()
+
+
+@pytest.mark.parametrize("rig", [(DaggerRollout, ObservationNeeds(hoi=True))], indirect=True)
+def test_handover_refresh_due_while_reading_valid_hoi(rig):
+    ep = rig.ep
+    rig.tick()  # Keep the original prediction in flight until just before the refresh.
+    enter_expert(rig)
+    ep.toggle()
+    deadline = ep.next_hold_ns
+    while rig.clock.now + ep.scheduler.dt_ns < deadline:
+        rig.tick()
+    rig.model.future.set_result(np.zeros((5, 19)))
+    rig.sample(deadline - rig.clock.now - 1)
+
+    def read_hoi(*, fields):
+        rig.clock.now += 1  # Parent now owes a handover refresh in this same control tick.
+        return rig.channels.hoi_ring.read.return_value
+
+    rig.channels.hoi_ring.read.side_effect = read_hoi
+    rig.robot.send_action.reset_mock()
+    rig.robot.hold_hand.reset_mock()
+    ep.step()
+    assert ep.state == "RESUMING" and ep.phase == "RETURN_PENDING"
+    assert ep.hold_ns == deadline
+    rig.robot.send_action.assert_called_once()
+    assert rig.robot.send_action.call_args.args[0].arm_hold
+    rig.robot.hold_hand.assert_called_once_with(check_abort=ep.check_motion)
+    assert not ep.history and ep.scheduler.query is ep.scheduler.plan is None
+    assert len(rig.queries) == 1
 
 
 def test_handover_holds_measured_hand_after_arm_publication(rig):
@@ -824,13 +947,10 @@ def test_duration_expiry_takes_priority_over_toggle(rig):
     rig.robot.hold_hand.assert_not_called()
 
 
-@pytest.mark.parametrize("rig", [Rollout, DaggerRollout], indirect=True)
+@pytest.mark.parametrize("rig", [(cls, ObservationNeeds(hoi=True)) for cls in (Rollout, DaggerRollout)], indirect=True)
 def test_hoi_refresh_follows_mailbox_publication_during_pending_hand(rig):
     ep = rig.ep
-    ep.observations.needs = ObservationNeeds(hoi=True)
-    ep.read_raw_camera = True
-    rig.channels.hoi_request = Mock()
-    rig.channels.hoi_request.read.return_value = None
+    rig.channels.hoi_ring.read.side_effect = lambda **kwargs: None
     rig.robot.hand_feedback_pending = True
 
     def publish(command, **kwargs):
@@ -846,13 +966,9 @@ def test_hoi_refresh_follows_mailbox_publication_during_pending_hand(rig):
     rig.robot.send_action.assert_called_once()
     rig.robot.hold_hand.assert_not_called()
 
-    def step_at(stamp):
-        rig.clock.now = stamp - ep.scheduler.dt_ns
-        rig.tick()
-
-    step_at(ep.next_hold_ns - 1)
+    rig.tick(ep.next_hold_ns - 1 - rig.clock.now)
     assert rig.robot.send_action.call_count == 1
-    step_at(ep.next_hold_ns)
+    rig.tick(ep.next_hold_ns - rig.clock.now)
     assert ep.next_hold_ns == rig.clock.now + refresh_ns
     assert rig.robot.send_action.call_count == 2
     rig.robot.hold_hand.assert_not_called()
@@ -863,22 +979,17 @@ def test_hoi_refresh_follows_mailbox_publication_during_pending_hand(rig):
 
     rig.robot.hand_feedback_pending = False
     rig.robot.hold_hand.side_effect = lose_confirmation
-    step_at(ep.next_hold_ns)
+    rig.tick(ep.next_hold_ns - rig.clock.now)
     assert rig.robot.send_action.call_count == 3
     assert ep.next_hold_ns == rig.clock.now + refresh_ns
     rig.robot.hand_feedback_pending = False
     rig.robot.hold_hand.side_effect = None
-    step_at(ep.next_hold_ns)
+    rig.tick(ep.next_hold_ns - rig.clock.now)
     assert rig.robot.send_action.call_count == 4
     assert rig.robot.hold_hand.call_count == 2
     assert not rig.queries
 
-    rig.channels.hoi_request.read.return_value = ({"episode_id": 1, "after_ns": 0, "after_sequence": 0}, 1)
-    rig.channels.hoi_ring = Mock()
-    rig.channels.hoi_ring.read.return_value = ({
-        "episode_id": 1, "timestamp_ns": rig.clock.now, "source_camera_sequence": 1,
-        "object_pointcloud": np.zeros((1, 3)),
-    }, 1)
+    rig.channels.hoi_ring.read.side_effect = None
     rig.tick()
     assert ep.state == "RESUMING"
     rig.tick()

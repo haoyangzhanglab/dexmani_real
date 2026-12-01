@@ -167,10 +167,13 @@ class DaggerRollout(Rollout):
         self.arm_standstill.reset()
         self.next_hold_ns = published_ns + int(HOLD_REFRESH_S * 1e9)
 
-    def _refresh_hold(self):
+    def _refresh_hold(self) -> None:
+        if self.state == "HOI_HOLD" and self.hold_ns is not None:
+            self.hold_ns = None
+            self.arm_standstill.reset()
         if self.hold_ns is None:
-            return super()._refresh_hold()
-        if time.monotonic_ns() >= self.next_hold_ns:
+            super()._refresh_hold()
+        elif time.monotonic_ns() >= self.next_hold_ns:
             if self.phase == "POLICY":
                 self._begin_return()
             else:
@@ -220,8 +223,7 @@ class DaggerRollout(Rollout):
                     self._advance_control_slot()
                     return
                 self.phase = "POLICY"
-                if self.state != "HOI_HOLD":
-                    self.state = "RESUMING"
+                self.state = "RESUMING"
             if self.phase == "POLICY":
                 super().step()
                 if self.state == "RUNNING":
@@ -256,7 +258,7 @@ class DaggerRollout(Rollout):
         return settled and not self.robot.hand_feedback_pending
 
     def _resume_ready(self, row):
-        # HOI 保持可能已在本拍重置停稳证据，并使正在恢复的预测失效。
+        # 父类 step 刷新交接保持时可能刚跨过续发期限，本拍的预测已失效。
         if self.phase == "RETURN_PENDING":
             return False
         if self._settled_after_hold(row):
