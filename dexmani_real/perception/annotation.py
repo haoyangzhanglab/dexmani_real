@@ -91,11 +91,10 @@ def repair_short_gaps(
     sequence, times = timing["camera_sequence"], timing["camera_ns"]
     rows = np.flatnonzero(np.r_[True, sequence[1:] != sequence[:-1]])
     segment = cast(np.ndarray, np.searchsorted(segment_starts, rows, side="right"))
-    trusted = valid & source_fresh[:, None]
     gaps: dict[int, list[tuple[int, int, np.ndarray]]] = {}
     needed: set[int] = set()
     for obj in range(len(names)):
-        anchors = np.flatnonzero(trusted[rows, obj])
+        anchors = np.flatnonzero(valid[rows, obj] & source_fresh[rows])
         for left, right in pairwise(anchors):
             before, after = int(rows[left]), int(rows[right])
             if (
@@ -138,7 +137,7 @@ def repair_short_gaps(
             for anchor, path in ((after, reversed(steps)), (before, steps)):
                 seed, seed_ns = poses[anchor, obj], int(times[anchor])
                 for row, left, right in path:
-                    if trusted[row, obj] or not source_fresh[row]:
+                    if valid[row, obj] or not source_fresh[row]:
                         break
                     result = tracker.refine_from_pose(name, cached[row], seed, seed_ns)
                     if result is None:
@@ -147,7 +146,7 @@ def repair_short_gaps(
                     # 深度可能无法区分朝向，接回相邻有效帧时拒绝超过 90° 的翻转。
                     turns = (
                         np.trace(poses[neighbor, obj, :3, :3].T @ candidate[:3, :3])
-                        for neighbor in (left, right) if trusted[neighbor, obj]
+                        for neighbor in (left, right) if valid[neighbor, obj] and source_fresh[neighbor]
                     )
                     if any(turn < 1 for turn in turns):
                         break
@@ -155,12 +154,10 @@ def repair_short_gaps(
                     span = slice(row, stop)
                     poses[span, obj] = candidate
                     valid[span, obj] = True
-                    trusted[span, obj] = True
                     row_quality = quality[row]
                     quality[span] = [row_quality[:obj] + (metrics,) + row_quality[obj + 1 :]] * (stop - row)
                     repaired.setdefault(name, []).append(int(sequence[row]))
-                    if anchor == after:
-                        seed, seed_ns = candidate, int(times[row])
+                    seed, seed_ns = candidate, int(times[row])
         if after == last_anchor:
             break
     return repaired

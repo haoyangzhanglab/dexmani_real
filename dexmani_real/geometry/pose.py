@@ -19,6 +19,10 @@ HOMOGENEOUS_ATOL = 1e-9
 QUAT_NORM_EPS = 1e-12
 
 
+class DegenerateRotationError(ValueError):
+    """有限的 rot6d 基向量无法确定旋转。"""
+
+
 def validate_rigid_transform(value, *, label="transform"):
     matrix = np.asarray(value)
     if matrix.dtype.kind not in "fiu":
@@ -42,7 +46,7 @@ def normalize_quat_wxyz(value):
         raise ValueError("quaternion must be a finite (4,) WXYZ quaternion")
     norm = float(np.linalg.norm(quat))
     if not np.isfinite(norm) or norm <= QUAT_NORM_EPS:
-        raise ValueError("quaternion quaternion norm is invalid")
+        raise ValueError("quaternion norm is invalid")
     return quat / norm
 
 
@@ -110,7 +114,7 @@ def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
         not np.isfinite([first_norm, second_norm]).all()
         or np.any(np.minimum(first_norm, second_norm) < ROT6D_MIN_BASIS_NORM)
     ):
-        raise ValueError("rot6d contains a zero or unrepresentable basis")
+        raise DegenerateRotationError("rot6d contains a zero or unrepresentable basis")
 
     unit_first = first / first_norm
     orthogonal_second = second - np.sum(second * unit_first, axis=-1, keepdims=True) * unit_first
@@ -119,7 +123,7 @@ def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
         not np.isfinite(orthogonal_norm).all()
         or np.any(orthogonal_norm / second_norm < ROT6D_MIN_ORTHOGONAL_RATIO)
     ):
-        raise ValueError("rot6d contains a near-collinear basis")
+        raise DegenerateRotationError("rot6d contains a near-collinear basis")
     unit_second = orthogonal_second / orthogonal_norm
     return np.stack((unit_first, unit_second, np.cross(unit_first, unit_second)), axis=-1)
 

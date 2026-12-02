@@ -402,6 +402,20 @@ class RawWriter:
             self.timing_rows = None
 
 
+def _open_raw_h5(path: Path) -> h5py.File:
+    import h5py
+
+    try:
+        return h5py.File(path, "r")
+    except OSError as exc:
+        if exc.errno is None:
+            # HDF5 各版本的截断诊断不同。多读一个字节以确认签名之后就是 EOF。
+            with path.open("rb") as source:
+                if source.read(9) == b"\x89HDF\r\n\x1a\n":
+                    raise RawDataError(f"{path}: HDF5 signature without superblock") from exc
+        raise
+
+
 def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray] | None = None):
     """打开已与 Raw 对齐的标注，可同时核对任务模板。调用方负责关闭文件。"""
     import h5py
@@ -410,7 +424,7 @@ def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray]
 
     path = reader.path / "hoi.h5"
     raw_timing = reader["timing/rows"]
-    annotations = h5py.File(path, "r")
+    annotations = _open_raw_h5(path)
     try:
         transform = annotations.get("base_from_camera")
         if not isinstance(transform, h5py.Dataset) or transform.shape != (4, 4):
@@ -504,7 +518,7 @@ class RawReader:
         self.video_container: av.container.InputContainer | None = None
         self.dataset_cache: dict[str, h5py.Dataset] = {}
         self._hoi_file = None
-        self.data_file = h5py.File(self.path / "data.h5", "r")
+        self.data_file = _open_raw_h5(self.path / "data.h5")
         try:
             _termination_reason(self.meta.get("termination_reason"), self.path)
             rows = self.data_file["timing/rows"]

@@ -34,6 +34,17 @@ class OperatorActionResult:
     value: bool | None = None
 
 
+@dataclass
+class _OperatorPoll:
+    callback: Callable[[], bool] | None
+    interrupted: bool = False
+
+    def __call__(self) -> bool:
+        requested = self.callback is not None and bool(self.callback())
+        self.interrupted = self.interrupted or requested
+        return requested
+
+
 class OperatorActions:
     def __init__(self, robot: Robot, environment: EnvironmentConfig):
         self._robot = robot
@@ -42,10 +53,11 @@ class OperatorActions:
     def home(
         self, cancel_epoch: int, *, poll_operator: Callable[[], bool] | None = None,
     ) -> OperatorActionResult:
+        poll = _OperatorPoll(poll_operator)
         try:
             home_robot(
                 self._robot, environment=self._environment,
-                cancel_epoch=cancel_epoch, poll_operator=poll_operator,
+                cancel_epoch=cancel_epoch, poll_operator=poll,
             )
         except (HomeConfigurationError, HomePathRejected) as exc:
             self._robot.check_health()
@@ -53,7 +65,7 @@ class OperatorActions:
         except (FeedbackUnavailable, HomeTimeout) as exc:
             return OperatorActionResult(OperatorActionStatus.UNAVAILABLE, error=exc)
         except OperationCancelled as exc:
-            return self._cancelled(cancel_epoch, exc)
+            return self._cancelled(cancel_epoch, exc, operator_interrupted=poll.interrupted)
         return OperatorActionResult(OperatorActionStatus.COMPLETED)
 
     def calibrate_tactile(
@@ -61,15 +73,19 @@ class OperatorActions:
     ) -> OperatorActionResult:
         if not self._robot.hand_config.enabled:
             return OperatorActionResult(OperatorActionStatus.UNSUPPORTED)
+        poll = _OperatorPoll(poll_operator)
         try:
             value = self._robot.calibrate_tactile(
-                no_contact=True, cancel_epoch=cancel_epoch, poll_operator=poll_operator,
+                no_contact=True, cancel_epoch=cancel_epoch, poll_operator=poll,
             )
         except OperationCancelled as exc:
-            return self._cancelled(cancel_epoch, exc)
+            return self._cancelled(cancel_epoch, exc, operator_interrupted=poll.interrupted)
         return OperatorActionResult(OperatorActionStatus.COMPLETED, value=value)
 
-    def _cancelled(self, cancel_epoch: int, error: OperationCancelled) -> OperatorActionResult:
-        if not self._robot.operation_cancelled(cancel_epoch):
-            raise error
-        return OperatorActionResult(OperatorActionStatus.CANCELLED, error=error)
+    def _cancelled(
+        self, cancel_epoch: int, error: OperationCancelled, *, operator_interrupted: bool,
+    ) -> OperatorActionResult:
+        # operation_cancelled 先检查健康状态；这里仅复查授权，不再消费操作者输入。
+        if self._robot.operation_cancelled(cancel_epoch) or operator_interrupted:
+            return OperatorActionResult(OperatorActionStatus.CANCELLED, error=error)
+        raise error

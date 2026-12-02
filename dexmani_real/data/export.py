@@ -5,8 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import sys
 import tempfile
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
@@ -352,7 +352,7 @@ def export_zarr(
     rejected: list[dict[str, str]] = []
     try:
         for index, episode in enumerate(selected):
-            if progress_callback:
+            if progress_callback is not None:
                 progress_callback(index, len(selected))
             offset = ends[-1] if ends else 0
             try:
@@ -405,21 +405,24 @@ def export_zarr(
         root.attrs.update(**selection, source_episodes=sources, source_row_ranges=ranges, data_processing=metadata)
         root.create_group("meta").create_dataset("episode_ends", data=np.asarray(ends, dtype=np.int64))
         publish(staging, target)
-        if progress_callback:
-            progress_callback(len(selected), len(selected))
-        return {
-            "path": str(target), "source_count": len(set(sources)), "episode_count": len(ends),
-            "total_frames": ends[-1], **selection,
-        }
-    finally:
-        failure = sys.exc_info()[1]
+    except BaseException:
         try:
-            if staging.exists():
-                shutil.rmtree(staging)
+            shutil.rmtree(staging)
         except OSError:
-            if failure is None:
-                raise
             logger.exception("export staging cleanup also failed: %s", staging)
+        raise
+
+    if progress_callback is not None:
+        try:
+            progress_callback(len(selected), len(selected))
+        except CancelledError:
+            raise
+        except Exception:
+            logger.warning("Published %s but final progress notification failed", target, exc_info=True)
+    return {
+        "path": str(target), "source_count": len(set(sources)), "episode_count": len(ends),
+        "total_frames": ends[-1], **selection,
+    }
 
 
 def create_store(store, camera, *, specs, control_hz, task_name):

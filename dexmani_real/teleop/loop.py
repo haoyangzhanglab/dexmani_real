@@ -21,6 +21,7 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
 )
+from dexmani_real.robot.home import HomePathRejected
 from dexmani_real.runtime.keyboard import TERMINAL_KEY_PRIORITY
 from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
@@ -383,7 +384,10 @@ class TeleopLoop:
             elif result.status is OperatorActionStatus.CANCELLED:
                 logger.info("HOME cancelled: %s", result.error)
             elif result.status is OperatorActionStatus.REJECTED:
-                logger.warning("本次 HOME 未完成：%s", result.error)
+                if isinstance(result.error, HomePathRejected):
+                    logger.warning("机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 H。", result.error)
+                else:
+                    logger.warning("本次 HOME 未完成：%s", result.error)
             elif result.status is OperatorActionStatus.COMPLETED:
                 logger.info("已回初始位。")
                 self.audio.play("home_done")

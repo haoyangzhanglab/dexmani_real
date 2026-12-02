@@ -7,6 +7,7 @@ python scripts/export_zarr.py episodes/pick_place_toy --fields point_cloud actio
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from collections.abc import Sequence
@@ -107,12 +108,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()
-    with tqdm(desc="Raw to canonical Zarr", unit="episode", file=sys.stderr) as progress:
+    progress = tqdm(desc="Raw to canonical Zarr", unit="episode", file=sys.stderr)
 
-        def update_progress(completed, total):
-            progress.total = total
-            progress.update(completed - progress.n)
+    def update_progress(completed, total):
+        progress.total = total
+        progress.update(completed - progress.n)
 
+    result = None
+    try:
         result = export_zarr(
             args.input_root,
             output_path,
@@ -121,15 +124,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             exclude=tuple(args.exclude),
             progress_callback=update_progress,
         )
-    print(
-        f"{result['path']}: {result['source_count']} sources, "
-        f"{result['episode_count']} segments, {result['total_frames']} frames",
-        file=sys.stderr,
-    )
-    print(
-        f"Rejected {len(result['rejected_episodes'])}; "
-        f"explicitly excluded {len(result['excluded_episodes'])}.", file=sys.stderr,
-    )
+    finally:
+        try:
+            progress.close()
+            if result is not None:
+                print(
+                    f"{result['path']}: {result['source_count']} sources, "
+                    f"{result['episode_count']} segments, {result['total_frames']} frames\n"
+                    f"Rejected {len(result['rejected_episodes'])}; "
+                    f"explicitly excluded {len(result['excluded_episodes'])}.",
+                    file=sys.stderr, flush=True,
+                )
+        except (OSError, ValueError):
+            logging.getLogger("dexmani_real.export_zarr").warning(
+                "Could not finish terminal output for %s", output_path, exc_info=True,
+            )
     return 0
 
 

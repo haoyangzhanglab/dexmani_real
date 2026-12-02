@@ -1,6 +1,6 @@
 import logging
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -54,7 +54,7 @@ def test_home_delegates(actions, home, robot, runtime):
     poll = Mock()
     result = actions.home(7, poll_operator=poll)
     assert result == OperatorActionResult(OperatorActionStatus.COMPLETED)
-    home.assert_called_once_with(robot, environment=runtime.environment, cancel_epoch=7, poll_operator=poll)
+    home.assert_called_once_with(robot, environment=runtime.environment, cancel_epoch=7, poll_operator=ANY)
 
 
 @pytest.mark.parametrize("error_type", [HomeConfigurationError, HomePathRejected])
@@ -77,7 +77,7 @@ def test_home_unavailable_leaves_recovery_to_caller(actions, home, robot, error_
 
 @pytest.mark.parametrize("action", ["home", "calibrate_tactile"])
 @pytest.mark.parametrize("revoked", [False, True])
-def test_cancellation_requires_revoked_authority(actions, home, robot, action, revoked):
+def test_cancellation_without_poll_requires_revoked_authority(actions, home, robot, action, revoked):
     error = OperationCancelled("stopped")
     home.side_effect = error
     robot.calibrate_tactile = Mock(side_effect=error)
@@ -91,6 +91,46 @@ def test_cancellation_requires_revoked_authority(actions, home, robot, action, r
         with pytest.raises(OperationCancelled) as caught:
             getattr(actions, action)(epoch)
         assert caught.value is error
+    robot.check_health.assert_called_once_with()
+
+
+@pytest.mark.parametrize("action", ["home", "calibrate_tactile"])
+@pytest.mark.parametrize(("replies", "revoked", "unhealthy"), [
+    ((True,), False, False),
+    ((True, False), False, False),
+    ((False,), True, False),
+    ((False,), False, False),
+    ((True,), False, True),
+], ids=["operator", "earlier_operator_request", "authority", "unexpected", "health_failure"])
+def test_polled_cancellation(actions, home, robot, action, replies, revoked, unhealthy):
+    poll = Mock(side_effect=replies)
+    epoch = robot.motion.cancel_epoch
+    cancelled = OperationCancelled("operation stopped")
+    fault = RobotError("lost arm")
+    robot.check_health = Mock(side_effect=fault if unhealthy else None)
+
+    def interrupt(*args, poll_operator, **kwargs):
+        for reply in replies:
+            assert poll_operator() is reply
+        if revoked:
+            robot.motion.request_stop()
+        raise cancelled
+
+    home.side_effect = interrupt
+    robot.calibrate_tactile = Mock(side_effect=interrupt)
+    operation = getattr(actions, action)
+    if unhealthy:
+        with pytest.raises(RobotError) as caught:
+            operation(epoch, poll_operator=poll)
+        assert caught.value is fault
+    elif any(replies) or revoked:
+        result = operation(epoch, poll_operator=poll)
+        assert result.status is OperatorActionStatus.CANCELLED and result.error is cancelled
+    else:
+        with pytest.raises(OperationCancelled) as caught:
+            operation(epoch, poll_operator=poll)
+        assert caught.value is cancelled
+    assert poll.call_count == len(replies)
     robot.check_health.assert_called_once_with()
 
 
@@ -121,7 +161,7 @@ def test_calibration_preserves_value(actions, robot, value):
     assert actions.calibrate_tactile(7, poll_operator=poll) == OperatorActionResult(
         OperatorActionStatus.COMPLETED, value=value,
     )
-    robot.calibrate_tactile.assert_called_once_with(no_contact=True, cancel_epoch=7, poll_operator=poll)
+    robot.calibrate_tactile.assert_called_once_with(no_contact=True, cancel_epoch=7, poll_operator=ANY)
 
 
 def test_calibration_disabled(actions, robot):
@@ -136,25 +176,44 @@ def test_calibration_enabled_without_device(actions):
         actions.calibrate_tactile(7)
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_teleop_home_unavailable_polls_terminal_keys(runtime, robot, home, caplog, interrupted):
-    keyboard = Mock()
-    loop = TeleopLoop(
+@pytest.fixture
+def teleop_loop(runtime, robot):
+    return TeleopLoop(
         SessionState(motion=robot.motion), runtime, robot, control_dt_ns=1, task_label=None,
         sensors=None, controller=None, recording_dir=None, max_duration_s=None,
-        keyboard=keyboard, audio=Mock(),
+        keyboard=Mock(), audio=Mock(),
     )
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_teleop_home_unavailable_polls_terminal_keys(teleop_loop, runtime, robot, home, caplog, interrupted):
     epoch = robot.motion.cancel_epoch
-    keyboard.accept_operation.return_value = epoch
+    teleop_loop.keyboard.accept_operation.return_value = epoch
     # A terminal command may arrive while HOME finishes stopping.
-    keyboard.poll.side_effect = [([], False), (["s"] if interrupted else [], True), ([], True)]
+    teleop_loop.keyboard.poll.side_effect = [([], False), (["s"] if interrupted else [], True), ([], True)]
     home.side_effect = FeedbackUnavailable("stale")
     with caplog.at_level(logging.INFO):
-        assert loop.handle_operator_command("h")
+        assert teleop_loop.handle_operator_command("h")
     home.assert_called_once_with(robot, environment=runtime.environment, cancel_epoch=epoch,
-                                 poll_operator=loop.poll_terminal_keys)
+                                 poll_operator=ANY)
     assert ("HOME cancelled: stale" if interrupted else "本次 HOME 未完成：stale") in caplog.messages
-    loop.audio.play.assert_called_once_with("home")
+    teleop_loop.audio.play.assert_called_once_with("home")
+
+
+@pytest.mark.parametrize(("error", "warning"), [
+    (HomePathRejected("collision"), "机械臂 HOME 路径不可行（collision）。可使用 Jog 手动调整姿态后再次按 H。"),
+    (HomeConfigurationError("configuration"), "本次 HOME 未完成：configuration"),
+])
+def test_teleop_home_rejection_guidance(teleop_loop, robot, home, caplog, error, warning):
+    teleop_loop.keyboard.accept_operation.return_value = robot.motion.cancel_epoch
+    teleop_loop.keyboard.poll.return_value = ([], True)
+    home.side_effect = error
+    with caplog.at_level(logging.WARNING):
+        assert teleop_loop.handle_operator_command("h")
+    assert caplog.messages == [warning]
+    teleop_loop.audio.play.assert_called_once_with("home")
+    assert robot.motion.accepts_operations and robot.motion.stop_signal.is_set()
+    assert teleop_loop.episode_cancel_epoch is None
 
 
 @pytest.mark.parametrize("interrupted", [False, True])

@@ -15,7 +15,12 @@ from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_refer
 from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.deployment.scheduler import ActionScheduler
-from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
+from dexmani_real.geometry.pose import (
+    EEF_POSE_DIM,
+    DegenerateRotationError,
+    Pose,
+    rot6d_to_quat_wxyz,
+)
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.commands import (
     COMMAND_LEASE_NS,
@@ -25,6 +30,7 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
     arm_reference_from_feedback,
+    validate_hand_target,
 )
 from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.robot.xhand.feedback import expire_tactile
@@ -46,6 +52,9 @@ from dexmani_real.utils.log import error_detail
 logger = logging.getLogger(__name__)
 
 HOLD_REFRESH_S = 1.0
+# XHand 额定范围内 |q| < 2 rad，最大 float32 间距为 2⁻²³ rad。
+# 给训练目标转型和仿射反归一化留两个间距，覆盖 DDIM 构造例的 1.49e-7 rad 端点误差。
+MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
 
 
 def utc_now():
@@ -411,20 +420,33 @@ class Rollout:
             return True
         return False
 
+    def _model_hand_target(self, hand):
+        mapper = self.action_mapper
+        if not mapper.hand_enabled:
+            return hand
+        lower, upper = mapper.hand_lower, mapper.hand_upper
+        target = validate_hand_target(hand, lower - MODEL_HAND_ROUNDOFF_RAD, upper + MODEL_HAND_ROUNDOFF_RAD)
+        return np.where(target < lower, lower, np.where(target > upper, upper, target))
+
     def prepare_command(self, action, row) -> tuple[RobotCommand, np.ndarray | None] | None:
         anchor = None
         try:
             if self.policy_info.action_mode == "joint":
-                decoded = self.action_mapper.map_joint(action[:ARM_DOF], action[ARM_DOF:])
+                decoded = self.action_mapper.map_joint(action[:ARM_DOF], self._model_hand_target(action[ARM_DOF:]))
             else:
-                pose = Pose(action[:3], rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM]))
+                try:
+                    rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
+                except DegenerateRotationError as exc:
+                    self.stop(f"action_rejected: {exc}")
+                    return None
+                pose = Pose(action[:3], rotation)
                 reference = prepare_reference(
                     self.action_mapper.solver, self.ik_reference, row.arm["qpos"][0],
                     control_ns=time.monotonic_ns(),
                     period_s=self.runtime.execution.control_dt_s,
                 )
                 _, _, anchor, _ = reference
-                decoded = self.action_mapper.map_eef(pose, action[EEF_POSE_DIM:], reference)
+                decoded = self.action_mapper.map_eef(pose, self._model_hand_target(action[EEF_POSE_DIM:]), reference)
         except (IKReferenceError, HandTargetRejected) as exc:
             self.stop(str(exc))
             return None
