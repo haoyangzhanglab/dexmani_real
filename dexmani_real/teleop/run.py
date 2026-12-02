@@ -287,7 +287,8 @@ def initialize_teleop(loop, ctx, *, cancel_epoch) -> None:
         raise OperationCancelled("teleop startup cancelled")
     print(
         "就绪：B 空闲时开始新段 | S/C 保存结束本段 | D 丢弃本段 | "
-        "Q 第一次提示，第二次保存并退出 | Esc 急停 | H 空闲时先手后臂回位 | "
-        "T 空闲且确认五指无接触时校准触觉。",
+        "Q 第一次提示，第二次保存并退出 | Esc 急停 | "
+        + ("H 空闲时先手后臂回位 | T 空闲且确认五指无接触时校准触觉。"
+           if loop.runtime.hand.enabled else "H 空闲时机械臂回位。"),
         flush=True,
     )

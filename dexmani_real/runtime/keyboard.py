@@ -22,6 +22,14 @@ JOG_KEY_PAIRS = (
 )
 JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
 OPERATION_KEYS = frozenset({"b", "h", "r", "t", "space", "enter", "backspace", "x"})
+TERMINAL_KEY_PRIORITY = (
+    "esc",
+    "q",
+    "d",
+    "s",
+    "c",
+)
+TERMINAL_KEYS = frozenset(TERMINAL_KEY_PRIORITY)
 
 
 def suppress_terminal_echo():

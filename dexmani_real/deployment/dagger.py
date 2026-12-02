@@ -16,13 +16,14 @@ from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import robot_recording_parameters
 from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.rollout import HOLD_REFRESH_S, Rollout
-from dexmani_real.deployment.session import TERMINAL_KEYS, PolicySession
+from dexmani_real.deployment.session import PolicySession
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HandTargetRejected,
     RobotCommand,
 )
 from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
+from dexmani_real.runtime.keyboard import TERMINAL_KEYS
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
     ObservationNeeds,

@@ -38,25 +38,17 @@ from dexmani_real.deployment.rollout import EpisodeResult, Rollout, utc_now
 from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.perception.hoi import load_hoi_task, prepare_tracking_config
 from dexmani_real.perception.pointcloud import pointcloud_metadata
-from dexmani_real.robot.commands import (
-    FeedbackUnavailable,
-    HomeTimeout,
-    OperationCancelled,
-)
-from dexmani_real.robot.home import (
-    HomeConfigurationError,
-    HomePathRejected,
-    home_robot,
-)
+from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
-from dexmani_real.runtime.keyboard import Keyboard
+from dexmani_real.runtime.keyboard import TERMINAL_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import (
     POINTCLOUD_READY_TIMEOUT_S,
     BackgroundShutdownTimeout,
     SensorWorkers,
     close_runtime,
 )
+from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
 from dexmani_real.runtime.state import (
     RunEndReason,
     SessionState,
@@ -70,7 +62,6 @@ from dexmani_real.utils.log import configure_logging, error_detail
 from dexmani_real.utils.table_plane import load_table_plane, resolve_table_plane_path
 
 logger = logging.getLogger(__name__)
-TERMINAL_KEYS = frozenset({"s", "c", "d", "q", "esc"})
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -320,6 +311,7 @@ class PolicySession:
             check_services=self.check_services,
             hand_tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile,
         )
+        self.operator_actions = OperatorActions(self.robot, self.runtime.environment)
 
     def _create_sensor_channels(self, ctx, **kwargs):
         return SensorChannels(ctx, **kwargs)
@@ -486,7 +478,6 @@ class PolicySession:
         )
 
     def handle_command_batch(self, signals: Sequence[str]) -> int | None:
-        robot = cast(Robot, self.robot)
         stop_keys = TERMINAL_KEYS.intersection(signals)
         if stop_keys:
             if self.episode is not None:
@@ -514,15 +505,13 @@ class PolicySession:
                     continue
                 if not self.runtime_state.motion.operation_current(cancel_epoch):
                     continue
-                try:
+                if self.runtime.hand.enabled:
                     logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
-                    robot.calibrate_tactile(
-                        no_contact=True,
-                        cancel_epoch=cancel_epoch,
-                    )
-                except OperationCancelled as exc:
-                    robot.check_health()
-                    logger.info("%s", exc)
+                result = self.operator_actions.calibrate_tactile(cancel_epoch)
+                if result.status is OperatorActionStatus.UNSUPPORTED:
+                    logger.info("T ignored: hand is disabled")
+                elif result.status is OperatorActionStatus.CANCELLED:
+                    logger.info("%s", result.error)
                 return None
         return None
 
@@ -538,29 +527,20 @@ class PolicySession:
         # HOME 只由已完成设备初始化的待命循环调用。
         robot = cast(Robot, self.robot)
         logger.info("正在回初始位…")
-        try:
-            home_robot(
-                robot,
-                environment=self.runtime.environment,
-                cancel_epoch=cancel_epoch,
-            )
-        except (FeedbackUnavailable, HomeTimeout) as exc:
+        result = self.operator_actions.home(cancel_epoch)
+        if result.status is OperatorActionStatus.UNAVAILABLE:
             # 底层 HOME 已确认停止；这里检查硬故障并保留操作指令优先级。
             robot.check_health()
             self.poll_operator()
             if not self.runtime_state.motion.operation_current(cancel_epoch):
-                logger.info("回初始位已中断：%s", exc)
+                logger.info("回初始位已中断：%s", result.error)
             else:
-                logger.warning("本次 HOME 未完成：%s", exc)
-        except OperationCancelled as exc:
-            robot.check_health()
-            if self.runtime_state.motion.operation_current(cancel_epoch):
-                raise
-            logger.info("回初始位已中断：%s", exc)
-        except (HomeConfigurationError, HomePathRejected) as exc:
-            robot.check_health()
-            logger.warning("本次 HOME 未完成：%s", exc)
-        else:
+                logger.warning("本次 HOME 未完成：%s", result.error)
+        elif result.status is OperatorActionStatus.CANCELLED:
+            logger.info("回初始位已中断：%s", result.error)
+        elif result.status is OperatorActionStatus.REJECTED:
+            logger.warning("本次 HOME 未完成：%s", result.error)
+        elif result.status is OperatorActionStatus.COMPLETED:
             logger.info("已回初始位，按 B 开始。")
         return True
 

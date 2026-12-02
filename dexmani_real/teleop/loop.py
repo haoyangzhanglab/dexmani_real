@@ -18,15 +18,10 @@ from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
     HandCommandUnconfirmed,
-    HomeTimeout,
     OperationCancelled,
     RobotCommand,
 )
-from dexmani_real.robot.home import (
-    HomeConfigurationError,
-    HomePathRejected,
-    home_robot,
-)
+from dexmani_real.runtime.keyboard import TERMINAL_KEY_PRIORITY
 from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
@@ -38,6 +33,7 @@ from dexmani_real.runtime.observation import (
     joints_sampled_since,
     read_observation,
 )
+from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.teleop.tracking import (
     VR_RECOVERY_SAMPLES,
@@ -68,6 +64,7 @@ class TeleopLoop:
         self.runtime_state = runtime_state
         self.runtime = runtime
         self.robot = robot
+        self.operator_actions = OperatorActions(robot, runtime.environment)
         self.sensors = sensors
         self.capture_needs = (
             replace(RAW_RECORDING_NEEDS, vr=True)
@@ -171,11 +168,7 @@ class TeleopLoop:
         return self.poll_terminal_keys() or not self.runtime_state.motion.accepts_operations
 
     def poll_terminal_keys(self) -> bool:
-        commands = self.keyboard.poll(timeout=0)[0]
-        terminal = tuple(event for event in commands if event in ("esc", "q", "s", "c", "d"))
-        if terminal:
-            self.handle_commands(terminal)
-        return bool(terminal)
+        return self._handle_terminal_command(self.keyboard.poll(timeout=0)[0])
 
     def check_vr_connection(self) -> bool:
         if self.sensors.channels.vr_connection_epoch.value == self.episode_vr_epoch:
@@ -349,25 +342,22 @@ class TeleopLoop:
         return False
 
     def _calibrate_tactile(self, expected_cancel_epoch):
-        if not self.runtime.hand.enabled:
+        if self.robot.hand_config.enabled:
+            if (
+                self.episode_cancel_epoch is not None or self.recording.recorder is not None
+                or not self.runtime_state.motion.operation_current(expected_cancel_epoch)
+            ):
+                logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
+                return False
+            logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
+        result = self.operator_actions.calibrate_tactile(
+            expected_cancel_epoch, poll_operator=self.poll_terminal_keys,
+        )
+        if result.status is OperatorActionStatus.UNSUPPORTED:
             logger.info("T ignored: hand is disabled")
             return False
-        if (
-            self.episode_cancel_epoch is not None or self.recording.recorder is not None
-            or not self.runtime_state.motion.operation_current(expected_cancel_epoch)
-        ):
-            logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
-            return False
-        try:
-            logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
-            self.robot.calibrate_tactile(
-                no_contact=True,
-                cancel_epoch=expected_cancel_epoch,
-                poll_operator=self.poll_terminal_keys,
-            )
-        except OperationCancelled as exc:
-            self.robot.check_health()
-            logger.info("%s", exc)
+        if result.status is OperatorActionStatus.CANCELLED:
+            logger.info("%s", result.error)
         return True
 
     def _run_home(self, expected_cancel_epoch):
@@ -382,40 +372,35 @@ class TeleopLoop:
         if not self.poll_blocking_commands():
             logger.info("正在回初始位…")
             self.audio.play("home")
-            try:
-                home_robot(
-                    self.robot,
-                    environment=self.runtime.environment,
-                    cancel_epoch=expected_cancel_epoch,
-                    poll_operator=self.poll_terminal_keys,
-                )
-            except (FeedbackUnavailable, HomeTimeout) as exc:
+            result = self.operator_actions.home(expected_cancel_epoch, poll_operator=self.poll_terminal_keys)
+            if result.status is OperatorActionStatus.UNAVAILABLE:
                 # 组合 HOME 已完成停止收尾。
                 interrupted = self.poll_blocking_commands()
                 if interrupted or not self.runtime_state.motion.operation_current(expected_cancel_epoch):
-                    logger.info("HOME cancelled: %s", exc)
+                    logger.info("HOME cancelled: %s", result.error)
                 else:
-                    logger.warning("本次 HOME 未完成：%s", exc)
-            except OperationCancelled as exc:
-                self.robot.check_health()
-                if self.runtime_state.motion.operation_current(expected_cancel_epoch):
-                    raise
-                logger.info("HOME cancelled: %s", exc)
-            except (HomeConfigurationError, HomePathRejected) as exc:
-                self.robot.check_health()
-                logger.warning("本次 HOME 未完成：%s", exc)
-            else:
+                    logger.warning("本次 HOME 未完成：%s", result.error)
+            elif result.status is OperatorActionStatus.CANCELLED:
+                logger.info("HOME cancelled: %s", result.error)
+            elif result.status is OperatorActionStatus.REJECTED:
+                logger.warning("本次 HOME 未完成：%s", result.error)
+            elif result.status is OperatorActionStatus.COMPLETED:
                 logger.info("已回初始位。")
                 self.audio.play("home_done")
         self.poll_blocking_commands()
         return True
 
-    def handle_commands(self, commands: Sequence[str]):
+    def _handle_terminal_command(self, commands: Sequence[str]) -> bool:
         # 回调已登记丢弃并请求停止，这里只选择结束原因。
-        for terminal in ("esc", "q", "d", "s", "c"):
+        for terminal in TERMINAL_KEY_PRIORITY:
             if terminal in commands:
                 self.handle_operator_command(terminal)
-                return
+                return True
+        return False
+
+    def handle_commands(self, commands: Sequence[str]):
+        if self._handle_terminal_command(commands):
+            return
         for event in commands:
             if self.handle_operator_command(event):
                 break

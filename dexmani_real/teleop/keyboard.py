@@ -17,15 +17,12 @@ from dexmani_real.control.ik import (
 )
 from dexmani_real.geometry.pose import Pose, quat_multiply
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
-from dexmani_real.robot.home import (
-    HomeConfigurationError,
-    HomePathRejected,
-    home_robot,
-)
+from dexmani_real.robot.home import HomeConfigurationError
 from dexmani_real.robot.system import Robot, validate_robot_config
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
+from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
 from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.teleop_timing import TeleopTiming
 from dexmani_real.utils.log import configure_logging
@@ -83,6 +80,7 @@ class KeyboardTeleop:
             self.runtime.arm, self.runtime.hand, motion=self.motion,
             check_services=self.check_services, timing=timing,
         )
+        self.operator_actions = OperatorActions(self.robot, self.runtime.environment)
 
         self.keys = Keyboard(
             motion=self.motion,
@@ -202,23 +200,20 @@ class KeyboardTeleop:
             self.motion.stop_signal.set()
         logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
 
-        try:
-            home_robot(
-                self.robot,
-                environment=self.runtime.environment,
-                cancel_epoch=cancel_epoch,
-            )
-        except HomeConfigurationError as exc:
-            self.robot.check_health()
-            logger.warning("本次 HOME 未完成：%s", exc)
-        except HomePathRejected as exc:
-            self.robot.check_health()
-            logger.warning(
-                "机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 R。",
-                exc,
-            )
-        else:
+        result = self.operator_actions.home(cancel_epoch)
+        if result.status is OperatorActionStatus.COMPLETED:
             logger.info("HOME completed")
+        elif result.status is OperatorActionStatus.REJECTED:
+            if isinstance(result.error, HomeConfigurationError):
+                logger.warning("本次 HOME 未完成：%s", result.error)
+            else:
+                logger.warning(
+                    "机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 R。",
+                    result.error,
+                )
+        else:
+            assert result.error is not None
+            raise result.error
         if not self.motion.operation_current(cancel_epoch):
             return
         self.prepare_jog(cancel_epoch)
