@@ -196,6 +196,7 @@ class DaggerRollout(Rollout):
         logger.info("已提交臂手位置保持，等待停稳和 VR 锚定。")
 
     def _reset_settling(self):
+        self.controller.hand_retargeter.reset_landmark_filter()
         self.anchor_estimate = None
         self.stable_samples = 0
         if self.recovery_wrist_times is not None:
@@ -342,10 +343,12 @@ class DaggerRollout(Rollout):
         config = self.controller.config
         if self.phase == "TAKEOVER_PENDING":
             previous = self.anchor_estimate
-            estimate, _ = self.controller.hand_retargeter.anchor_step(
+            estimate = self.controller.hand_retargeter.anchor_step(
                 row.vr["landmarks"],
                 previous,
                 self.runtime.execution.control_dt_s,
+                filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
+                sequence_id=int(row.vr["landmarks_sequence_id"]),
             )
             if estimate is None:
                 self._reset_settling()

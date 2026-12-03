@@ -87,7 +87,12 @@ def run_teleop(
         if timing_output is not None else None
     )
     if timing is not None:
-        timing.metadata.update(record=record, hand_enabled=runtime.hand.enabled, **asdict(runtime.teleop))
+        timing.metadata.update(
+            record=record,
+            hand_enabled=runtime.hand.enabled,
+            hand_retargeting=asdict(runtime.hand_retargeting) if runtime.hand.enabled else None,
+            **asdict(runtime.teleop),
+        )
     hand_retargeter = None
     if runtime.hand.enabled:
         from dexmani_real.teleop.retargeting.solver import HandRetargeter

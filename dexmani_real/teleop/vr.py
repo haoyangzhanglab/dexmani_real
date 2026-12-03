@@ -18,6 +18,7 @@ from dexmani_real.geometry.pose import (
     Pose,
 )
 from dexmani_real.robot.commands import hand_reference_from_feedback
+from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
 from dexmani_real.teleop.retargeting.landmarks import prepare_landmarks
 from dexmani_real.utils.timing import optional_diagnostic
 
@@ -28,6 +29,7 @@ class VRTarget:
     ik_anchor: np.ndarray
     discarded_position_m: np.ndarray
     retarget_qpos: np.ndarray | None
+    filter_state: HandLandmarkFilterState | None = None
 
 
 class WristMapping:
@@ -108,6 +110,8 @@ class VRController:
         self.relative_hand_anchor = None
         self.wrist = None
         self.ik_reference = None
+        if self.hand_retargeter is not None:
+            self.hand_retargeter.reset_landmark_filter()
 
     def reset(self, row, *, hand_target=None, relative_hand_reference=None):
         self.clear()
@@ -159,21 +163,24 @@ class VRController:
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
             control_ns=row.control_timestamp_ns, timing=self.timing,
         )
-        hand = retarget_qpos = None
+        hand = retarget_qpos = filter_state = None
         retargeter = self.hand_retargeter
         if retargeter is not None:
             with self._solver_timing(
                 "hand_retarget", on_secondary_interrupt, control_ns=row.control_timestamp_ns, succeeded=False,
             ) as trace:
                 relative = self.relative_hand_anchor
-                retarget_qpos, reason = retargeter.retarget(
+                retarget_qpos, error, filter_state = retargeter.propose_target(
                     row.vr["landmarks"], timestamp_ns=control_ns,
                     anchor=None if relative is None else (relative[1], relative[2]),
+                    filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
+                    sequence_id=int(row.vr["landmarks_sequence_id"]),
                 )
                 hand = retarget_qpos
                 if relative is not None and hand is not None:
                     robot_origin, human_origin, _ = relative
                     hand = np.clip(robot_origin + (hand - human_origin), *retargeter.limits.T)
+                reason = (str(error) or type(error).__name__) if error is not None else None
                 trace.update(succeeded=hand is not None, rejection_reason=reason)
             if hand is None:
                 return VRTarget(ActionResult(None, None, reason), anchor, discarded_position_m, None)
@@ -192,14 +199,21 @@ class VRController:
                     if self.timing is not None and result.ik_diagnostics is not None else None
                 ),
             )
-        return VRTarget(result, anchor, discarded_position_m, retarget_qpos)
+        return VRTarget(
+            result, anchor, discarded_position_m, retarget_qpos,
+            filter_state if result.arm_qpos is not None else None,
+        )
 
     def commit(self, command, target: VRTarget, *, arm_published_ns, submit_end_ns):
         accepted = target.action.arm_qpos is not None
         if self.hand_retargeter is not None:
             # 普通遥操作拒解时可以重新提交上一条完整命令。
             q = target.retarget_qpos if accepted else command.hand_qpos
-            self.hand_retargeter.commit(q, timestamp_ns=submit_end_ns)
+            self.hand_retargeter.commit(
+                q,
+                timestamp_ns=submit_end_ns,
+                filter_state=target.filter_state,
+            )
         self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
         if accepted and target.action.eef_pose is not None:
             assert self.wrist is not None
