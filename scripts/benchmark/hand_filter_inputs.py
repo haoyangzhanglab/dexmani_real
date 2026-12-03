@@ -10,13 +10,13 @@ from scipy.optimize import least_squares
 from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.config.xhand import HandConfig
 from dexmani_real.data.raw import RawReader
-from dexmani_real.teleop.retargeting.landmarks import (
+from dexmani_real.geometry.hand import (
     FINGER_CHAINS,
-    HandCalibration,
     HandGeometryRejected,
     hand_lengths,
     prepare_landmarks,
 )
+from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 
 SYNTHETIC_WRIST_ORIGIN = np.array([0.0065, 0.004, 0.0])

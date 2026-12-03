@@ -6,15 +6,15 @@ from time import perf_counter_ns
 import nlopt
 import numpy as np
 
+from dexmani_real.geometry.hand import (
+    FINGER_CHAINS,
+    HandGeometryRejected,
+)
 from dexmani_real.teleop.retargeting.filtering import (
     MAX_SAMPLE_GAP_NS,
     HandLandmarkFilter,
     OneEuroFilter,
     OneEuroState,
-)
-from dexmani_real.teleop.retargeting.landmarks import (
-    FINGER_CHAINS,
-    HandGeometryRejected,
 )
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 

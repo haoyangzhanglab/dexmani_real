@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -40,35 +40,44 @@ class VRSample:
     landmarks_recv_ts_ns: int = 0
     landmarks_sequence_id: int = 0
 
+    @property
+    def recv_ts_ns(self) -> int:
+        """较早分量决定组合观测的新鲜度。"""
+        if self.landmarks is None:
+            return self.pose_recv_ts_ns
+        return min(self.pose_recv_ts_ns, self.landmarks_recv_ts_ns)
 
-def _finite_vector(value, shape, name):
-    array = np.asarray(value, dtype=np.float64)
-    if array.shape != shape or not np.all(np.isfinite(array)):
-        raise ValueError(f"{name} must be a finite array with shape {shape}")
-    return array
+    def to_flu(self) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        from hand_tracking_sdk import unity_left_to_flu_position
+
+        pose = self.pose
+        position = _finite_vector(
+            unity_left_to_flu_position(pose.x, pose.y, pose.z), (3,), "position"
+        )
+        landmarks = None
+        if self.landmarks is not None:
+            landmarks = _finite_vector(
+                [unity_left_to_flu_position(*point) for point in self.landmarks.points],
+                (21, 3), "landmarks",
+            )
+        return position, rotation_to_flu(pose), landmarks
 
 
-def _pose_to_flu(pose):
-    from hand_tracking_sdk import unity_left_to_flu_position
+def _finite_vector(value, shape: tuple[int, ...], name: str) -> np.ndarray:
+    array = np.asarray(value)
+    if array.shape == shape and array.dtype.kind in "fiu":
+        array = array.astype(np.float64, copy=False)
+        if np.isfinite(array).all():
+            return array
+    raise ValueError(f"{name} must be a finite real array with shape {shape}")
 
-    position = _finite_vector(unity_left_to_flu_position(pose.x, pose.y, pose.z), (3,), "position")
-    return position, rotation_to_flu(pose)
 
-
-def rotation_to_flu(pose):
+def rotation_to_flu(pose: WristPose | HeadPose) -> np.ndarray:
     from hand_tracking_sdk import unity_left_to_flu_rotation
 
     # SDK 基变换会把零四元数变成单位姿态，必须先检查原始输入。
     qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
     return xyzw_to_wxyz(unity_left_to_flu_rotation(qx, qy, qz, qw))
-
-
-def _landmarks_to_flu(points):
-    from hand_tracking_sdk import unity_left_to_flu_position
-
-    return _finite_vector(
-        [unity_left_to_flu_position(*point) for point in points], (21, 3), "landmarks"
-    )
 
 
 def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
@@ -89,20 +98,16 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
             if event is None:
                 continue
             try:
-                wrist_pos, wrist_quat = _pose_to_flu(event.pose)
-                landmarks = empty_landmarks if event.landmarks is None else _landmarks_to_flu(event.landmarks.points)
+                wrist_pos, wrist_quat, landmarks = event.to_flu()
             except ValueError as exc:
                 logger.warning("Invalid VR hand frame rejected: %s", exc)
                 continue
-            recv_ts_ns = event.pose_recv_ts_ns
-            if event.landmarks is not None:
-                recv_ts_ns = min(recv_ts_ns, event.landmarks_recv_ts_ns)
             # IPC 写入失败属于 worker 故障，不能当作坏包跳过。
             shared.vr_ring.write(
                 wrist_pos=wrist_pos,
                 wrist_quat_wxyz=wrist_quat,
-                landmarks=landmarks,
-                recv_ts_ns=recv_ts_ns,
+                landmarks=empty_landmarks if landmarks is None else landmarks,
+                recv_ts_ns=event.recv_ts_ns,
                 wrist_recv_ts_ns=event.pose_recv_ts_ns,
                 landmarks_recv_ts_ns=event.landmarks_recv_ts_ns,
                 wrist_sequence_id=event.wrist_sequence_id,
@@ -113,10 +118,10 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
 
 
 def iter_vr_events(
-    config: VRConfig, *, source: Literal["hand", "wrist", "head"], running,
+    config: VRConfig, *, source: Literal["hand", "wrist", "head"], running: Callable[[], bool],
     status: VRReceiveStatus | None = None,
 ) -> Generator[VRSample | TransportDisconnectedError | None, None, None]:
-    """每次有限读取后返回采样、断开或 None，保留数据首次接收时刻。"""
+    """逐行返回采样、断开或 None，保留 SDK 的接收时刻。"""
     from hand_tracking_sdk import (
         HandFrame,
         HandFrameAssembler,
@@ -157,7 +162,6 @@ def iter_vr_events(
         return
     with receiver:
         logger.info("VR receiver opened: %s %s:%d", mode.value, config.host, config.port)
-        # 使用有期限的单次读取，空闲连接也能响应退出。
         while running():
             try:
                 line = receiver.recv_line()
@@ -210,7 +214,10 @@ def iter_vr_events(
                 continue
             recv_ts_ns = receiver.last_recv_ts_ns
             if source == "head":
-                yield VRSample(packet.data, recv_ts_ns) if isinstance(packet, HeadPosePacket) else None
+                if isinstance(packet, HeadPosePacket) and packet.side == HandSide.HEAD:
+                    yield VRSample(packet.data, recv_ts_ns)
+                else:
+                    yield None
                 continue
             if packet.side != HandSide.RIGHT:
                 yield None

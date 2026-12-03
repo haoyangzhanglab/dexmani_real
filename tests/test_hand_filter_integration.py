@@ -13,11 +13,14 @@ from test_hand_filter import make_hand
 from dexmani_real.config.real import RealConfig, load_config
 from dexmani_real.control.actions import ActionResult
 from dexmani_real.deployment.dagger import DaggerRollout
+from dexmani_real.geometry.hand import (
+    hand_lengths,
+    prepare_landmarks,
+)
 from dexmani_real.geometry.pose import Pose
 from dexmani_real.robot.commands import HandCommandUnconfirmed
 from dexmani_real.robot.model import XHAND_SDK_JOINT_NAMES
 from dexmani_real.teleop.loop import TeleopLoop
-from dexmani_real.teleop.retargeting.landmarks import hand_lengths, prepare_landmarks
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 from dexmani_real.teleop.tracking import VRPoseRepeatMonitor
 from dexmani_real.teleop.vr import VRController
@@ -395,7 +398,7 @@ def test_raw_replay_admits_batched_packets_and_missing_tactile(monkeypatch):
         ep, points=ep.points[:3], stamps=ep.stamps[:3], ids=ep.ids[:3],
         controls=ep.controls[:3], starts=np.array([0]), initial=ep.initial[:1],
     )
-    from dexmani_real.teleop.retargeting.landmarks import HandGeometryRejected
+    from dexmani_real.geometry.hand import HandGeometryRejected
 
     palm = palm_stream(ep)
     assert replay(ep, palm, None)["errors"] == [None, None, None]

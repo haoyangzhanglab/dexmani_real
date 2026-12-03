@@ -7,49 +7,12 @@ from unittest.mock import MagicMock, Mock
 
 import numpy as np
 import pytest
+from test_hand_filter import make_hand
 
 from dexmani_real.config.sensor import VRConfig
 from dexmani_real.sensor.vr import VRSample, iter_vr_events
 from dexmani_real.sensor.vr_diagnostics import VRStreamDiagnostics
 from scripts import check_quest_stream as preflight
-
-
-def make_hand():
-    points = np.zeros((21, 3), dtype=np.float64)
-    bases = np.array(
-        [
-            [-0.035, 0.035, 0.010],
-            [0.035, 0.035, 0.010],
-            [0.015, 0.010, 0.045],
-            [-0.010, -0.020, 0.040],
-            [-0.035, -0.045, 0.025],
-        ]
-    )
-    lengths = np.tile(np.array([0.030, 0.024, 0.018]), (5, 1))
-    from dexmani_real.teleop.retargeting.landmarks import FINGER_CHAINS
-
-    for finger, chain in enumerate(FINGER_CHAINS):
-        points[chain[0]] = bases[finger]
-        for segment in range(1, 4):
-            direction = np.array([0.0, 0.05 * (finger - 2), 1.0])
-            direction /= np.linalg.norm(direction)
-            points[chain[segment]] = (
-                points[chain[segment - 1]] + lengths[finger, segment - 1] * direction
-            )
-    return points
-
-
-def observe(diag, *, wrist_seq, hand_seq, wrist_ts, hand_ts, now_ns, points=None):
-    return diag.observe(
-        wrist_pos=np.zeros(3),
-        wrist_quat_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
-        landmarks=make_hand() if points is None else points,
-        wrist_recv_ts_ns=wrist_ts,
-        landmarks_recv_ts_ns=hand_ts,
-        wrist_sequence_id=wrist_seq,
-        landmarks_sequence_id=hand_seq,
-        now_ns=now_ns,
-    )
 
 
 @pytest.mark.parametrize("transport", ["udp", "tcp_server", "tcp_client"])
@@ -81,324 +44,13 @@ def test_stream_diagnostics_rejects_invalid_age(age):
         VRStreamDiagnostics(max_age_s=age)
 
 
-def test_stream_diagnostics_counts_updates_gaps_and_skew():
-    diag = VRStreamDiagnostics(max_age_s=0.5)
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_005_000_000,
-        now_ns=1_020_000_000,
-    )
-    assert observe(
-        diag,
-        wrist_seq=2,
-        hand_seq=1,
-        wrist_ts=1_020_000_000,
-        hand_ts=1_005_000_000,
-        now_ns=1_030_000_000,
-    )
-    assert observe(
-        diag,
-        wrist_seq=4,
-        hand_seq=3,
-        wrist_ts=1_060_000_000,
-        hand_ts=1_065_000_000,
-        now_ns=1_080_000_000,
-    )
-    summary = diag.summary()
-    assert summary["frames"] == 3
-    assert summary["wrist_updates"] == 3
-    assert summary["landmark_updates"] == 2
-    assert summary["wrist_sequence_gaps"] == 1
-    assert summary["landmark_sequence_gaps"] == 1
-    assert summary["wrist_landmark_skew_ms"]["p50"] == pytest.approx(5.0)
-
-
-def test_duplicate_component_sequence_does_not_create_interarrival_sample():
-    diag = VRStreamDiagnostics()
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_010_000_000,
-    )
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=2,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_020_000_000,
-        now_ns=1_030_000_000,
-    )
-    summary = diag.summary()
-    assert summary["wrist_updates"] == 1
-    assert summary["landmark_updates"] == 2
-    assert summary["wrist_interarrival_ms"] is None
-    assert summary["landmark_interarrival_ms"]["p50"] == pytest.approx(20.0)
-
-
-def test_invalid_geometry_does_not_advance_sequence_state():
-    diag = VRStreamDiagnostics()
-    bad = make_hand()
-    bad[4] = bad[3]
-    assert not observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_010_000_000,
-        points=bad,
-    )
-    assert diag.invalid_frames == 1
-    assert diag.wrist_updates == 0
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_010_000_000,
-    )
-
-
-def test_sequence_timestamp_regression_is_rejected_without_state_change():
-    diag = VRStreamDiagnostics()
-    assert observe(
-        diag,
-        wrist_seq=2,
-        hand_seq=2,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_010_000_000,
-    )
-    assert not observe(
-        diag,
-        wrist_seq=3,
-        hand_seq=3,
-        wrist_ts=999_000_000,
-        hand_ts=1_020_000_000,
-        now_ns=1_030_000_000,
-    )
-    assert diag.wrist_updates == 1
-    assert diag.landmark_updates == 1
-    assert "timestamp moved backwards" in diag.last_error
-
-
-def test_stale_frames_are_reported_not_silently_dropped():
-    diag = VRStreamDiagnostics(max_age_s=0.05)
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_100_000_000,
-    )
-    assert diag.frames == 1
-    assert diag.stale_frames == 1
-
-
-def test_future_receive_timestamp_is_rejected():
-    diag = VRStreamDiagnostics()
-    assert not observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=2_000_000_000,
-        hand_ts=2_000_000_000,
-        now_ns=1_000_000_000,
-    )
-    assert diag.invalid_frames == 1
-
-
-def test_invalid_pose_quaternion_is_rejected():
-    diag = VRStreamDiagnostics()
-    assert not diag.observe(
-        wrist_pos=np.zeros(3),
-        wrist_quat_wxyz=np.zeros(4),
-        landmarks=make_hand(),
-        wrist_recv_ts_ns=1_000_000_000,
-        landmarks_recv_ts_ns=1_000_000_000,
-        wrist_sequence_id=1,
-        landmarks_sequence_id=1,
-        now_ns=1_010_000_000,
-    )
-    assert diag.frames == 0
-    assert diag.invalid_frames == 1
-
-
-def test_disconnect_resets_sequence_history_but_keeps_aggregate_metrics():
-    diag = VRStreamDiagnostics()
-    assert observe(
-        diag,
-        wrist_seq=9,
-        hand_seq=9,
-        wrist_ts=1_000_000_000,
-        hand_ts=1_000_000_000,
-        now_ns=1_010_000_000,
-    )
-    diag.disconnects += 1
-    diag.reset_stream(disconnected_ns=1_500_000_000)
-    assert not observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=1_200_000_000,
-        hand_ts=2_000_000_000,
-        now_ns=2_010_000_000,
-    )
-    assert observe(
-        diag,
-        wrist_seq=1,
-        hand_seq=1,
-        wrist_ts=2_000_000_000,
-        hand_ts=2_000_000_000,
-        now_ns=2_010_000_000,
-    )
-    assert diag.frames == 2
-    assert diag.disconnects == 1
-    assert diag.summary()["wrist_interarrival_ms"] is None
-    assert diag.summary()["landmark_interarrival_ms"] is None
-    assert diag.wrist_sequence_gaps == diag.landmark_sequence_gaps == 0
-
-
-@pytest.mark.parametrize(
-    ("wrist_seq", "hand_seq", "wrist_ts", "hand_ts"),
-    [
-        (1, 3, 20, 30),
-        (3, 1, 30, 20),  # one component regresses
-        (2, 3, 21, 30),
-        (3, 2, 30, 21),  # same sequence with a changed timestamp
-        (True, 3, 20, 30),
-        (3, 2.5, 30, 20),
-        (0, 3, 20, 30),
-    ],
-)
-def test_sequence_rejects_entire_pair_atomically(
-    wrist_seq, hand_seq, wrist_ts, hand_ts
-):
-    diag = VRStreamDiagnostics()
-    assert observe(diag, wrist_seq=2, hand_seq=2, wrist_ts=20, hand_ts=20, now_ns=30)
-    assert not observe(
-        diag,
-        wrist_seq=wrist_seq,
-        hand_seq=hand_seq,
-        wrist_ts=wrist_ts,
-        hand_ts=hand_ts,
-        now_ns=40,
-    )
-    # Both new components arrive in the same host read as their predecessors.
-    assert observe(diag, wrist_seq=3, hand_seq=3, wrist_ts=20, hand_ts=20, now_ns=40)
-    summary = diag.summary()
-    assert summary["wrist_updates"] == summary["landmark_updates"] == 2
-    assert summary["wrist_sequence_gaps"] == summary["landmark_sequence_gaps"] == 0
-    assert (
-        summary["wrist_interarrival_ms"]["max"]
-        == summary["landmark_interarrival_ms"]["max"]
-        == 0
-    )
-
-
-@pytest.mark.parametrize(
-    ("wrist_ts", "hand_ts", "now"),
-    [
-        (11, 10, 10),
-        (10, 11, 10),
-        (10, 10, 0),
-        (True, 10, 10),
-        (10, 0, 10),
-        (-1, 10, 10),
-        (10, 9.9, 10),
-        (10, 10, np.inf),
-        (10, 10, 10**400),
-    ],
-)
-def test_timestamp_invalid_input_keeps_strict_json(wrist_ts, hand_ts, now):
-    diag = VRStreamDiagnostics()
-    assert not observe(
-        diag, wrist_seq=1, hand_seq=1, wrist_ts=wrist_ts, hand_ts=hand_ts, now_ns=now
-    )
-    summary = json.loads(json.dumps(diag.summary(), allow_nan=False))
-    assert summary["invalid_frames"] == 1
-    assert summary["receive_age_ms"] is None
-
-
-def test_timestamp_irregular_spacing_age_boundary_and_clock_regression():
-    diag = VRStreamDiagnostics(max_age_s=0.5)
-    for index, stamp in enumerate([1, 1, 20_000_001, 4_020_000_001], 1):
-        assert observe(
-            diag,
-            wrist_seq=index,
-            hand_seq=index,
-            wrist_ts=np.uint64(stamp),
-            hand_ts=stamp + 30_000_000,
-            now_ns=stamp + 500_000_000,
-        )
-    assert not observe(
-        diag,
-        wrist_seq=5,
-        hand_seq=5,
-        wrist_ts=4_030_000_001,
-        hand_ts=4_050_000_001,
-        now_ns=4_500_000_000,
-    )
-    summary = json.loads(json.dumps(diag.summary(), allow_nan=False))
-    assert summary["stale_frames"] == summary["frames"] == 4
-    assert summary["wrist_interarrival_ms"]["p50"] == 20
-    assert summary["wrist_interarrival_ms"]["max"] == 4000
-    assert summary["wrist_landmark_skew_ms"]["max"] == 30
-    assert summary["receive_age_ms"]["max"] == 500
-
-
-@pytest.mark.parametrize(
-    ("field", "bad_value"),
-    [
-        ("landmarks", np.zeros((20, 3))),
-        ("landmarks", np.full((21, 3), np.nan)),
-        ("landmarks", np.full((21, 3), np.inf)),
-        ("landmarks", np.ones((21, 3), complex)),
-        ("wrist_pos", [0, 0]),
-        ("wrist_pos", [0, np.nan, 0]),
-        ("wrist_pos", [0, 0, -np.inf]),
-        ("wrist_quat_wxyz", [1, 0, 0]),
-        ("wrist_quat_wxyz", [2, 0, 0, 0]),
-        ("wrist_quat_wxyz", [1e308, 0, 0, 0]),
-        ("wrist_quat_wxyz", [1, np.nan, 0, 0]),
-    ],
-)
-def test_diagnostic_rejects_bad_geometry_without_modifying_input(field, bad_value):
-    diag = VRStreamDiagnostics()
-    points = make_hand()
-    original = points.copy()
-    valid = {
-        "wrist_pos": np.zeros(3),
-        "wrist_quat_wxyz": [0.707, 0, 0.707, 0],
-        "landmarks": points,
-        "wrist_sequence_id": 1,
-        "landmarks_sequence_id": 1,
-        "wrist_recv_ts_ns": 1,
-        "landmarks_recv_ts_ns": 1,
-        "now_ns": 1,
-    }
-    assert not diag.observe(**{**valid, field: bad_value})
-    assert diag.observe(**valid)
-    np.testing.assert_array_equal(points, original)
-    summary = json.loads(json.dumps(diag.summary(), allow_nan=False))
-    assert summary["invalid_frames"] == summary["frames"] == 1
-    assert summary["last_error"]
-
-
 @pytest.fixture
 def mock_sdk(monkeypatch):
     # CLI behavior is testable even on systems without the external HTS checkout.
     sdk = ModuleType("hand_tracking_sdk")
+    sdk.TransportError = type("TransportError", (Exception,), {})
     sdk.TransportDisconnectedError = type(
-        "TransportDisconnectedError", (Exception,), {}
+        "TransportDisconnectedError", (sdk.TransportError,), {}
     )
     sdk.unity_left_to_flu_position = lambda x, y, z: (z, -x, y)
     sdk.unity_left_to_flu_rotation = Mock(return_value=(0, 0, 0, 1))
@@ -406,10 +58,153 @@ def mock_sdk(monkeypatch):
     return sdk
 
 
-def paired_sample():
-    stamp = time.monotonic_ns()
+def paired_sample(wrist_id=1, hand_id=1, wrist_ns=None, hand_ns=None, *, points=None):
+    if wrist_ns is None:
+        wrist_ns = time.monotonic_ns()
+    if hand_ns is None:
+        hand_ns = wrist_ns
+    if points is None:
+        points, _ = make_hand()
     pose = SimpleNamespace(x=0.1, y=0.2, z=0.3, qw=1, qx=0, qy=0, qz=0)
-    return VRSample(pose, stamp, 1, SimpleNamespace(points=make_hand()), stamp, 1)
+    return VRSample(
+        pose, wrist_ns, wrist_id, SimpleNamespace(points=points), hand_ns, hand_id
+    )
+
+
+def test_paired_updates_and_irregular_intervals(mock_sdk):
+    diag = VRStreamDiagnostics(max_age_s=0.05)
+    ms = 1_000_000
+    # Separate updates, then a gap on each component. The first two wrists share a receive.
+    for wrist_id, hand_id, wrist_ms, hand_ms, now_ms in (
+        (1, 1, 10, 10, 12),
+        (2, 1, 10, 10, 13),
+        (2, 2, 10, 30, 60),
+        (4, 4, 4010, 4020, 4030),
+    ):
+        sample = paired_sample(wrist_id, hand_id, wrist_ms * ms, hand_ms * ms)
+        assert diag.observe(sample, now_ms * ms)
+    metrics = json.loads(json.dumps(diag.summary(), allow_nan=False))
+    assert metrics["frames"] == 4 and metrics["stale_frames"] == 1
+    assert metrics["wrist_updates"] == metrics["landmark_updates"] == 3
+    assert metrics["wrist_sequence_gaps"] == metrics["landmark_sequence_gaps"] == 1
+    assert metrics["wrist_interarrival_ms"]["p50"] == 2000
+    assert metrics["landmark_interarrival_ms"]["max"] == 3990
+    assert (
+        metrics["receive_age_ms"]["max"] == 50
+        and metrics["wrist_landmark_skew_ms"]["max"] == 20
+    )
+
+
+@pytest.mark.parametrize(
+    ("wrist_id", "hand_id", "wrist_ns", "hand_ns", "now"),
+    [
+        (1, 3, 20, 30, 40),
+        (3, 1, 30, 20, 40),
+        (2, 3, 21, 30, 40),
+        (3, 2, 30, 21, 40),
+        (3, 3, 19, 30, 40),
+        (3, 3, 30, 19, 40),
+        (3, 3, 41, 30, 40),
+        (3, 3, 30, 41, 40),
+        (3, 3, 20, 20, 29),
+        (True, 3, 20, 30, 40),
+        (3, 2.5, 30, 20, 40),
+        (0, 3, 20, 30, 40),
+        (3, 3, True, 30, 40),
+        (3, 3, -1, 30, 40),
+        (3, 3, 30, 0, 40),
+        (3, 3, 30, 29.9, 40),
+        (3, 3, 30, 30, 0),
+        (3, 3, 30, 30, np.inf),
+        (3, 3, 30, 30, 10**400),
+    ],
+)
+def test_invalid_metadata_does_not_advance_either_component(
+    mock_sdk, wrist_id, hand_id, wrist_ns, hand_ns, now
+):
+    diag = VRStreamDiagnostics()
+    assert diag.observe(paired_sample(2, 2, 20, 20), 30)
+    assert not diag.observe(paired_sample(wrist_id, hand_id, wrist_ns, hand_ns), now)
+    assert diag.observe(paired_sample(3, 3, np.uint64(20), 20), 40)
+    metrics = json.loads(json.dumps(diag.summary(), allow_nan=False))
+    assert (
+        metrics["frames"]
+        == metrics["wrist_updates"]
+        == metrics["landmark_updates"]
+        == 2
+    )
+    assert metrics["invalid_frames"] == 1 and metrics["last_error"]
+    assert metrics["wrist_sequence_gaps"] == metrics["landmark_sequence_gaps"] == 0
+    assert (
+        metrics["wrist_interarrival_ms"]["max"]
+        == metrics["landmark_interarrival_ms"]["max"]
+        == 0
+    )
+
+
+def test_freshness_uses_the_control_loops_integer_nanosecond_boundary(mock_sdk):
+    diag = VRStreamDiagnostics(max_age_s=1.5e-9)
+    assert diag.observe(paired_sample(1, 1, 10, 11), 11)
+    assert diag.stale_frames == 1
+
+
+def test_disconnect_starts_a_new_pair_without_losing_totals(mock_sdk):
+    diag = VRStreamDiagnostics()
+    assert diag.observe(paired_sample(9, 9, 10, 10), 12)
+    diag.record_disconnect(15)
+    assert not diag.observe(paired_sample(1, 1, 14, 20), 21)
+    assert diag.observe(paired_sample(1, 1, 20, 20), 21)
+    metrics = diag.summary()
+    assert metrics["frames"] == 2 and metrics["disconnects"] == 1
+    assert (
+        metrics["wrist_interarrival_ms"] is metrics["landmark_interarrival_ms"] is None
+    )
+    assert metrics["wrist_sequence_gaps"] == metrics["landmark_sequence_gaps"] == 0
+
+
+@pytest.mark.parametrize(
+    "points",
+    [
+        np.zeros((20, 3)),
+        np.zeros((21, 2)),
+        np.full((21, 3), np.nan),
+        np.full((21, 3), np.inf),
+        np.ones((21, 3), complex),
+        np.zeros((21, 3)),
+    ],
+)
+def test_bad_landmarks_leave_input_and_baseline_intact(mock_sdk, points):
+    diag = VRStreamDiagnostics()
+    original = points.copy()
+    assert not diag.observe(paired_sample(wrist_ns=10, points=points), 10)
+    sample = paired_sample(wrist_ns=10)
+    good_points = sample.landmarks.points.copy()
+    assert diag.observe(sample, 10)
+    np.testing.assert_array_equal(points, original)
+    np.testing.assert_array_equal(sample.landmarks.points, good_points)
+    assert diag.frames == diag.invalid_frames == 1
+    assert diag.summary()["wrist_interarrival_ms"] is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("x", [1, 2]),
+        ("x", np.nan),
+        ("z", -np.inf),
+        ("qw", 0),
+        ("qw", np.nan),
+        ("qw", 2),
+        ("qx", 1e308),
+        ("qx", np.complex128(1j)),
+    ],
+)
+def test_bad_wrist_never_counts_as_a_valid_pair(mock_sdk, field, value):
+    sample = paired_sample(wrist_ns=10)
+    setattr(sample.pose, field, value)
+    diag = VRStreamDiagnostics()
+    assert not diag.observe(sample, 10)
+    assert diag.invalid_frames == 1 and diag.frames == 0
 
 
 def test_preflight_config_interrupt_and_reconnect(
@@ -494,10 +289,29 @@ def test_preflight_without_fresh_pair(mock_sdk, monkeypatch, capsys, scenario):
     )
 
 
-def test_preflight_missing_sdk(monkeypatch, capsys):
+def test_preflight_missing_sdk(monkeypatch, tmp_path, capsys):
     monkeypatch.setitem(sys.modules, "hand_tracking_sdk", None)
-    assert preflight.main([]) == 2
-    assert "hand_tracking_sdk is unavailable" in capsys.readouterr().err
+    output = tmp_path / "missing.json"
+    assert preflight.main(["--output", str(output)]) == 2
+    captured = capsys.readouterr()
+    assert "hand_tracking_sdk is unavailable" in captured.err
+    summary = json.loads(output.read_text())
+    assert json.loads(captured.out) == summary
+    assert summary["receiver"]["error"] and summary["diagnostics"]["frames"] == 0
+
+
+@pytest.mark.parametrize(
+    "args", [["--port", "0"], ["--max-age-ms", "inf"], ["--max-age-ms", "0"]]
+)
+def test_invalid_preflight_config_fails_before_receiving(monkeypatch, args):
+    receiver = Mock(
+        side_effect=AssertionError("invalid configuration opened the receiver")
+    )
+    monkeypatch.setattr(preflight, "iter_vr_events", receiver)
+    with pytest.raises(SystemExit) as stop:
+        preflight.main(args)
+    assert stop.value.code == 2
+    receiver.assert_not_called()
 
 
 @pytest.mark.parametrize("already_exists", [True, False])
@@ -524,30 +338,39 @@ def test_preflight_never_overwrites_output(
 
 def test_preflight_deadline_closes_blocked_read(mock_sdk, monkeypatch, capsys):
     closed = []
+    read_completed = Mock()
 
     def events(*args, **kwargs):
         try:
             time.sleep(1)
-            pytest.fail("the deadline did not interrupt the SDK read")
-            yield
+            read_completed()
+            yield paired_sample()
         finally:
             closed.append(True)
 
     monkeypatch.setattr(preflight, "iter_vr_events", events)
     assert preflight.main(["--duration", "0.05"]) == 1
+    read_completed.assert_not_called()
     assert closed and json.loads(capsys.readouterr().out)["diagnostics"]["frames"] == 0
 
 
-def test_preflight_connection_error_reports_partial_json(mock_sdk, monkeypatch, capsys):
+@pytest.mark.parametrize("after_frame", [False, True])
+def test_preflight_connection_error_reports_partial_json(
+    mock_sdk, monkeypatch, capsys, after_frame
+):
     def events(*args, **kwargs):
+        if after_frame:
+            yield paired_sample()
+            raise mock_sdk.TransportError("stream closed")
         raise ConnectionRefusedError("connection refused")
-        yield
 
     monkeypatch.setattr(preflight, "iter_vr_events", events)
     assert preflight.main([]) == 2
-    assert (
-        json.loads(capsys.readouterr().out)["receiver"]["error"] == "connection refused"
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["receiver"]["error"] == (
+        "stream closed" if after_frame else "connection refused"
     )
+    assert summary["diagnostics"]["frames"] == int(after_frame)
 
 
 @pytest.mark.parametrize("mode", ["udp", "tcp_server", "tcp_client"])
@@ -572,7 +395,7 @@ def test_sdk_transport_assembly_and_connection_history(mode, monkeypatch):
     factory = Mock(return_value=receiver)
     monkeypatch.setattr(sdk, receiver_class, factory)
     wrist = "Right wrist:, 1,2,3,0,0.707,0,0.707"
-    points = "Right landmarks:, " + ",".join(map(str, make_hand().ravel()))
+    points = "Right landmarks:, " + ",".join(map(str, make_hand()[0].ravel()))
     timeout = sdk.TransportTimeoutError("idle")
     disconnect = sdk.TransportDisconnectedError("peer closed")
     items = [
@@ -637,18 +460,21 @@ def test_sdk_transport_assembly_and_connection_history(mode, monkeypatch):
     )
 
 
-def test_hts_protocol_to_ipc_preserves_basis_order_and_receive_age(monkeypatch):
+@pytest.mark.parametrize("hand_enabled", [False, True])
+def test_hts_protocol_to_ipc_preserves_basis_order_and_receive_age(
+    monkeypatch, hand_enabled
+):
     import multiprocessing
 
+    from dexmani_real.geometry.hand import prepare_landmarks
     from dexmani_real.ipc.sensors import SensorChannels
     from dexmani_real.sensor.vr import run_vr
-    from dexmani_real.teleop.retargeting.landmarks import prepare_landmarks
 
     sdk = pytest.importorskip("hand_tracking_sdk")
     channels = SensorChannels(multiprocessing.get_context(), vr=True)
     receiver = MagicMock()
     monkeypatch.setattr(sdk, "UDPLineReceiver", Mock(return_value=receiver))
-    points = make_hand()
+    points, _ = make_hand()
     reads = iter(
         [
             (10, "Right wrist:, 1,2,3,0,0.707,0,0.707"),
@@ -665,19 +491,42 @@ def test_hts_protocol_to_ipc_preserves_basis_order_and_receive_age(monkeypatch):
         return line
 
     receiver.recv_line.side_effect = recv
-    run_vr(channels, VRConfig(transport="udp"), hand_enabled=True)
+    run_vr(channels, VRConfig(transport="udp"), hand_enabled=hand_enabled)
     frame, sequence = channels.vr_ring.read()
     assert sequence == 1
-    assert frame["wrist_sequence_id"] == frame["landmarks_sequence_id"] == 1
+    assert frame["wrist_sequence_id"] == 1
+    assert frame["landmarks_sequence_id"] == int(hand_enabled)
     assert frame["recv_ts_ns"] == frame["wrist_recv_ts_ns"] == 10
-    assert frame["landmarks_recv_ts_ns"] == 12 and frame["connection_epoch"] == 0
+    assert frame["landmarks_recv_ts_ns"] == (12 if hand_enabled else 0)
+    assert frame["connection_epoch"] == 0
     np.testing.assert_array_equal(frame["wrist_pos"], [3, -1, 2])
     np.testing.assert_allclose(
         frame["wrist_quat_wxyz"], np.array([1, 0, 0, -1]) / np.sqrt(2)
     )
+    if not hand_enabled:
+        np.testing.assert_array_equal(frame["landmarks"], np.zeros((21, 3)))
+        return
     flu = points[:, [2, 0, 1]] * [1, -1, 1]
     np.testing.assert_allclose(frame["landmarks"], flu)
     palm = prepare_landmarks(frame["landmarks"])
     np.testing.assert_allclose(palm[0], 0)
     np.testing.assert_allclose(palm[9, :2], 0, atol=1e-15)
     assert palm[9, 2] > 0 and palm[5, 1] > palm[17, 1]
+
+
+def test_heading_receives_only_head_pose_packets(monkeypatch):
+    from contextlib import closing
+
+    sdk = pytest.importorskip("hand_tracking_sdk")
+    receiver = MagicMock(last_recv_ts_ns=123)
+    receiver.recv_line.side_effect = [
+        f"{label}:,1,2,3,0,0,0,1" for label in ("Right pose", "Head wrist", "Head pose")
+    ]
+    monkeypatch.setattr(sdk, "UDPLineReceiver", Mock(return_value=receiver))
+    with closing(
+        iter_vr_events(VRConfig("udp"), source="head", running=lambda: True)
+    ) as events:
+        assert next(events) is None and next(events) is None
+        sample = next(events)
+        assert isinstance(sample, VRSample) and sample.recv_ts_ns == 123
+        assert sample.pose.x == 1

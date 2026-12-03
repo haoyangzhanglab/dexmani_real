@@ -2,16 +2,16 @@ import numpy as np
 import pytest
 
 from dexmani_real.config.teleop import HandRetargetingConfig
+from dexmani_real.geometry.hand import (
+    FINGER_CHAINS,
+    HandGeometryRejected,
+    prepare_landmarks,
+)
 from dexmani_real.teleop.retargeting.filtering import (
     HandLandmarkFilter,
     OneEuroFilter,
 )
-from dexmani_real.teleop.retargeting.landmarks import (
-    FINGER_CHAINS,
-    HandCalibration,
-    HandGeometryRejected,
-    prepare_landmarks,
-)
+from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 
 
 def make_hand(angle: float = 0.0) -> tuple[np.ndarray, HandCalibration]:
