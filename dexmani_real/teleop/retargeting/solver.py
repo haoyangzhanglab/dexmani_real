@@ -162,6 +162,12 @@ class HandRetargeter:
     def calibrate(self, measurements: Sequence[np.ndarray] | np.ndarray) -> None:
         self.calibration = HandCalibration.from_measurements(measurements, self.config)
 
+    def reset_landmark_filter(self) -> None:
+        """Clear temporal filter history whenever the VR hand anchor is discarded."""
+        self._pending_landmark_filter_state = None
+        if self.landmark_filter is not None:
+            self.landmark_filter.reset()
+
     def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int) -> None:
         if timestamp_ns <= 0:
             raise ValueError("hand reset timestamp must be positive")
@@ -170,9 +176,7 @@ class HandRetargeter:
         except HandTargetRejected as exc:
             raise StartPoseRejected(f"手部实测参考不满足要求，请先就位后再次按 B。{exc}") from exc
         self.reference = qpos, int(timestamp_ns)
-        self._pending_landmark_filter_state = None
-        if self.landmark_filter is not None:
-            self.landmark_filter.reset()
+        self.reset_landmark_filter()
 
     def retarget(
         self,

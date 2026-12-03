@@ -58,6 +58,8 @@ class VRController:
         self.anchor = None
         self.ik_reference = None
         self.previous_eef_target = None
+        if self.hand_retargeter is not None:
+            self.hand_retargeter.reset_landmark_filter()
 
     def reset(self, row, *, hand_target=None, relative_hand_reference=None):
         self.clear()
