@@ -14,6 +14,10 @@ class MotionConfig:
     """共享 EEF 目标变化约束；默认值待真机验证。"""
 
     ik_target_speed_deg_s: float = 75.0
+    # Threshold is applied to the task-scaled 6x7 Jacobian singular values.
+    # These defaults are conservative starting points and require hardware validation.
+    ik_singularity_sigma_threshold: float = 0.05
+    ik_singularity_max_regularization_scale: float = 3.0
 
 
 @dataclass(frozen=True)

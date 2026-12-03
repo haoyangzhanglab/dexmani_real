@@ -57,6 +57,8 @@ class KeyboardTeleop:
         solver = IKSolver(
             self.runtime.arm, self.runtime.environment,
             target_speed=np.deg2rad(self.runtime.motion.ik_target_speed_deg_s),
+            singularity_sigma_threshold=self.runtime.motion.ik_singularity_sigma_threshold,
+            singularity_max_regularization_scale=self.runtime.motion.ik_singularity_max_regularization_scale,
         )
         workspace = solver.workspace
         margin = config.workspace_command_margin_m
@@ -338,13 +340,14 @@ class CartesianJog:
         if result.qpos is not None and self.target_rejection is not None:
             reason = self.target_rejection(result.qpos)
             if reason is not None:
-                result = IKResult(qpos=None, reason=reason)
+                result = IKResult(qpos=None, reason=reason, diagnostics=result.diagnostics)
         if self.timing is not None:
             self.timing.add(
                 "ik", timestamp_ns=control_ns, control_ns=trace_control_ns,
                 finished_ns=time.monotonic_ns(), desired_position_m=pose.p, desired_quat_wxyz=pose.q,
                 h_s=h, reference_qpos=command, measured_qpos=measured, goal_qpos=result.qpos,
                 rejection_reason=None if result.qpos is not None else result.reason,
+                ik_diagnostics=asdict(result.diagnostics) if result.diagnostics is not None else None,
             )
         return result, anchor
 
