@@ -3,6 +3,7 @@
 from dataclasses import replace
 from time import perf_counter_ns
 
+import nlopt
 import numpy as np
 
 from dexmani_real.teleop.retargeting.filtering import (
@@ -23,7 +24,7 @@ class SphericalDirections(OneEuroFilter):
 
     def propose(self, value, *, timestamp_ns, previous):
         if previous is None or timestamp_ns - previous.timestamp_ns > MAX_SAMPLE_GAP_NS:
-            return value, OneEuroState(timestamp_ns, value, value, np.zeros_like(value[..., :1]))
+            return OneEuroState(timestamp_ns, value, value, np.zeros_like(value[..., :1]))
         dt = (timestamp_ns - previous.timestamp_ns) * 1e-9
         if dt <= 0:
             raise HandGeometryRejected("non-increasing direction timestamp")
@@ -44,7 +45,7 @@ class SphericalDirections(OneEuroFilter):
         w0 = (1 - fraction) * np.sinc((1 - fraction) * arc / np.pi)
         w1 = fraction * np.sinc(fraction * arc / np.pi)
         unit = (w0 * start + w1 * value) / np.sinc(arc / np.pi)
-        return unit, OneEuroState(timestamp_ns, value, unit, speed)
+        return OneEuroState(timestamp_ns, value, unit, speed)
 
 
 def filtered_config(ep, params):
@@ -60,24 +61,22 @@ def filtered_config(ep, params):
 
 
 def geometry_replay(ep, palm, params, method):
-    kwargs = {"min_cutoff_hz": params[0], "beta": params[1], "derivative_cutoff_hz": params[2]}
-    filt = HandLandmarkFilter(**kwargs)
-    if method == "spherical":
-        filt.direction_filter = SphericalDirections(**kwargs)
+    directions = SphericalDirections(*params) if method == "spherical" else None
+    filt = HandLandmarkFilter(OneEuroFilter(*params), directions=directions)
     out = np.full_like(palm, np.nan)
     for lo, hi in ep.segments():
         filt.reset()
         for i in range(lo, hi):
             try:
-                points, state = filt.propose(
+                state = filt.propose(
                     palm[i],
-                    ep.calibration.bone_lengths,
+                    ep.calibration,
                     timestamp_ns=int(ep.stamps[i]),
                     sequence_id=int(ep.ids[i]),
                 )
-                ep.calibration.validate_lengths(points, ep.config.bone_length_tolerance)
+                ep.calibration.calibrated_directions(state.landmarks, ep.config.bone_length_tolerance)
                 filt.commit(state)
-                out[i] = points
+                out[i] = state.landmarks
             except HandGeometryRejected:
                 continue
     return out
@@ -91,12 +90,12 @@ def replay(ep, palm, params):
     tips = np.empty((n, 5, 3))
     geometry = np.full((n, 21, 3), np.nan)
     latency = np.empty(n)
-    reasons = []
+    errors = []
     codes = []
     # Warm the CPU optimizer before timing, then reset the temporal state.
     for _ in range(3):
         r.reset(ep.initial[0], timestamp_ns=int(ep.controls[0]) - ep.period_ns)
-        r.retarget(
+        r.propose_target(
             ep.points[0],
             timestamp_ns=int(ep.controls[0]),
             filter_timestamp_ns=int(ep.stamps[0]),
@@ -104,21 +103,20 @@ def replay(ep, palm, params):
         )
     for segment, (lo, hi) in enumerate(ep.segments()):
         r.reset(ep.initial[segment], timestamp_ns=int(ep.controls[lo]) - ep.period_ns)
-        last = r.reference[0]
         for i in range(lo, hi):
             control = int(ep.controls[i])
-            kwargs = {
-                "timestamp_ns": control,
-                "filter_timestamp_ns": int(ep.stamps[i]),
-                "sequence_id": int(ep.ids[i]),
-            }
+            assert r.reference is not None
+            last, committed_ns = r.reference
             begin = perf_counter_ns()
-            target, reason, candidate = r.propose_target(ep.points[i], **kwargs)
+            target, error, candidate = r.propose_target(
+                ep.points[i], timestamp_ns=control,
+                filter_timestamp_ns=int(ep.stamps[i]), sequence_id=int(ep.ids[i]),
+            )
             latency[i] = (perf_counter_ns() - begin) / 1e6
-            reasons.append(reason or "")
+            errors.append(type(error) if error is not None else None)
             codes.append(r.optimizer.last_optimize_result() if target is not None else None)
             if target is not None:
-                dt = (control - r.reference[1]) * 1e-9
+                dt = (control - committed_ns) * 1e-9
                 if np.max(np.abs(target - last)) > ep.config.max_joint_speed_rad_s * dt + 1e-8:
                     raise RuntimeError("retarget output exceeds configured speed limit")
                 if np.any(target < r.limits[:, 0] - 1e-9) or np.any(target > r.limits[:, 1] + 1e-9):
@@ -128,7 +126,7 @@ def replay(ep, palm, params):
                 r.commit(target, timestamp_ns=control, filter_state=candidate)
             q[i] = last
             tips[i] = r.fk.forward(last, r.fk.fingertip_frame_ids)[:, :3, 3]
-    return {"q": q, "tips": tips, "points": geometry, "latency": latency, "reasons": reasons, "codes": codes}
+    return {"q": q, "tips": tips, "points": geometry, "latency": latency, "errors": errors, "codes": codes}
 
 
 def norm(v):
@@ -140,7 +138,7 @@ def gaps(tips):
 
 
 def summarize(samples):
-    result = {}
+    result: dict[str, float | None] = {}
     for name, chunks in samples.items():
         values = np.concatenate([np.asarray(a, dtype=float).ravel() for a in chunks])
         values = values[np.isfinite(values)]
@@ -202,11 +200,9 @@ def measurements(ep, palm, quiet, result):
         joint_step_rad_rms=np.diff(q, axis=0)[mask],
         fk_tip_jitter_mm_rms=1000 * norm(np.diff(tips, axis=0)[mask]),
         fk_index_jitter_mm_rms=1000 * np.diff(robot[:, 0])[mask],
-        accepted=np.array([not s for s in result["reasons"]]),
-        geometry_reject=np.array(
-            [bool(s) and not s.startswith("hand solver") and "target" not in s for s in result["reasons"]]
-        ),
-        nlopt_failure=np.array([s.startswith("hand solver") for s in result["reasons"]]),
+        accepted=np.array([error is None for error in result["errors"]]),
+        geometry_reject=np.array([error is HandGeometryRejected for error in result["errors"]]),
+        nlopt_failure=np.array([error is nlopt.RoundoffLimited for error in result["errors"]]),
         nlopt_maxtime=[x == 6 for x in result["codes"] if x is not None],
         budget_exceeded=result["latency"] > ep.period_ns / 1e6,
     )
@@ -268,6 +264,7 @@ def response(ep, result):
 
 def contact_timing(ep, result):
     """Match recorded aggregate force onsets to nearby FK distance crossings."""
+    valid = (ep.tactile_ns > 0) & np.isfinite(ep.contact[:, :2]).all(axis=1)
     observed = np.min(ep.contact[:, :2], axis=1) > 0.10
     geometric = gaps(result["tips"])[:, 0] <= ep.config.pinch_start_m
     offsets = []
@@ -278,16 +275,22 @@ def contact_timing(ep, result):
 
     for lo, hi in ep.segments():
         edges = ep.controls[lo + onsets(geometric[lo:hi])]
-        for t in ep.tactile_ns[lo + onsets(observed[lo:hi])]:
+        indices = lo + onsets(observed[lo:hi])
+        for t in ep.tactile_ns[indices[valid[indices] & valid[indices - 1]]]:
             events += 1
             if len(edges):
                 j = np.argmin(np.abs(edges - t))
                 if abs(edges[j] - t) <= 250_000_000:
                     offsets.append(float((edges[j] - t) / 1e6))
                     edges = np.delete(edges, j)
+    def p95(values):
+        values = values[np.isfinite(values)]
+        return float(np.percentile(values, 95)) if values.size else None
+
     return {
+        "valid_timing_rows": int(valid.sum()),
         "recorded_onsets": events,
         "matched_fk_minus_feedback_ms": offsets,
-        "aggregate_norm_p95": float(np.percentile(ep.contact, 95)),
-        "max_taxel_norm_p95": float(np.percentile(ep.dense, 95)),
+        "aggregate_norm_p95": p95(ep.contact),
+        "max_taxel_norm_p95": p95(ep.dense),
     }

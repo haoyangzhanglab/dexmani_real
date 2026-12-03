@@ -120,20 +120,18 @@ class HandCalibration:
         ) / distal_lengths.sum(axis=1)[:, None]
         return directions
 
-    def validate_lengths(self, points: np.ndarray, tolerance: float) -> np.ndarray:
-        values = hand_lengths(points)
-        if (np.any(np.abs(values[:15].reshape(5, 3) / self.bone_lengths - 1) > tolerance)
-                or abs(values[15] / self.palm_width - 1) > tolerance):
-            raise HandGeometryRejected("hand bone lengths changed beyond the calibrated tolerance")
-        return values[:15].reshape(5, 3)
-
-    def project_qpos(
-        self, points: np.ndarray, geometry: HandGeometry, *, tolerance: float,
-    ) -> np.ndarray:
-        """将 HTS 骨段方向投影为 SDK 顺序的 XHand 关节角。"""
+    def calibrated_directions(self, points: np.ndarray, tolerance: float) -> np.ndarray:
+        """Check phalanx lengths and palm width before using the measured directions."""
         bones = np.diff(points[FINGER_CHAINS], axis=1)
-        lengths = self.validate_lengths(points, tolerance)
-        unit_bones = bones / lengths[:, :, None]
+        lengths = np.linalg.norm(bones, axis=2)
+        width = np.linalg.norm(points[5] - points[17])
+        if (np.any(np.abs(lengths / self.bone_lengths - 1) > tolerance)
+                or abs(width / self.palm_width - 1) > tolerance):
+            raise HandGeometryRejected("hand bone lengths changed beyond the calibrated tolerance")
+        return bones / lengths[:, :, None]
+
+    def project_qpos(self, unit_bones: np.ndarray, geometry: HandGeometry) -> np.ndarray:
+        """将 HTS 骨段方向投影为 SDK 顺序的 XHand 关节角。"""
         directions = self._finger_directions(unit_bones)
         base = project_direction(unit_bones[0, 0], geometry.base_axes[0])
         angles = np.empty(2)

@@ -3,7 +3,6 @@
 import argparse
 import json
 import subprocess
-from dataclasses import replace
 from pathlib import Path
 
 import h5py
@@ -23,7 +22,8 @@ from dexmani_real.teleop.retargeting.landmarks import (
 )
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 
-from .hand_filter_inputs import make_skeleton_mapper
+from .hand_filter_inputs import Episode, make_skeleton_mapper, palm_stream
+from .hand_filter_metrics import replay
 
 
 def retarget_actions(actions, period_ns, seed, params):
@@ -34,35 +34,23 @@ def retarget_actions(actions, period_ns, seed, params):
     lengths = hand_lengths(prepare_landmarks(skeleton(start_hand)))
     frames = np.array([skeleton(q[7:]) for q in actions])
     frames += np.random.default_rng(seed).normal(0, 0.00045, frames.shape)
+    sequence = np.arange(1, len(frames) + 1)
+    stamps = 1 + sequence * period_ns
+    episode = Episode(
+        name=f"multigrasp_{seed}", source="Synthetic", split="challenge", points=frames,
+        stamps=stamps, ids=sequence, controls=stamps, starts=np.array([0]), initial=start_hand[None],
+        config=config, hand=hand, calibration=HandCalibration(lengths[:15].reshape(5, 3), lengths[-1]),
+        period_ns=period_ns,
+    )
+    palm = palm_stream(episode)
     streams = {"native": actions}
     counts = {}
-    for mode in ("none", "one_euro"):
-        cfg = replace(
-            config,
-            landmark_filter=mode,
-            landmark_filter_min_cutoff_hz=params[0],
-            landmark_filter_beta=params[1],
-            landmark_filter_derivative_cutoff_hz=params[2],
-        )
-        solver = HandRetargeter(cfg, hand)
-        solver.calibration = HandCalibration(lengths[:15].reshape(5, 3), lengths[-1])
-        last = start_hand.copy()
-        solver.reset(last, timestamp_ns=1)
+    for mode, bandwidth in (("none", None), ("one_euro", params)):
+        result = replay(episode, palm, bandwidth)
         stream = actions.copy()
-        rejected = 0
-        for i, points in enumerate(frames):
-            stamp = 1 + (i + 1) * period_ns
-            q, _ = solver.retarget(points, timestamp_ns=stamp, filter_timestamp_ns=stamp, sequence_id=i + 1)
-            if q is None:
-                rejected += 1
-            else:
-                if np.max(np.abs(q - last)) > cfg.max_joint_speed_rad_s * period_ns * 1e-9 + 1e-8:
-                    raise ValueError("unexpected joint speed in physical replay")
-                solver.commit(q, timestamp_ns=stamp)
-                last = q
-            stream[i, 7:] = last
+        stream[:, 7:] = result["q"]
         streams[mode] = stream
-        counts[mode] = rejected
+        counts[mode] = sum(error is not None for error in result["errors"])
     return streams, start_hand, counts
 
 
@@ -87,7 +75,7 @@ def run_scene(actions, scene, seed, start_hand):
             env.robot.set_qpos(initial)
         initial_objects = np.r_[env.ball.get_pose().p, env.callbell.get_pose().p]
         peak = np.full(2, -np.inf)
-        first_lift = [None, None]
+        first_lift: list[int | None] = [None, None]
         failed = truncated = False
         for i, action in enumerate(actions):
             _, _, _, trunc, info = env.step_physics(action, collect_tactile=False)

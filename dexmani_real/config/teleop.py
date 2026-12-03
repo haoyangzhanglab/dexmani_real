@@ -78,7 +78,7 @@ class HandRetargetingConfig:
     max_solve_time_s: float = 0.025
     use_geometry_seed: bool = True
     direction_scale_m: float = 0.005
-    # Landmark filtering is opt-in to preserve historical teleoperation behavior.
+    # 带噪静止手形和快速对指的配对回放见 docs/hand_filter_benchmark.md。
     landmark_filter: str = "none"
     landmark_filter_min_cutoff_hz: float = 1.0
     landmark_filter_beta: float = 0.05
@@ -89,12 +89,6 @@ class HandRetargetingConfig:
             raise ValueError("hand_retargeting.use_geometry_seed must be a boolean")
         if not isinstance(self.landmark_filter, str) or self.landmark_filter not in ("none", "one_euro"):
             raise ValueError("hand_retargeting.landmark_filter must be 'none' or 'one_euro'")
-        for name in ("landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz"):
-            value = getattr(self, name)
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"hand_retargeting.{name} must be finite and positive")
-        if not np.isfinite(self.landmark_filter_beta) or self.landmark_filter_beta < 0:
-            raise ValueError("hand_retargeting.landmark_filter_beta must be finite and non-negative")
         for name in ("calibration_samples", "max_evaluations"):
             value = getattr(self, name)
             if type(value) is not int or value < 2:
@@ -107,11 +101,12 @@ class HandRetargetingConfig:
             "calibration_timeout_s",
             "huber_delta_m", "pinch_start_m", "pinch_full_m",
             "max_joint_speed_rad_s", "max_solve_time_s",
+            "landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz",
         ):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"hand_retargeting.{name} must be finite and positive")
-        for name in ("damping_s", "smoothing_tau_s", "direction_scale_m"):
+        for name in ("damping_s", "smoothing_tau_s", "direction_scale_m", "landmark_filter_beta"):
             value = getattr(self, name)
             if not np.isfinite(value) or value < 0:
                 raise ValueError(f"hand_retargeting.{name} must be finite and non-negative")

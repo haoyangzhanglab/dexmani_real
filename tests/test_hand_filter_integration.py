@@ -309,25 +309,96 @@ def test_historical_raw_and_exported_sdk_joint_order(tmp_path):
     assert root.attrs["action_semantics"] == "held_accepted_joint_target"
 
 
-def test_legacy_filter_candidate_matches_submitted_q(rig):
+def test_copied_target_only_commits_explicit_packet(rig):
     hand = rig.controller.hand_retargeter
     obs = row(rig, 1)
     hand.reset(rig.runtime.hand.home_qpos_rad, timestamp_ns=1)
-
-    def propose(i):
-        q, reason = hand.retarget(
-            obs.vr["landmarks"],
-            timestamp_ns=rig.now + i * DT,
-            filter_timestamp_ns=rig.now + i * DT - 5_000_000,
-            sequence_id=i,
-        )
-        assert reason is None
-        return q
-
-    a = propose(1)
-    propose(2)
-    hand.commit(a, timestamp_ns=rig.now + 2 * DT)
+    q, error, candidate = hand.propose_target(
+        obs.vr["landmarks"], timestamp_ns=rig.now,
+        filter_timestamp_ns=obs.vr["landmarks_recv_ts_ns"], sequence_id=1,
+    )
+    assert error is None
+    hand.commit(q.copy(), timestamp_ns=rig.now)
     assert hand.landmark_filter.state is None
-    b = propose(3)
-    hand.commit(b, timestamp_ns=rig.now + 3 * DT)
-    assert hand.landmark_filter.state.sequence_id == 3
+    hand.commit(q.copy(), timestamp_ns=rig.now, filter_state=candidate)
+    assert hand.landmark_filter.state is candidate
+
+
+@pytest.mark.parametrize("mode", ["none", "one_euro"])
+def test_matching_anchor_still_requires_calibrated_palm(rig, mode):
+    config = replace(rig.runtime.hand_retargeting, landmark_filter=mode)
+    hand = HandRetargeter(config, rig.runtime.hand)
+    obs = row(rig, 1)
+    p, hand.calibration = make_hand()
+    p[5:9] += 0.85 * (p[5] - p[17])
+    hand.reset(rig.runtime.hand.home_qpos_rad, timestamp_ns=1)
+    q, error, state = hand.propose_target(
+        p, timestamp_ns=rig.now, anchor=(rig.runtime.hand.home_qpos_rad, prepare_landmarks(p)),
+        filter_timestamp_ns=obs.vr["landmarks_recv_ts_ns"], sequence_id=1,
+    )
+    assert q is None and state is None
+    assert "calibrated tolerance" in str(error)
+
+
+def test_tactile_dropout_does_not_create_contact_onset():
+    from scripts.benchmark.hand_filter_metrics import contact_timing
+
+    # A force already present when feedback resumes has no observed onset.
+    forces = np.array([0.0, np.nan, 1.0, 0.0, 1.0])
+    stamps = np.arange(1, 6)
+    ep = SimpleNamespace(
+        contact=np.tile(forces[:, None], (1, 5)), dense=np.full((5, 5), np.nan),
+        tactile_ns=np.array([1, 0, 3, 4, 5]), segments=lambda: [(0, 5)],
+        controls=stamps, config=RealConfig().hand_retargeting,
+    )
+    tips = np.zeros((5, 5, 3))
+    tips[:4, 1, 0] = 0.1
+    result = contact_timing(ep, {"tips": tips})
+    assert result["recorded_onsets"] == 1 and result["valid_timing_rows"] == 4
+    assert result["matched_fk_minus_feedback_ms"] == [0.0]
+    assert result["aggregate_norm_p95"] == 1.0 and result["max_taxel_norm_p95"] is None
+
+
+def test_raw_replay_admits_batched_packets_and_missing_tactile(monkeypatch):
+    import os
+    from pathlib import Path
+
+    from dexmani_real.data.raw import RawReader
+    from scripts.benchmark.hand_filter_inputs import palm_stream, read_episode
+    from scripts.benchmark.hand_filter_metrics import replay
+
+    fixture = os.environ.get("QUEST_HAND_TEST_EPISODE")
+    if not fixture:
+        pytest.skip("set QUEST_HAND_TEST_EPISODE to a recorded ordinary teleop episode")
+    # Emulate two decoded packets from one TCP receive, changing only in-memory rows.
+    get_field = RawReader.__getitem__
+    read_timing = RawReader.read_timing
+
+    def field(reader, key):
+        values = get_field(reader, key)
+        if key == "vr_landmarks_recv_ts_ns":
+            values = values[:]
+            values[1] = values[0]
+        return values
+
+    def timing(reader, *args, **kwargs):
+        rows = read_timing(reader, *args, **kwargs)
+        rows["tactile_aggregate_ns"][1] = 0
+        return rows
+
+    monkeypatch.setattr(RawReader, "__getitem__", field)
+    monkeypatch.setattr(RawReader, "read_timing", timing)
+    ep = read_episode(Path(fixture), "validation")
+    assert ep.tactile_ns[1] == 0 and ep.ids[1] > ep.ids[0]
+    # Replay just the affected packets and the next independent measurement.
+    ep = replace(
+        ep, points=ep.points[:3], stamps=ep.stamps[:3], ids=ep.ids[:3],
+        controls=ep.controls[:3], starts=np.array([0]), initial=ep.initial[:1],
+    )
+    from dexmani_real.teleop.retargeting.landmarks import HandGeometryRejected
+
+    palm = palm_stream(ep)
+    assert replay(ep, palm, None)["errors"] == [None, None, None]
+    filtered = replay(ep, palm, (2.0, 0.2, 2.0))
+    assert filtered["errors"] == [None, HandGeometryRejected, None]
+    np.testing.assert_array_equal(filtered["q"][0], filtered["q"][1])

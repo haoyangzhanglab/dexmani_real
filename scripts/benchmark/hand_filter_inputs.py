@@ -19,6 +19,8 @@ from dexmani_real.teleop.retargeting.landmarks import (
 )
 from dexmani_real.teleop.retargeting.solver import HandRetargeter
 
+SYNTHETIC_WRIST_ORIGIN = np.array([0.0065, 0.004, 0.0])
+
 
 @dataclass
 class Episode:
@@ -49,8 +51,12 @@ def read_episode(path: Path, split: str):
         if r.meta["collection_source"] != "teleop":
             raise ValueError(f"{path.name}: absolute replay requires ordinary VR teleop")
         tactile = {"hand_contact", "hand_tactile_force"}.issubset(r.data_file)
-        clocks = ("hand_ns", "tactile_aggregate_ns", "tactile_dense_ns") if tactile else ("hand_ns",)
-        timing = r.read_timing(source_clocks=clocks)
+        timing = r.read_timing(source_clocks=("hand_ns",))
+        tactile_ns = timing["tactile_aggregate_ns"] if tactile else None
+        if tactile_ns is not None:
+            available = tactile_ns[tactile_ns != 0]
+            if (available < 0).any() or (np.diff(available) < 0).any() or (tactile_ns > timing["observation_ns"]).any():
+                raise ValueError(f"{path.name}: invalid aggregate tactile clock")
         params = json.loads(r.meta["effective_parameters"])
         cal = params["hand_retargeting_calibration"]
         stamps = r["vr_landmarks_recv_ts_ns"][:].astype(np.int64)
@@ -60,7 +66,7 @@ def read_episode(path: Path, split: str):
             raise ValueError(f"{path.name}: invalid landmark source clock or sequence")
         for lo, hi in zip(starts, np.r_[starts[1:], len(ids)], strict=True):
             ds, dt = np.diff(ids[lo:hi]), np.diff(stamps[lo:hi])
-            if np.any((ds < 0) | (dt < 0) | ((ds == 0) != (dt == 0))):
+            if np.any((ds < 0) | (dt < 0) | ((ds == 0) & (dt != 0))):
                 raise ValueError(f"{path.name}: inconsistent landmark packet timeline")
         initial = r["hand_qpos"][starts.tolist()]
         if len(starts) > 1:
@@ -84,7 +90,7 @@ def read_episode(path: Path, split: str):
             round(1e9 / r.control_hz),
             contact=np.linalg.norm(r["hand_contact"][:], axis=-1) if tactile else None,
             dense=np.max(np.linalg.norm(r["hand_tactile_force"][:], axis=-1), axis=-1) if tactile else None,
-            tactile_ns=timing["tactile_aggregate_ns"],
+            tactile_ns=tactile_ns,
         )
 
 
@@ -93,7 +99,7 @@ def palm_stream(ep):
     for i, frame in enumerate(ep.points):
         try:
             points = prepare_landmarks(frame)
-            ep.calibration.validate_lengths(points, ep.config.bone_length_tolerance)
+            ep.calibration.calibrated_directions(points, ep.config.bone_length_tolerance)
             palm[i] = points
         except HandGeometryRejected:
             continue
@@ -115,7 +121,6 @@ def quiet_frames(ep, palm):
 
 def make_skeleton_mapper(r):
     base = r.fk.neutral_joint_geometry()[0][0]
-    wrist = np.array([0.0065, 0.004, 0.0])
 
     def skeleton(q):
         positions = r.fk.forward(q, r._finger_frame_ids)[:, :3, 3].reshape(5, 3, 3)
@@ -123,7 +128,7 @@ def make_skeleton_mapper(r):
         p[FINGER_CHAINS[0]] = np.vstack((base, positions[0]))
         for chain, (mcp, pip, tip) in zip(FINGER_CHAINS[1:], positions[1:], strict=True):
             p[chain] = [mcp, pip, 0.5 * (pip + tip), tip]
-        p[1:] -= wrist
+        p[1:] -= SYNTHETIC_WRIST_ORIGIN
         return p
 
     return skeleton

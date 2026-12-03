@@ -343,7 +343,7 @@ class DaggerRollout(Rollout):
         config = self.controller.config
         if self.phase == "TAKEOVER_PENDING":
             previous = self.anchor_estimate
-            estimate, _ = self.controller.hand_retargeter.anchor_step(
+            estimate = self.controller.hand_retargeter.anchor_step(
                 row.vr["landmarks"],
                 previous,
                 self.runtime.execution.control_dt_s,

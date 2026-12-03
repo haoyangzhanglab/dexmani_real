@@ -170,7 +170,7 @@ class VRController:
                 "hand_retarget", on_secondary_interrupt, control_ns=row.control_timestamp_ns, succeeded=False,
             ) as trace:
                 relative = self.relative_hand_anchor
-                retarget_qpos, reason, filter_state = retargeter.propose_target(
+                retarget_qpos, error, filter_state = retargeter.propose_target(
                     row.vr["landmarks"], timestamp_ns=control_ns,
                     anchor=None if relative is None else (relative[1], relative[2]),
                     filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
@@ -180,6 +180,7 @@ class VRController:
                 if relative is not None and hand is not None:
                     robot_origin, human_origin, _ = relative
                     hand = np.clip(robot_origin + (hand - human_origin), *retargeter.limits.T)
+                reason = (str(error) or type(error).__name__) if error is not None else None
                 trace.update(succeeded=hand is not None, rejection_reason=reason)
             if hand is None:
                 return VRTarget(ActionResult(None, None, reason), anchor, discarded_position_m, None)
@@ -211,7 +212,6 @@ class VRController:
             self.hand_retargeter.commit(
                 q,
                 timestamp_ns=submit_end_ns,
-                accept_filter_state=target.filter_state is not None,
                 filter_state=target.filter_state,
             )
         self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)

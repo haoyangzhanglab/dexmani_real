@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-import hashlib
 import json
 import platform
 import subprocess
@@ -15,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexmani_real import ASSET_DIR
 from dexmani_real.data.raw import discover_episode_dirs
 from dexmani_real.robot.model import (
     XARM7_XHAND_RIGHT_URDF_PATH,
@@ -22,7 +22,13 @@ from dexmani_real.robot.model import (
     XHAND_SDK_JOINT_NAMES,
 )
 
-from .hand_filter_inputs import palm_stream, quiet_frames, read_episode, synthetic
+from .hand_filter_inputs import (
+    SYNTHETIC_WRIST_ORIGIN,
+    palm_stream,
+    quiet_frames,
+    read_episode,
+    synthetic,
+)
 from .hand_filter_metrics import (
     contact_timing,
     gaps,
@@ -211,23 +217,16 @@ def main():
     train = [record for record in records if record[0].split == "selection"]
     params = select_parameters(train, out)
     print(f"Selected {params}", flush=True)
-    sources = [
-        *Path("scripts/benchmark").glob("hand_filter*.py"),
-        *Path("dexmani_real/teleop/retargeting").glob("*.py"),
-    ]
+    timing_order = ("none", "one_euro", "one_euro", "none")
     meta = {
         "git_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-        "source_sha256": {p.as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(sources)},
         "date_utc": datetime.now(timezone.utc).isoformat(),
         "python": platform.python_version(),
         "versions": {k: version(k) for k in ("numpy", "scipy", "nlopt", "dex-retargeting", "pin", "torch")},
-        "urdf_sha256": {
-            p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in (XARM7_XHAND_RIGHT_URDF_PATH, XHAND_RIGHT_URDF_PATH)
-        },
+        "urdf": [p.relative_to(ASSET_DIR.parent).as_posix() for p in (XARM7_XHAND_RIGHT_URDF_PATH, XHAND_RIGHT_URDF_PATH)],
         "joint_order": list(XHAND_SDK_JOINT_NAMES),
         "params": params,
-        "timing_order": ["none", "one_euro", "one_euro", "none"],
+        "timing_order": timing_order,
         "initial_state": "Raw first measured joints; subsequent segments use preceding submitted target",
         "filter_clock": "host landmark packet receive time",
         "solver_clock": "recorded control time",
@@ -236,17 +235,17 @@ def main():
         "episodes": {ep.name: describe(ep, p, q) for ep, p, q in records},
     }
     write_json(out / "metadata.json", meta)
-    buckets = {mode: defaultdict(lambda: defaultdict(list)) for mode in ("none", "one_euro")}
+    buckets: dict[str, dict[str, dict[str, list]]] = {
+        mode: defaultdict(lambda: defaultdict(list)) for mode in ("none", "one_euro")
+    }
     summaries = {}
-    responses = {}
-    tactile = {}
+    responses: dict[str, dict] = {mode: {} for mode in buckets}
+    tactile: dict[str, dict] = {mode: {} for mode in buckets}
     pulse = {}
     physical = {}
-    for pass_id, mode in enumerate(("none", "one_euro", "one_euro", "none")):
+    for pass_id, mode in enumerate(timing_order):
         bandwidth = params if mode == "one_euro" else None
         groups = buckets[mode]
-        responses.setdefault(mode, {})
-        tactile.setdefault(mode, {})
         for ep, palm, quiet in records:
             result = replay(ep, palm, bandwidth)
             if pass_id < 2:
@@ -268,7 +267,7 @@ def main():
                     physical[mode] = result["q"]
                     physical["seconds"] = t
                     # Translate the synthetic wrist origin back to the URDF root.
-                    physical["center"] = ep.clean[24, [4, 8]].mean(axis=0) + [0.0065, 0.004, 0]
+                    physical["center"] = ep.clean[24, [4, 8]].mean(axis=0) + SYNTHETIC_WRIST_ORIGIN
             elif ep.contact is not None:
                 tactile[mode][ep.name] = contact_timing(ep, result)
     for mode, groups in buckets.items():
