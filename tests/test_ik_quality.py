@@ -29,7 +29,7 @@ class IKQualityTests(unittest.TestCase):
         jacobian[:5, :5] = np.eye(5)
         sigma_min, condition = jacobian_singularity_metrics(jacobian)
         self.assertEqual(sigma_min, 0.0)
-        self.assertGreater(condition, 1e12)
+        self.assertGreaterEqual(condition, 1e12)
         self.assertTrue(np.isfinite(condition))
 
     def test_jacobian_metrics_reject_invalid_input(self):

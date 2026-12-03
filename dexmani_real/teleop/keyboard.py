@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import asdict
 from typing import cast
 
 import numpy as np
