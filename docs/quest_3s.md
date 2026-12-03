@@ -19,7 +19,7 @@ Quest 3S
 
 Quest 3S 的实际兼容性取决于头显系统版本、HTS APK 构建和手部追踪权限。仓库的 HTS 接收端能够解析数据，不等于任意 HTS APK 已经在 Quest 3S 上完成验证。
 
-部署记录应包含头显型号、系统版本、HTS 应用版本和 `hand_tracking_sdk` 版本。
+当前 `pyproject.toml` 没有声明 `hand_tracking_sdk`，它属于现有 VR 接入所需的外部 SDK，需按项目使用的 HTS 客户端版本单独安装。仓库未提供可验证的统一发行包版本，因此不要猜测包名或版本号。部署记录应包含头显型号、系统版本、HTS 应用版本和 `hand_tracking_sdk` 的实际来源/版本（若可查询）。
 
 ## 头显准备
 
