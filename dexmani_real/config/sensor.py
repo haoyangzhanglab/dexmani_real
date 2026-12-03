@@ -42,10 +42,18 @@ class VRConfig:
 
     def validate(self) -> None:
         if not isinstance(self.transport, str) or self.transport not in (
-            "udp", "tcp_server", "tcp_client",
+            "udp",
+            "tcp_server",
+            "tcp_client",
         ):
             raise ValueError("VR transport must be udp, tcp_server, or tcp_client")
-        if not isinstance(self.host, str) or not self.host.strip():
-            raise ValueError("VR host must be a non-empty string")
+        if (
+            not isinstance(self.host, str)
+            or not self.host
+            or any(char.isspace() or char == "\0" for char in self.host)
+        ):
+            raise ValueError(
+                "VR host must be a non-empty address without whitespace or NUL"
+            )
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("VR port must be an integer in [1, 65535]")
