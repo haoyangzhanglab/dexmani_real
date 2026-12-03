@@ -196,6 +196,7 @@ class DaggerRollout(Rollout):
         logger.info("已提交臂手位置保持，等待停稳和 VR 锚定。")
 
     def _reset_settling(self):
+        self.controller.hand_retargeter.reset_landmark_filter()
         self.anchor_estimate = None
         self.stable_samples = 0
         if self.recovery_wrist_times is not None:

@@ -22,3 +22,6 @@ __pycache__/
 /.vscode/
 /.claude/settings.local.json
 **/.DS_Store
+
+# Local benchmark artifacts may include reconstructed demonstration targets.
+/artifacts/*_benchmark*/

@@ -23,31 +23,22 @@ VR 遥操作将操作者的腕部和手指运动映射到机械臂与灵巧手�
 
 ## Quest 21 点关键点滤波
 
-手部输入滤波是可选项，配置位于 `HandRetargetingConfig`：
+默认模式为 `none`。显式选择 `one_euro` 时，类中的初始参数为 1 Hz、0.05、1 Hz。以下配置复现本地离线扫描选出的候选。实验结论及适用范围见[验证报告](hand_filter_benchmark.md)。
 
 ```python
 HandRetargetingConfig(
     landmark_filter="one_euro",
-    landmark_filter_min_cutoff_hz=1.0,
-    landmark_filter_beta=0.05,
-    landmark_filter_derivative_cutoff_hz=1.0,
+    landmark_filter_min_cutoff_hz=2.0,
+    landmark_filter_beta=0.20,
+    landmark_filter_derivative_cutoff_hz=2.0,
 )
 ```
 
-默认 `landmark_filter="none"`，以保持既有实验的动作行为。现有 `smoothing_tau_s` 仍然作用于 XHand 关节目标；One Euro 是其前面的输入几何滤波，两者职责不同。
+1. 原始 HTS 右手 21 点通过有限值、骨段范围和掌坐标检查。启用滤波时，先对输入的 15 段指骨和掌宽执行本次标定的容差检查。
+2. 在掌系内对 20 个单位骨方向逐分量做 One Euro，再单位化。腕至五个 MCP 的长度分别做标量 One Euro。接近零的结果方向触发几何拒绝。
+3. 按原有五指链，用五个滤后基段长度和 15 个标定指骨长度重建。以腕为原点、中指 MCP 为前向、食指至小指的有序基部跨度确定侧向，重新对齐整只手。重建后再次检查骨长与掌宽。
+4. DexPilot、有界求解、关节平滑及速度限制继续处理上述手形。相对手形锚点在原始掌系比较，同一锚点仍经动作平滑和限速。
 
-滤波顺序：
+`landmarks_recv_ts_ns` 来自主机单调时钟，代表关键点包接收时刻。头显光学采样时间未知。新序号要求接收时间严格递增；重复序号复用已提交结果。新包间隔超过 0.5 秒时，以当前骨向量和长度初始化，速度估计归零。
 
-1. 对原始 21 点执行现有有限性、骨长范围和掌坐标检查。
-2. 在掌坐标系内计算五指 20 段骨向量。
-3. 对骨段单位方向和腕到 MCP 的五个长度使用时间戳驱动的 One Euro Filter。
-4. 将 15 个 MCP→TIP 骨段重建为标定骨长；五个 wrist→MCP 段使用滤波后的观测长度。
-5. 将重建后的 21 点交给原有 HandCalibration、DexPilot 目标和有界优化器。
-
-因此滤波不会逐 XYZ 独立改变已标定的 15 个手指骨段长度。掌宽仍由现有标定容差检查；不满足几何条件的帧仍会被拒绝，不会绕过原有校验。
-
-One Euro 使用 `landmarks_recv_ts_ns`（主机单调时钟接收时间）计算实际 `dt`，不把控制循环读取时间伪装成 Quest 光学采样时间。相同 `landmarks_sequence_id` 的重复观测不会再次推进滤波器。
-
-滤波状态采用提交语义：普通遥操作只有在完整臂手目标成功提交后才推进滤波状态；求解拒绝或命令未提交时丢弃候选状态。DAgger 接管等待期间的手形估计在每个有效估计帧成功后推进滤波状态。重新锚定会重置滤波状态。
-
-`none` 是兼容模式；启用 `one_euro` 前应使用相同 Raw 轨迹对比静止抖动、Pinch 距离误差、快速动作滞后、几何拒绝率和 XHand 关节目标速度。滤波模式及参数会随录制配置和 VR timing metadata 归档。默认截止频率和 beta 是初始实验参数，需按 Quest 3S 实际帧率与动作数据调参。
+VR 把候选滤波历史随本拍臂手目标保存，仅在完整命令提交成功后接纳。IK 拒绝后续发旧命令只更新提交参考。DAgger 等待接管期间，成功的手形估计可以推进估计历史；中断收敛、交还或重新锚定会清除历史。Raw 继续保存原始输入。录制配置和 timing 元数据包含滤波模式与参数。

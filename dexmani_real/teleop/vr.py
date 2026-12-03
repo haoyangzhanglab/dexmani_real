@@ -18,6 +18,7 @@ from dexmani_real.geometry.pose import (
     Pose,
 )
 from dexmani_real.robot.commands import hand_reference_from_feedback
+from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
 from dexmani_real.teleop.retargeting.landmarks import prepare_landmarks
 from dexmani_real.utils.timing import optional_diagnostic
 
@@ -28,6 +29,7 @@ class VRTarget:
     ik_anchor: np.ndarray
     discarded_position_m: np.ndarray
     retarget_qpos: np.ndarray | None
+    filter_state: HandLandmarkFilterState | None = None
 
 
 class VRController:
@@ -145,14 +147,14 @@ class VRController:
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
             control_ns=row.control_timestamp_ns,
         )
-        hand = retarget_qpos = None
+        hand = retarget_qpos = filter_state = None
         retargeter = self.hand_retargeter
         if retargeter is not None:
             with self._solver_timing(
                 "hand_retarget", on_secondary_interrupt, control_ns=row.control_timestamp_ns, succeeded=False,
             ) as trace:
                 relative = self.relative_hand_anchor
-                retarget_qpos, reason = retargeter.retarget(
+                retarget_qpos, reason, filter_state = retargeter.propose_target(
                     row.vr["landmarks"], timestamp_ns=control_ns,
                     anchor=None if relative is None else (relative[1], relative[2]),
                     filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
@@ -173,7 +175,8 @@ class VRController:
         ) as trace:
             result = self.action_mapper.map_eef(target, hand, reference)
             trace.update(goal_qpos=result.arm_qpos, rejection_reason=result.rejection_reason)
-        return VRTarget(result, anchor, discarded_position_m, retarget_qpos)
+        return VRTarget(result, anchor, discarded_position_m, retarget_qpos,
+                        filter_state if result.arm_qpos is not None else None)
 
     def commit(self, command, target: VRTarget, *, arm_published_ns, submit_end_ns):
         accepted = target.action.arm_qpos is not None
@@ -183,7 +186,8 @@ class VRController:
             self.hand_retargeter.commit(
                 q,
                 timestamp_ns=submit_end_ns,
-                accept_filter_state=accepted and target.retarget_qpos is not None,
+                accept_filter_state=target.filter_state is not None,
+                filter_state=target.filter_state,
             )
         self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
         if accepted and target.action.eef_pose is not None:
