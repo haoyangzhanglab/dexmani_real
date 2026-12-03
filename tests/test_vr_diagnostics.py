@@ -43,7 +43,7 @@ def test_vr_config_accepts_supported_transports(transport):
     VRConfig(transport=transport).validate()
 
 
-@pytest.mark.parametrize("transport", ["", "tcp", "TCP_SERVER", "unknown", None])
+@pytest.mark.parametrize("transport", ["", "tcp", "TCP_SERVER", "unknown", None, []])
 def test_vr_config_rejects_unknown_transport(transport):
     with pytest.raises(ValueError, match="transport"):
         VRConfig(transport=transport).validate()
@@ -59,6 +59,12 @@ def test_vr_config_rejects_invalid_port(port):
 def test_vr_config_rejects_invalid_host(host):
     with pytest.raises(ValueError, match="host"):
         VRConfig(host=host).validate()
+
+
+@pytest.mark.parametrize("age", [0, -1, np.nan, np.inf, True, "500"])
+def test_stream_diagnostics_rejects_invalid_age(age):
+    with pytest.raises(ValueError, match="max_age_s"):
+        VRStreamDiagnostics(max_age_s=age)
 
 
 def test_stream_diagnostics_counts_updates_gaps_and_skew():
@@ -90,7 +96,11 @@ def test_invalid_geometry_does_not_advance_sequence_state():
     diag = VRStreamDiagnostics()
     bad = make_hand()
     bad[4] = bad[3]
-    assert not observe(diag, wrist_seq=1, hand_seq=1, wrist_ts=1_000_000_000, hand_ts=1_000_000_000, now_ns=1_010_000_000, points=bad)
+    assert not observe(
+        diag, wrist_seq=1, hand_seq=1,
+        wrist_ts=1_000_000_000, hand_ts=1_000_000_000,
+        now_ns=1_010_000_000, points=bad,
+    )
     assert diag.invalid_frames == 1
     assert diag.wrist_updates == 0
     assert observe(diag, wrist_seq=1, hand_seq=1, wrist_ts=1_000_000_000, hand_ts=1_000_000_000, now_ns=1_010_000_000)
@@ -99,7 +109,11 @@ def test_invalid_geometry_does_not_advance_sequence_state():
 def test_sequence_timestamp_regression_is_rejected_without_state_change():
     diag = VRStreamDiagnostics()
     assert observe(diag, wrist_seq=2, hand_seq=2, wrist_ts=1_000_000_000, hand_ts=1_000_000_000, now_ns=1_010_000_000)
-    assert not observe(diag, wrist_seq=3, hand_seq=3, wrist_ts=999_000_000, hand_ts=1_020_000_000, now_ns=1_030_000_000)
+    assert not observe(
+        diag, wrist_seq=3, hand_seq=3,
+        wrist_ts=999_000_000, hand_ts=1_020_000_000,
+        now_ns=1_030_000_000,
+    )
     assert diag.wrist_updates == 1
     assert diag.landmark_updates == 1
     assert "timestamp moved backwards" in diag.last_error
@@ -114,7 +128,11 @@ def test_stale_frames_are_reported_not_silently_dropped():
 
 def test_future_receive_timestamp_is_rejected():
     diag = VRStreamDiagnostics()
-    assert not observe(diag, wrist_seq=1, hand_seq=1, wrist_ts=2_000_000_000, hand_ts=2_000_000_000, now_ns=1_000_000_000)
+    assert not observe(
+        diag, wrist_seq=1, hand_seq=1,
+        wrist_ts=2_000_000_000, hand_ts=2_000_000_000,
+        now_ns=1_000_000_000,
+    )
     assert diag.invalid_frames == 1
 
 

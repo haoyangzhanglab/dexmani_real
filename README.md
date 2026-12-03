@@ -45,5 +45,6 @@ flowchart TD
 - [实验数据](docs/data.md)
 - [xArm7 IK 诊断](docs/ik_quality.md)与[离线 A/B 实验](docs/ik_ab_benchmark.md)
 - [手部重定向](docs/hand_retargeting.md)
+- [Quest 3S / HTS 接入与预检](docs/quest_3s.md)
 - [物体重建与 HOI](docs/object_reconstruction.md)
 - [策略部署](docs/policy_deployment.md)

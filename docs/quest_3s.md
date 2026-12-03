@@ -17,7 +17,9 @@ Quest 3S
 
 当前控制输入使用右手 Wrist Pose 和 21 个右手关键点。接收时刻是 PC 主机单调时钟，不是 Quest 光学采样时间。不能据此声称获得了端到端光学追踪延迟。
 
-Quest 3S 的实际兼容性取决于头显系统版本、HTS APK 构建和手部追踪权限。仓库的 HTS 接收端能够解析数据，不等于任意 HTS APK 已经在 Quest 3S 上完成验证。部署记录应包含头显型号、系统版本、HTS 应用版本和 `hand_tracking_sdk` 版本。
+Quest 3S 的实际兼容性取决于头显系统版本、HTS APK 构建和手部追踪权限。仓库的 HTS 接收端能够解析数据，不等于任意 HTS APK 已经在 Quest 3S 上完成验证。
+
+部署记录应包含头显型号、系统版本、HTS 应用版本和 `hand_tracking_sdk` 版本。
 
 ## 头显准备
 
@@ -62,10 +64,17 @@ python scripts/check_quest_stream.py --duration 30
 可选参数：
 
 ```bash
-python scripts/check_quest_stream.py --config path/to/experiment.py --port 8000 --duration 60 --max-age-ms 500 --output artifacts/quest3s_stream_check.json
+python scripts/check_quest_stream.py \
+  --config path/to/experiment.py \
+  --port 8000 \
+  --duration 60 \
+  --max-age-ms 500 \
+  --output artifacts/quest3s_stream_check.json
 ```
 
-该脚本只打开 VR 接收端，不连接 xArm7 或 XHand，不发送机器人命令，不写入 Raw/Zarr。它检查 HTS 行接收数、解析错误、成对腕部/关键点帧数、两路接收间隔、包间时间偏差、接收数据年龄、序号缺口、断连次数和几何无效帧。
+该脚本只打开 VR 接收端，不连接 xArm7 或 XHand，不发送机器人命令，不写入 Raw/Zarr。
+
+它检查 HTS 行接收数、解析错误、成对腕部/关键点帧数、两路接收间隔、包间时间偏差、接收数据年龄、序号缺口、断连次数和几何无效帧。
 
 输出的间隔、偏差和年龄均为主机接收侧指标，不能代替 Quest 内部采样频率或光学追踪延迟。建议在正常照明和典型工作距离下至少采集 30 秒，再分别测试静止手掌、快速开合、Pinch、短暂遮挡和重新进入视野。
 

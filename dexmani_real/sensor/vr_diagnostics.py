@@ -49,7 +49,12 @@ class VRStreamDiagnostics:
     _receive_age_ms: list[float] = field(default_factory=list)
 
     def __post_init__(self):
-        if not np.isfinite(self.max_age_s) or self.max_age_s <= 0:
+        if (
+            isinstance(self.max_age_s, bool)
+            or not isinstance(self.max_age_s, (int, float))
+            or not np.isfinite(self.max_age_s)
+            or self.max_age_s <= 0
+        ):
             raise ValueError("max_age_s must be finite and positive")
 
     def reject(self, reason: str) -> None:
@@ -125,7 +130,7 @@ class VRStreamDiagnostics:
                 landmarks_sequence_id, landmarks_recv_ts_ns, self._last_landmark_sequence,
                 self._last_landmark_timestamp_ns, "landmarks",
             )
-        except (ValueError, HandGeometryRejected) as exc:
+        except (TypeError, ValueError, HandGeometryRejected) as exc:
             self.reject(str(exc))
             return False
 
