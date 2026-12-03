@@ -9,9 +9,8 @@ import pandas as pd
 
 BINS = [0, 0.01, 0.02, 0.05, 0.08, 0.10, 0.20, np.inf]
 JOINTS = [f"q{i}" for i in range(1, 8)]
-JUMP_RAD = np.deg2rad(
-    30
-)  # Large one-frame branch-switch proxy in unwrapped command space.
+# Large one-frame branch-switch proxy in native joint coordinates.
+JUMP_RAD = np.deg2rad(30)
 
 
 def metrics(frame, latency):
@@ -54,10 +53,11 @@ def metrics(frame, latency):
 def summarize(frames, latencies):
     rows = []
     for source, subset in frames.groupby("source"):
-        for group, block in [("All", subset), *subset.groupby("scenario")]:
-            latency = latencies.loc[latencies.source == source]
-            if group != "All":
-                latency = latency.loc[latency.scenario == group]
+        samples = latencies.loc[latencies.source == source]
+        for group, block in [(None, subset), *subset.groupby("scenario")]:
+            latency = (
+                samples if group is None else samples.loc[samples.scenario == group]
+            )
             rows.append(
                 dict(
                     source=source, scenario=group, **metrics(block, latency.latency_ms)
@@ -76,7 +76,7 @@ def singularity_bins(frame):
     )
 
 
-def figure_set(out, versions, times):
+def figure_set(out, versions, times, bins):
     import matplotlib
 
     matplotlib.use("Agg")
@@ -122,8 +122,7 @@ def figure_set(out, versions, times):
         layout="constrained",
     )
     for ax, source in zip(axes.flat, sources):
-        for j, (name, frame) in enumerate(versions.items()):
-            data = singularity_bins(frame)
+        for j, (name, data) in enumerate(bins.items()):
             data = data.loc[data.source == source]
             ax.scatter(
                 data.sigma.cat.codes + (j - 0.5) * 0.16,
@@ -179,9 +178,16 @@ def figure_set(out, versions, times):
 
 def compare(out: Path):
     versions, times, summaries = {}, {}, {}
-    failures, bins = [], []
+    failures, bins = [], {}
     for name in ("baseline", "candidate"):
-        runs = [pd.read_csv(path) for path in sorted(out.glob(f"{name}_*.csv.gz"))]
+        runs = [
+            pd.read_csv(
+                out / f"{name}_{i}.csv.gz",
+                converters={"scenario": str, "reason": str},
+                float_precision="round_trip",
+            )
+            for i in (1, 2)
+        ]
         frames = runs[0]
         for repeat in runs[1:]:
             pd.testing.assert_frame_equal(
@@ -200,14 +206,15 @@ def compare(out: Path):
             .reset_index(name="frames")
         )
         binned = singularity_bins(frames)
-        binned["sigma"] = binned.sigma.astype(str)
-        bins.append(binned.assign(version=name))
+        bins[name] = binned
         (out / f"{name}_metrics.json").write_text(
             json.dumps(
                 {
                     "groups": summaries[name],
                     "failures": counts.to_dict("records"),
-                    "sigma_bins": binned.to_dict("records"),
+                    "sigma_bins": binned.assign(sigma=binned.sigma.astype(str)).to_dict(
+                        "records"
+                    ),
                 },
                 indent=2,
                 allow_nan=False,
@@ -219,7 +226,7 @@ def compare(out: Path):
         versions["baseline"][keys], versions["candidate"][keys], check_exact=True
     )
     pd.concat(failures).to_csv(out / "failure_cases.csv", index=False)
-    pd.concat(bins).to_csv(out / "singularity_bins.csv", index=False)
+    pd.concat(bins, names=["version"]).droplevel(1).to_csv(out / "singularity_bins.csv")
     base, cand = (
         pd.DataFrame(summaries[name]).set_index(["source", "scenario"])
         for name in versions
@@ -242,11 +249,16 @@ def compare(out: Path):
     ]
     for row in (
         comparison.query("version != 'difference'")
-        .sort_values(["source", "scenario", "version"])
+        .sort_values(["source", "scenario", "version"], na_position="first")
         .itertuples()
     ):
+        label = (
+            "All scenarios"
+            if pd.isna(row.scenario)
+            else str(row.scenario).replace("|", "\\|").replace("\n", " ")
+        )
         lines.append(
-            f"|{row.source}|{row.scenario}|{row.version}|{row.frames}|{row.accepted_pct:.3f}|"
+            f"|{row.source}|{label}|{row.version}|{row.frames}|{row.accepted_pct:.3f}|"
             f"{row.pos_mm_mean:.5g}|{row.rot_deg_mean:.5g}|{row.vel_rad_s_p95:.5g}|{row.jump_count}|"
             f"{row.latency_p95_ms:.4f}|{row.latency_p99_ms:.4f}|"
         )
@@ -276,4 +288,4 @@ def compare(out: Path):
         ),
     ]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
-    figure_set(out, versions, times)
+    figure_set(out, versions, times, bins)

@@ -1,7 +1,6 @@
 """Offline paired xArm7 benchmark. Invoke from the candidate checkout."""
 
 import argparse
-import hashlib
 import json
 import os
 import platform
@@ -10,14 +9,13 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 from ik_metrics import compare
 
 HERE = Path(__file__).resolve().parent
 BASE = "b83f9a0e190cfb91b53378a30a595ebf118e3be7"
 
 
-def worker(root, *args, capture=False):
+def worker(root, script, *args):
     env = dict(
         os.environ,
         PYTHONPATH=str(root),
@@ -27,14 +25,14 @@ def worker(root, *args, capture=False):
         MKL_NUM_THREADS="1",
     )
     completed = subprocess.run(
-        [sys.executable, HERE / "ik_worker.py", *map(str, args)],
+        [sys.executable, HERE / script, *map(str, args)],
         cwd=root,
         env=env,
         check=True,
         text=True,
-        stdout=subprocess.PIPE if capture else None,
+        stdout=subprocess.PIPE,
     )
-    return completed.stdout
+    return json.loads(completed.stdout)
 
 
 def main():
@@ -56,27 +54,28 @@ def main():
     if out.exists() and any(out.iterdir()):
         parser.error("output must be a new or empty directory")
     roots = {"baseline": args.baseline.resolve(), "candidate": args.candidate.resolve()}
-    versions = {
-        k: json.loads(worker(root, "env", capture=True)) for k, root in roots.items()
-    }
-    if versions["baseline"]["sha"] != BASE:
-        parser.error(f"baseline must be the original {BASE}")
-    for key, value in versions["baseline"].items():
-        if key != "sha" and versions["candidate"][key] != value:
-            parser.error(f"inconsistent A/B environment or baseline parameter: {key}")
     out.mkdir(parents=True, exist_ok=True)
     inputs = out / "inputs.npz"
-    raw_args = [arg for path in args.raw for arg in ("--raw", path.resolve())]
-    worker(roots["candidate"], "freeze", "--output", inputs, *raw_args)
-    with np.load(inputs, allow_pickle=False) as data:
-        segments = json.loads(str(data["manifest"]))
-        for i, segment in enumerate(segments):
-            clock = data[f"{i}_clock_ns"]
-            segment["frames"] = len(clock)
-            segment["period_s"] = 1 / segment["hz"]
-            intervals = np.diff(clock) * 1e-9
-            segment["interval_range_s"] = (
-                [intervals.min(), intervals.max()] if len(intervals) else []
+    started = datetime.now(timezone.utc).isoformat()
+    # One target builder from this checkout, independent of either measured solver.
+    builder = HERE.parents[1]
+    prepared = worker(builder, "ik_inputs.py", inputs, *(p.resolve() for p in args.raw))
+    versions: dict[str, dict] = {}
+    run_order = ("baseline", "candidate", "candidate", "baseline")
+    for name in run_order:
+        run = 2 if name in versions else 1
+        version = worker(
+            roots[name], "ik_worker.py", inputs, out / f"{name}_{run}.csv.gz"
+        )
+        if name == "baseline" and version["sha"] != BASE:
+            parser.error(f"baseline must be the original {BASE}")
+        if name in versions and version != versions[name]:
+            raise RuntimeError(f"{name} changed between benchmark runs")
+        versions[name] = version
+    for key, value in versions["baseline"].items():
+        if key != "sha" and versions["candidate"][key] != value:
+            raise ValueError(
+                f"inconsistent A/B environment or control parameter: {key}"
             )
     cpu = platform.processor() or platform.machine()
     if Path("/proc/cpuinfo").is_file():
@@ -89,10 +88,9 @@ def main():
             cpu,
         )
     metadata = {
-        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "started_utc": started,
         "versions": versions,
-        "segments": segments,
-        "inputs_sha256": hashlib.sha256(inputs.read_bytes()).hexdigest(),
+        **prepared,
         "system": platform.platform(),
         "cpu": cpu,
         "logical_cpus": os.cpu_count(),
@@ -100,20 +98,9 @@ def main():
         "affinity": sorted(os.sched_getaffinity(0))
         if hasattr(os, "sched_getaffinity")
         else None,
-        "run_order": ["baseline", "candidate", "candidate", "baseline"],
+        "run_order": run_order,
     }
     (out / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    counts = {"baseline": 0, "candidate": 0}
-    for name in metadata["run_order"]:
-        counts[name] += 1
-        worker(
-            roots[name],
-            "run",
-            "--inputs",
-            inputs,
-            "--output",
-            out / f"{name}_{counts[name]}.csv.gz",
-        )
     compare(out)
     print(out / "summary.md")
 

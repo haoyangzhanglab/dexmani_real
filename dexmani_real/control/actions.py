@@ -86,11 +86,10 @@ class ActionMapper:
         workspace = self.solver.workspace
         pose.p = np.clip(pose.p, workspace[:, 0], workspace[:, 1])
         result = self.solver.solve(pose, command, anchor, h=h)
-        reason = None if result.qpos is not None else result.reason
         return ActionResult(
             result.qpos,
             hand,
-            rejection_reason=reason,
+            rejection_reason=result.reason,
             eef_pose=pose,
             ik_diagnostics=result.diagnostics,
         )

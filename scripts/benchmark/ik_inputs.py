@@ -1,91 +1,54 @@
 """Freeze Cartesian requests, start states and clocks once for both IK versions."""
 
-import hashlib
+import argparse
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
+from ik_worker import checkout_revision, solver_for
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.control import WorkspaceBounds
 from dexmani_real.config.real import RealConfig
 from dexmani_real.config.teleop import TeleopConfig
-from dexmani_real.control.actions import ActionResult
-from dexmani_real.control.ik import IKSolver
-from dexmani_real.data.raw import RawReader, discover_episode_dirs
-from dexmani_real.teleop.vr import VRController, VRTarget
+from dexmani_real.data.raw import (
+    RawReader,
+    discover_episode_dirs,
+    robot_recording_parameters,
+)
+from dexmani_real.geometry.pose import WXYZ_TO_XYZW, XYZW_TO_WXYZ
+from dexmani_real.teleop.vr import WristMapping
 
 
-def settings(config):
+def settings(recorded):
     return {
-        "joint_limit_lower": list(config.arm.joint_limit_lower),
-        "joint_limit_upper": list(config.arm.joint_limit_upper),
-        "max_joint_velocity_deg_per_s": config.arm.max_joint_velocity_deg_per_s,
-        "workspace": asdict(config.environment.workspace),
-        "eef_workspace_tolerance_m": config.environment.eef_workspace_tolerance_m,
-        "ik_target_speed_deg_s": config.motion.ik_target_speed_deg_s,
-    }
-
-
-def solver_for(params):
-    config = RealConfig()
-    arm = replace(
-        config.arm,
         **{
-            key: params[key]
+            key: recorded["arm"][key]
             for key in (
                 "joint_limit_lower",
                 "joint_limit_upper",
                 "max_joint_velocity_deg_per_s",
             )
         },
-    )
-    arm.validate()
-    environment = replace(
-        config.environment,
-        workspace=WorkspaceBounds(**params["workspace"]),
-        eef_workspace_tolerance_m=params["eef_workspace_tolerance_m"],
-    )
-    return IKSolver(
-        arm,
-        environment,
-        target_speed=np.deg2rad(params["ik_target_speed_deg_s"]),
-    )
+        **recorded["environment"],
+        "ik_target_speed_deg_s": recorded["motion"]["ik_target_speed_deg_s"],
+    }
 
 
 def raw_segments(root):
     for episode in discover_episode_dirs(root):
         with RawReader(episode) as reader:
-            if reader.meta["collection_source"] not in (
-                "teleop",
-                "dagger_intervention",
-            ):
+            source = reader.meta["collection_source"]
+            if source not in ("teleop", "dagger_intervention"):
                 raise ValueError(f"{episode.name} lacks a VR recording source")
             recorded = json.loads(reader.meta["effective_parameters"])
-            params = {
-                key: recorded["arm"][key]
-                for key in (
-                    "joint_limit_lower",
-                    "joint_limit_upper",
-                    "max_joint_velocity_deg_per_s",
-                )
-            }
-            params.update(
-                recorded["environment"],
-                ik_target_speed_deg_s=recorded["motion"]["ik_target_speed_deg_s"],
-            )
+            params = settings(recorded)
             solver = solver_for(params)
             teleop = TeleopConfig(**recorded["teleop"])
             if reader.control_hz != teleop.control_hz:
                 raise ValueError(f"{episode.name} has inconsistent control frequencies")
-            mapper = VRController(
-                SimpleNamespace(solver=solver),
-                None,
-                teleop,
-                recorded["vr_to_robot_rotation"],
-            )
+            teleop.validate()
+            rotation = Rotation.from_matrix(recorded["vr_to_robot_rotation"])
             clocks = reader.read_timing(source_clocks=("arm_ns",))
             wrist_clock = reader["vr_wrist_recv_ts_ns"][:].astype(np.int64)
             if (
@@ -94,53 +57,49 @@ def raw_segments(root):
                 or np.any(wrist_clock > clocks["observation_ns"])
             ):
                 raise ValueError(f"{episode.name} has invalid wrist receive times")
-            pos, quat, q, submitted = (
+            pos, quat, q, arm, hand = (
                 reader[key][:]
                 for key in (
                     "vr_wrist_pos",
                     "vr_wrist_quat_wxyz",
                     "arm_qpos",
                     "action_arm_joint_target",
+                    "action_hand_joint_target",
                 )
             )
             if not all(
-                np.isfinite(a).all() for a in (q, submitted, pos, quat)
+                np.isfinite(a).all() for a in (q, arm, hand, pos, quat)
             ) or np.any(np.abs(np.linalg.norm(quat, axis=1) - 1) > 1e-4):
-                raise ValueError(f"{episode.name} has invalid arm/wrist rows")
+                raise ValueError(
+                    f"{episode.name} has invalid wrist, feedback or submitted command rows"
+                )
             starts = reader.segment_starts
-            digest = hashlib.sha256()
-            for array in (q, submitted, pos, quat, wrist_clock, clocks, starts):
-                digest.update(array.tobytes())
-            digest.update(reader.meta["effective_parameters"].encode())
+            if not len(starts):
+                raise ValueError(f"{episode.name} contains no recorded frames")
             for start, end in zip(
                 starts, np.r_[starts[1:], reader.num_frames], strict=True
             ):
-                mapper.reset(
-                    SimpleNamespace(
-                        arm={"qpos": q[start : start + 1]},
-                        vr={"wrist_pos": pos[start], "wrist_quat_wxyz": quat[start]},
-                    )
+                wrist = WristMapping(
+                    solver, teleop, rotation, q[start], pos[start], quat[start]
                 )
                 targets = []
+                held = 0
                 for i in range(start, end):
-                    stamp = int(clocks["control_ns"][i])
-                    goal, discarded = mapper._wrist_target(
-                        pos[i], quat[i], control_ns=stamp
+                    goal, discarded = wrist.target(
+                        pos[i], quat[i], control_ns=int(clocks["control_ns"][i])
                     )
                     targets.append(np.r_[goal.p, goal.q])
-                    # An identical re-submission cannot establish that a fresh intent was accepted.
-                    fresh = i == start or not np.array_equal(
-                        submitted[i], submitted[i - 1]
-                    )
-                    action = ActionResult(
-                        submitted[i] if fresh else None, None, eef_pose=goal
-                    )
-                    mapper.commit(
-                        SimpleNamespace(arm_qpos=submitted[i]),
-                        VRTarget(action, q[start], discarded, None),
-                        arm_published_ns=stamp,
-                        submit_end_ns=stamp,
-                    )
+                    # DAgger writes accepted expert targets only. Teleop can reissue the complete arm/hand command.
+                    if (
+                        source == "teleop"
+                        and i > start
+                        and np.array_equal(arm[i], arm[i - 1])
+                        and np.array_equal(hand[i], hand[i - 1])
+                    ):
+                        held += 1
+                    else:
+                        goal.p = np.clip(goal.p, *solver.workspace.T)
+                        wrist.accept(goal, discarded)
                 meta = {
                     "source": "Raw",
                     "scenario": str(reader.meta["task_label"]),
@@ -150,10 +109,8 @@ def raw_segments(root):
                     "config": params,
                     "termination": str(reader.meta["termination_reason"]),
                     "teleop": asdict(teleop),
-                    "source_fields_sha256": digest.hexdigest(),
-                    "repeated_commands": int(
-                        np.all(np.diff(submitted[start:end], axis=0) == 0, axis=1).sum()
-                    ),
+                    "inferred_hold_frames": held,
+                    "collection_source": source,
                     "vr_to_robot_rotation": recorded["vr_to_robot_rotation"],
                 }
                 yield (
@@ -170,7 +127,7 @@ def raw_segments(root):
 
 def synthetic_segments():
     cfg = RealConfig()
-    params = settings(cfg)
+    params = settings(robot_recording_parameters(cfg, action_mode="eef"))
     solver = solver_for(params)
     home = np.array(cfg.arm.home_qpos)
     hz = cfg.teleop.control_hz
@@ -198,7 +155,7 @@ def synthetic_segments():
     def cartesian(n):
         t = np.linspace(0, 4 * np.pi, n)
         start = pose(home)
-        rot = Rotation.from_quat(start[[4, 5, 6, 3]])
+        rot = Rotation.from_quat(start[3:][WXYZ_TO_XYZW])
         goals = []
         for i, phase in enumerate(t):
             # Translation, rotation, then both in one continuous track.
@@ -206,7 +163,7 @@ def synthetic_segments():
             angle = 0.20 * np.sin(phase) if i >= n // 4 else 0.0
             quat = (rot * Rotation.from_rotvec([0.0, angle, 0.0])).as_quat()
             goals.append(
-                np.r_[start[:3] + [dx, 0.5 * dx, 0.2 * dx], quat[[3, 0, 1, 2]]]
+                np.r_[start[:3] + [dx, 0.5 * dx, 0.2 * dx], quat[XYZW_TO_WXYZ]]
             )
         return np.asarray(goals)
 
@@ -274,10 +231,41 @@ def freeze(output: Path, roots):
     segments = list(synthetic_segments())
     for root in roots:
         segments.extend(raw_segments(root))
+    if len({(meta["source"], meta["segment"]) for meta, _ in segments}) != len(
+        segments
+    ):
+        raise ValueError(
+            "duplicate input segment; check for overlapping Raw directories"
+        )
     manifest = []
     arrays = {}
     for i, (meta, data) in enumerate(segments):
-        manifest.append(meta)
+        clock = np.asarray(data["clock_ns"])
+        intervals = np.diff(clock) * 1e-9
+        manifest.append(
+            dict(
+                meta,
+                frames=len(clock),
+                period_s=1 / meta["hz"],
+                interval_range_s=[intervals.min(), intervals.max()]
+                if len(intervals)
+                else [],
+            )
+        )
         for key, values in data.items():
             arrays[f"{i}_{key}"] = np.asarray(values)
     np.savez_compressed(output, manifest=json.dumps(manifest, sort_keys=True), **arrays)
+    return manifest
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("raw", nargs="*", type=Path)
+    args = parser.parse_args()
+    revision = checkout_revision("scripts/benchmark")
+    print(
+        json.dumps(
+            {"input_builder_sha": revision, "segments": freeze(args.output, args.raw)}
+        )
+    )

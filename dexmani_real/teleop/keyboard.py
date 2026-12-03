@@ -345,7 +345,7 @@ class CartesianJog:
                 "ik", timestamp_ns=control_ns, control_ns=trace_control_ns,
                 finished_ns=time.monotonic_ns(), desired_position_m=pose.p, desired_quat_wxyz=pose.q,
                 h_s=h, reference_qpos=command, measured_qpos=measured, goal_qpos=result.qpos,
-                rejection_reason=None if result.qpos is not None else result.reason,
+                rejection_reason=result.reason,
                 ik_diagnostics=asdict(result.diagnostics) if result.diagnostics is not None else None,
             )
         return result, anchor

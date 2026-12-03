@@ -8,24 +8,16 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from dexmani_real.config.real import RealConfig, load_config
-from dexmani_real.control.actions import ActionMapper
+from dexmani_real.control.actions import ActionMapper, ActionResult
 from dexmani_real.control.ik import (
     TASK_SCALE,
     IKResult,
     IKSolver,
-    classify_termination,
     jacobian_singularity_metrics,
 )
 
 
 class IKQualityTests(unittest.TestCase):
-    def test_termination_classification(self):
-        self.assertEqual(classify_termination(None), "no_step")
-        self.assertEqual(classify_termination(-1), "failed")
-        self.assertEqual(classify_termination(0), "max_nfev")
-        for status in (1, 2, 3, 4):
-            self.assertEqual(classify_termination(status), "converged")
-
     def test_jacobian_metrics_for_well_conditioned_matrix(self):
         jacobian = np.zeros((6, 7), dtype=np.float64)
         jacobian[:, :6] = np.diag([1.0, 0.8, 0.6, 0.4, 0.2, 0.1])
@@ -78,6 +70,7 @@ class SolverTests(unittest.TestCase):
         new[0] += 0.005
         result = self.partial(new, target=self.solver.compute_eef_pose_base(new))
         np.testing.assert_equal(result.qpos, new)
+        assert result.diagnostics is not None
         self.assertEqual(result.diagnostics.termination, "max_nfev")
         self.assertGreater(
             result.diagnostics.initial_pose_error, result.diagnostics.final_pose_error
@@ -92,6 +85,7 @@ class SolverTests(unittest.TestCase):
         result = self.partial(new, anchor=anchor)
         self.assertIsNone(result.qpos)
         self.assertEqual(result.reason, "ik_pose_error_increased")
+        assert result.diagnostics is not None
         self.assertGreater(
             result.diagnostics.final_pose_error, result.diagnostics.initial_pose_error
         )
@@ -105,6 +99,15 @@ class SolverTests(unittest.TestCase):
         ):
             with self.subTest(match=match), self.assertRaisesRegex(error, match):
                 self.partial(q, status=status, optimality=optimality)
+
+    def test_positive_optimizer_statuses_report_convergence(self):
+        for status in (1, 2, 3, 4):
+            with self.subTest(status=status):
+                result = self.partial(self.q, status=status)
+                np.testing.assert_equal(result.qpos, self.q)
+                assert result.diagnostics is not None
+                self.assertEqual(result.diagnostics.status, status)
+                self.assertEqual(result.diagnostics.termination, "converged")
 
     def test_partial_solution_cannot_exceed_speed_or_hard_limit(self):
         new = self.q.copy()
@@ -121,6 +124,7 @@ class SolverTests(unittest.TestCase):
         with patch("dexmani_real.control.ik.least_squares", side_effect=AssertionError):
             result = self.solver.solve(self.pose, self.q, self.q, h=0.0)
         np.testing.assert_equal(result.qpos, self.q)
+        assert result.diagnostics is not None
         self.assertEqual(
             (result.diagnostics.termination, result.diagnostics.nfev), ("no_step", 0)
         )
@@ -141,6 +145,7 @@ class SolverTests(unittest.TestCase):
             TASK_SCALE[:, None] * np.array(columns).T, compute_uv=False
         )
         diag = self.solver.solve(self.pose, self.q, self.q, h=0.0).diagnostics
+        assert diag is not None
         self.assertAlmostEqual(diag.min_singular_value, singular[-1], places=6)
         self.assertAlmostEqual(
             diag.condition_number, singular[0] / singular[-1], places=5
@@ -152,19 +157,22 @@ class SolverTests(unittest.TestCase):
         anchor[1] += 0.1
         nominal = self.solver.solve(self.pose, self.q, anchor, h=0.1)
         self.assertIsNotNone(nominal.qpos)
+        assert nominal.diagnostics is not None
         self.assertGreater(nominal.diagnostics.min_singular_value, 0.0)
         with patch(
             "dexmani_real.control.ik.jacobian_singularity_metrics",
             return_value=(0.0, 1e12),
         ):
             rank_deficient = self.solver.solve(self.pose, self.q, anchor, h=0.1)
+        assert rank_deficient.diagnostics is not None
         self.assertEqual(rank_deficient.diagnostics.min_singular_value, 0.0)
         self.assertEqual(rank_deficient.diagnostics.condition_number, 1e12)
+        assert rank_deficient.qpos is not None and nominal.qpos is not None
         np.testing.assert_array_equal(rank_deficient.qpos, nominal.qpos)
 
-    def test_old_config_loads_and_maps_eef(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp, "legacy.py")
+    def test_configured_target_speed_reaches_eef_solver(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "experiment.py"
             path.write_text(
                 "from dexmani_real.config.real import RealConfig, MotionConfig\n"
                 "CONFIG = RealConfig(motion=MotionConfig(ik_target_speed_deg_s=62))\n"
@@ -180,6 +188,10 @@ class SolverTests(unittest.TestCase):
         result = mapper.map_eef(self.pose, None, (self.q, self.q, self.q, 0.03))
         self.assertAlmostEqual(mapper.solver.speed, np.deg2rad(62))
         self.assertEqual(result.ik_diagnostics.termination, "converged")
+
+    def test_result_can_describe_a_rejection_without_an_optimizer_sample(self):
+        result = IKResult(qpos=None, reason="test veto")
+        self.assertIsNone(result.diagnostics)
         self.assertIsNone(IKResult(qpos=self.q).diagnostics)
 
     def test_vr_timing_and_only_committed_commands_advance_reference(self):
@@ -206,15 +218,27 @@ class SolverTests(unittest.TestCase):
             timing.add.call_args.kwargs["ik_diagnostics"]["termination"], "converged"
         )
         self.assertIsNone(vr.ik_reference)
-        # The submitted command may differ from a proposal (e.g. resubmitting a held target).
-        vr.commit(
-            SimpleNamespace(arm_qpos=self.q),
-            target,
-            arm_published_ns=200,
-            submit_end_ns=210,
-        )
-        np.testing.assert_equal(vr.ik_reference.command, self.q)
+        command = SimpleNamespace(arm_qpos=target.action.arm_qpos)
+        vr.commit(command, target, arm_published_ns=200, submit_end_ns=210)
+        assert vr.ik_reference is not None and vr.wrist is not None
+        np.testing.assert_equal(vr.ik_reference.command, command.arm_qpos)
         self.assertEqual(vr.ik_reference.submitted_ns, 200)
+        self.assertIs(vr.wrist.previous, target.action.eef_pose)
+
+        row.vr["wrist_pos"][0] += 0.1
+        with patch.object(
+            mapper,
+            "map_eef",
+            return_value=ActionResult(None, None, "final_eef_workspace"),
+        ):
+            rejected = vr.compute_target(
+                row, control_ns=300, on_secondary_interrupt=Mock()
+            )
+        self.assertEqual(vr.ik_reference.submitted_ns, 200)
+        vr.commit(command, rejected, arm_published_ns=400, submit_end_ns=410)
+        self.assertEqual(vr.ik_reference.submitted_ns, 400)
+        np.testing.assert_equal(vr.ik_reference.command, command.arm_qpos)
+        self.assertIs(vr.wrist.previous, target.action.eef_pose)
 
     def test_keyboard_timing_survives_downstream_rejection(self):
         from dexmani_real.teleop.keyboard import CartesianJog
@@ -231,6 +255,7 @@ class SolverTests(unittest.TestCase):
         self.assertEqual(result.reason, "test veto")
         self.assertIsNone(result.qpos)
         self.assertIsNone(jog.ik_reference)
+        assert result.diagnostics is not None
         self.assertEqual(
             timing.add.call_args.kwargs["ik_diagnostics"]["status"],
             result.diagnostics.status,

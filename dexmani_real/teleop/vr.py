@@ -5,13 +5,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
-from typing import cast
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dexmani_real.config.teleop import TeleopConfig
 from dexmani_real.control.actions import ActionResult, StartPoseRejected
-from dexmani_real.control.ik import IKReference, prepare_reference
+from dexmani_real.control.ik import IKReference, IKSolver, prepare_reference
 from dexmani_real.geometry.pose import (
     WXYZ_TO_XYZW,
     XYZW_TO_WXYZ,
@@ -30,6 +30,56 @@ class VRTarget:
     retarget_qpos: np.ndarray | None
 
 
+class WristMapping:
+    """单个连续段的腕部锚点与已接受的 EMA 目标。"""
+
+    def __init__(
+        self, solver: IKSolver, config: TeleopConfig, rotation: Rotation,
+        measured: np.ndarray, wrist_pos: np.ndarray, wrist_quat_wxyz: np.ndarray,
+    ):
+        pose = solver.compute_eef_pose_base(solver.measured_reference(measured))
+        self.workspace = solver.workspace
+        if (pose.p < self.workspace[:, 0] - 1e-9).any() or (pose.p > self.workspace[:, 1] + 1e-9).any():
+            raise StartPoseRejected("实测末端超出允许的起点范围；请手动就位或调整范围后重试")
+        self.config = config
+        self.rotation = rotation
+        self.wrist_origin = wrist_pos.copy()
+        self.eef_origin = pose.p
+        wrist_rotation = Rotation.from_quat(wrist_quat_wxyz[WXYZ_TO_XYZW])
+        self.rotation_right = (rotation * wrist_rotation).inv() * Rotation.from_quat(pose.q[WXYZ_TO_XYZW])
+        self.previous = pose
+
+    def target(self, wrist_pos, wrist_quat_wxyz, *, control_ns, timing=None) -> tuple[Pose, np.ndarray]:
+        """位置先投影再做 EMA，并返回本拍超出工作空间的位移。"""
+        previous = self.previous
+        desired_position = self.eef_origin + self.config.vr_pos_scale * self.rotation.apply(wrist_pos - self.wrist_origin)
+        if not np.isfinite(desired_position).all():
+            raise ValueError("VR mapped position must be finite")
+        position = np.clip(desired_position, self.workspace[:, 0], self.workspace[:, 1])
+        rotation = self.rotation * Rotation.from_quat(wrist_quat_wxyz[WXYZ_TO_XYZW]) * self.rotation_right
+        previous_rotation = Rotation.from_quat(previous.q[WXYZ_TO_XYZW])
+        relative = previous_rotation.inv() * rotation
+        smoothed = previous_rotation * Rotation.from_rotvec(self.config.ema_alpha_rot * relative.as_rotvec())
+        alpha_pos = self.config.ema_alpha_pos
+        target = Pose(alpha_pos * position + (1.0 - alpha_pos) * previous.p, smoothed.as_quat()[XYZW_TO_WXYZ])
+        if timing is not None:
+            timing.add(
+                "eef_intent",
+                control_ns=control_ns,
+                desired_position_m=desired_position,
+                bounded_position_m=position,
+                desired_quat_wxyz=rotation.as_quat()[XYZW_TO_WXYZ],
+                filtered_position_m=target.p,
+                filtered_quat_wxyz=target.q,
+            )
+        return target, desired_position - position
+
+    def accept(self, pose: Pose, discarded_position_m: np.ndarray) -> None:
+        # 忘掉被裁掉的平移，手势反向时从工作空间边沿立即响应。
+        self.eef_origin = self.eef_origin - discarded_position_m
+        self.previous = pose
+
+
 class VRController:
     def __init__(self, action_mapper, hand_retargeter, config, vr_to_robot_rot, *, timing=None):
         self.action_mapper = action_mapper
@@ -37,7 +87,8 @@ class VRController:
         self.config = config
         self.rotation = Rotation.from_matrix(vr_to_robot_rot)
         self.timing = timing
-        self.anchor: tuple[np.ndarray, np.ndarray, Rotation] | None
+        self.wrist: WristMapping | None
+        self.ik_reference: IKReference | None
         self.clear()
 
     def recording_parameters(self):
@@ -55,21 +106,15 @@ class VRController:
 
     def clear(self):
         self.relative_hand_anchor = None
-        self.anchor = None
+        self.wrist = None
         self.ik_reference = None
-        self.previous_eef_target = None
 
     def reset(self, row, *, hand_target=None, relative_hand_reference=None):
         self.clear()
-        arm_qpos = self.action_mapper.solver.measured_reference(row.arm["qpos"][0])
-        pose = self.action_mapper.solver.compute_eef_pose_base(arm_qpos)
-        workspace = self.action_mapper.solver.workspace
-        if (pose.p < workspace[:, 0] - 1e-9).any() or (pose.p > workspace[:, 1] + 1e-9).any():
-            raise StartPoseRejected("实测末端超出允许的起点范围；请手动就位或调整范围后重试")
-        eef_rotation = Rotation.from_quat(pose.q[WXYZ_TO_XYZW])
-        wrist_rotation = Rotation.from_quat(row.vr["wrist_quat_wxyz"][WXYZ_TO_XYZW])
-        # R_target = A W (A W0)^-1 E0，初始腕姿态映射到实测 EEF 姿态。
-        rotation_right = (self.rotation * wrist_rotation).inv() * eef_rotation
+        wrist = WristMapping(
+            self.action_mapper.solver, self.config, self.rotation, row.arm["qpos"][0],
+            row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
+        )
         if self.hand_retargeter is not None:
             initial = row.hand["qpos"][0] if hand_target is None else hand_target
             if relative_hand_reference is not None:
@@ -81,38 +126,7 @@ class VRController:
                 timestamp_ns=row.observation_timestamp_ns,
             )
 
-        # 所有初始化成功后才发布新锚点；首帧 EMA 从同一个实测 FK 位姿开始。
-        self.anchor = row.vr["wrist_pos"].copy(), pose.p, rotation_right
-        self.previous_eef_target = pose
-
-    def _wrist_target(self, wrist_pos, wrist_quat_wxyz, *, control_ns) -> tuple[Pose, np.ndarray]:
-        """位置先投影再做 EMA，并返回本拍超出工作空间的位移。"""
-        previous = self.previous_eef_target
-        if self.anchor is None or previous is None:
-            raise RuntimeError("VR wrist mapping requires a reset anchor")
-        wrist_origin, eef_origin, rotation_right = self.anchor
-        desired_position = eef_origin + self.config.vr_pos_scale * self.rotation.apply(wrist_pos - wrist_origin)
-        if not np.isfinite(desired_position).all():
-            raise ValueError("VR mapped position must be finite")
-        workspace = self.action_mapper.solver.workspace
-        position = np.clip(desired_position, workspace[:, 0], workspace[:, 1])
-        rotation = self.rotation * Rotation.from_quat(wrist_quat_wxyz[WXYZ_TO_XYZW]) * rotation_right
-        previous_rotation = Rotation.from_quat(previous.q[WXYZ_TO_XYZW])
-        relative = previous_rotation.inv() * rotation
-        smoothed = previous_rotation * Rotation.from_rotvec(self.config.ema_alpha_rot * relative.as_rotvec())
-        alpha_pos = self.config.ema_alpha_pos
-        target = Pose(alpha_pos * position + (1.0 - alpha_pos) * previous.p, smoothed.as_quat()[XYZW_TO_WXYZ])
-        if self.timing is not None:
-            self.timing.add(
-                "eef_intent",
-                control_ns=control_ns,
-                desired_position_m=desired_position,
-                bounded_position_m=position,
-                desired_quat_wxyz=rotation.as_quat()[XYZW_TO_WXYZ],
-                filtered_position_m=target.p,
-                filtered_quat_wxyz=target.q,
-            )
-        return target, desired_position - position
+        self.wrist = wrist
 
     @contextmanager
     def _solver_timing(self, event, on_secondary_interrupt, **fields):
@@ -139,9 +153,11 @@ class VRController:
             period_s=1 / self.config.control_hz,
         )
         measured, command, anchor, h = reference
-        target, discarded_position_m = self._wrist_target(
+        if self.wrist is None:
+            raise RuntimeError("VR wrist mapping requires a reset anchor")
+        target, discarded_position_m = self.wrist.target(
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
-            control_ns=row.control_timestamp_ns,
+            control_ns=row.control_timestamp_ns, timing=self.timing,
         )
         hand = retarget_qpos = None
         retargeter = self.hand_retargeter
@@ -186,9 +202,5 @@ class VRController:
             self.hand_retargeter.commit(q, timestamp_ns=submit_end_ns)
         self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
         if accepted and target.action.eef_pose is not None:
-            # 忘掉新目标被裁掉的平移，手势反向时从工作空间边沿立即响应。
-            wrist_origin, eef_origin, rotation_right = cast(
-                tuple[np.ndarray, np.ndarray, Rotation], self.anchor,
-            )
-            self.anchor = wrist_origin, eef_origin - target.discarded_position_m, rotation_right
-            self.previous_eef_target = target.action.eef_pose
+            assert self.wrist is not None
+            self.wrist.accept(target.action.eef_pose, target.discarded_position_m)
