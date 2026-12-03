@@ -1,6 +1,5 @@
 """结合 DexPilot 向量与指节方向目标的有界 XHand 重定向。"""
 
-import time
 from collections.abc import Callable, Sequence
 from math import expm1
 
@@ -225,7 +224,11 @@ class HandRetargeter:
         try:
             points = prepare_landmarks(landmarks)
             if self.landmark_filter is not None:
-                filter_ns = time.monotonic_ns() if filter_timestamp_ns is None else int(filter_timestamp_ns)
+                if filter_timestamp_ns is None:
+                    raise HandGeometryRejected(
+                        "One Euro filtering requires the hand landmark host receive timestamp"
+                    )
+                filter_ns = int(filter_timestamp_ns)
                 points, self._pending_landmark_filter_state = self.landmark_filter.propose(
                     points,
                     calibration.bone_lengths,
