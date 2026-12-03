@@ -50,8 +50,6 @@ class ActionMapper:
             solver = IKSolver(
                 arm, environment,
                 target_speed=np.deg2rad(motion.ik_target_speed_deg_s),
-                singularity_sigma_threshold=motion.ik_singularity_sigma_threshold,
-                singularity_max_regularization_scale=motion.ik_singularity_max_regularization_scale,
             )
         return cls(
             joint_limits=np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper)),

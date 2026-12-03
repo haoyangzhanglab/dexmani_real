@@ -24,7 +24,6 @@ def metrics(frame, latency):
         "max_nfev_pct": 100 * (attempted == 0).mean(),
         "no_step": int(frame.status.isna().sum()),
         "jump_count": int((frame.step_rad > JUMP_RAD).sum()),
-        "regularized_pct": 100 * (frame.scale > 1).mean(),
         "sigma_min": frame.sigma.min(),
         "condition_max": frame.condition.max(),
         "projected_frames": int((frame.projected_mm > 0).sum()),
@@ -278,36 +277,3 @@ def compare(out: Path):
     ]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     figure_set(out, versions, times)
-
-
-def summarize_sweep(out, run):
-    from tempfile import TemporaryDirectory
-
-    rows = []
-    with TemporaryDirectory() as temp:
-        file = Path(temp) / "frames.csv.gz"
-        for threshold in (0.01, 0.02, 0.05, 0.08, 0.10):
-            for scale in (1.0, 1.5, 2.0, 3.0, 5.0):
-                run(threshold, scale, file)
-                frames = pd.read_csv(file)
-                for row in summarize(frames, frames):
-                    rows.append(dict(threshold=threshold, scale=scale, **row))
-                # Separate entry and exit halves, so a net improvement cannot hide lag on exit.
-                for segment, block in frames.loc[
-                    frames.scenario == "Near-singularity"
-                ].groupby("segment"):
-                    middle = len(block) // 2
-                    for part, phase in (
-                        ("outbound", block.iloc[: middle + 1]),
-                        ("return", block.iloc[middle + 1 :]),
-                    ):
-                        rows.append(
-                            dict(
-                                threshold=threshold,
-                                scale=scale,
-                                source="Synthetic",
-                                scenario=f"{segment}/{part}",
-                                **metrics(phase, phase.latency_ms),
-                            )
-                        )
-    pd.DataFrame(rows).to_csv(out / "sweep.csv", index=False)

@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from ik_metrics import compare, summarize_sweep
+from ik_metrics import compare
 
 HERE = Path(__file__).resolve().parent
 BASE = "b83f9a0e190cfb91b53378a30a595ebf118e3be7"
@@ -51,7 +51,6 @@ def main():
     parser.add_argument(
         "--output", type=Path, required=True, help="new or empty output directory"
     )
-    parser.add_argument("--sweep", action="store_true")
     args = parser.parse_args()
     out = args.output.resolve()
     if out.exists() and any(out.iterdir()):
@@ -63,10 +62,7 @@ def main():
     if versions["baseline"]["sha"] != BASE:
         parser.error(f"baseline must be the original {BASE}")
     for key, value in versions["baseline"].items():
-        if (
-            key not in ("sha", "sigma_threshold", "max_scale")
-            and versions["candidate"][key] != value
-        ):
+        if key != "sha" and versions["candidate"][key] != value:
             parser.error(f"inconsistent A/B environment or baseline parameter: {key}")
     out.mkdir(parents=True, exist_ok=True)
     inputs = out / "inputs.npz"
@@ -119,22 +115,6 @@ def main():
             out / f"{name}_{counts[name]}.csv.gz",
         )
     compare(out)
-    if args.sweep:
-        summarize_sweep(
-            out,
-            lambda threshold, scale, file: worker(
-                roots["candidate"],
-                "run",
-                "--inputs",
-                inputs,
-                "--output",
-                file,
-                "--threshold",
-                threshold,
-                "--scale",
-                scale,
-            ),
-        )
     print(out / "summary.md")
 
 

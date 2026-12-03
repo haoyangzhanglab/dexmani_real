@@ -13,10 +13,9 @@ from time import perf_counter_ns
 import numpy as np
 import pinocchio
 import scipy
-from ik_inputs import freeze, settings, solver_for
+from ik_inputs import freeze, solver_for
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.real import RealConfig
 from dexmani_real.control import ik
 from dexmani_real.geometry.pose import Pose
 from dexmani_real.robot.model import XARM7_XHAND_RIGHT_URDF_PATH
@@ -56,7 +55,6 @@ def environment():
         raise RuntimeError(
             "Benchmark requires committed solver, configuration and URDF"
         )
-    defaults = solver_for(settings(RealConfig()))
     return {
         "sha": sha,
         "python": platform.python_version(),
@@ -72,12 +70,10 @@ def environment():
         "continuity_weight": ik.CONTINUITY_WEIGHT,
         "anchor_weight": ik.ANCHOR_WEIGHT,
         "max_nfev": ik.MAX_EVALUATIONS,
-        "sigma_threshold": getattr(defaults, "singularity_sigma_threshold", None),
-        "max_scale": getattr(defaults, "singularity_max_regularization_scale", None),
     }
 
 
-def solve_segments(inputs, output, threshold=None, scale=None):
+def solve_segments(inputs, output):
     status = None
     optimizer = ik.least_squares
 
@@ -96,15 +92,7 @@ def solve_segments(inputs, output, threshold=None, scale=None):
         ):
             writer = None
             for idx, meta in enumerate(json.loads(str(archive["manifest"]))):
-                kwargs = (
-                    {}
-                    if scale is None
-                    else {
-                        "singularity_sigma_threshold": threshold,
-                        "singularity_max_regularization_scale": scale,
-                    }
-                )
-                solver = solver_for(meta["config"], **kwargs)
+                solver = solver_for(meta["config"])
                 q0 = solver.measured_reference(archive[f"{idx}_q0"])
                 command = q0.copy()
                 period = 1 / meta["hz"]
@@ -155,7 +143,6 @@ def solve_segments(inputs, output, threshold=None, scale=None):
                     ):
                         raise AssertionError("accepted FK outside workspace")
                     relative = pin.Quaternion(*target.q).matrix().T @ actual[:3, :3]
-                    diagnostics = getattr(result, "diagnostics", None)
                     scipy_status, nfev = status if status is not None else (None, 0)
                     row = {
                         "source": meta["source"],
@@ -176,9 +163,6 @@ def solve_segments(inputs, output, threshold=None, scale=None):
                         "projected_mm": 1000 * np.linalg.norm(bounded - goal[:3]),
                         "sigma": sigma,
                         "condition": condition,
-                        "scale": diagnostics.regularization_scale
-                        if diagnostics
-                        else 1.0,
                     }
                     row.update({f"q{j + 1}": value for j, value in enumerate(command)})
                     positions.append(command.copy())
@@ -205,8 +189,6 @@ if __name__ == "__main__":
     parser.add_argument("--inputs", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--raw", type=Path, action="append", default=[])
-    parser.add_argument("--threshold", type=float)
-    parser.add_argument("--scale", type=float)
     args = parser.parse_args()
     provenance = environment()
     if args.mode == "freeze":
@@ -214,4 +196,4 @@ if __name__ == "__main__":
     elif args.mode == "env":
         print(json.dumps(provenance))
     else:
-        solve_segments(args.inputs, args.output, args.threshold, args.scale)
+        solve_segments(args.inputs, args.output)

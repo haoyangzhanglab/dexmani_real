@@ -6,7 +6,6 @@ from math import isfinite
 import numpy as np
 from scipy.optimize import least_squares
 
-from dexmani_real.config.control import MotionConfig
 from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.pose import Pose
 from dexmani_real.robot.commands import (
@@ -44,7 +43,6 @@ class IKDiagnostics:
     final_pose_error: float
     min_singular_value: float
     condition_number: float
-    regularization_scale: float
 
 
 @dataclass(kw_only=True)
@@ -79,26 +77,6 @@ def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
     return sigma_min, condition_number
 
 
-def singularity_regularization_scale(
-    sigma_min: float,
-    *,
-    threshold: float,
-    max_scale: float,
-) -> float:
-    """接近奇异位形时提高关节连续性正则，不改变硬运动边界。"""
-    if not isfinite(sigma_min) or sigma_min < 0:
-        raise ValueError("minimum singular value must be finite and non-negative")
-    if not isfinite(threshold) or threshold <= 0:
-        raise ValueError("singularity threshold must be finite and positive")
-    if not isfinite(max_scale) or max_scale < 1:
-        raise ValueError("maximum regularization scale must be finite and >= 1")
-    if sigma_min >= threshold:
-        return 1.0
-    if sigma_min == 0 or sigma_min <= threshold / np.sqrt(max_scale):
-        return max_scale
-    return min(max_scale, (threshold / sigma_min) ** 2)
-
-
 def classify_termination(status: int | None) -> str:
     """准确区分正常收敛、达到评估上限和优化器失败。"""
     if status is None:
@@ -111,31 +89,11 @@ def classify_termination(status: int | None) -> str:
 
 
 class IKSolver:
-    def __init__(
-        self,
-        arm,
-        environment,
-        *,
-        target_speed,
-        singularity_sigma_threshold: float = MotionConfig.ik_singularity_sigma_threshold,
-        singularity_max_regularization_scale: float = MotionConfig.ik_singularity_max_regularization_scale,
-    ):
+    def __init__(self, arm, environment, *, target_speed):
         device_speed = arm.max_joint_velocity_rad_per_s
         if not all(np.isfinite(v) and v > 0 for v in (target_speed, device_speed)):
             raise ValueError("IK speeds must be finite and positive")
-        if (
-            not isfinite(singularity_sigma_threshold)
-            or singularity_sigma_threshold <= 0
-        ):
-            raise ValueError("IK singularity threshold must be finite and positive")
-        if (
-            not isfinite(singularity_max_regularization_scale)
-            or singularity_max_regularization_scale < 1
-        ):
-            raise ValueError("IK maximum regularization scale must be finite and >= 1")
         self.speed = min(target_speed, device_speed)
-        self.singularity_sigma_threshold = singularity_sigma_threshold
-        self.singularity_max_regularization_scale = singularity_max_regularization_scale
         self.limits = np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper))
         self.workspace = environment.workspace.as_array()
         tolerance = environment.eef_workspace_tolerance_m
@@ -218,13 +176,8 @@ class IKSolver:
         sigma_min, condition_number = jacobian_singularity_metrics(
             TASK_SCALE[:, None] * local
         )
-        regularization_scale = singularity_regularization_scale(
-            sigma_min,
-            threshold=self.singularity_sigma_threshold,
-            max_scale=self.singularity_max_regularization_scale,
-        )
         base_weight = np.hypot(CONTINUITY_WEIGHT, ANCHOR_WEIGHT)
-        weights = (base_weight * regularization_scale) * JOINT_SCALE
+        weights = base_weight * JOINT_SCALE
         joint_jacobian = np.diag(weights)
         reference = (
             CONTINUITY_WEIGHT**2 * command + ANCHOR_WEIGHT**2 * anchor
@@ -301,7 +254,6 @@ class IKSolver:
             final_pose_error=final_pose_error,
             min_singular_value=sigma_min,
             condition_number=condition_number,
-            regularization_scale=regularization_scale,
         )
 
         # status=0 是达到 max_nfev，不是正常收敛。允许有界的部分进展，

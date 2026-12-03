@@ -15,7 +15,6 @@ from dexmani_real.control.ik import (
     IKSolver,
     classify_termination,
     jacobian_singularity_metrics,
-    singularity_regularization_scale,
 )
 
 
@@ -53,39 +52,6 @@ class IKQualityTests(unittest.TestCase):
             jacobian_singularity_metrics(np.zeros((5, 7)))
         with self.assertRaises(ValueError):
             jacobian_singularity_metrics(np.full((6, 7), np.nan))
-
-    def test_regularization_is_unmodified_away_from_singularity(self):
-        self.assertEqual(
-            singularity_regularization_scale(0.08, threshold=0.05, max_scale=3.0),
-            1.0,
-        )
-        self.assertEqual(
-            singularity_regularization_scale(0.05, threshold=0.05, max_scale=3.0),
-            1.0,
-        )
-
-    def test_regularization_increases_and_is_capped_near_singularity(self):
-        self.assertEqual(
-            singularity_regularization_scale(0.025, threshold=0.05, max_scale=3.0),
-            3.0,
-        )
-        self.assertEqual(
-            singularity_regularization_scale(0.0, threshold=0.05, max_scale=2.5),
-            2.5,
-        )
-
-    def test_very_small_experimental_threshold_does_not_weaken_regularization(self):
-        self.assertEqual(
-            singularity_regularization_scale(0.0, threshold=1e-15, max_scale=2.0), 2.0
-        )
-
-    def test_regularization_rejects_invalid_parameters(self):
-        with self.assertRaises(ValueError):
-            singularity_regularization_scale(-0.1, threshold=0.05, max_scale=3.0)
-        with self.assertRaises(ValueError):
-            singularity_regularization_scale(0.1, threshold=0.0, max_scale=3.0)
-        with self.assertRaises(ValueError):
-            singularity_regularization_scale(0.1, threshold=0.05, max_scale=0.5)
 
 
 class SolverTests(unittest.TestCase):
@@ -180,24 +146,21 @@ class SolverTests(unittest.TestCase):
             diag.condition_number, singular[0] / singular[-1], places=5
         )
 
-    def test_scale_changes_the_solved_objective_with_identical_bounds(self):
+    def test_singularity_diagnostics_do_not_change_the_command(self):
         self.pose.p[0] += 0.015
-        values = []
-        for cap in (1.0, 5.0):
-            solver = IKSolver(
-                self.cfg.arm,
-                self.cfg.environment,
-                target_speed=1.0,
-                singularity_sigma_threshold=10.0,
-                singularity_max_regularization_scale=cap,
-            )
-            result = solver.solve(self.pose, self.q, self.q, h=0.1)
-            self.assertEqual(result.diagnostics.regularization_scale, cap)
-            self.assertLessEqual(np.max(np.abs(result.qpos - self.q)), 0.1)
-            values.append(result.qpos)
-        self.assertLess(
-            np.linalg.norm(values[1] - self.q), np.linalg.norm(values[0] - self.q)
-        )
+        anchor = self.q.copy()
+        anchor[1] += 0.1
+        nominal = self.solver.solve(self.pose, self.q, anchor, h=0.1)
+        self.assertIsNotNone(nominal.qpos)
+        self.assertGreater(nominal.diagnostics.min_singular_value, 0.0)
+        with patch(
+            "dexmani_real.control.ik.jacobian_singularity_metrics",
+            return_value=(0.0, 1e12),
+        ):
+            rank_deficient = self.solver.solve(self.pose, self.q, anchor, h=0.1)
+        self.assertEqual(rank_deficient.diagnostics.min_singular_value, 0.0)
+        self.assertEqual(rank_deficient.diagnostics.condition_number, 1e12)
+        np.testing.assert_array_equal(rank_deficient.qpos, nominal.qpos)
 
     def test_old_config_loads_and_maps_eef(self):
         with tempfile.TemporaryDirectory() as tmp:

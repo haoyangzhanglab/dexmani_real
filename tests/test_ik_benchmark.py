@@ -68,7 +68,6 @@ class BenchmarkTests(unittest.TestCase):
                     "jerk_rad_s3",
                     "sigma",
                     "condition",
-                    "scale",
                     "latency_ms",
                     "projected_mm",
                 )

@@ -58,8 +58,6 @@ class KeyboardTeleop:
         solver = IKSolver(
             self.runtime.arm, self.runtime.environment,
             target_speed=np.deg2rad(self.runtime.motion.ik_target_speed_deg_s),
-            singularity_sigma_threshold=self.runtime.motion.ik_singularity_sigma_threshold,
-            singularity_max_regularization_scale=self.runtime.motion.ik_singularity_max_regularization_scale,
         )
         workspace = solver.workspace
         margin = config.workspace_command_margin_m

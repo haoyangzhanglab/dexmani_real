@@ -29,7 +29,7 @@ def settings(config):
     }
 
 
-def solver_for(params, **regularization):
+def solver_for(params):
     config = RealConfig()
     arm = replace(
         config.arm,
@@ -52,7 +52,6 @@ def solver_for(params, **regularization):
         arm,
         environment,
         target_speed=np.deg2rad(params["ik_target_speed_deg_s"]),
-        **regularization,
     )
 
 
