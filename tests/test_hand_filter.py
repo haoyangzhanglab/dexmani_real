@@ -2,6 +2,7 @@ import unittest
 
 import numpy as np
 
+from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.teleop.retargeting.filtering import (
     HandLandmarkFilter,
     OneEuroFilter,
@@ -36,6 +37,16 @@ def make_hand(angle: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
 
 
 class OneEuroFilterTests(unittest.TestCase):
+    def test_hand_filter_is_opt_in_for_legacy_configs(self):
+        config = HandRetargetingConfig()
+        config.validate()
+        self.assertEqual(config.landmark_filter, "none")
+
+    def test_unknown_filter_mode_is_rejected(self):
+        config = HandRetargetingConfig(landmark_filter="unknown")
+        with self.assertRaises(ValueError):
+            config.validate()
+
     def test_first_sample_is_not_delayed(self):
         filter_ = OneEuroFilter()
         value = np.array([1.0, -2.0, 0.5])
@@ -94,6 +105,7 @@ class HandLandmarkFilterTests(unittest.TestCase):
         initial, state = filter_.propose(
             first, lengths, timestamp_ns=1_000_000_000, sequence_id=1
         )
+        filter_.commit(state)
         filtered, next_state = filter_.propose(
             second, lengths, timestamp_ns=1_016_000_000, sequence_id=2
         )
@@ -119,6 +131,7 @@ class HandLandmarkFilterTests(unittest.TestCase):
         first, state = filter_.propose(
             points, lengths, timestamp_ns=1_000_000_000, sequence_id=7
         )
+        filter_.commit(state)
         duplicate = points.copy()
         duplicate[1] += 0.01
         repeated, repeated_state = filter_.propose(

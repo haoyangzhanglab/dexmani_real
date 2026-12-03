@@ -1,8 +1,8 @@
 """结合 DexPilot 向量与指节方向目标的有界 XHand 重定向。"""
 
+import time
 from collections.abc import Callable, Sequence
 from math import expm1
-import time
 
 import nlopt
 import numpy as np
