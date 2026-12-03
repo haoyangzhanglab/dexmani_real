@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 from dexmani_real.config.teleop import TeleopConfig
 from dexmani_real.control.actions import ActionResult, StartPoseRejected
 from dexmani_real.control.ik import IKReference, IKSolver, prepare_reference
+from dexmani_real.geometry.hand import prepare_landmarks
 from dexmani_real.geometry.pose import (
     WXYZ_TO_XYZW,
     XYZW_TO_WXYZ,
@@ -19,7 +20,6 @@ from dexmani_real.geometry.pose import (
 )
 from dexmani_real.robot.commands import hand_reference_from_feedback
 from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
-from dexmani_real.teleop.retargeting.landmarks import prepare_landmarks
 from dexmani_real.utils.timing import optional_diagnostic
 
 

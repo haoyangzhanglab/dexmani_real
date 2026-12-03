@@ -24,15 +24,13 @@ git -C ../hand-tracking-sdk status --short
 git rev-parse HEAD
 ```
 
-上游 HTS 源码的 Android Manifest 列出 `quest3s`。本次对照的发送端源码提交为 `1e6395bfb28c49747c36f0719ee71cc5195321fa`。现场仍需用实际 APK 检查手部权限、坐标和数据流。在头显系统设置中开启手部追踪，允许应用请求的权限，在 HTS 中选择 Right 或 Both。只移动左手时应无新的右手更新。记录系统设置中显示的 Horizon OS 版本，并用 ADB 记录型号、构建号和应用版本。若侧载 APK，另存安装文件的 SHA-256。[上游设备声明](https://github.com/wengmister/hand-tracking-streamer/blob/1e6395bfb28c49747c36f0719ee71cc5195321fa/hand_tracking_streamer/Assets/Plugins/Android/AndroidManifest.xml)
+上游 HTS 源码的 Android Manifest 列出 `quest3s`。本次对照的发送端源码提交为 `1e6395bfb28c49747c36f0719ee71cc5195321fa`。现场仍需用实际 APK 检查手部权限、坐标和数据流。在头显系统设置中开启手部追踪，允许应用请求的权限，在 HTS 中选择 Right 或 Both。选择 Left 单独发送时，预检应无有效右手配对。保持右手静止时仍可能收到新的右手包。记录系统设置中显示的 Horizon OS 版本，并用 ADB 记录型号、构建号和应用版本。[上游设备声明](https://github.com/wengmister/hand-tracking-streamer/blob/1e6395bfb28c49747c36f0719ee71cc5195321fa/hand_tracking_streamer/Assets/Plugins/Android/AndroidManifest.xml)
 
 ```bash
 adb devices -l
 adb shell getprop ro.product.model
 adb shell getprop ro.build.fingerprint
 adb shell dumpsys package com.wengmister.handtrackingstreamer | grep -E 'versionName|versionCode|HAND_TRACKING'
-# 有侧载安装文件时
-sha256sum hand_tracking_streamer.apk
 ```
 
 ## 连接与启动
@@ -74,20 +72,20 @@ python scripts/check_quest_stream.py \
 | `receiver.lines_received / parse_errors` | 主机读到的行和解析失败数。左手和头部行可增加行数。仅有右腕、仅有关键点或左手流时无法形成有效右手对。 |
 | `frames / invalid_frames / stale_frames` | 通过诊断校验的配对观测、被拒观测、其中已过期的配对观测。新鲜帧数为 `frames - stale_frames`。`last_error` 保留最近一次拒绝原因。 |
 | `wrist_updates / landmark_updates` | 在已接纳的配对观测中，各分量首次出现或更新的次数。重复使用另一分量不增加其更新数。 |
-| `*_sequence_gaps` | 同一连接内，对每路已接纳的相邻更新累加 `新序号 - 旧序号 - 1`。计数基于主机解析的右手包，可反映中间观测被跳过。送达 PC 前丢失的 UDP 包不会获得主机序号，不能由此推算网络丢包率。 |
+| `*_sequence_gaps` | 同一连接内，对每路已接纳的相邻更新累加 `新序号 - 旧序号 - 1`。复用同一分量时缺口为 0。计数基于主机解析的右手包，可反映中间观测被跳过。送达 PC 前丢失的 UDP 包不会获得主机序号，不能由此推算网络丢包率。 |
 | `*_interarrival_ms` | 每路相邻更新的主机接收间隔。同一批可为 0，断连两侧不计算间隔。 |
-| `wrist_landmark_skew_ms / receive_age_ms` | 两路接收时间差的绝对值，以及诊断时刻减去较早接收时刻。间隔、偏差和年龄报告 p50/p95/p99/max，无样本时为 null。年龄达到 `--max-age-ms` 即计为过期。 |
+| `wrist_landmark_skew_ms / receive_age_ms` | 两路接收时间差的绝对值，以及诊断时刻减去较早接收时刻。间隔、偏差和年龄报告 p50/p95/p99/max，无样本时为 null。与控制循环共用整数纳秒的新鲜度判定，年龄达到阈值即计为过期。 |
 | `disconnects / receiver.transport_message` | 已观察到的 TCP 断连次数及最近传输提示。超时可以继续等待。断连后清空配对缓存和诊断基线，重连后两路都到齐才重新统计。历史汇总保留。 |
 
-退出码 0 表示采集期间至少收到一对新鲜、有效的右手数据。1 表示没有这样的观测。配置、SDK、接收器或输出错误返回 2。中断的报告带 `interrupted: true`，也按已收到的数据判定。检查报告是否覆盖完整测试时段、断连后是否恢复，以及实际阈值下两路数据是否持续新鲜。
+退出码 0 表示采集期间至少收到一对新鲜、有效的右手数据。1 表示没有这样的观测。配置、SDK、接收器或输出错误返回 2。SDK 缺失或接收器报错会在 JSON 的 `receiver.error` 中具体说明。中断的报告带 `interrupted: true`，也按已收到的数据判定。检查报告是否覆盖完整测试时段、断连后是否恢复，以及实际阈值下两路数据是否持续新鲜。
 
 ## 协议、坐标与时间
 
 - 上游 HTS 用 UTF-8 CSV 分别发送右腕的 7 个数（XYZ、四元数 XYZW）与 21×3 个关键点。腕姿来自 Unity 的根姿态，关键点来自 `GetJointPosesFromWrist`，以腕为参考。两者使用相同的 Unity 左手轴约定，但参考坐标系不同，不能将原始关键点当作世界坐标。[发送端实现](https://github.com/wengmister/hand-tracking-streamer/blob/1e6395bfb28c49747c36f0719ee71cc5195321fa/hand_tracking_streamer/Assets/Scripts/HandLandmarkStreamer.cs)
 - 项目以米解释位置，两路都按 `(x,y,z) → (z,-x,y)` 变换到 FLU 轴，保留尺度。腕部四元数先归一化、变换基底，再以 WXYZ 传给 IPC。预检在归一化前检查原始模长，允许 HTS 三位小数舍入造成的约 0.001 偏差。实际 APK 的物理尺度需用已知距离复核。
-- 原有 21 点顺序为腕 0，拇、食、中、无名、小指各四点，依次占 1–20。现有掌系以腕为原点，腕到中指根 9 为前向，食指根 5 与小指根 17 的差在前向垂面上的投影为侧向，侧向叉乘前向为法向。预检复用相同的掌系和骨长校验。[掌系实现](../dexmani_real/teleop/retargeting/landmarks.py)
+- 原有 21 点顺序为腕 0，拇、食、中、无名、小指各四点，依次占 1–20。现有掌系以腕为原点，腕到中指根 9 为前向，食指根 5 与小指根 17 的差在前向垂面上的投影为侧向，侧向叉乘前向为法向。预检复用相同的掌系和骨长校验。[掌系实现](../dexmani_real/geometry/hand.py)
 - SDK 按手侧保存两路最近分量，两路到齐后任一路更新都可发出组合帧。同一路接收时间回退会被组装器忽略。同一数据报或同一 TCP 读块完成的多行允许共用时间戳。项目的两路序号是主机收到相应类型的右手包后递增的计数，单个迭代器在 TCP 重连后继续计数，重启接收器可从头计数。诊断重置后以首对数据为新基线。[组装器实现](https://github.com/haoyangzhanglab/hand-tracking-sdk/blob/56483cc3b1283d599d8eaa944cebc88b06e16f33/src/hand_tracking_sdk/frame.py)
-- SDK 的 `last_recv_ts_ns` 取自 PC 的 `monotonic_ns()`。UDP 在读入数据报时打戳，TCP 在读入完成该行的块时打戳，排队的行保留原戳。`VRSample.pose_recv_ts_ns` 和 `landmarks_recv_ts_ns` 分别沿用两路原戳。SDK 组合帧的 `recv_ts_ns` 取较晚值。项目写 IPC/Raw 的同名字段取较早值，任一路过期都影响整帧新鲜度。IPC 写入、控制循环读取和预检处理各有各的时刻。HTS 可选调试头不进入这三个字段。Quest 光学采样时间未知，`receive_age_ms` 仅衡量主机接收后的年龄。[项目接收代码](../dexmani_real/sensor/vr.py) · [Raw 字段](data.md)
+- SDK 的 `last_recv_ts_ns` 取自 PC 的 `monotonic_ns()`。UDP 在读入数据报时打戳，TCP 在读入完成该行的块时打戳，排队的行保留原戳。`VRSample.pose_recv_ts_ns` 和 `landmarks_recv_ts_ns` 分别沿用两路原戳。SDK 组合帧的 `recv_ts_ns` 取较晚值。项目的 `VRSample.recv_ts_ns` 取较早值，写入 IPC 的 `recv_ts_ns` 和 Raw 的 `vr_recv_ts_ns`，任一路过期都影响整帧新鲜度。诊断年龄以预检开始处理该样本的时刻计，IPC 写入与控制循环读取均有各自的时刻。HTS 可选调试头不进入这三个字段。Quest 光学采样时间未知，`receive_age_ms` 仅衡量主机接收后的年龄。[项目接收代码](../dexmani_real/sensor/vr.py) · [Raw 字段](data.md)
 
 ## 进入遥操作前
 

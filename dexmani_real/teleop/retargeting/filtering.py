@@ -4,13 +4,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.teleop.retargeting.landmarks import (
+from dexmani_real.geometry.hand import (
     BONE_PARENTS,
     FINGER_CHAINS,
-    HandCalibration,
     HandGeometryRejected,
     prepare_landmarks,
 )
+from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 
 
 @dataclass(frozen=True)

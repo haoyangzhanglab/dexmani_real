@@ -7,12 +7,12 @@ from math import acos, degrees
 
 import numpy as np
 
-from dexmani_real.robot.commands import OperationCancelled
-from dexmani_real.teleop.retargeting.landmarks import (
+from dexmani_real.geometry.hand import (
     HandGeometryRejected,
     hand_lengths,
     prepare_landmarks,
 )
+from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
