@@ -416,7 +416,7 @@ class TeleopLoop:
         submitted_command = None
         compute_start_ns = time.monotonic_ns()
         first_target = self.target_deadline_ns is None
-        initializing_anchor = self.controller.anchor is None
+        initializing_anchor = self.controller.wrist is None
 
         candidate_deadline_ns = row.control_timestamp_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
         arm_published_ns = None

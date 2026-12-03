@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.control.ik import IKSolver
+from dexmani_real.control.ik import IKDiagnostics, IKSolver
 from dexmani_real.geometry.pose import Pose
 from dexmani_real.robot.commands import validate_hand_target
 from dexmani_real.robot.model import ARM_JOINT_SHAPE
@@ -21,6 +21,7 @@ class ActionResult:
     rejection_reason: str | None = None
     # 投影后的笛卡尔目标；Teleop 仅在公共提交正常返回后更新 EMA。
     eef_pose: Pose | None = None
+    ik_diagnostics: IKDiagnostics | None = None
 
 
 class ActionMapper:
@@ -85,10 +86,10 @@ class ActionMapper:
         workspace = self.solver.workspace
         pose.p = np.clip(pose.p, workspace[:, 0], workspace[:, 1])
         result = self.solver.solve(pose, command, anchor, h=h)
-        reason = None if result.qpos is not None else result.reason
         return ActionResult(
             result.qpos,
             hand,
-            rejection_reason=reason,
+            rejection_reason=result.reason,
             eef_pose=pose,
+            ik_diagnostics=result.diagnostics,
         )

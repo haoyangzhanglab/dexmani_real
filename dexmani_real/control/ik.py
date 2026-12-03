@@ -7,7 +7,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from dexmani_real.geometry.kinematics import ArmFK
-from dexmani_real.geometry.pose import Pose
+from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose
 from dexmani_real.robot.commands import (
     PositionLimitError,
     arm_reference_from_feedback,
@@ -15,22 +15,45 @@ from dexmani_real.robot.commands import (
 )
 
 JOINT_SCALE = np.sqrt([4.0, 1.8, 1.2, 0.6, 0.6, 0.9, 0.35])
-TASK_SCALE = np.array([1 / 0.3] * 3 + [1.0] * 3)
+POSITION_SCALE_M = 0.3
+TASK_SCALE = np.array([1 / POSITION_SCALE_M] * 3 + [1.0] * 3)
 CONTINUITY_WEIGHT = 0.03
 ANCHOR_WEIGHT = 0.03
+REFERENCE_WEIGHT = np.hypot(CONTINUITY_WEIGHT, ANCHOR_WEIGHT)
+JOINT_WEIGHTS = REFERENCE_WEIGHT * JOINT_SCALE
+JOINT_JACOBIAN = np.diag(JOINT_WEIGHTS)
 MAX_EVALUATIONS = 30
 # TRF 将边界初值内移约 1e-10，允许相应的目标函数舍入量。
 OBJECTIVE_ROUNDOFF = 1e-9
+POSE_PROGRESS_ROUNDOFF = 1e-9
+SINGULARITY_EPSILON = 1e-12
 
 
 class IKReferenceError(RuntimeError):
     """参考无法支持本段继续运动；调用方须终段。"""
 
 
+@dataclass(frozen=True)
+class IKDiagnostics:
+    """本次 IK 质量诊断；不代表机器人已经到达目标。"""
+
+    termination: str
+    status: int | None
+    nfev: int
+    optimality: float | None
+    position_error_m: float
+    rotation_error_rad: float
+    initial_pose_error: float
+    final_pose_error: float
+    min_singular_value: float
+    condition_number: float
+
+
 @dataclass(kw_only=True)
 class IKResult:
     qpos: np.ndarray | None
-    reason: str = ""
+    reason: str | None = None
+    diagnostics: IKDiagnostics | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +63,22 @@ class IKReference:
     command: np.ndarray
     anchor: np.ndarray
     submitted_ns: int
+
+
+def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
+    """返回 6D 任务雅可比的最小奇异值与条件数。"""
+    matrix = np.asarray(jacobian, dtype=np.float64)
+    if matrix.shape != (6, 7):
+        raise ValueError("task Jacobian must have shape (6, 7)")
+    if not np.isfinite(matrix).all():
+        raise ValueError("task Jacobian must contain only finite values")
+    singular_values = np.linalg.svd(matrix, compute_uv=False)
+    sigma_min = float(singular_values[-1])
+    if sigma_min <= SINGULARITY_EPSILON:
+        condition_number = float(max(singular_values[0], 1.0) / SINGULARITY_EPSILON)
+    else:
+        condition_number = float(singular_values[0] / sigma_min)
+    return sigma_min, condition_number
 
 
 class IKSolver:
@@ -52,7 +91,9 @@ class IKSolver:
         self.workspace = environment.workspace.as_array()
         tolerance = environment.eef_workspace_tolerance_m
         if not isfinite(tolerance) or tolerance < 0:
-            raise ValueError("eef_workspace_tolerance_m must be finite and non-negative")
+            raise ValueError(
+                "eef_workspace_tolerance_m must be finite and non-negative"
+            )
         self.workspace_with_tolerance = self.workspace + (-tolerance, tolerance)
         self.fk = ArmFK()
         model = self.fk.model
@@ -82,10 +123,12 @@ class IKSolver:
         transform = self.fk.forward(qpos)
         return Pose(
             transform[:3, 3],
-            self.fk.pin.Quaternion(transform[:3, :3]).coeffs()[[3, 0, 1, 2]],
+            self.fk.pin.Quaternion(transform[:3, :3]).coeffs()[XYZW_TO_WXYZ],
         )
 
     def bounds(self, command: np.ndarray, *, h: float) -> tuple[np.ndarray, np.ndarray]:
+        if not isfinite(h) or h < 0:
+            raise IKReferenceError("IK time step must be finite and non-negative")
         step = self.speed * h
         lower = np.maximum(self.limits[:, 0], command - step)
         upper = np.minimum(self.limits[:, 1], command + step)
@@ -93,50 +136,58 @@ class IKSolver:
             raise IKReferenceError("IK feasible range unavailable")
         return lower, upper
 
-    def residual_and_jacobian(self, q, goal, reference, weight):
+    def _linearize(self, q, goal, reference):
         pin, model, data = self.fk.pin, self.fk.model, self.fk.data
+        frame = self.fk.eef_frame_id
         pin.computeJointJacobians(model, data, q)
-        transform = pin.updateFramePlacement(model, data, self.fk.eef_frame_id)
+        transform = pin.updateFramePlacement(model, data, frame)
+        local = pin.getFrameJacobian(model, data, frame, pin.ReferenceFrame.LOCAL)
         error = transform.actInv(goal)
-        local = pin.getFrameJacobian(
-            model, data, self.fk.eef_frame_id, pin.ReferenceFrame.LOCAL
-        )
-        residual = np.concatenate(
-            (
-                TASK_SCALE * pin.log6(error).vector,
-                weight * JOINT_SCALE * (q - reference),
-            )
-        )
-        jacobian = np.vstack(
-            (
-                -TASK_SCALE[:, None] * (pin.Jlog6(error.inverse()) @ local),
-                np.diag(weight * JOINT_SCALE),
-            )
-        )
+        residual = np.empty(13)
+        residual[:6] = TASK_SCALE * pin.log6(error).vector
+        residual[6:] = JOINT_WEIGHTS * (q - reference)
+        jacobian = np.empty((13, 7))
+        jacobian[:6] = -TASK_SCALE[:, None] * (pin.Jlog6(error.inverse()) @ local)
+        jacobian[6:] = JOINT_JACOBIAN
         if not np.isfinite(residual).all() or not np.isfinite(jacobian).all():
             raise ValueError("non-finite IK residual/Jacobian")
-        return residual, jacobian
+        return residual, jacobian, transform.translation.copy(), local
 
     def solve(self, target: Pose, command, anchor, *, h: float) -> IKResult:
         lower, upper = self.bounds(command, h=h)
-        weight = np.hypot(CONTINUITY_WEIGHT, ANCHOR_WEIGHT)
-        reference = (
-            CONTINUITY_WEIGHT**2 * command + ANCHOR_WEIGHT**2 * anchor
-        ) / weight**2
         pin = self.fk.pin
         goal = pin.SE3(pin.Quaternion(*target.q).matrix(), target.p)
-        cached_q = cached_value = None
+        reference = (
+            CONTINUITY_WEIGHT**2 * command + ANCHOR_WEIGHT**2 * anchor
+        ) / REFERENCE_WEIGHT**2
+        cached_key = command.tobytes()
+        cached_value = self._linearize(command, goal, reference)
 
         def evaluate(q):
-            nonlocal cached_q, cached_value
-            if cached_q is None or not np.array_equal(q, cached_q):
-                cached_q = q.copy()
-                cached_value = self.residual_and_jacobian(q, goal, reference, weight)
+            nonlocal cached_key, cached_value
+            key = q.tobytes()
+            if key != cached_key:
+                cached_value = self._linearize(q, goal, reference)
+                cached_key = key
             return cached_value
 
-        initial = evaluate(command)[0]
+        initial, _, position, local = cached_value
+        sigma_min, condition_number = jacobian_singularity_metrics(
+            TASK_SCALE[:, None] * local
+        )
         initial_cost = initial @ initial
+        # Pinocchio log6 has linear then angular rows. Its angular norm is the SO(3) angle.
+        initial_pose_error = float(
+            np.hypot(
+                np.linalg.norm(position - target.p) / POSITION_SCALE_M,
+                np.linalg.norm(initial[3:6]),
+            )
+        )
         q = command
+        status = None
+        termination = "no_step"
+        nfev = 0
+        optimality = None
         if h > 0:
             result = least_squares(
                 lambda x: evaluate(x)[0],
@@ -150,20 +201,61 @@ class IKSolver:
                 xtol=1e-8,
                 gtol=1e-8,
             )
-            if result.status < 0:
+            status = int(result.status)
+            nfev = int(result.nfev)
+            if status < 0:
                 raise RuntimeError(f"IK optimizer failed: {result.message}")
+            termination = "max_nfev" if status == 0 else "converged"
+            optimality = float(result.optimality)
+            if not isfinite(optimality):
+                raise RuntimeError("IK optimizer returned non-finite optimality")
             q = result.x
+
         # 固定边界已包含操作限位；一次检查覆盖最终数值和全部关节约束。
         validate_arm_target(q, lower, upper)
-        final = evaluate(q)[0]
+        final, _, position, _ = evaluate(q)
         if final @ final > initial_cost + OBJECTIVE_ROUNDOFF * max(1.0, initial_cost):
             raise RuntimeError("IK objective increased")
-        pose = self.compute_eef_pose_base(q)
-        if np.any(pose.p < self.workspace_with_tolerance[:, 0]) or np.any(
-            pose.p > self.workspace_with_tolerance[:, 1]
+
+        position_error = float(np.linalg.norm(position - target.p))
+        rotation_error = float(np.linalg.norm(final[3:6]))
+        final_pose_error = float(
+            np.hypot(position_error / POSITION_SCALE_M, rotation_error)
+        )
+        diagnostics = IKDiagnostics(
+            termination=termination,
+            status=status,
+            nfev=nfev,
+            optimality=optimality,
+            position_error_m=position_error,
+            rotation_error_rad=rotation_error,
+            initial_pose_error=initial_pose_error,
+            final_pose_error=final_pose_error,
+            min_singular_value=sigma_min,
+            condition_number=condition_number,
+        )
+
+        # status=0 是达到 max_nfev，不是正常收敛。允许有界的部分进展，
+        # 但不接受它把末端误差推向更差的方向。
+        if (
+            status == 0
+            and final_pose_error > initial_pose_error + POSE_PROGRESS_ROUNDOFF
         ):
-            return IKResult(qpos=None, reason="final_eef_workspace")
-        return IKResult(qpos=q.copy())
+            return IKResult(
+                qpos=None,
+                reason="ik_pose_error_increased",
+                diagnostics=diagnostics,
+            )
+
+        if np.any(position < self.workspace_with_tolerance[:, 0]) or np.any(
+            position > self.workspace_with_tolerance[:, 1]
+        ):
+            return IKResult(
+                qpos=None,
+                reason="final_eef_workspace",
+                diagnostics=diagnostics,
+            )
+        return IKResult(qpos=q.copy(), diagnostics=diagnostics)
 
 
 def prepare_reference(

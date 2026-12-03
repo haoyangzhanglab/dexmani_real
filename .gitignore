@@ -23,5 +23,6 @@ __pycache__/
 /.claude/settings.local.json
 **/.DS_Store
 
-# Local benchmark artifacts may include reconstructed demonstration targets.
-/artifacts/*_benchmark*/
+# Local benchmarks include measurements derived from demonstrations.
+/artifacts/ik_benchmark*/
+/artifacts/hand_filter_benchmark*/
