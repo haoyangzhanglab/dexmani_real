@@ -21,7 +21,7 @@ SciPy `least_squares` 的状态按以下语义记录：
 
 `J_scaled = diag(1/0.3, 1/0.3, 1/0.3, 1, 1, 1) J`
 
-使用最小奇异值 `sigma_min` 诊断局部可操作性。低于配置阈值时，提高现有 command/anchor 连续性正则：
+使用最小奇异值 `sigma_min` 诊断局部可操作性。精确秩亏时，条件数以有限哨兵值 `max(sigma_max, 1) / 1e-12` 记录，避免把 Infinity 写入 JSON；应结合 `min_singular_value` 解读。低于配置阈值时，提高现有 command/anchor 连续性正则：
 
 `scale = min(max_scale, (threshold / max(sigma_min, epsilon))^2)`
 

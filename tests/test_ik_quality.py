@@ -32,6 +32,12 @@ class IKQualityTests(unittest.TestCase):
         self.assertGreaterEqual(condition, 1e12)
         self.assertTrue(np.isfinite(condition))
 
+    def test_zero_jacobian_uses_finite_condition_sentinel(self):
+        sigma_min, condition = jacobian_singularity_metrics(np.zeros((6, 7)))
+        self.assertEqual(sigma_min, 0.0)
+        self.assertEqual(condition, 1e12)
+        self.assertTrue(np.isfinite(condition))
+
     def test_jacobian_metrics_reject_invalid_input(self):
         with self.assertRaises(ValueError):
             jacobian_singularity_metrics(np.zeros((5, 7)))
