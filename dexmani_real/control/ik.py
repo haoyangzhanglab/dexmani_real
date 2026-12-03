@@ -72,9 +72,12 @@ def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
         raise ValueError("task Jacobian must contain only finite values")
     singular_values = np.linalg.svd(matrix, compute_uv=False)
     sigma_min = float(singular_values[-1])
-    condition_number = float(
-        singular_values[0] / max(sigma_min, SINGULARITY_EPSILON)
-    )
+    if sigma_min <= SINGULARITY_EPSILON:
+        condition_number = float(
+            max(singular_values[0], 1.0) / SINGULARITY_EPSILON
+        )
+    else:
+        condition_number = float(singular_values[0] / sigma_min)
     return sigma_min, condition_number
 
 
@@ -247,9 +250,7 @@ class IKSolver:
 
         initial = evaluate(command)[0]
         initial_cost = initial @ initial
-        initial_position_error, initial_rotation_error, initial_pose_error = (
-            self._pose_error(target, command)
-        )
+        _, _, initial_pose_error = self._pose_error(target, command)
         q = command
         status = None
         nfev = 0
