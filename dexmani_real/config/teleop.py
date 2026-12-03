@@ -78,7 +78,6 @@ class HandRetargetingConfig:
     max_solve_time_s: float = 0.025
     use_geometry_seed: bool = True
     direction_scale_m: float = 0.005
-    # 带噪静止手形和快速对指的配对回放见 docs/hand_filter_benchmark.md。
     landmark_filter: str = "none"
     landmark_filter_min_cutoff_hz: float = 1.0
     landmark_filter_beta: float = 0.05

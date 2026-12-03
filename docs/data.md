@@ -1,26 +1,28 @@
 # 实验数据
 
-## Raw 实验记录
+## Raw 记录什么
 
-遥操作与策略部署共用 Raw 录制流程。Raw 保存相机 RGB-D、标定信息、实测关节、触觉和已提交的关节目标。各来源保留主机上的查询或接收时间，目标与设备实测状态分别记录。一次录制可包含多个连续段，HOI 标注可按行关联到原始记录。[物体重建与 HOI](object_reconstruction.md)
+一次录制可包含多个连续段。Raw 分别保存传感器观测、实测关节状态和已提交的关节目标。元数据 `collection_source` 表明每行数据的来源。
 
-Raw 元数据中的 `collection_source` 表示采集方式。
+| 来源 | 记录内容 |
+| --- | --- |
+| `teleop` | 遥操作完整提交的臂手目标及对应观测，含 VR 输入。在有效期内重新提交上一目标也会记录。 |
+| `policy_rollout` | 使用 `--record-raw` 时记录策略运行中的观测。没有新提交的行，动作字段为 NaN。 |
+| `dagger_intervention` | 仅记录人工控制时完整提交的臂手目标及对应观测，含 VR 输入。整轮没有专家动作时不保留 Raw。 |
 
-| 来源 | 写行语义 | VR 数据 |
-| --- | --- | --- |
-| `teleop` | 完整提交的遥操作臂手命令，包含有效租约内重新提交的上一目标 | 有 |
-| `policy_rollout` | 开启全量录制时的策略控制观测，无新提交的行用 NaN 表示动作缺失 | 无 |
-| `dagger_intervention` | 仅人工控制期间完整提交的专家臂手目标及对应观测 | 有 |
+**VR 时间与序号。** `vr_sequence_id` 标识主机发布的一条组合观测。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识其中的右腕包和关键点包。两路独立更新，复用一个包时沿用其序号和接收时刻。接收时间来自主机单调时钟，`vr_recv_ts_ns` 取两路中的较早值。头显的光学采样时刻未知。
 
-两种 VR 采集方式都用 `timing/segment_starts` 标记漏拍、重读同一观测或跟踪中断后的第一条提交。DAgger 交还策略时也会结束当前连续段。保持和策略等待期间不写专家行，整轮没有专家帧时会删除空录制。
+## 导出训练数据
 
-`vr_sequence_id` 是主机发布组合观测的序号。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识主机收到的右腕包和关键点包。两路接收时刻分别保存在 `vr_wrist_recv_ts_ns` 和 `vr_landmarks_recv_ts_ns`，`vr_recv_ts_ns` 取两者较早值用于判断新鲜度。所有接收时刻均来自主机单调时钟，头显的光学采样时刻未知。
+将一个 Raw episode 或直接包含 `episode_*` 的目录传给导出脚本，输出路径须为新路径。Raw 用 `timing/segment_starts` 标记连续段。每段导出为独立的 Zarr 轨迹，训练取样应遵守段边界。
 
-## 导出与回放
+```bash
+python scripts/export_zarr.py episodes/my_task \
+  --fields action joint_state --output datasets/my_task.zarr
+```
 
-- **训练数据。** 将 Raw 的连续段导出为 Zarr 训练轨迹，按策略需求选择图像、关节、触觉或点云等观测。动作标签由已提交的目标构建，可表示为关节目标或末端动作。
-- **轨迹回放。** 选择关节目标完整的 Raw 连续段，通过共享设备控制按记录顺序重发目标。
+`joint_state` 来自实测关节反馈。`action` 来自完整提交的关节目标。段内缺少动作时沿用上一目标，段首缺少动作时使用首帧实测关节位置。若所选字段的数据损坏，导出会跳过整条录制，原因见 `rejected_episodes`。导出物体点云前需完成 [HOI 标注](object_reconstruction.md)。
 
-导出会跳过所选字段所需数据已损坏的示教，将目录名和原因写入 Zarr 属性 `rejected_episodes`。例如，仅导出动作时无需读取 `hoi.h5`。所有示教均被拒绝时不会生成目标。健康示教的每个连续段可通过 `source_episodes`、`source_row_ranges` 和 `meta/episode_ends` 追溯。导出只向新路径原子发布；发布后若末次进度通知或终端输出失败，警告中的目标路径指向已完成的数据集。
+## 真机回放
 
-在线观测与离线导出共用主要的特征计算，保持特征含义、坐标系和单位一致。[策略部署](policy_deployment.md)
+`scripts/replay_episode.py` 按标称频率重发所选 Raw 段的关节目标。多段录制必须用 `--segment` 指定段号（从 0 开始），且段内每一行都须有完整、有限的臂手目标。回放时按 **S** 或 **Q** 停止退出，按 **Esc** 急停。

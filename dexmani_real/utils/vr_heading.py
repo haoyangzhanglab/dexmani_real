@@ -1,21 +1,16 @@
 """VR 朝向估计、统计与基座对齐。"""
 
 import json
-import logging
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
-from dexmani_real.geometry.pose import forward_from_quat_wxyz
-from dexmani_real.sensor.vr import VRSample, rotation_to_flu
 from dexmani_real.utils.io import write_json
 
 MIN_HEADING_SAMPLES = 30
 MIN_FORWARD_NORM = 1e-6
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -70,36 +65,3 @@ def load_vr_transform(path: str | Path) -> np.ndarray:
 
 def save_vr_transform(calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH) -> Path:
     return write_json({"theta_deg": calibration.theta_deg}, path)
-
-
-def read_heading(event, reference):
-    if not isinstance(event, VRSample):
-        return None
-    try:
-        return rotation_to_flu(event.pose)
-    except ValueError as exc:
-        logger.warning("Invalid VR %s heading rejected: %s", reference, exc)
-        return None
-
-
-def collect_headings(events, reference, duration_s):
-    from hand_tracking_sdk import TransportDisconnectedError
-
-    deadline = time.monotonic() + duration_s
-    forwards = []
-    last_print = 0.0
-    for event in events:
-        if time.monotonic() >= deadline:
-            break
-        if isinstance(event, TransportDisconnectedError):
-            raise event
-        quaternion = read_heading(event, reference)
-        if quaternion is not None:
-            forwards.append(forward_from_quat_wxyz(quaternion))
-        now = time.monotonic()
-        if now - last_print >= 1.0:
-            print(f"    collected {len(forwards)} frames...")
-            last_print = now
-    else:
-        raise RuntimeError("VR receiver stopped during collection")
-    return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)

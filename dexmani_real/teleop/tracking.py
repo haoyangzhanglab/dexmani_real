@@ -132,6 +132,7 @@ def calibrate_hand(retargeter, channels, stale_threshold_s: float, may_continue:
         if current_epoch != connection_epoch:
             connection_epoch = current_epoch
             measurements.clear()
+            last_sequence = 0
             last_error = "VR transport disconnected"
         if len(measurements) >= config.calibration_samples:
             break

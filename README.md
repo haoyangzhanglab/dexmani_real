@@ -25,7 +25,7 @@ flowchart TD
 
 ## 实验流程
 
-1. **标定与示教。** 标定相机与 VR，采集遥操作示教并保存为 Raw。
+1. **标定与示教。** 标定相机与 VR，采集遥操作示教并保存为 Raw。VR 接收与朝向标定依赖配套的 [Hand Tracking Streamer Python SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。
 2. **构建训练数据。** 按策略需要补充手物交互（HOI）标注，从 Raw 导出所需的 Zarr 数据。
 3. **训练与部署。** 用 Zarr 训练策略，加载训练所得 Checkpoint，根据真机反馈闭环执行。可通过独立 DAgger 入口在同轮中接管并采集人工纠正。[部署与人工干预](docs/policy_deployment.md)
 4. **检查与回放。** 可视化检查录制，或选择关节目标完整的连续段进行真机回放。
@@ -43,8 +43,6 @@ flowchart TD
 ## 专题文档
 
 - [实验数据](docs/data.md)
-- [xArm7 IK 诊断](docs/ik_quality.md)与[离线 A/B 实验](docs/ik_ab_benchmark.md)
 - [手部重定向](docs/hand_retargeting.md)
-- [Quest 3S / HTS 接入与预检](docs/quest_3s.md)
 - [物体重建与 HOI](docs/object_reconstruction.md)
 - [策略部署](docs/policy_deployment.md)

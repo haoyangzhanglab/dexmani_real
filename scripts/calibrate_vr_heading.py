@@ -3,30 +3,45 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import math
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import replace
 from pathlib import Path
+from threading import TIMEOUT_MAX
+
+import numpy as np
 
 from dexmani_real import ASSET_DIR
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
-from dexmani_real.sensor.vr import VRReceiveStatus, iter_vr_events
-from dexmani_real.teleop.audio import play_wav
-from dexmani_real.utils.vr_heading import (
-    collect_headings,
-    estimate_heading,
-    read_heading,
-    save_vr_transform,
+from dexmani_real.geometry.pose import forward_from_quat_wxyz
+from dexmani_real.sensor.vr import (
+    VRReadDeadline,
+    VRReceiveStatus,
+    VRSample,
+    iter_vr_events,
+    rotation_to_flu,
+    vr_events_before,
 )
+from dexmani_real.teleop.audio import play_wav
+from dexmani_real.utils.log import configure_logging
+from dexmani_real.utils.vr_heading import estimate_heading, save_vr_transform
 
 PRINT_INTERVAL_S = 5.0
-COUNTDOWN_DWELL_S = 1.0
 DEFAULT_DURATION_S = 10.0
 TRACKING_DATA_TIMEOUT_S = 120.0
-SETTLE_S = 3.0
+PREPARE_S = 6.0
+
+
+def read_heading(sample: VRSample) -> np.ndarray | None:
+    try:
+        return rotation_to_flu(sample.pose)
+    except ValueError as exc:
+        logging.getLogger(__name__).warning("Invalid VR heading rejected: %s", exc)
+        return None
 
 
 def tracking_status(status: VRReceiveStatus, reference: str) -> str:
@@ -46,34 +61,49 @@ def wait_for_vr_tracking(
     timeout_s: float,
     status: VRReceiveStatus,
 ) -> bool:
-    started_at = time.monotonic()
-    deadline = started_at + timeout_s
-    last_print = started_at
-    for event in events:
-        now = time.monotonic()
-        if now >= deadline:
-            break
-        if read_heading(event, reference) is not None:
-            print("  VR tracking active\n", flush=True)
-            return True
-        if now - last_print >= PRINT_INTERVAL_S:
-            elapsed = int(now - started_at)
-            print(f"    {tracking_status(status, reference)} ({elapsed}s elapsed)", flush=True)
-            last_print = now
+    started_ns = time.monotonic_ns()
+    last_print_ns = started_ns
+    with suppress(VRReadDeadline):
+        for event in vr_events_before(events, started_ns + int(timeout_s * 1e9)):
+            if isinstance(event, VRSample) and read_heading(event) is not None:
+                print("  VR tracking active\n", flush=True)
+                return True
+            now_ns = time.monotonic_ns()
+            if now_ns - last_print_ns >= PRINT_INTERVAL_S * 1e9:
+                elapsed = (now_ns - started_ns) // 1_000_000_000
+                print(f"    {tracking_status(status, reference)} ({elapsed}s elapsed)", flush=True)
+                last_print_ns = now_ns
     return False
 
 
-def drain_events(events, duration_s):
-    """摆位和倒计时期间仍读取网络，避免采样开始时消费积压旧帧。"""
+def collect_headings(events, duration_s: float) -> np.ndarray:
+    """摆位和采集共用一条连接，按 SDK 的主机接收时刻截取采样窗口。"""
     from hand_tracking_sdk import TransportDisconnectedError
 
-    deadline = time.monotonic() + duration_s
-    for event in events:
-        if isinstance(event, TransportDisconnectedError):
-            raise event
-        if time.monotonic() >= deadline:
-            return
-    raise RuntimeError("VR receiver stopped before collection")
+    start_ns = time.monotonic_ns() + int(PREPARE_S * 1e9)
+    deadline_ns = start_ns + int(duration_s * 1e9)
+    forwards = []
+    last_count = None
+    try:
+        for event in vr_events_before(events, deadline_ns):
+            if isinstance(event, TransportDisconnectedError):
+                raise event
+            now_ns = time.monotonic_ns()
+            count = max(0, math.ceil((start_ns - now_ns) / 1e9))
+            if count <= 3 and count != last_count:
+                print(f"  {count}..." if count else f"  Collecting {duration_s:g}s (hold still)...", flush=True)
+                last_count = count
+            if (
+                isinstance(event, VRSample)
+                and start_ns <= event.pose_recv_ts_ns < deadline_ns
+                and event.pose_recv_ts_ns <= now_ns
+            ):
+                quaternion = read_heading(event)
+                if quaternion is not None:
+                    forwards.append(forward_from_quat_wxyz(quaternion))
+    except VRReadDeadline:
+        return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
+    raise RuntimeError("VR receiver stopped during calibration")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -101,15 +131,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    vr_config = load_config(args.config).vr
-    if args.port is not None:
-        vr_config = replace(vr_config, port=args.port)
+    try:
+        vr_config = load_config(args.config).vr
+        if args.port is not None:
+            vr_config = replace(vr_config, port=args.port)
+        vr_config.validate()
+    except (OSError, SyntaxError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
     if args.print_config:
         print(vr_config)
         return 0
 
-    if not math.isfinite(args.duration) or args.duration <= 0:
-        parser.error("--duration must be a positive finite number of seconds")
+    if not 0 < args.duration <= TIMEOUT_MAX - PREPARE_S:
+        parser.error("--duration must be positive and within the host timer range")
 
     ref_label = (
         "head (face robot +X)" if args.ref == "head" else "wrist (extend arm, point at robot +X)"
@@ -122,47 +156,36 @@ def main(argv: list[str] | None = None) -> int:
     print(f"  transport:  {vr_config.transport} {vr_config.host}:{vr_config.port}")
     print("=" * 55)
 
-    vr_config.validate()
-    from hand_tracking_sdk import TransportDisconnectedError
-
-    from dexmani_real.utils.log import configure_logging
-
     configure_logging()
     status = VRReceiveStatus()
-    with closing(iter_vr_events(
-        vr_config, source=args.ref, running=lambda: True, status=status,
-    )) as events:
+    print(f"\n  Waiting for VR tracking (up to {TRACKING_DATA_TIMEOUT_S:g} s).", flush=True)
+    if vr_config.transport == "tcp_server":
         print(
-            f"\n  Waiting for VR tracking (up to {TRACKING_DATA_TIMEOUT_S:g} s).",
+            f"  HTS TCP Wired uses ADB reverse on port {vr_config.port}. "
+            f"For TCP Wireless, use the PC's reachable IP and port {vr_config.port}.",
             flush=True,
         )
-        if vr_config.transport == "tcp_server":
-            print(
-                f"  HTS TCP Wired uses ADB reverse on port {vr_config.port}. "
-                f"For TCP Wireless, use the PC's reachable IP and port {vr_config.port}.",
-                flush=True,
-            )
-        tracking = "enable Head Pose" if args.ref == "head" else "enable right-hand tracking"
-        print(f"  Put on the Quest, {tracking} in Hand Tracking Streamer, and tap Start.", flush=True)
-        if not wait_for_vr_tracking(events, args.ref, TRACKING_DATA_TIMEOUT_S, status):
-            print(f"  ERROR: tracking wait timed out. {tracking_status(status, args.ref)}", file=sys.stderr)
-            return 1
-
-        try:
-            print(f"  Settling ({SETTLE_S:.0f} s) — fine-tune your pose...", flush=True)
-            drain_events(events, SETTLE_S)
-            if args.ref == "head":
-                print("  Face the robot +X direction, hold your head still...")
-            else:
-                print("  Extend your right arm, point fingers toward robot +X, hold steady...")
-            for i in (3, 2, 1):
-                print(f"  {i}...")
-                drain_events(events, COUNTDOWN_DWELL_S)
-            print(f"  Collecting {args.duration}s (hold still)...")
-            forwards = collect_headings(events, args.ref, args.duration)
-        except TransportDisconnectedError as exc:
-            print(f"ERROR: VR disconnected during calibration. {exc}", file=sys.stderr)
-            return 1
+    tracking = "enable Head Pose" if args.ref == "head" else "enable right-hand tracking"
+    print(f"  Put on the Quest, {tracking} in Hand Tracking Streamer, and tap Start.", flush=True)
+    try:
+        from hand_tracking_sdk import TransportDisconnectedError, TransportError
+    except ImportError as exc:
+        print(f"ERROR: HTS SDK unavailable or incomplete. Install the SDK linked in README.md. {exc}", file=sys.stderr)
+        return 2
+    try:
+        with closing(iter_vr_events(vr_config, source=args.ref, running=lambda: True, status=status)) as events:
+            if not wait_for_vr_tracking(events, args.ref, TRACKING_DATA_TIMEOUT_S, status):
+                print(f"ERROR: tracking wait timed out. {tracking_status(status, args.ref)}", file=sys.stderr)
+                return 1
+            print(f"  Prepare for {PREPARE_S:g} s, then hold still for {args.duration:g} s.", flush=True)
+            print(f"  Reference: {ref_label}.", flush=True)
+            forwards = collect_headings(events, args.duration)
+    except TransportDisconnectedError as exc:
+        print(f"ERROR: VR disconnected during calibration. {exc}", file=sys.stderr)
+        return 1
+    except (ImportError, OSError, TransportError) as exc:
+        print(f"ERROR: HTS receiver failed. {exc}", file=sys.stderr)
+        return 2
 
     try:
         calibration = estimate_heading(forwards)

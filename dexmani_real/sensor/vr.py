@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import errno
 import logging
+import signal
+import socket
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -78,6 +81,40 @@ def rotation_to_flu(pose: WristPose | HeadPose) -> np.ndarray:
     # SDK 基变换会把零四元数变成单位姿态，必须先检查原始输入。
     qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
     return xyzw_to_wxyz(unity_left_to_flu_rotation(qx, qy, qz, qw))
+
+
+class VRReadDeadline(Exception):
+    """A timed CLI capture reached its deadline, including during a partial SDK read."""
+
+
+def vr_events_before(
+    events: Iterator[VRSample | TransportDisconnectedError | None], deadline_ns: int,
+) -> Iterator[VRSample | TransportDisconnectedError | None]:
+    """Bound blocking reads in a Linux CLI. Only the read owns the process alarm."""
+    def expire(signum, frame):
+        raise VRReadDeadline
+
+    while (remaining_ns := deadline_ns - time.monotonic_ns()) > 0:
+        previous = signal.signal(signal.SIGALRM, expire)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining_ns / 1e9)
+            event = next(events)
+        except StopIteration:
+            return
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        # An observed disconnect must reach calibration even on its last read.
+        if not isinstance(event, Exception) and time.monotonic_ns() >= deadline_ns:
+            break
+        yield event
+    raise VRReadDeadline
+
+
+def _connection_lost(error: OSError) -> bool:
+    return isinstance(error, (ConnectionError, TimeoutError)) or error.errno in (
+        errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH, socket.EAI_AGAIN,
+    )
 
 
 def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
@@ -158,6 +195,7 @@ def iter_vr_events(
         receiver = TCPClientLineReceiver(client_config)
     assembler = HandFrameAssembler(include_wall_time=False) if source == "hand" else None
     wrist_sequence_id = landmarks_sequence_id = 0
+    last_wrist_ns = last_landmarks_ns = 0
     if not running():
         return
     with receiver:
@@ -172,15 +210,16 @@ def iter_vr_events(
                     status.transport_message = str(exc)
                 yield None
                 continue
-            except (TransportDisconnectedError, ConnectionError) as exc:
-                if isinstance(exc, ConnectionError):
-                    if client_config is None:
+            except (TransportDisconnectedError, OSError) as exc:
+                if isinstance(exc, OSError):
+                    if client_config is None or not _connection_lost(exc):
                         raise
                     exc = TransportDisconnectedError(str(exc))
                 if status is not None:
                     status.transport_message = str(exc)
                 if assembler is not None:
                     assembler.reset()
+                last_wrist_ns = last_landmarks_ns = 0
                 # 先通知调用方撤销旧连接，再尝试客户端重连。
                 yield exc
                 if client_config is not None:
@@ -191,7 +230,9 @@ def iter_vr_events(
                             break
                         try:
                             receiver.open()
-                        except (ConnectionError, TimeoutError) as error:
+                        except OSError as error:
+                            if not _connection_lost(error):
+                                raise
                             if status is not None:
                                 status.transport_message = str(error)
                             yield None
@@ -212,7 +253,10 @@ def iter_vr_events(
                     status.parse_errors += 1
                 yield None
                 continue
-            recv_ts_ns = receiver.last_recv_ts_ns
+            try:
+                recv_ts_ns = receiver.last_recv_ts_ns
+            except AttributeError as exc:
+                raise ImportError("HTS receiver lacks last_recv_ts_ns. Install the SDK linked in README.md.") from exc
             if source == "head":
                 if isinstance(packet, HeadPosePacket) and packet.side == HandSide.HEAD:
                     yield VRSample(packet.data, recv_ts_ns)
@@ -222,13 +266,19 @@ def iter_vr_events(
             if packet.side != HandSide.RIGHT:
                 yield None
                 continue
-            # 同批到达的包可共享接收时刻，按实际更新的分量计数。
-            if isinstance(packet, WristPacket):
+            # 序号属于被组装器接纳的分量。同批等时的包仍是独立更新。
+            if isinstance(packet, WristPacket) and recv_ts_ns >= last_wrist_ns:
+                last_wrist_ns = recv_ts_ns
                 wrist_sequence_id += 1
                 if assembler is None:
                     yield VRSample(packet.data, recv_ts_ns, wrist_sequence_id)
                     continue
-            elif isinstance(packet, LandmarksPacket) and assembler is not None:
+            elif (
+                isinstance(packet, LandmarksPacket)
+                and assembler is not None
+                and recv_ts_ns >= last_landmarks_ns
+            ):
+                last_landmarks_ns = recv_ts_ns
                 landmarks_sequence_id += 1
             else:
                 yield None
