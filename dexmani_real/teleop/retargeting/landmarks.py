@@ -88,11 +88,19 @@ class HandCalibration:
     bone_lengths: np.ndarray
     palm_width: float
 
+    def __post_init__(self):
+        if self.bone_lengths.shape != (5, 3) or not np.isfinite(self.bone_lengths).all():
+            raise HandGeometryRejected("calibration requires fifteen finite phalanx lengths")
+        if np.any(self.bone_lengths <= 0) or not np.isfinite(self.palm_width) or self.palm_width <= 0:
+            raise HandGeometryRejected("calibrated bone lengths and palm width must be finite and positive")
+
     @classmethod
     def from_measurements(
         cls, measurements: Sequence[np.ndarray] | np.ndarray, config: HandRetargetingConfig,
     ) -> "HandCalibration":
         values = np.asarray(measurements, dtype=np.float64)
+        if values.ndim != 2 or values.shape[1] != 16 or not np.isfinite(values).all() or np.any(values <= 0):
+            raise HandGeometryRejected("hand calibration samples require sixteen finite positive lengths")
         if len(values) < config.calibration_samples:
             raise ValueError(f"hand calibration requires {config.calibration_samples} frames")
         median = np.median(values, axis=0)

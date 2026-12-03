@@ -9,6 +9,7 @@ from dexmani_real.teleop.retargeting.filtering import (
 )
 from dexmani_real.teleop.retargeting.landmarks import (
     FINGER_CHAINS,
+    HandCalibration,
     HandGeometryRejected,
 )
 
@@ -283,6 +284,16 @@ class SignalBoundaryTests(unittest.TestCase):
         filt.reset()
         _, fresh = filt.propose(p, lengths, timestamp_ns=101, sequence_id=1)
         self.assertEqual(fresh.sequence_id, 1)
+
+    def test_invalid_calibration_cannot_disable_palm_admission(self):
+        config = HandRetargetingConfig()
+        for invalid in (np.nan, np.inf, 0.):
+            with self.assertRaises(HandGeometryRejected):
+                HandCalibration(np.full((5, 3), .02), invalid)
+            samples = np.full((config.calibration_samples, 16), .02)
+            samples[0, 15] = invalid
+            with self.assertRaises(HandGeometryRejected):
+                HandCalibration.from_measurements(samples, config)
 
     def test_nonfinite_or_short_hand_bone(self):
         hand, lengths = make_hand()
