@@ -173,7 +173,7 @@ class VRController:
                 rejection_reason=result.rejection_reason,
                 ik_diagnostics=(
                     asdict(result.ik_diagnostics)
-                    if result.ik_diagnostics is not None else None
+                    if self.timing is not None and result.ik_diagnostics is not None else None
                 ),
             )
         return VRTarget(result, anchor, discarded_position_m, retarget_qpos)

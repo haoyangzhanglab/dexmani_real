@@ -15,9 +15,9 @@ class MotionConfig:
 
     ik_target_speed_deg_s: float = 75.0
     # Threshold is applied to the task-scaled 6x7 Jacobian singular values.
-    # These defaults are conservative starting points and require hardware validation.
+    # Offline sweeps found tracking regressions with scaling enabled. Cap 1 keeps it opt-in.
     ik_singularity_sigma_threshold: float = 0.05
-    ik_singularity_max_regularization_scale: float = 3.0
+    ik_singularity_max_regularization_scale: float = 1.0
 
 
 @dataclass(frozen=True)
