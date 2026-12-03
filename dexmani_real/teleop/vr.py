@@ -168,7 +168,14 @@ class VRController:
             reference_qpos=command, measured_qpos=measured, goal_qpos=None,
         ) as trace:
             result = self.action_mapper.map_eef(target, hand, reference)
-            trace.update(goal_qpos=result.arm_qpos, rejection_reason=result.rejection_reason)
+            trace.update(
+                goal_qpos=result.arm_qpos,
+                rejection_reason=result.rejection_reason,
+                ik_diagnostics=(
+                    asdict(result.ik_diagnostics)
+                    if self.timing is not None and result.ik_diagnostics is not None else None
+                ),
+            )
         return VRTarget(result, anchor, discarded_position_m, retarget_qpos)
 
     def commit(self, command, target: VRTarget, *, arm_published_ns, submit_end_ns):

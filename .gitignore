@@ -22,3 +22,6 @@ __pycache__/
 /.vscode/
 /.claude/settings.local.json
 **/.DS_Store
+
+# Local IK benchmarks include targets reconstructed from demonstrations.
+/artifacts/ik_benchmark*/
