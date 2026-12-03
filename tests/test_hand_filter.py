@@ -67,6 +67,25 @@ class OneEuroFilterTests(unittest.TestCase):
         )
         self.assertLess(short_dt[0], long_dt[0])
 
+    def test_beta_increases_cutoff_during_fast_motion(self):
+        slow = OneEuroFilter(min_cutoff_hz=1.0, beta=0.0)
+        adaptive = OneEuroFilter(min_cutoff_hz=1.0, beta=0.05)
+        initial = np.array([0.0])
+        target = np.array([1.0])
+        _, slow_state = slow.propose(
+            initial, timestamp_ns=1_000_000_000, previous=None
+        )
+        _, adaptive_state = adaptive.propose(
+            initial, timestamp_ns=1_000_000_000, previous=None
+        )
+        slow_output, _ = slow.propose(
+            target, timestamp_ns=1_016_000_000, previous=slow_state
+        )
+        adaptive_output, _ = adaptive.propose(
+            target, timestamp_ns=1_016_000_000, previous=adaptive_state
+        )
+        self.assertGreater(adaptive_output[0], slow_output[0])
+
     def test_rejects_non_monotonic_timestamp(self):
         filter_ = OneEuroFilter()
         _, state = filter_.propose(
