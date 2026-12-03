@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from math import expm1
+import time
 
 import nlopt
 import numpy as np
@@ -21,6 +22,7 @@ from dexmani_real.robot.model import (
     XHAND_FINGERTIP_LINK_NAMES,
     XHAND_SDK_JOINT_NAMES,
 )
+from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilter, HandLandmarkFilterState
 from dexmani_real.teleop.retargeting.landmarks import (
     FINGER_CHAINS,
     HandCalibration,
@@ -82,6 +84,15 @@ class HandRetargeter:
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
         self.calibration: HandCalibration | None = None
         self.reference: tuple[np.ndarray, int] | None = None
+        self.landmark_filter = (
+            HandLandmarkFilter(
+                min_cutoff_hz=config.landmark_filter_min_cutoff_hz,
+                beta=config.landmark_filter_beta,
+                derivative_cutoff_hz=config.landmark_filter_derivative_cutoff_hz,
+            )
+            if config.landmark_filter == "one_euro" else None
+        )
+        self._pending_landmark_filter_state: HandLandmarkFilterState | None = None
         self.fk = HandFK()
         model = self.fk.model
         finger_frames = [
@@ -159,9 +170,18 @@ class HandRetargeter:
         except HandTargetRejected as exc:
             raise StartPoseRejected(f"手部实测参考不满足要求，请先就位后再次按 B。{exc}") from exc
         self.reference = qpos, int(timestamp_ns)
+        self._pending_landmark_filter_state = None
+        if self.landmark_filter is not None:
+            self.landmark_filter.reset()
 
     def retarget(
-        self, landmarks: np.ndarray, *, timestamp_ns: int, anchor: tuple[np.ndarray, np.ndarray] | None = None,
+        self,
+        landmarks: np.ndarray,
+        *,
+        timestamp_ns: int,
+        anchor: tuple[np.ndarray, np.ndarray] | None = None,
+        filter_timestamp_ns: int | None = None,
+        sequence_id: int | None = None,
     ) -> tuple[np.ndarray, None] | tuple[None, str]:
         reference = self.reference
         if reference is None:
@@ -170,29 +190,54 @@ class HandRetargeter:
         if timestamp_ns < reference_ns:
             raise ValueError("hand computation time moved backwards")
         dt_s = (timestamp_ns - reference_ns) * 1e-9
-        return self._solve(landmarks, q_prev, dt_s, anchor=anchor)
+        return self._solve(
+            landmarks, q_prev, dt_s, anchor=anchor,
+            filter_timestamp_ns=filter_timestamp_ns, sequence_id=sequence_id,
+        )
 
-    def anchor_step(self, landmarks, previous, period_s):
-        """在保持期间仅细化人手关节估计，不推进已提交控制参考。"""
-        return self._solve(landmarks, previous, period_s)
+    def anchor_step(
+        self, landmarks, previous, period_s, *,
+        filter_timestamp_ns: int | None = None, sequence_id: int | None = None,
+    ):
+        """在保持期间细化人手估计；估计帧成功后提交滤波状态。"""
+        return self._solve(
+            landmarks, previous, period_s,
+            filter_timestamp_ns=filter_timestamp_ns, sequence_id=sequence_id,
+            commit_filter_state=True,
+        )
 
-    def _solve(self, landmarks, q_prev, dt_s, *, anchor=None):
+    def _solve(
+        self, landmarks, q_prev, dt_s, *, anchor=None,
+        filter_timestamp_ns=None, sequence_id=None, commit_filter_state=False,
+    ):
         calibration = self.calibration
         if calibration is None:
             raise RuntimeError("hand retargeting requires calibration")
+        self._pending_landmark_filter_state = None
         if dt_s == 0:
             return q_prev.copy(), None
         tau = self.config.smoothing_tau_s
         alpha = 1.0 if tau == 0 else -expm1(-dt_s / tau)
         try:
             points = prepare_landmarks(landmarks)
+            if self.landmark_filter is not None:
+                filter_ns = time.monotonic_ns() if filter_timestamp_ns is None else int(filter_timestamp_ns)
+                points, self._pending_landmark_filter_state = self.landmark_filter.propose(
+                    points,
+                    calibration.bone_lengths,
+                    timestamp_ns=filter_ns,
+                    sequence_id=sequence_id,
+                )
             if anchor is not None:
                 origin, palm_points = anchor
                 if np.allclose(points, palm_points, atol=1e-9, rtol=0):
                     # 同一掌系手形复用已求得的绝对锚点，回程仍遵守平滑和速度界。
                     step = self.config.max_joint_speed_rad_s * dt_s
                     delta = np.clip(alpha * (origin - q_prev), -step, step)
-                    return np.clip(q_prev + delta, *self.limits.T), None
+                    result = np.clip(q_prev + delta, *self.limits.T)
+                    if commit_filter_state:
+                        self._commit_landmark_filter_state()
+                    return result, None
             requested_q = calibration.project_qpos(
                 points, self.geometry, tolerance=self.config.bone_length_tolerance,
             )
@@ -219,16 +264,36 @@ class HandRetargeter:
             solution = validate_hand_target(solution, lower, upper)
             if alpha != 1.0:
                 solution = validate_hand_target(q_prev + alpha * (solution - q_prev), *self.limits.T)
+            if commit_filter_state:
+                self._commit_landmark_filter_state()
             return solution, None
         except nlopt.RoundoffLimited as exc:
+            self._pending_landmark_filter_state = None
             return None, f"hand solver failed: {type(exc).__name__}: {exc}"
         except (HandGeometryRejected, HandTargetRejected) as exc:
+            self._pending_landmark_filter_state = None
             return None, str(exc)
 
-    def commit(self, qpos: np.ndarray, *, timestamp_ns: int) -> None:
-        # 控制线程在发送正常返回后更新最后提交参考。
+    def _commit_landmark_filter_state(self) -> None:
+        state = self._pending_landmark_filter_state
+        if self.landmark_filter is not None and state is not None:
+            self.landmark_filter.commit(state)
+        self._pending_landmark_filter_state = None
+
+    def commit(
+        self,
+        qpos: np.ndarray,
+        *,
+        timestamp_ns: int,
+        accept_filter_state: bool = True,
+    ) -> None:
+        # 控制线程在发送正常返回后更新最后提交参考；拒绝的目标不推进滤波状态。
         if self.reference is None or timestamp_ns < self.reference[1]:
             raise ValueError("committed hand time moved backwards or reset is missing")
+        if accept_filter_state:
+            self._commit_landmark_filter_state()
+        else:
+            self._pending_landmark_filter_state = None
         self.reference = qpos.copy(), int(timestamp_ns)
 
     def _objective(

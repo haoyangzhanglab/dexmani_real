@@ -153,6 +153,8 @@ class VRController:
                 retarget_qpos, reason = retargeter.retarget(
                     row.vr["landmarks"], timestamp_ns=control_ns,
                     anchor=None if relative is None else (relative[1], relative[2]),
+                    filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
+                    sequence_id=int(row.vr["landmarks_sequence_id"]),
                 )
                 hand = retarget_qpos
                 if relative is not None and hand is not None:
@@ -176,7 +178,11 @@ class VRController:
         if self.hand_retargeter is not None:
             # 普通遥操作拒解时可以重新提交上一条完整命令。
             q = target.retarget_qpos if accepted else command.hand_qpos
-            self.hand_retargeter.commit(q, timestamp_ns=submit_end_ns)
+            self.hand_retargeter.commit(
+                q,
+                timestamp_ns=submit_end_ns,
+                accept_filter_state=accepted and target.retarget_qpos is not None,
+            )
         self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
         if accepted and target.action.eef_pose is not None:
             # 忘掉新目标被裁掉的平移，手势反向时从工作空间边沿立即响应。

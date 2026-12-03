@@ -78,10 +78,23 @@ class HandRetargetingConfig:
     max_solve_time_s: float = 0.025
     use_geometry_seed: bool = True
     direction_scale_m: float = 0.005
+    # Landmark filtering is opt-in to preserve historical teleoperation behavior.
+    landmark_filter: str = "none"
+    landmark_filter_min_cutoff_hz: float = 1.0
+    landmark_filter_beta: float = 0.05
+    landmark_filter_derivative_cutoff_hz: float = 1.0
 
     def validate(self) -> None:
         if type(self.use_geometry_seed) is not bool:
             raise ValueError("hand_retargeting.use_geometry_seed must be a boolean")
+        if not isinstance(self.landmark_filter, str) or self.landmark_filter not in ("none", "one_euro"):
+            raise ValueError("hand_retargeting.landmark_filter must be 'none' or 'one_euro'")
+        for name in ("landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"hand_retargeting.{name} must be finite and positive")
+        if not np.isfinite(self.landmark_filter_beta) or self.landmark_filter_beta < 0:
+            raise ValueError("hand_retargeting.landmark_filter_beta must be finite and non-negative")
         for name in ("calibration_samples", "max_evaluations"):
             value = getattr(self, name)
             if type(value) is not int or value < 2:

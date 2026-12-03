@@ -19,3 +19,35 @@ VR 遥操作将操作者的腕部和手指运动映射到机械臂与灵巧手�
 接管时机械臂保持，手部求解器从当前手形的标定投影开始，用现有目标函数逐拍求解。连续三次新关键点估计的最大关节变化均不超过 `0.001 rad`，并且满足反馈和跟踪条件后，在同一拍锁定实测 XHand 关节和绝对人手解。
 
 人工目标为 `clip(q_robot_0 + (q_retarget - q_retarget_0))`，上下界来自 XHand 配置。提交成功后，求解器以本拍的绝对人手解推进时间参考。腕部整体平移或旋转保持掌系手形；从其他手形回到锚点时仍受平滑和关节速度限制。交还或重新锚定会清除本次映射。[操作流程](policy_deployment.md)
+
+
+## Quest 21 点关键点滤波
+
+手部输入滤波是可选项，配置位于 `HandRetargetingConfig`：
+
+```python
+HandRetargetingConfig(
+    landmark_filter="one_euro",
+    landmark_filter_min_cutoff_hz=1.0,
+    landmark_filter_beta=0.05,
+    landmark_filter_derivative_cutoff_hz=1.0,
+)
+```
+
+默认 `landmark_filter="none"`，以保持既有实验的动作行为。现有 `smoothing_tau_s` 仍然作用于 XHand 关节目标；One Euro 是其前面的输入几何滤波，两者职责不同。
+
+滤波顺序：
+
+1. 对原始 21 点执行现有有限性、骨长范围和掌坐标检查。
+2. 在掌坐标系内计算五指 20 段骨向量。
+3. 对骨段单位方向和腕到 MCP 的五个长度使用时间戳驱动的 One Euro Filter。
+4. 将 15 个 MCP→TIP 骨段重建为标定骨长；五个 wrist→MCP 段使用滤波后的观测长度。
+5. 将重建后的 21 点交给原有 HandCalibration、DexPilot 目标和有界优化器。
+
+因此滤波不会逐 XYZ 独立改变已标定的 15 个手指骨段长度。掌宽仍由现有标定容差检查；不满足几何条件的帧仍会被拒绝，不会绕过原有校验。
+
+One Euro 使用 `landmarks_recv_ts_ns`（主机单调时钟接收时间）计算实际 `dt`，不把控制循环读取时间伪装成 Quest 光学采样时间。相同 `landmarks_sequence_id` 的重复观测不会再次推进滤波器。
+
+滤波状态采用提交语义：普通遥操作只有在完整臂手目标成功提交后才推进滤波状态；求解拒绝或命令未提交时丢弃候选状态。DAgger 接管等待期间的手形估计在每个有效估计帧成功后推进滤波状态。重新锚定会重置滤波状态。
+
+`none` 是兼容模式；启用 `one_euro` 前应使用相同 Raw 轨迹对比静止抖动、Pinch 距离误差、快速动作滞后、几何拒绝率和 XHand 关节目标速度。默认截止频率和 beta 是初始实验参数，需按 Quest 3S 实际帧率与动作数据调参。

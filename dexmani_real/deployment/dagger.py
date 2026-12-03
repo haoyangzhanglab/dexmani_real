@@ -346,6 +346,8 @@ class DaggerRollout(Rollout):
                 row.vr["landmarks"],
                 previous,
                 self.runtime.execution.control_dt_s,
+                filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
+                sequence_id=int(row.vr["landmarks_sequence_id"]),
             )
             if estimate is None:
                 self._reset_settling()
