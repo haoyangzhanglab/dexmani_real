@@ -567,6 +567,7 @@ class Rollout:
     def _advance_control_slot(self) -> int | None:
         skipped = self.scheduler.advance(time.monotonic_ns())
         if skipped:
+            self.history.clear()
             self.result.skipped_slots += skipped
         return skipped
 
@@ -576,11 +577,11 @@ class Rollout:
         if skipped is None:
             self.poll_model()
             return
-        was_running = self.state == "RUNNING"
+        if skipped and self.record_policy_rows and recorder is not None:
+            recorder.mark_gap()
         if self.scheduler.reset_pending and self.model.future is not None:
             self.poll_model()
             if self.model.future is not None:
-                # 新段从首个可提交查询的观测开始，与离线起点一致。
                 return
         row, raw = self.sample_observation()
         quality_issue = self.recording_issue(raw) if recorder is not None else None
@@ -593,8 +594,6 @@ class Rollout:
                 self.state == "RUNNING" and not self.finished and not self.runtime_state.motion.stop_signal.is_set()
             )
             if recorder is not None and (submitted_command is not None or quality_issue is not None or still_running):
-                if skipped and was_running:
-                    recorder.mark_gap()
                 issue = recorder.append(raw, submitted_command, quality_issue=quality_issue)
                 if issue is not None:
                     self.stop(issue)

@@ -287,17 +287,12 @@ def held_joint_targets(reader, boundaries):
 
     for start, end in pairwise(boundaries):
         absent = missing[start:end]
-        if not absent.any():
-            continue
-        segment = targets[start:end]
         if absent[0]:
-            # 段首实测与训练中的初始参考一致。
-            initial = np.concatenate((reader["arm_qpos"][start], reader["hand_qpos"][start]))
-            if not np.isfinite(initial).all():
-                raise RawDataError(f"Raw actions require finite initial joint state at row {start}")
-            segment[0] = initial
-        latest = np.maximum.accumulate(np.where(absent, 0, np.arange(len(segment))))
-        segment[absent] = segment[latest[absent]]
+            raise RawDataError(f"Raw actions require a complete joint target at segment start row {start}")
+        if absent.any():
+            segment = targets[start:end]
+            latest = np.maximum.accumulate(np.where(absent, 0, np.arange(len(segment))))
+            segment[absent] = segment[latest[absent]]
     return targets
 
 

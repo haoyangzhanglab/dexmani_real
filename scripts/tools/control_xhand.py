@@ -257,10 +257,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--read-only", action="store_true",
-        help=(
-            "不发送诊断运动目标，但仍会连接和断开设备。"
-            "特定 EtherCAT 配置在断开时可能请求固件状态切换。"
-        ),
+        help="连接设备，读取设备信息和反馈后断开，跳过诊断姿态序列。",
     )
     parser.add_argument(
         "--print-config", action="store_true", help="打印手部配置，不连接硬件"

@@ -4,7 +4,7 @@
 
 ## 启动评估
 
-从仓库根目录运行。以下示例将会话结果和完整 Raw 录制写入 `rollouts/my_task` 下的会话目录。
+从仓库根目录运行。以下示例将会话结果和 Raw 录制写入 `rollouts/my_task` 下的会话目录。
 
 ```bash
 python scripts/run_policy.py /path/to/checkpoints/latest.pt \
@@ -20,6 +20,8 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 策略根据实测观测预测动作。关节策略直接给出关节目标，末端策略用逆运动学求机械臂关节目标。两者的 XHand 目标都按 SDK 顺序使用 12 个关节角，单位为弧度。XHand 目标越界超过舍入容差，或末端旋转无效时，本轮结束，原因见会话结果中的 `termination_details`。
 
 按 **S** 或 **C** 结束本轮，按 **Q** 保存并退出，按 **Esc** 急停退出。
+
+跳过控制槽后，下一次有效观测会填满模型历史窗口。调度器继续按原定期限执行有效动作计划并接收在途预测。启用 Raw 录制时，从下一次完整提交的臂手目标开始新段。
 
 ## HOI 观测恢复
 

@@ -7,7 +7,7 @@
 | 来源 | 记录内容 |
 | --- | --- |
 | `teleop` | 遥操作完整提交的臂手目标及对应观测，含 VR 输入。在有效期内重新提交上一目标也会记录。 |
-| `policy_rollout` | 使用 `--record-raw` 时记录策略运行中的观测。没有新提交的行，动作字段为 NaN。 |
+| `policy_rollout` | 使用 `--record-raw` 时，每个连续段从首次完整提交臂手目标的观测开始记录。段内没有新提交的行，动作字段为 NaN。 |
 | `dagger_intervention` | 仅记录人工控制时完整提交的臂手目标及对应观测，含 VR 输入。整轮没有专家动作时不保留 Raw。 |
 
 **VR 时间与序号。** `vr_sequence_id` 标识主机发布的一条组合观测。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识其中的右腕包和关键点包。两路独立更新，复用一个包时沿用其序号和接收时刻。接收时间来自主机单调时钟，`vr_recv_ts_ns` 取两路中的较早值。头显的光学采样时刻未知。
@@ -21,7 +21,7 @@ python scripts/export_zarr.py episodes/my_task \
   --fields action joint_state --output datasets/my_task.zarr
 ```
 
-`joint_state` 来自实测关节反馈。`action` 来自完整提交的关节目标。段内缺少动作时沿用上一目标，段首缺少动作时使用首帧实测关节位置。若所选字段的数据损坏，导出会跳过整条录制，原因见 `rejected_episodes`。导出物体点云前需完成 [HOI 标注](object_reconstruction.md)。
+`joint_state` 来自实测关节反馈。导出 `action` 或 `action_ee` 时，每个连续段的首行都须有完整提交的臂手目标。段内无新提交时沿用本段最近的目标。任一段首缺少目标，导出会拒绝整条 Raw 并报告段首行号。成功导出其余录制后，可在 `rejected_episodes` 查看拒绝原因。只导出观测时无需动作标签。导出物体点云前需完成 [HOI 标注](object_reconstruction.md)。
 
 ## 真机回放
 

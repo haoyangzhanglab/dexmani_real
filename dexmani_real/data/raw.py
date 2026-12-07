@@ -178,9 +178,10 @@ def robot_recording_parameters(runtime: RealConfig, *, action_mode: str) -> dict
             "kp", "ki", "kd", "tor_max", "feedback_max_age_s", "crc_retries", "crc_retry_interval_s",
             "tactile_max_age_s", "tactile_calibration_samples", "tactile_calibration_timeout_s",
             "tactile_contact_limits", "tactile_residual_limits",
-            "baudrate" if runtime.hand.comm_type == "serial" else "ethercat_slave_position",
         )},
     }
+    if runtime.hand.comm_type == "serial":
+        parameters["hand"]["baudrate"] = runtime.hand.baudrate
     if action_mode == "eef":
         parameters["motion"] = asdict(runtime.motion)
         parameters["environment"] = {
@@ -361,12 +362,10 @@ class RawWriter:
         timing_rows = cast(np.ndarray, self.timing_rows)
         timing_rows[self.buffered] = timing
         cast(_VideoWriter, self.video).write_frame(rgb, row.control_timestamp_ns)
-        # 只有 Writer 知道实际接收顺序；缓冲中尚未 flush 的行也计入索引。
-        index = self.frame_count + self.buffered
-        if index == 0 or segment_start:
+        if segment_start:
             count = len(self.segment_starts)
             self.segment_starts.resize(count + 1, axis=0)
-            self.segment_starts[count] = index
+            self.segment_starts[count] = self.frame_count + self.buffered
         self.buffered += 1
         if self.buffered == len(timing_rows):
             self.flush()

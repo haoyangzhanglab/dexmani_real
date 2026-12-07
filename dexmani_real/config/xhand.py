@@ -24,7 +24,6 @@ class HandConfig:
     device_name: str | None = "/dev/ttyUSB0"
     baudrate: int = 3_000_000
     device_id: int = 0
-    ethercat_slave_position: int = -1
 
     # SDK 顺序：拇指 3 轴、食指 3 轴，其余每指 2 轴。
     # 显式 HOME 在操作范围内部留出余量，5° 到位误差不会跨过默认边界。
@@ -79,7 +78,7 @@ class HandConfig:
 
     def __post_init__(self) -> None:
         # 配置保留原生整数表示，SDK 参数及 JSON/YAML 归档无需各自适配 NumPy。
-        for name in ("baudrate", "device_id", "ethercat_slave_position", "ki", "kd"):
+        for name in ("baudrate", "device_id", "ki", "kd"):
             value = getattr(self, name)
             if isinstance(value, np.integer):
                 object.__setattr__(self, name, int(value))
@@ -102,12 +101,10 @@ class HandConfig:
                     "hand device_name for EtherCAT must be an interface name, not a device path; "
                     "set hand.device_name to the interface name or null for discovery"
                 )
-        communication_field = (
-            ("baudrate", 1) if self.comm_type == "serial" else ("ethercat_slave_position", -1)
-        )
-        for name, minimum in (
-            communication_field, ("device_id", 0), ("ki", 0), ("kd", 0),
-        ):
+        integer_fields = [("device_id", 0), ("ki", 0), ("kd", 0)]
+        if self.comm_type == "serial":
+            integer_fields.append(("baudrate", 1))
+        for name, minimum in integer_fields:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")

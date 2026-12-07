@@ -88,7 +88,7 @@ def build_mode_parser(mode: str) -> argparse.ArgumentParser:
     data = _add_common_arguments(parser)
     if mode == "eval":
         parser.description = "Evaluate a policy. Results go to the terminal unless --output or --record-raw is set."
-        data.add_argument("--record-raw", action="store_true", help="Record full Raw episodes.")
+        data.add_argument("--record-raw", action="store_true", help="Start each Raw segment at a complete arm and hand submission.")
     elif mode == "dagger":
         parser.description = "Record expert interventions during policy deployment. Press V to switch control."
         data.add_argument(

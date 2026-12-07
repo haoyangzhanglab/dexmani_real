@@ -59,7 +59,6 @@ OVERCURRENT_WARNING_CODE = 1_501_035
 # X-Hand 协议中的关节板原始错误码；SDK 将其映射为 1501035。
 OVERCURRENT_BOARD_CODE = 110
 
-EC_STATE_INIT = 1
 POST_EC_DISCONNECT_S = 2.0
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
@@ -248,11 +247,6 @@ class XHand:
         try:
             if self.control is None:
                 return
-            if connected_ethercat:
-                try:
-                    self.request_ethercat_init()
-                except BaseException as exc:  # noqa: BLE001 — INIT 中断也须继续关闭设备。
-                    errors.append(exc)
             try:
                 self.control.close_device()
                 self.control = None
@@ -272,22 +266,6 @@ class XHand:
                 if error is not failure:
                     logger.error("additional XHand disconnect failure", exc_info=(type(error), error, error.__traceback__))
             raise failure
-
-    def request_ethercat_init(self) -> None:
-        if self.cfg.ethercat_slave_position < 0:
-            logger.warning("XHand EtherCAT slave position unknown; skipping explicit INIT request")
-            return
-        error, _ = self.control.set_firmware_state(
-            self.cfg.device_id,
-            self.cfg.ethercat_slave_position,
-            EC_STATE_INIT,
-            500_000,
-        )
-        if int(error.error_code) == OVERCURRENT_WARNING_CODE:
-            self.warn_overcurrent("ethercat INIT", error.error_message)
-        elif int(error.error_code) != 0:
-            raise XHandError("ethercat INIT", int(error.error_code), "INIT request failed")
-        time.sleep(0.2)
 
     def reset_tactile_sensors(self, *, cancel_requested=lambda: False) -> dict[int, int]:
         """一次五指请求；返回码不证明物理零点效果，操作者可显式重试。"""

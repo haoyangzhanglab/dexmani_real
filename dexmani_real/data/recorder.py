@@ -84,7 +84,7 @@ class RecordingCompletion:
 
 
 class EpisodeRecorder:
-    """每段独占一个 writer。主线程确定处置意图并缓存最终决定。"""
+    """每个 episode 独占一个 writer。控制线程决定连续段边界和最终处置。"""
 
     def __init__(self, data_dir, *, control_hz, hand: XHand):
         self.data_dir = Path(data_dir)
@@ -95,8 +95,8 @@ class EpisodeRecorder:
         self._writer_done = threading.Event()
         self._errors: list[tuple[str, BaseException]] = []
         self._error_lock = threading.Lock()
-        self.recording_truncated_reason = None
-        self.pending_segment_start = False
+        self.recording_truncated_reason: str | None = None
+        self.pending_segment_start = True
         self.finish_request: _FinishRequest | None = None
         self.completion: RecordingCompletion | None = None
         self.staging_path: Path | None = None
@@ -233,10 +233,14 @@ class EpisodeRecorder:
             self._record_error("recording_start_wait", TimeoutError("recording START timed out"))
         self.check_error()
 
-    def append(self, row, submitted_command=None, *, quality_issue=None) -> str | None:
+    def append(
+        self, row: Observation, submitted_command: RobotCommand | None = None, *, quality_issue: str | None = None,
+    ) -> str | None:
         """接纳观测和已完整提交的目标。质量拒绝或队列满时返回终段原因。"""
         self.check_error()
         if quality_issue is None:
+            if self.pending_segment_start and submitted_command is None:
+                return None
             # 数组已脱离共享缓冲，入队后生产者不再修改。
             try:
                 self.queue.put_nowait((row, submitted_command, self.pending_segment_start))
