@@ -12,7 +12,7 @@ from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.dagger import DaggerRollout
 from dexmani_real.deployment.inference import PolicyWorker
 from dexmani_real.deployment.rollout import HOLD_REFRESH_S
-from dexmani_real.robot.commands import FeedbackUnavailable
+from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
 from dexmani_real.runtime.observation import Observation, ObservationNeeds
 
 
@@ -202,6 +202,17 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertEqual(row.control_timestamp_ns, self.now)
         self.assertIs(command, roll.robot.send_action.call_args.args[0])
         self.assertTrue(segment_start)
+
+    def test_unconfirmed_expert_target_never_enters_raw_recorder(self):
+        roll = self.rollout
+        roll.toggle()
+        roll.robot.send_action.side_effect = HandCommandUnconfirmed("SDK write acknowledgement missing")
+        with self.assertRaises(HandCommandUnconfirmed):
+            for _ in range(12):
+                self.tick()
+        self.assertIsNotNone(roll.robot.send_action.call_args.args[0].hand_qpos)
+        self.assertTrue(roll.recording.recorder.queue.empty())
+        roll.controller.commit.assert_not_called()
 
     def test_motion_detected_after_mapping_restarts_hold(self):
         self.ready_prediction()

@@ -1,4 +1,4 @@
-"""父进程独占手部 I/O，机械臂 SDK 由子进程持有。"""
+"""父进程编排臂手动作，各设备的 SDK 由独立子进程持有。"""
 
 import logging
 import time
@@ -20,7 +20,8 @@ from dexmani_real.robot.commands import (
     validate_arm_target,
     validate_hand_target,
 )
-from dexmani_real.robot.xhand.feedback import XHandFeedback
+from dexmani_real.robot.xhand.feedback import FEEDBACK_PERIOD_NS
+from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S
 from dexmani_real.utils.timing import (
     next_tick_ns,
@@ -31,13 +32,11 @@ from dexmani_real.utils.timing import (
 
 logger = logging.getLogger(__name__)
 
-FEEDBACK_PERIOD_NS = round(1e9 / 30)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
     from dexmani_real.robot.xarm7.process import ArmProcess
-    from dexmani_real.robot.xhand.driver import XHand
     from dexmani_real.runtime.state import MotionAuthority
 
 
@@ -84,12 +83,11 @@ class Robot:
         self.hand_tactile_channels = hand_tactile_channels
         self.defer_hand_crc = defer_hand_crc
         self.arm: ArmProcess | None = None
-        self.hand: XHand | None = None
+        self.hand: XHandProcess | None = None
         self.last_submission: CommandSubmission | None = None
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
-        self.hand_feedback = XHandFeedback()
-        self._hand_refresh_required = False
+        self._hand_refresh_after_ns = 0
         self.feedback_next_ns = 0
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
 
@@ -97,6 +95,8 @@ class Robot:
         """传播 owner 和已接入服务的故障；普通停止期间仍可轮询。"""
         if self.arm is not None:
             self.arm.check_error()
+        if self.hand is not None:
+            self.hand.check_error()
         if self.check_services is not None:
             self.check_services()
 
@@ -134,14 +134,14 @@ class Robot:
         if cancelled():
             raise OperationCancelled("robot startup cancelled before hand connection")
         if self.hand_config.enabled:
-            from dexmani_real.robot.xhand.driver import XHand
-
-            self.hand = XHand(self.hand_config, tactile_channels=self.hand_tactile_channels)
+            self.hand = XHandProcess(
+                self.hand_config, tactile_channels=self.hand_tactile_channels, defer_crc=self.defer_hand_crc,
+                timing=self.timing.hand_feedback if self.timing is not None else None, motion=self.motion,
+            )
             self._hand_hold_tor_max = self.hand_config.tor_max
-            initial = self.hand.connect(cancel_requested=cancelled)
-            self.hand_feedback.consume(initial)
-            self._hand_refresh_required = False
-            self.feedback_next_ns = initial.timestamp_ns + FEEDBACK_PERIOD_NS
+            self.hand.connect(cancel_requested=cancelled)
+            self._hand_refresh_after_ns = 0
+            self.feedback_next_ns = self.hand.feedback_next_ns
         self.connected = True
         self._read_initial_state(cancel_requested=cancelled)
 
@@ -159,35 +159,11 @@ class Robot:
         self.stop()
         if cancelled():
             raise OperationCancelled("tactile calibration cancelled after stopping")
-        try:
-            return self.hand.calibrate_tactile(no_contact=no_contact, cancel_requested=cancelled)
-        finally:
-            # 下一份触觉必须来自本次校准之后的读取。
-            self.hand_feedback.clear_tactile()
-            self.feedback_next_ns = 0
+        return self.hand.calibrate_tactile(no_contact=no_contact, cancel_requested=cancelled)
 
-    def read_hand(self, *, retry_crc: bool = True) -> np.ndarray | None:
-        if self.hand is None:
-            return None
-        timing = self.timing
-        started_ns = time.monotonic_ns() if timing is not None else 0
-        read_finished = False
-        state = None
-        try:
-            state = self.hand.get_state(retry_crc=retry_crc)
-            read_finished = True
-        finally:
-            if timing is not None:
-                record_optional_timing(
-                    timing, "hand_feedback", timestamp_ns=started_ns, finished_ns=time.monotonic_ns(),
-                    feedback_timestamp_ns=state.timestamp_ns if state is not None else None,
-                    succeeded=state is not None,
-                    on_secondary_interrupt=None if read_finished else self.motion.request_emergency_stop,
-                )
-        frame = self.hand_feedback.consume(state)
-        if state is not None:
-            self._hand_refresh_required = False
-        return frame
+    def read_hand(self) -> np.ndarray | None:
+        """消费 owner 的最新共享帧，保留原始来源时间。"""
+        return self.hand.latest_feedback() if self.hand is not None else None
 
     @property
     def hand_stop_required(self) -> bool:
@@ -197,35 +173,25 @@ class Robot:
     def hand_feedback_pending(self) -> bool:
         """读 CRC 尚未恢复，或写入结果未明确后尚无有效关节反馈。"""
         return self.hand is not None and (
-            self._hand_refresh_required or self.hand.consecutive_read_crc > 0
+            self.hand.consecutive_read_crc > 0 or self.hand.feedback_timestamp_ns <= self._hand_refresh_after_ns
         )
 
     def read_state(self) -> RobotState:
         """消费来源时间不变的反馈缓存，不执行硬件查询。"""
         if not self.connected or self.arm is None:
             raise RobotError("robot is not connected")
-        return RobotState(
-            self.arm.snapshot(),
-            self.hand_feedback.snapshot() if self.hand is not None else None,
-        )
+        return RobotState(self.arm.snapshot(), self.read_hand())
 
     def service_feedback(self) -> None:
         """刷新到期反馈并检查设备故障。"""
         try:
             self.check_health()
             now = time.monotonic_ns()
+            self.read_hand()
+            if self.hand is not None:
+                self.feedback_next_ns = self.hand.feedback_next_ns
             if now >= self.feedback_next_ns:
-                self.read_hand(retry_crc=not self.defer_hand_crc)
-                finished_ns = time.monotonic_ns()
-                if self.defer_hand_crc and self.hand is not None and (
-                    0 < self.hand.consecutive_read_crc <= self.hand_config.crc_retries
-                ):
-                    # 在线退避沿用反馈调度，保留旧样本时间与 pending 状态。
-                    self.feedback_next_ns = finished_ns + round(self.hand_config.crc_retry_interval_s * 1e9)
-                else:
-                    self.feedback_next_ns = next_tick_ns(
-                        self.feedback_next_ns or now, FEEDBACK_PERIOD_NS, finished_ns,
-                    )
+                self.feedback_next_ns = next_tick_ns(self.feedback_next_ns or now, FEEDBACK_PERIOD_NS, now)
             if self.hand is not None and not self.motion.stop_signal.is_set():
                 self._hand_feedback_deadline_ns()
         except BaseException:
@@ -233,8 +199,8 @@ class Robot:
             raise
 
     def _hand_feedback_deadline_ns(self) -> int:
-        frame = self.hand_feedback.snapshot()
-        stamp = int(frame["timestamp_ns"][0]) if frame is not None else 0
+        # 命令沿用控制进程已消费的关节样本期限。
+        stamp = self.hand.feedback_timestamp_ns if self.hand is not None else 0
         if not sample_is_fresh(stamp, self.hand_config.feedback_max_age_s, time.monotonic_ns()):
             raise FeedbackUnavailable("current hand feedback unavailable/stale")
         return stamp + int(self.hand_config.feedback_max_age_s * 1e9)
@@ -328,20 +294,21 @@ class Robot:
             attempt.stage = "arm_publication"
             attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(command, expires_ns=expires_ns)
         if hand_target is not None:
-            # hand 独占于主线程，arm 发布后仍按该反馈的期限检查真正发送。
+            # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
             attempt.stage = "hand_submission"
-            hand_started_ns = time.monotonic_ns() if timing is not None else 0
+            hand = cast("XHandProcess", self.hand)
             try:
                 with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
-                    cast("XHand", self.hand).send_position(
-                        hand_target, tor_max=self.hand_config.tor_max, deadline_ns=cast(int, attempt.hand_deadline_ns),
+                    hand.submit(
+                        hand_target, deadline_ns=cast(int, attempt.hand_deadline_ns),
                         check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
                     )
                     attempt.hand_confirmed = True
             finally:
                 if timing is not None:
                     record_optional_timing(
-                        timing, "hand_send", timestamp_ns=hand_started_ns, finished_ns=time.monotonic_ns(),
+                        timing, "hand_send", timestamp_ns=hand.send_started_ns if attempt.hand_writes else None,
+                        finished_ns=attempt.hand_writes[-1].reply_ns if attempt.hand_writes else None,
                         arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
                         on_secondary_interrupt=self.motion.request_emergency_stop if not attempt.hand_confirmed else None,
                     )
@@ -359,7 +326,11 @@ class Robot:
                 validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
         if command.hand_qpos is not None:
             attempt.stage = "hand_validation"
-            if not self.connected or self.hand is None or not self.hand.is_connected:
+            if not self.connected or self.hand is None:
+                raise RobotError("hand device unavailable")
+            if not self.hand.is_connected:
+                self.motion.stop_signal.set()
+                self.hand.check_error()
                 raise RobotError("hand device unavailable")
             validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
             attempt.stage = "hand_feedback"
@@ -381,7 +352,7 @@ class Robot:
             if writes:
                 self._hand_hold_tor_max = tor_max
                 if not confirmed:
-                    self._hand_refresh_required = True
+                    self._hand_refresh_after_ns = time.monotonic_ns()
                     self.feedback_next_ns = 0
 
     def send_hand_home(self, qpos, *, deadline_ns, check_abort) -> bool:
@@ -414,12 +385,15 @@ class Robot:
             return False
         tor_max = self._hand_hold_tor_max or self.hand_config.tor_max
         self._hand_hold_tor_max = tor_max
-        frame = self.hand_feedback.snapshot()
+        frame = self.read_hand()
         stamp = int(frame["timestamp_ns"][0]) if frame is not None else 0
         if self.hand_feedback_pending or not sample_is_fresh(
             stamp, self.hand.hold_feedback_max_age_s, time.monotonic_ns(),
         ):
-            frame = self.read_hand()
+            frame = self.hand.get_state(
+                deadline_ns=time.monotonic_ns() + int(self.hand.hold_feedback_max_age_s * 1e9),
+                check_abort=check_abort,
+            )
         if frame is None or self.hand_feedback_pending:
             return False
         with self._hand_submission(tor_max) as writes:
@@ -481,27 +455,27 @@ class Robot:
         if self.arm is not None and self.arm.needs_close_stop_confirmation:
             with self.motion.cleanup_stage(errors, "arm_stop_confirm"):
                 self.arm.wait_physical_stop()
-        # disconnect 失败仍持有句柄，但驱动已撤销读写；重试关闭只释放资源。
+        # 只允许仍能确认命令的 owner 接收保持请求。
         if self.hand is not None and self.hand.is_connected:
             with self.motion.cleanup_stage(errors, "hand_hold"):
                 self._confirm_hand_hold()
+        hand = self.hand
+        if hand is not None:
+            with self.motion.cleanup_stage(errors, "hand_disconnect"):
+                hand.disconnect()
+            if hand.is_closed:
+                self.hand = None
+
         if self.arm is not None:
             with self.motion.cleanup_stage(errors, "arm_close"):
                 self.arm.close()
             if self.arm.is_closed:
                 self.arm = None
 
-        hand = self.hand
-        if hand is not None:
-            with self.motion.cleanup_stage(errors, "hand_disconnect"):
-                hand.disconnect()
-                self.hand = None
-
         self.connected = False
         if self.hand is None:
-            self.hand_feedback = XHandFeedback()
             self._hand_hold_tor_max = None
         if self.timing is not None and hand is not None:
             with self.motion.cleanup_stage(errors, "close_timing"), optional_diagnostic("xhand_crc"):
-                self.timing.add("xhand_crc", counts=hand.crc_counts.copy())
+                self.timing.add("xhand_crc", counts=hand.crc_counts)
         self._raise_stop_errors(errors)

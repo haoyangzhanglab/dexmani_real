@@ -24,9 +24,9 @@ from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_TACTILE_SENSOR_FINGER_IDS,
 )
-from dexmani_real.robot.xhand.driver import XHand
-from dexmani_real.robot.xhand.feedback import XHandState
+from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.log import configure_logging
+from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger("dexmani_real.tools.control_xhand")
 
@@ -62,7 +62,7 @@ def action_sequence(config: HandConfig) -> list[tuple[str, np.ndarray]]:
     ]
 
 
-class XHandDiagnostic(XHand):
+class XHandDiagnostic(XHandProcess):
     """只编排诊断与姿态序列；通信、状态解析和停止复用包内驱动。"""
 
     def __init__(self, config: HandConfig, *, cancel_requested=lambda: False) -> None:
@@ -80,41 +80,39 @@ class XHandDiagnostic(XHand):
         return now_ns
 
     def print_device_info(self) -> None:
+        software, (code, version), (info_code, fields), hand_type = self.device_info()
         print("\nSDK versions")
-        print(f"  Software SDK: {self.control.get_sdk_version()}")
-
-        error_struct, version = self.control.read_version(self.cfg.device_id, 0)
-        if error_struct.error_code == 0:
+        print(f"  Software SDK: {software}")
+        if code == 0:
             print(f"  Hardware SDK: {version}")
         else:
-            print(f"  Hardware SDK unavailable (error_code={error_struct.error_code})")
+            print(f"  Hardware SDK unavailable (error_code={code})")
 
         print("\nDevice info")
-        error_struct, info = self.control.read_device_info(self.cfg.device_id)
-        if error_struct.error_code != 0 or info is None:
-            print(f"  Device info unavailable (error_code={error_struct.error_code})")
+        if fields is None:
+            print(f"  Device info unavailable (error_code={info_code})")
             return
-        print(f"  serial_number: {''.join(info.serial_number[:16])}")
-        print(f"  hand_id:       {info.hand_id}")
-        print(f"  ev_hand:       {info.ev_hand}")
-
-        error_struct, hand_type = self.control.get_hand_type(self.cfg.device_id)
-        if error_struct.error_code == 0:
-            print(f"  hand_type:     {hand_type}")
+        serial_number, hand_id, ev_hand = fields
+        print(f"  serial_number: {serial_number}")
+        print(f"  hand_id:       {hand_id}")
+        print(f"  ev_hand:       {ev_hand}")
+        code, value = hand_type
+        if code == 0:
+            print(f"  hand_type:     {value}")
         else:
-            print(f"  hand_type unavailable (error_code={error_struct.error_code})")
+            print(f"  hand_type unavailable (error_code={code})")
 
-    def read_fresh_state(self, *, action_deadline_ns: int | None = None) -> XHandState:
-        """CRC 仅重读，所有尝试共用反馈与动作的固定截止时间。"""
+    def read_fresh_state(self, *, action_deadline_ns: int | None = None) -> np.void:
+        """等待 owner 的有效周期反馈，沿用反馈和动作中较早的期限。"""
         deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
         if action_deadline_ns is not None:
             deadline_ns = min(deadline_ns, action_deadline_ns)
         while True:
-            self.check_active(deadline_ns)
-            state = self.get_state(deadline_ns=deadline_ns)
+            state = self.latest_feedback()[0]
             now_ns = self.check_active(deadline_ns)
-            # get_state 的来源时间是本轮查询起点，返回前的固定期限检查已覆盖其年龄。
-            if state is not None:
+            if not self.consecutive_read_crc and sample_is_fresh(
+                state["timestamp_ns"], self.cfg.feedback_max_age_s, now_ns,
+            ):
                 return state
             time.sleep(min(FEEDBACK_POLL_INTERVAL_S, (deadline_ns - now_ns) / 1e9))
 
@@ -122,7 +120,7 @@ class XHandDiagnostic(XHand):
         """执行 action_sequence 已校验的内部目标，提交后以实测反馈确认到位。"""
         deadline_ns = time.monotonic_ns() + int(ACTION_TIMEOUT_S * 1e9)
         state = self.read_fresh_state(action_deadline_ns=deadline_ns)
-        feedback_deadline_ns = state.timestamp_ns + int(self.cfg.feedback_max_age_s * 1e9)
+        feedback_deadline_ns = int(state["timestamp_ns"]) + int(self.cfg.feedback_max_age_s * 1e9)
         writes: list[HandWrite] = []
         try:
             code = self.send_position(
@@ -140,9 +138,10 @@ class XHandDiagnostic(XHand):
         consecutive = 0
         while True:
             state = self.read_fresh_state(action_deadline_ns=deadline_ns)
-            if state.timestamp_ns > last_sample_ns:
-                last_sample_ns = state.timestamp_ns
-                error_rad = float(np.max(np.abs(state.qpos - target)))
+            stamp = int(state["timestamp_ns"])
+            if stamp > last_sample_ns:
+                last_sample_ns = stamp
+                error_rad = float(np.max(np.abs(state["qpos"] - target)))
                 consecutive = consecutive + 1 if error_rad <= tolerance_rad else 0
                 if consecutive >= CONVERGENCE_SAMPLES:
                     self.check_active(deadline_ns)
@@ -164,30 +163,32 @@ class XHandDiagnostic(XHand):
         if not self.hold_required:
             return
         # 取消后仍查询反馈，用实测位置完成保持收尾。
-        state = self.get_state()
-        if state is None or not self.hold(state.qpos, timestamp_ns=state.timestamp_ns, tor_max=self.cfg.tor_max):
+        frame = self.get_state()
+        if frame is None or not self.hold(
+            frame["qpos"][0], timestamp_ns=int(frame["timestamp_ns"][0]), tor_max=self.cfg.tor_max,
+        ):
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
         self.hold_required = False
         print("  Position hold accepted by SDK")
 
 
-def print_initial_state(state: XHandState, finger_id: int) -> None:
+def print_initial_state(state: np.void, finger_id: int) -> None:
     print(f"\nInitial feedback (finger {finger_id})")
-    print("  joint positions (deg, SDK ids 0..11):", np.rad2deg(state.qpos).round(3).tolist())
+    print("  joint positions (deg, SDK ids 0..11):", np.rad2deg(state["qpos"]).round(3).tolist())
     if finger_id not in XHAND_TACTILE_SENSOR_FINGER_IDS:
         print(f"  joint {finger_id} has no tactile sensor")
         return
     index = XHAND_TACTILE_SENSOR_FINGER_IDS.index(finger_id)
-    aggregate = state.tactile_aggregate[index] if state.tactile_aggregate is not None else None
-    if aggregate is not None and np.isfinite(aggregate).all():
-        print("  tactile aggregate (SDK units):", aggregate.tolist())
+    aggregate = state["tactile_aggregate"][index]
+    if np.isfinite(aggregate).all():
+        print("  tactile aggregate (SDK / 255):", aggregate.tolist())
     else:
-        print("  tactile aggregate (SDK units): unavailable")
-    dense = state.tactile_dense[index] if state.tactile_dense is not None else None
-    if dense is not None and np.isfinite(dense).all():
-        print(f"  tactile dense (SDK units): points={len(dense)} max_abs={np.abs(dense).max():.3f}")
+        print("  tactile aggregate (SDK / 255): unavailable")
+    dense = state["tactile_dense"][index]
+    if np.isfinite(dense).all():
+        print(f"  tactile dense (SDK / 255): points={len(dense)} max_abs={np.abs(dense).max():.3f}")
     else:
-        print("  tactile dense (SDK units): unavailable")
+        print("  tactile dense (SDK / 255): unavailable")
 
 
 def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool) -> int:
@@ -217,7 +218,7 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
         hand.check_active()
         initial = hand.connect(cancel_requested=hand.cancel_requested)
         hand.check_active()
-        print_initial_state(initial, finger_id)
+        print_initial_state(initial[0], finger_id)
         hand.print_device_info()
         for name, target in actions:
             print(f"\n  -> {name} (degrees): {np.rad2deg(target).round(3).tolist()}")

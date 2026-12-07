@@ -155,7 +155,7 @@ def run_replay(
             # 先保存回放诊断，避免等待按键或 HOME 覆盖环缓冲中的端点反馈。
             playback_timing, timing = timing, None
             if robot.hand is not None:
-                playback_timing.add("xhand_crc", counts=robot.hand.crc_counts.copy())
+                playback_timing.add("xhand_crc", counts=robot.hand.crc_counts)
             playback_timing.write()
         keyboard.allow_start()
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")

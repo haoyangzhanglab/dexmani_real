@@ -9,15 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import numpy as np
+from fake_xhand import fake_owner
 
-from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.robot.commands import HandCommandUnconfirmed, RobotCommand
-from dexmani_real.robot.system import Robot
-from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.commands import HandCommandUnconfirmed
 from dexmani_real.robot.xhand.driver import XHand, XHandError
-from dexmani_real.runtime.state import MotionAuthority
-from dexmani_real.runtime.teleop_timing import summarize_control
 from scripts.tools import control_xhand
 
 
@@ -121,41 +117,19 @@ class XHandConnectTests(unittest.TestCase):
         np.testing.assert_array_equal([joint.position for joint in joints], target)
         self.assertEqual(tuple(joint.tor_max for joint in joints), limits)
 
-    def test_late_sdk_reply_after_arm_publication_is_a_failed_hand_submission(self):
+    def test_driver_rejects_late_sdk_success_and_keeps_the_real_reply(self):
+        self.hand.connect()
         now = 1_000_000_000
-        timing = Mock()
-        motion = MotionAuthority(stop_signal=Mock(), emergency_signal=Mock())
-        motion.stop_signal.is_set.return_value = motion.emergency_signal.is_set.return_value = False
-        robot = Robot(ArmConfig(), self.hand.cfg, motion=motion, timing=timing)
-        failures = []
 
         def late_reply(device_id, command):
             nonlocal now
             now += 5_000_000
             return SimpleNamespace(error_code=0)
 
-        with (
-            patch("time.monotonic_ns", side_effect=lambda: now),
-            patch("dexmani_real.robot.xarm7.process.ArmProcess") as arm,
-        ):
-            measured = np.zeros(1, dtype=ARM_STATE_DTYPE)
-            measured["timestamp_ns"] = now
-            arm.return_value.snapshot.return_value = measured
-            arm.return_value.submit.return_value = now
-            robot.connect()
-            self.control.send_command.side_effect = late_reply
-            target = RobotCommand(np.asarray(robot.arm_config.home_qpos), self.positions)
-            with self.assertRaises(HandCommandUnconfirmed):
-                robot.send_action(target, expires_ns=now + 5_000_000, on_failure=failures.append)
-
-        failure, = failures
-        self.assertEqual(failure["arm_status"], "published_to_mailbox")
-        self.assertEqual(failure["hand_status"], "write_attempted_unconfirmed")
-        self.assertEqual(failure["hand_writes"], [{"return_code": 0, "reply_ns": now}])
-        self.assertTrue(robot.hand_feedback_pending)
-        samples = [dict(event=c.args[0], **c.kwargs) for c in timing.add.call_args_list]
-        stats = summarize_control(samples)["hand_send"]
-        self.assertEqual((stats["successful_samples"], stats["failed_samples"], stats["max_ms"]), (0, 1, 5.0))
+        self.control.send_command.side_effect = late_reply
+        with patch("time.monotonic_ns", side_effect=lambda: now), self.assertRaises(HandCommandUnconfirmed):
+            self.hand.send_position(self.positions, tor_max=self.hand.cfg.tor_max, deadline_ns=now + 5_000_000)
+        self.assertEqual([(w.return_code, w.reply_ns) for w in self.hand.write_slots if w.started_ns], [(0, now)])
 
     def test_missing_initial_feedback_closes_before_command_initialization(self):
         self.control.list_hands_id.return_value = [42]
@@ -166,24 +140,6 @@ class XHandConnectTests(unittest.TestCase):
         self.control.close_device.assert_called_once_with()
         self.assertFalse(self.hand.is_connected)
         self.assertIsNone(self.hand.control)
-
-    def test_read_only_diagnostic_prints_initial_feedback_without_another_bus_read(self):
-        ok = SimpleNamespace(error_code=0)
-        self.control.read_version.return_value = ok, "1.0"
-        self.control.read_device_info.return_value = ok, SimpleNamespace(serial_number="demo", hand_id=42, ev_hand=1)
-        self.control.get_hand_type.return_value = ok, "right"
-        with (
-            patch.object(control_xhand, "configure_logging"),
-            patch("resource.setrlimit"),
-            patch("signal.signal"),
-            redirect_stdout(StringIO()) as stdout,
-        ):
-            status = control_xhand.run_hardware_session(self.hand.cfg, finger_id=5, read_only=True)
-        self.assertEqual(status, 0)
-        self.assertIn("Initial feedback", stdout.getvalue())
-        self.control.read_state.assert_called_once_with(42, True)
-        self.control.send_command.assert_not_called()
-        self.control.close_device.assert_called_once_with()
 
     def test_undiscovered_id_times_out_without_reading_or_initializing(self):
         self.control.list_hands_id.return_value = [7]
@@ -198,3 +154,23 @@ class XHandConnectTests(unittest.TestCase):
         self.control.close_device.assert_called_once_with()
         self.assertFalse(self.hand.is_connected)
         self.assertIsNone(self.hand.control)
+
+
+class DiagnosticTests(unittest.TestCase):
+    def test_read_only_diagnostic_prints_initial_feedback_without_another_bus_read(self):
+        config = HandConfig(comm_type="ethercat", device_name="fake0", device_id=42)
+        with (
+            fake_owner() as bus,
+            patch.object(control_xhand.XHandDiagnostic, "get_state", side_effect=AssertionError("extra active query")),
+            patch.object(control_xhand, "configure_logging"),
+            patch("resource.setrlimit"),
+            patch("signal.signal"),
+            redirect_stdout(StringIO()) as stdout,
+        ):
+            status = control_xhand.run_hardware_session(config, finger_id=5, read_only=True)
+        self.assertEqual(status, 0)
+        self.assertIn("Initial feedback", stdout.getvalue())
+        self.assertIn("serial_number: demo", stdout.getvalue())
+        self.assertIn("tactile aggregate (SDK / 255)", stdout.getvalue())
+        self.assertEqual(bus.writes.value, 0)
+        self.assertEqual(bus.closes.value, 1)

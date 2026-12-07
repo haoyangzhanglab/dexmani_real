@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import stat
@@ -15,7 +16,6 @@ from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     CommandExpired,
     HandCommandUnconfirmed,
-    HandWrite,
     OperationCancelled,
     RobotError,
     validate_hand_qpos,
@@ -62,7 +62,6 @@ OVERCURRENT_BOARD_CODE = 110
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
-HOLD_FEEDBACK_MAX_AGE_S = 4 / 30
 
 
 def _valid_tactile_modalities(code: int) -> tuple[bool, bool]:
@@ -138,24 +137,39 @@ class XHandError(RobotError):
         self.message = str(message)
         super().__init__(f"XHand {self.operation} failed: code={self.code} msg={self.message}")
 
+    def __reduce__(self):
+        return type(self), (self.operation, self.code, self.message)
+
+
+class SDKWrite(ctypes.Structure):
+    """单次 SDK 写。reply_ns 最后发布，0 表示尚无回执。"""
+
+    _fields_ = [("started_ns", ctypes.c_int64), ("return_code", ctypes.c_int64), ("reply_ns", ctypes.c_int64)]
+
+
+class XHandCRC(ctypes.Structure):
+    """Single-writer counters, readable while the next SDK call is blocked."""
+
+    _counts = ("read_errors", "write_errors", "read_recoveries", "write_recoveries")
+    _fields_ = [(name, ctypes.c_int64) for name in (*_counts, "consecutive_read_crc")]
+
+    def counts(self):
+        return {name: getattr(self, name) for name in self._counts}
+
 
 class XHand:
-    def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...] = TACTILE_CHANNELS):
+    def __init__(
+        self, config: HandConfig, *, tactile_channels: tuple[str, ...] = TACTILE_CHANNELS, crc=None, write_slots=None,
+    ):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.consecutive_read_crc = 0
+        self.crc = XHandCRC() if crc is None else crc
         self.consecutive_write_crc = 0
-        self.crc_counts = {
-            "read_errors": 0,
-            "write_errors": 0,
-            "read_recoveries": 0,
-            "write_recoveries": 0,
-            "unconfirmed_writes": 0,
-        }
         self.next_warning_ns: dict[str, int] = {}
         self._overcurrent_warned = False
         self.control: Any = None
         self.command: Any = None
+        self.write_slots = write_slots if write_slots is not None else (SDKWrite * (config.crc_retries + 1))()
         self.tactile_reset_metadata: dict[str, object] = {}
         self._tactile_bias: tuple[np.ndarray, np.ndarray] | None = None
         self._tactile_bias_time_ns: int | None = None
@@ -176,7 +190,7 @@ class XHand:
         try:
             if cancel_requested():
                 raise OperationCancelled("XHand connection cancelled")
-            self.consecutive_read_crc = 0
+            self.crc.consecutive_read_crc = 0
             self.consecutive_write_crc = 0
             self.next_warning_ns.clear()
             self._overcurrent_warned = False
@@ -245,6 +259,19 @@ class XHand:
         elif error.error_code != 0:
             raise XHandError("connect", error.error_code, f"{device_name}: {error.error_message}")
         return device_name
+
+    def device_info(self):
+        """Read SDK diagnostic fields; only plain values cross the process boundary."""
+        device_id = self.cfg.device_id
+        software = self.control.get_sdk_version()
+        err, version = self.control.read_version(device_id, 0)
+        version_result = err.error_code, version if not err.error_code else None
+        err, info = self.control.read_device_info(device_id)
+        if err.error_code or info is None:
+            return software, version_result, (err.error_code, None), None
+        fields = "".join(info.serial_number[:16]), info.hand_id, info.ev_hand
+        err, hand_type = self.control.get_hand_type(device_id)
+        return software, version_result, (0, fields), (err.error_code, hand_type if not err.error_code else None)
 
     def disconnect(self) -> None:
         self.command = None
@@ -407,8 +434,8 @@ class XHand:
             code = int(error.error_code)
             if code != COMMUNICATION_CRC_ERROR_CODE:
                 break
-            self.consecutive_read_crc += 1
-            self.crc_counts["read_errors"] += 1
+            self.crc.consecutive_read_crc += 1
+            self.crc.read_errors += 1
             self.warn_limited("read_crc", "XHand read CRC; payload discarded")
         else:
             return None
@@ -424,9 +451,9 @@ class XHand:
             raise XHandError("read", code, f"invalid joint payload: {exc}") from exc
         if time.monotonic_ns() >= retry_deadline_ns:
             return None
-        if self.consecutive_read_crc:
-            self.crc_counts["read_recoveries"] += 1
-            self.consecutive_read_crc = 0
+        if self.crc.consecutive_read_crc:
+            self.crc.read_recoveries += 1
+            self.crc.consecutive_read_crc = 0
 
         warned = code == OVERCURRENT_WARNING_CODE or bool(overcurrent_joint_mask.any())
         if warned:
@@ -461,7 +488,6 @@ class XHand:
 
     def send_position(
         self, target: np.ndarray, *, tor_max: tuple[int, ...], deadline_ns: int, check_abort=None,
-        writes: list[HandWrite] | None = None,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if not self.is_connected:
@@ -474,78 +500,55 @@ class XHand:
             joint.position = float(value)
 
         interval_s = self.cfg.crc_retry_interval_s
-        if writes is None:
-            writes = []
-        initial_count = len(writes)
-        try:
-            for attempt in range(self.cfg.crc_retries + 1):
-                if attempt:
-                    if check_abort is not None:
-                        check_abort()
-                    if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
-                        break
-                    time.sleep(interval_s)
-                write = HandWrite()
+        attempted = False
+        for index, write in enumerate(self.write_slots):
+            if index:
                 if check_abort is not None:
                     check_abort()
-                if time.monotonic_ns() >= deadline_ns:
+                if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
                     break
-                writes.append(write)
-                code = self._send_command(write)
-                if time.monotonic_ns() >= deadline_ns:
-                    raise HandCommandUnconfirmed(
-                        f"XHand submission confirmation missed deadline (code={code}, "
-                        f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
-                    )
-                if code != COMMUNICATION_CRC_ERROR_CODE:
-                    return code
-            if len(writes) == initial_count:
-                raise CommandExpired("XHand command expired before SDK submission")
+                time.sleep(interval_s)
+
+            # 先发布写入边界，再检查撤销和期限。父进程撤销后未见的写入无法进入 SDK。
+            write.reply_ns = 0
+            write.started_ns = time.monotonic_ns()
+            try:
+                if check_abort is not None:
+                    check_abort()
+            except BaseException:
+                write.started_ns = 0
+                raise
+            if time.monotonic_ns() >= deadline_ns:
+                write.started_ns = 0
+                break
+            attempted = True
+            code = self._send_command(write)
+            if time.monotonic_ns() >= deadline_ns:
+                raise HandCommandUnconfirmed(
+                    f"XHand submission confirmation missed deadline (code={code}, "
+                    f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
+                )
+            if code != COMMUNICATION_CRC_ERROR_CODE:
+                return code
+        if attempted:
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
-        except BaseException:
-            if len(writes) > initial_count:
-                self.crc_counts["unconfirmed_writes"] += 1
-            raise
+        raise CommandExpired("XHand command expired before SDK submission")
 
-    @property
-    def hold_feedback_max_age_s(self) -> float:
-        return min(self.cfg.feedback_max_age_s, HOLD_FEEDBACK_MAX_AGE_S)
-
-    def hold(
-        self, qpos: np.ndarray, *, timestamp_ns: int, tor_max: tuple[int, ...], check_abort=None,
-        writes: list[HandWrite] | None = None,
-    ) -> bool:
-        """用新鲜反馈提交额定范围内的保持目标。"""
-        max_age_s = self.hold_feedback_max_age_s
-        if not sample_is_fresh(timestamp_ns, max_age_s, time.monotonic_ns()):
-            logger.warning("XHand hold skipped: position feedback unavailable/stale")
-            return False
-        try:
-            feedback = validate_hand_qpos(qpos)
-        except (TypeError, ValueError, OverflowError) as exc:
-            logger.warning("XHand hold skipped: invalid position feedback (%s)", exc)
-            return False
-        target = np.clip(feedback, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
-        self.send_position(
-            target, tor_max=tor_max,
-            deadline_ns=timestamp_ns + int(max_age_s * 1e9), check_abort=check_abort, writes=writes,
-        )
-        return True
-
-    def _send_command(self, write: HandWrite) -> int:
+    def _send_command(self, write: SDKWrite) -> int:
         error = self.control.send_command(self.cfg.device_id, self.command)
-        write.reply_ns = time.monotonic_ns()
+        reply_ns = time.monotonic_ns()
         code = int(error.error_code)
         write.return_code = code
+        write.reply_ns = reply_ns
         if code not in (0, OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         if code == COMMUNICATION_CRC_ERROR_CODE:
             self.consecutive_write_crc += 1
-            self.crc_counts["write_errors"] += 1
+            self.crc.write_errors += 1
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
         else:
             if self.consecutive_write_crc:
-                self.crc_counts["write_recoveries"] += 1
+                self.crc.write_recoveries += 1
                 self.consecutive_write_crc = 0
             if code == OVERCURRENT_WARNING_CODE:
                 self.warn_overcurrent("send", error.error_message)

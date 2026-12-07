@@ -16,6 +16,7 @@ import numpy as np
 
 from dexmani_real.ipc.ring import SharedRing
 from dexmani_real.robot.model import ARM_JOINT_SHAPE
+from dexmani_real.robot.xhand.feedback import FEEDBACK_PERIOD_NS
 from dexmani_real.utils.io import publish, write_json
 from dexmani_real.utils.timing import sample_is_fresh
 
@@ -60,12 +61,15 @@ def summarize_control(samples: list[dict]) -> dict:
     io_events = ("hand_feedback", "hand_send")
     durations_ns: dict[str, list[int]] = {event: [] for event in (*io_events, "hand_retarget")}
     failures = dict.fromkeys(durations_ns, 0)
+    counts = dict.fromkeys(durations_ns, 0)
     missed_slots = skipped_ticks = 0
     crc_counts = None
     for sample in samples:
         event = sample["event"]
         if event in durations_ns:
-            durations_ns[event].append(sample["finished_ns"] - sample["timestamp_ns"])
+            if sample["finished_ns"] is not None:
+                durations_ns[event].append(sample["finished_ns"] - sample["timestamp_ns"])
+            counts[event] += 1
             failures[event] += not sample["succeeded"]
         elif event == "control_miss":
             missed_slots += sample["slots"]
@@ -82,12 +86,12 @@ def summarize_control(samples: list[dict]) -> dict:
         durations = durations_ns[event]
         latency = _milliseconds(durations)
         summary[event] = {
-            "samples": len(durations),
+            "samples": counts[event],
             **{
                 f"{key}_ms": latency[key] if latency is not None else None
                 for key in ("p50", "p95", "p99", "max")
             },
-            "successful_samples": len(durations) - failures[event],
+            "successful_samples": counts[event] - failures[event],
             "failed_samples": failures[event],
         }
     if durations_ns["hand_retarget"]:
@@ -123,7 +127,11 @@ class TeleopTiming:
         self.path = Path(path).expanduser().absolute()
         if self.path.exists() or self.path.is_symlink():
             raise FileExistsError(self.path)
-        self.arm = ArmTiming(mp.get_context("spawn"), arm)
+        ctx = mp.get_context("spawn")
+        self.arm = ArmTiming(ctx, arm)
+        self.hand_feedback = SharedRing(ctx, [
+            ("timestamp_ns", "<i8"), ("finished_ns", "<i8"), ("feedback_timestamp_ns", "<i8"), ("succeeded", "?"),
+        ], ceil(TRACE_WINDOW_S * 1e9 / FEEDBACK_PERIOD_NS))
         self.metadata = {
             "mode": mode,
             "clock": "monotonic_ns",
@@ -158,6 +166,14 @@ class TeleopTiming:
         with self.lock:
             control_samples = list(self.events)
             control_dropped = self.dropped
+        hand = copy_samples(self.hand_feedback)
+        for sample in hand["samples"]:
+            sample["event"] = "hand_feedback"
+            if not sample["succeeded"]:
+                sample["feedback_timestamp_ns"] = None
+        control_samples.extend(hand["samples"])
+        control_samples.sort(key=lambda sample: sample["timestamp_ns"])
+        control_dropped += hand["dropped"]
         feedback = copy_samples(self.arm.feedback)
         for sample in feedback["samples"]:
             if not sample["succeeded"]:

@@ -29,7 +29,9 @@ flowchart TD
 
 两个模式都用 `hand.device_id` 指定手。它是打开接口后 SDK 通过 `list_hands_id()` 发现的整数 ID，范围为 0–255。EtherCAT 无需配置从站位置。驱动通过 `open_ethercat()` 打开网口，通过 `close_device()` 关闭通信。EtherCAT AL 状态由主站管理，XHand 固件状态接口不用于控制 AL 状态。
 
-单独检查连接时，运行 `python scripts/tools/control_xhand.py --config path/to/experiment.py --read-only` 查看首帧关节、触觉和设备信息。该脚本独占手部连接，请先关闭正在使用该手的实验进程。
+XHand SDK 由独立的子进程序列化访问。它以 30 Hz 主动读取反馈，控制进程通过共享内存读取最新样本。臂手组合命令先发布机械臂目标，再等待手部 SDK 在原截止时间内应答。应答超时会触发停止并撤销该手部进程的命令权限。强制回收进程时，手部物理停止状态仍需在设备端确认。
+
+单独检查连接时，运行 `python scripts/tools/control_xhand.py --config path/to/experiment.py --read-only` 查看首帧关节、触觉和设备信息。触觉与录制使用相同的 SDK / 255 单位。该脚本独占手部连接，请先关闭正在使用该手的实验进程。
 
 ## 实验流程
 

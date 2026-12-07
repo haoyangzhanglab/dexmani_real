@@ -20,7 +20,7 @@ from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
     from dexmani_real.geometry.camera import CameraSnapshot
-    from dexmani_real.robot.xhand.driver import XHand
+    from dexmani_real.robot.xhand.process import XHandProcess
 
 CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 
@@ -86,7 +86,7 @@ class RecordingCompletion:
 class EpisodeRecorder:
     """每个 episode 独占一个 writer。控制线程决定连续段边界和最终处置。"""
 
-    def __init__(self, data_dir, *, control_hz, hand: XHand):
+    def __init__(self, data_dir, *, control_hz, hand: XHandProcess):
         self.data_dir = Path(data_dir)
         self.control_hz = float(control_hz)
         self.thread: threading.Thread | None = None
@@ -177,7 +177,7 @@ class EpisodeRecorder:
         try:
             self.collection_source = collection_source
             validate_task_label(task_label)
-            self.initial_xhand_crc = self.hand.crc_counts.copy()
+            self.initial_xhand_crc = self.hand.crc_counts
             metadata = {
                 **camera_metadata(camera_snapshot),
                 "task_label": task_label,
@@ -280,7 +280,8 @@ class EpisodeRecorder:
         if self.completion is not None:
             return self.completion
         if self.finish_request is None:
-            delta = {key: self.hand.crc_counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
+            counts = self.hand.crc_counts if self.initial_xhand_crc else {}
+            delta = {key: counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
             self.finish_request = _FinishRequest(save, reason, time.monotonic() + RECORDER_STOP_TIMEOUT_S, delta)
         request = self.finish_request
 

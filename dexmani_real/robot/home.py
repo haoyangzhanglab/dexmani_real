@@ -96,7 +96,7 @@ def _plan_home(cfg, q, v, hand_q, collision, check):
 
 
 def _hand_sample(robot):
-    frame = robot.hand_feedback.snapshot()
+    frame = robot.read_hand()
     if frame is None or not sample_is_fresh(
         int(frame["timestamp_ns"][0]),
         robot.hand_config.feedback_max_age_s,

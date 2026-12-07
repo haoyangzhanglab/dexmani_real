@@ -14,6 +14,7 @@ from dexmani_real.robot.model import (
     XHAND_TACTILE_SCALE_DIVISOR,
 )
 
+FEEDBACK_PERIOD_NS = round(1e9 / 30)
 TACTILE_CHANNELS = ("aggregate", "dense")
 
 HAND_STATE_DTYPE = np.dtype(
@@ -45,49 +46,30 @@ class XHandState:
 
 
 class XHandFeedback:
-    """只读反馈缓存；各指独立更新，新触觉样本转换为 SDK / 255。"""
+    """Owner 的逐指缓存。共享帧与录制、策略使用相同的 SDK / 255 单位。"""
 
     def __init__(self) -> None:
-        self.latest: np.ndarray | None = None
+        self.frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
+        self.clear_tactile()
 
     def clear_tactile(self) -> None:
-        """显式清零开始后旧触觉不再可用；保留独立关节反馈。"""
-        if self.latest is None:
-            return
-        frame = self.latest.copy()
-        for name in TACTILE_CHANNELS:
-            frame[f"tactile_{name}"] = np.nan
-            frame[f"tactile_{name}_timestamp_ns"] = 0
-        frame.flags.writeable = False
-        self.latest = frame
+        for channel in TACTILE_CHANNELS:
+            self.frame[f"tactile_{channel}"] = np.nan
+            self.frame[f"tactile_{channel}_timestamp_ns"] = 0
 
-    def consume(self, state: XHandState | None) -> np.ndarray | None:
-        if state is None:
-            return self.latest
-
-        if self.latest is None:
-            frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
-            frame["tactile_aggregate"] = np.nan
-            frame["tactile_dense"] = np.nan
-        else:
-            frame = self.latest.copy()
+    def consume(self, state: XHandState) -> None:
+        frame = self.frame[0]
         frame["qpos"] = state.qpos
         frame["overcurrent"] = state.overcurrent
         frame["overcurrent_joint_mask"] = state.overcurrent_joint_mask
-        for name in TACTILE_CHANNELS:
-            values = getattr(state, f"tactile_{name}")
+        for channel in TACTILE_CHANNELS:
+            field = f"tactile_{channel}"
+            values = getattr(state, field)
             if values is not None:
                 valid = np.isfinite(values).reshape(HAND_FINGER_COUNT, -1).all(axis=1)
-                frame[f"tactile_{name}"][0, valid] = values[valid] / XHAND_TACTILE_SCALE_DIVISOR
-                frame[f"tactile_{name}_timestamp_ns"][0, valid] = state.timestamp_ns
+                frame[field][valid] = values[valid] / XHAND_TACTILE_SCALE_DIVISOR
+                frame[f"{field}_timestamp_ns"][valid] = state.timestamp_ns
         frame["timestamp_ns"] = state.timestamp_ns
-        frame.flags.writeable = False
-        self.latest = frame
-        return frame
-
-    def snapshot(self) -> np.ndarray | None:
-        """只读缓存；来源年龄由观测或实际发送边界裁决。"""
-        return self.latest
 
 
 def tactile_validity(frame, channel, *, max_age_s, now_ns):
