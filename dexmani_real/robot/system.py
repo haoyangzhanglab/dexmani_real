@@ -495,7 +495,6 @@ class Robot:
         if hand is not None:
             with self.motion.cleanup_stage(errors, "hand_disconnect"):
                 hand.disconnect()
-            if hand.control is None:
                 self.hand = None
 
         self.connected = False

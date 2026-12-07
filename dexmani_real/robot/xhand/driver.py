@@ -59,7 +59,6 @@ OVERCURRENT_WARNING_CODE = 1_501_035
 # X-Hand 协议中的关节板原始错误码；SDK 将其映射为 1501035。
 OVERCURRENT_BOARD_CODE = 110
 
-POST_EC_DISCONNECT_S = 2.0
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
@@ -144,7 +143,6 @@ class XHand:
     def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...] = TACTILE_CHANNELS):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.is_connected = False
         self.consecutive_read_crc = 0
         self.consecutive_write_crc = 0
         self.crc_counts = {
@@ -163,6 +161,11 @@ class XHand:
         self._tactile_bias_time_ns: int | None = None
         self._tactile_bias_applied = False
         self._tactile_calibration_issue: str | None = "not calibrated"
+
+    @property
+    def is_connected(self) -> bool:
+        """首帧初始化命令后才可读写。关闭失败时仅保留 SDK 句柄供重试。"""
+        return self.command is not None
 
     def connect(self, *, cancel_requested=lambda: False) -> XHandState:
         """设备发现与首帧读取共用期限；命令与上层缓存使用同一份实测状态。"""
@@ -183,15 +186,16 @@ class XHand:
             self._tactile_calibration_issue = "not calibrated"
             self.control = xhand_control.XHandControl()
             device_name = self.open_device()
-            self.is_connected = True
             deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
             hand_ids: list[int] = []
             while time.monotonic_ns() < deadline_ns:
                 if cancel_requested():
                     raise OperationCancelled("XHand connection cancelled")
                 # SDK 的串口读取线程异步发现设备；这里只查询已发现的 ID。
-                hand_ids = list(self.control.list_hands_id())
-                sample = self.get_state(deadline_ns=deadline_ns) if self.cfg.device_id in hand_ids else None
+                hand_ids = self.control.list_hands_id()
+                sample = None
+                if self.cfg.device_id in hand_ids:
+                    sample = self._read_state(deadline_ns=deadline_ns, tactile_channels=self.tactile_channels)
                 if cancel_requested():
                     raise OperationCancelled("XHand connection cancelled")
                 remaining_ns = deadline_ns - time.monotonic_ns()
@@ -205,7 +209,7 @@ class XHand:
                 time.sleep(min(CONNECT_POLL_INTERVAL_S, remaining_ns / 1e9))
             raise XHandError(
                 "connect", -1,
-                f"initial XHand feedback timed out on {device_name}; device_id={self.cfg.device_id}, "
+                f"timed out waiting for device_id={self.cfg.device_id} and initial feedback on {device_name}; "
                 f"discovered={hand_ids}",
             )
         except BaseException as failure:
@@ -221,11 +225,12 @@ class XHand:
         device_name = self.cfg.device_name
         if device_name is None:
             devices = self.control.enumerate_devices(SDK_PROTOCOL[self.cfg.comm_type])
+            kind = "serial ports" if self.cfg.comm_type == "serial" else "EtherCAT interfaces"
             if not devices:
-                raise XHandError("connect", -2, f"no device found for {self.cfg.comm_type}")
-            if self.cfg.comm_type == "serial" and len(devices) > 1:
-                raise XHandError("connect", -2, f"multiple serial ports found: {devices}; set hand.device_name")
-            device_name = devices[0]
+                raise XHandError("connect", -2, f"no {kind} found")
+            if len(devices) > 1:
+                raise XHandError("connect", -2, f"multiple {kind} found: {devices}; set hand.device_name")
+            (device_name,) = devices
 
         if self.cfg.comm_type == "serial":
             if not stat.S_ISCHR(os.stat(device_name).st_mode):
@@ -242,34 +247,14 @@ class XHand:
         return device_name
 
     def disconnect(self) -> None:
-        connected_ethercat = self.is_connected and self.cfg.comm_type == "ethercat"
-        errors = []
-        try:
-            if self.control is None:
-                return
-            try:
-                self.control.close_device()
-                self.control = None
-            except BaseException as exc:  # noqa: BLE001 — 关闭失败保留句柄，完成退出等待后再传播。
-                errors.append(exc)
-            if connected_ethercat:
-                try:
-                    time.sleep(POST_EC_DISCONNECT_S)
-                except BaseException as exc:  # noqa: BLE001 — 保留等待中断，与前序清理异常一并处理。
-                    errors.append(exc)
-        finally:
-            self.is_connected = False
-            self.command = None
-        if errors:
-            failure = next((error for error in errors if isinstance(error, KeyboardInterrupt)), errors[0])
-            for error in errors:
-                if error is not failure:
-                    logger.error("additional XHand disconnect failure", exc_info=(type(error), error, error.__traceback__))
-            raise failure
+        self.command = None
+        if self.control is not None:
+            self.control.close_device()
+            self.control = None
 
     def reset_tactile_sensors(self, *, cancel_requested=lambda: False) -> dict[int, int]:
         """一次五指请求；返回码不证明物理零点效果，操作者可显式重试。"""
-        if self.control is None or not self.is_connected:
+        if not self.is_connected:
             raise RobotError("XHand is not connected")
         results: dict[int, int] = {}
         for sensor_id in TACTILE_SENSOR_IDS:
@@ -316,6 +301,8 @@ class XHand:
         while time.monotonic_ns() < deadline_ns:
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
+            if not self.is_connected:
+                raise RobotError("XHand is not connected")
             state = self._read_state(deadline_ns=deadline_ns, tactile_channels=TACTILE_CHANNELS)
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
@@ -385,6 +372,8 @@ class XHand:
 
     def get_state(self, *, deadline_ns: int | None = None, retry_crc: bool = True) -> XHandState | None:
         """读关节及所需触觉，有已核验的 Bias 时应用校正。"""
+        if not self.is_connected:
+            raise RobotError("XHand is not connected")
         state = self._read_state(
             deadline_ns=deadline_ns, tactile_channels=self.tactile_channels, retry_crc=retry_crc,
         )
@@ -400,8 +389,6 @@ class XHand:
     def _read_state(
         self, *, deadline_ns: int | None, tactile_channels: tuple[str, ...], retry_crc: bool = True,
     ) -> XHandState | None:
-        if self.control is None or not self.is_connected:
-            raise RobotError("XHand is not connected")
         retry_deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
         if deadline_ns is not None:
             retry_deadline_ns = min(retry_deadline_ns, deadline_ns)
@@ -477,13 +464,12 @@ class XHand:
         writes: list[HandWrite] | None = None,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
-        if self.control is None or self.command is None or not self.is_connected:
+        if not self.is_connected:
             raise RuntimeError("XHand command path is not initialized")
         # 普通运动和 HOME 由 Robot 校验操作限位，实测位置保持使用额定限位。
         target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
-        for index, value in enumerate(target):
-            joint = self.command.finger_command[index]
-            joint.tor_max = int(tor_max[index])
+        for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
+            joint.tor_max = int(limit)
             joint.mode = POSITION_MODE
             joint.position = float(value)
 

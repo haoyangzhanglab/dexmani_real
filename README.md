@@ -23,6 +23,14 @@ flowchart TD
     replay --> control
 ```
 
+## XHand 连接配置
+
+串口模式下，`hand.device_name` 填串口设备路径，默认是 `/dev/ttyUSB0`。使用 EtherCAT 时，将 `hand.comm_type` 设为 `"ethercat"`，并将 `hand.device_name` 设为 Linux 网口名（如 `"enp3s0"`）。设为 `None` 时由 SDK 枚举网口。只发现一个网口时自动使用，发现多个时必须显式指定。
+
+两个模式都用 `hand.device_id` 指定手。它是打开接口后 SDK 通过 `list_hands_id()` 发现的整数 ID，范围为 0–255。EtherCAT 无需配置从站位置。驱动通过 `open_ethercat()` 打开网口，通过 `close_device()` 关闭通信。EtherCAT AL 状态由主站管理，XHand 固件状态接口不用于控制 AL 状态。
+
+单独检查连接时，运行 `python scripts/tools/control_xhand.py --config path/to/experiment.py --read-only` 查看首帧关节、触觉和设备信息。该脚本独占手部连接，请先关闭正在使用该手的实验进程。
+
 ## 实验流程
 
 1. **标定与示教。** 标定相机与 VR，采集遥操作示教并保存为 Raw。VR 接收与朝向标定依赖配套的 [Hand Tracking Streamer Python SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。

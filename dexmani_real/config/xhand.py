@@ -19,10 +19,11 @@ from dexmani_real.robot.model import (
 class HandConfig:
     enabled: bool = True
 
-    # 设备连接；device_name=None 时由 SDK 枚举设备。
     comm_type: str = "serial"
+    # 串口设备路径或 EtherCAT 的 Linux 网口名（如 enp3s0）。None 时由 SDK 枚举。
     device_name: str | None = "/dev/ttyUSB0"
     baudrate: int = 3_000_000
+    # list_hands_id() 返回的 SDK 手部 ID，类型为 uint8_t。
     device_id: int = 0
 
     # SDK 顺序：拇指 3 轴、食指 3 轴，其余每指 2 轴。
@@ -77,19 +78,14 @@ class HandConfig:
     home_tolerance_deg: float = 5.0
 
     def __post_init__(self) -> None:
-        # 配置保留原生整数表示，SDK 参数及 JSON/YAML 归档无需各自适配 NumPy。
-        for name in ("baudrate", "device_id", "ki", "kd"):
-            value = getattr(self, name)
-            if isinstance(value, np.integer):
-                object.__setattr__(self, name, int(value))
-        for name in ("kp", "tor_max"):
-            object.__setattr__(self, name, tuple(
-                int(value) if isinstance(value, np.integer) else value
-                for value in getattr(self, name)
-            ))
+        # SDK 参数和实验归档共用 Python 整数。NumPy 的 timedelta64 也继承 np.integer。
+        def native_int(value):
+            return int(value) if isinstance(value, np.integer) and value.dtype.kind in "iu" else value
 
-    def validate(self) -> None:
-        from dexmani_real.geometry.kinematics import validate_xhand_urdf
+        for name in ("baudrate", "device_id", "ki", "kd"):
+            object.__setattr__(self, name, native_int(getattr(self, name)))
+        for name in ("kp", "tor_max"):
+            object.__setattr__(self, name, tuple(map(native_int, getattr(self, name))))
 
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
@@ -101,7 +97,17 @@ class HandConfig:
                     "hand device_name for EtherCAT must be an interface name, not a device path; "
                     "set hand.device_name to the interface name or null for discovery"
                 )
-        integer_fields = [("device_id", 0), ("ki", 0), ("kd", 0)]
+        if (
+            not isinstance(self.device_id, int)
+            or isinstance(self.device_id, bool)
+            or not 0 <= self.device_id <= 255
+        ):
+            raise ValueError("hand device_id must be an integer in [0, 255]")
+
+    def validate(self) -> None:
+        from dexmani_real.geometry.kinematics import validate_xhand_urdf
+
+        integer_fields = [("ki", 0), ("kd", 0)]
         if self.comm_type == "serial":
             integer_fields.append(("baudrate", 1))
         for name, minimum in integer_fields:

@@ -57,18 +57,16 @@ def copy_samples(ring: SharedRing) -> dict:
 
 
 def summarize_control(samples: list[dict]) -> dict:
-    durations: dict[str, list[float]] = {"hand_feedback": [], "hand_send": []}
-    retarget_durations_ns = []
-    retarget_failures = 0
+    io_events = ("hand_feedback", "hand_send")
+    durations_ns: dict[str, list[int]] = {event: [] for event in (*io_events, "hand_retarget")}
+    failures = dict.fromkeys(durations_ns, 0)
     missed_slots = skipped_ticks = 0
     crc_counts = None
     for sample in samples:
         event = sample["event"]
-        if event in durations:
-            durations[event].append((sample["finished_ns"] - sample["timestamp_ns"]) / 1e6)
-        elif event == "hand_retarget":
-            retarget_durations_ns.append(sample["finished_ns"] - sample["timestamp_ns"])
-            retarget_failures += not sample["succeeded"]
+        if event in durations_ns:
+            durations_ns[event].append(sample["finished_ns"] - sample["timestamp_ns"])
+            failures[event] += not sample["succeeded"]
         elif event == "control_miss":
             missed_slots += sample["slots"]
         elif event == "control_skip":
@@ -76,18 +74,26 @@ def summarize_control(samples: list[dict]) -> dict:
         elif event == "xhand_crc":
             crc_counts = sample["counts"]
     summary = {
-        **{
-            event: {"samples": len(values), "p95_ms": float(np.percentile(values, 95)) if values else None}
-            for event, values in durations.items()
-        },
         "control_missed_slots": missed_slots,
         "control_skipped_ticks": skipped_ticks,
         "xhand_session_crc_counts": crc_counts,
     }
-    if retarget_durations_ns:
+    for event in io_events:
+        durations = durations_ns[event]
+        latency = _milliseconds(durations)
+        summary[event] = {
+            "samples": len(durations),
+            **{
+                f"{key}_ms": latency[key] if latency is not None else None
+                for key in ("p50", "p95", "p99", "max")
+            },
+            "successful_samples": len(durations) - failures[event],
+            "failed_samples": failures[event],
+        }
+    if durations_ns["hand_retarget"]:
         summary["hand_retarget"] = {
-            "duration_ms": _milliseconds(retarget_durations_ns),
-            "failed_samples": retarget_failures,
+            "duration_ms": _milliseconds(durations_ns["hand_retarget"]),
+            "failed_samples": failures["hand_retarget"],
         }
     return summary
 
@@ -328,7 +334,7 @@ def main() -> None:
     import argparse
     import json
 
-    parser = argparse.ArgumentParser(description="离线汇总 xArm 调度、跟踪误差和 XHand 重定向时延")
+    parser = argparse.ArgumentParser(description="离线汇总 xArm 调度与跟踪误差、XHand 反馈、提交及重定向时延")
     parser.add_argument("trace", type=Path, help="--timing-output 生成的 JSON 文件")
     args = parser.parse_args()
     with args.trace.open(encoding="utf-8") as source:

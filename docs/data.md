@@ -26,3 +26,5 @@ python scripts/export_zarr.py episodes/my_task \
 ## 真机回放
 
 `scripts/replay_episode.py` 按标称频率重发所选 Raw 段的关节目标。多段录制必须用 `--segment` 指定段号（从 0 开始），且段内每一行都须有完整、有限的臂手目标。回放时按 **S** 或 **Q** 停止退出，按 **Esc** 急停。
+
+遥操作和回放均可用 `--timing-output trace.json` 保存时序记录，用 `python -m dexmani_real.runtime.teleop_timing trace.json` 离线汇总。`hand_feedback` 的成功样本表示本次读到了有效关节反馈，沿用缓存不计为成功。`hand_send` 的成功样本表示手部目标在期限内获得 SDK 确认。两项延迟统计均包含窗口内的成功和失败操作，单位为毫秒。一次操作内的 CRC 重试计入该次耗时。

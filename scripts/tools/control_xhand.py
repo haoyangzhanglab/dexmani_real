@@ -104,25 +104,6 @@ class XHandDiagnostic(XHand):
         else:
             print(f"  hand_type unavailable (error_code={error_struct.error_code})")
 
-    def print_state(self, finger_id: int) -> None:
-        print(f"\nRead state (finger {finger_id})")
-        state = self.read_fresh_state()
-        print("  joint positions (deg, SDK ids 0..11):", np.rad2deg(state.qpos).round(3).tolist())
-        if finger_id in XHAND_TACTILE_SENSOR_FINGER_IDS:
-            index = XHAND_TACTILE_SENSOR_FINGER_IDS.index(finger_id)
-            aggregate = state.tactile_aggregate[index] if state.tactile_aggregate is not None else None
-            if aggregate is not None and np.isfinite(aggregate).all():
-                print("  tactile aggregate (SDK units):", aggregate.tolist())
-            else:
-                print("  tactile aggregate (SDK units): unavailable")
-            dense = state.tactile_dense[index] if state.tactile_dense is not None else None
-            if dense is not None and np.isfinite(dense).all():
-                print(f"  tactile dense (SDK units): points={len(dense)} max_abs={np.abs(dense).max():.3f}")
-            else:
-                print("  tactile dense (SDK units): unavailable")
-        else:
-            print(f"  joint {finger_id} has no tactile sensor")
-
     def read_fresh_state(self, *, action_deadline_ns: int | None = None) -> XHandState:
         """CRC 仅重读，所有尝试共用反馈与动作的固定截止时间。"""
         deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
@@ -190,6 +171,25 @@ class XHandDiagnostic(XHand):
         print("  Position hold accepted by SDK")
 
 
+def print_initial_state(state: XHandState, finger_id: int) -> None:
+    print(f"\nInitial feedback (finger {finger_id})")
+    print("  joint positions (deg, SDK ids 0..11):", np.rad2deg(state.qpos).round(3).tolist())
+    if finger_id not in XHAND_TACTILE_SENSOR_FINGER_IDS:
+        print(f"  joint {finger_id} has no tactile sensor")
+        return
+    index = XHAND_TACTILE_SENSOR_FINGER_IDS.index(finger_id)
+    aggregate = state.tactile_aggregate[index] if state.tactile_aggregate is not None else None
+    if aggregate is not None and np.isfinite(aggregate).all():
+        print("  tactile aggregate (SDK units):", aggregate.tolist())
+    else:
+        print("  tactile aggregate (SDK units): unavailable")
+    dense = state.tactile_dense[index] if state.tactile_dense is not None else None
+    if dense is not None and np.isfinite(dense).all():
+        print(f"  tactile dense (SDK units): points={len(dense)} max_abs={np.abs(dense).max():.3f}")
+    else:
+        print("  tactile dense (SDK units): unavailable")
+
+
 def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool) -> int:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     config.validate()
@@ -215,10 +215,10 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
     result = 0
     try:
         hand.check_active()
-        hand.connect(cancel_requested=hand.cancel_requested)
+        initial = hand.connect(cancel_requested=hand.cancel_requested)
         hand.check_active()
+        print_initial_state(initial, finger_id)
         hand.print_device_info()
-        hand.print_state(finger_id)
         for name, target in actions:
             print(f"\n  -> {name} (degrees): {np.rad2deg(target).round(3).tolist()}")
             hand.execute_action(target)
