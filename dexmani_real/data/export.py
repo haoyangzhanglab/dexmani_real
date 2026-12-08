@@ -161,6 +161,7 @@ def iter_canonical_blocks(
     hand_fk,
     hand_cloud,
     camera,
+    camera_sequences: np.ndarray | None,
     action_targets: np.ndarray | None,
 ):
     frames = reader.num_frames
@@ -174,11 +175,12 @@ def iter_canonical_blocks(
         name: FIELD_INPUTS[name][0]
         for name in fields & {"finger_tactile_force", "taxel_tactile_force", "object_pointcloud"}
     }
-    processor = None
-    if "point_cloud" in fields:
+    if camera_sequences is not None:
+        last_camera_sequence = None
+        last_cloud = None
         snapshot = camera["snapshot"]
         if "depth" not in fields:
-            # 点云逐帧计算，但原始深度仍按块读取。
+            # 点云导出仍需为整块 Raw 深度预留内存。
             row_bytes += snapshot.color.height * snapshot.color.width * np.dtype(np.uint16).itemsize
         processor = PointCloudProcessor(
             depth_scale_m=snapshot.depth_scale_m, intrinsics=snapshot.color,
@@ -205,19 +207,21 @@ def iter_canonical_blocks(
         if images is not None:
             if "rgb" in fields:
                 block["rgb"] = np.empty((count, *specs["rgb"][0]), dtype=np.uint8)
-            if processor is not None:
+            if camera_sequences is not None:
                 block["point_cloud"] = np.empty((count, *specs["point_cloud"][0]), dtype=np.float32)
             for offset, index in enumerate(range(start, end)):
                 with raw_input():
                     raw_rgb = next(images)
                 if "rgb" in fields:
                     block["rgb"][offset] = pinhole_rgb(raw_rgb, camera["image_maps"])
-                if processor is not None:
-                    cloud = processor.process(raw["depth"][offset], raw_rgb)
-                    if not len(cloud):
-                        raise RawDataError(f"point_cloud unavailable at row {index}")
-                    block["point_cloud"][offset] = cloud
-                    del cloud
+                if camera_sequences is not None:
+                    sequence = camera_sequences[index]
+                    if sequence != last_camera_sequence:
+                        last_cloud = processor.process(raw["depth"][offset], raw_rgb)
+                        if not len(last_cloud):
+                            raise RawDataError(f"point_cloud unavailable at row {index}")
+                        last_camera_sequence = sequence
+                    block["point_cloud"][offset] = last_cloud
                 del raw_rgb
         block.update(measured_features(fields, raw, arm_fk=arm_fk, hand_fk=hand_fk, hand_cloud=hand_cloud))
         if action_targets is not None:
@@ -297,7 +301,7 @@ def held_joint_targets(reader, boundaries):
 
 
 def prepare_raw(reader, fields, clocks, *, include_actions):
-    """校验 Raw 并准备逐段保持的动作目标。"""
+    """按导出字段校验 Raw，准备相机输入和逐段保持的动作。"""
     with raw_input():
         validate_task_label(reader.meta["task_label"])
         if reader.num_frames <= 0:
@@ -307,9 +311,11 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
             valid = reader.read_hoi_validity()
             if not valid.all():
                 raise RawDataError(f"HOI contains invalid rows: first at {int(np.flatnonzero(~valid)[0])}")
-        reader.read_timing(source_clocks=clocks)
+        timing = reader.read_timing(source_clocks=clocks)
+        # 只保留序号列，避免其视图在整个导出期间持有完整的结构化时间表。
+        camera_sequences = timing["camera_sequence"].copy() if "point_cloud" in fields else None
         action_targets = held_joint_targets(reader, boundaries) if include_actions else None
-        return action_targets, export_camera(reader, fields), boundaries, reader.control_hz
+        return action_targets, export_camera(reader, fields), camera_sequences, boundaries, reader.control_hz
 
 
 def export_zarr(
@@ -354,7 +360,7 @@ def export_zarr(
                 with raw_input():
                     reader = RawReader(episode)
                 with reader:
-                    action_targets, camera, boundaries, hz = prepare_raw(
+                    action_targets, camera, camera_sequences, boundaries, hz = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
                     specs = canonical_array_specs(fields, processing, camera)
@@ -377,13 +383,22 @@ def export_zarr(
                             raise RawDataError("inconsistent field shape")
                     blocks = iter_canonical_blocks(
                         reader, processing, specs=specs, inputs=inputs, arm_fk=arm_fk, hand_fk=hand_fk,
-                        hand_cloud=hand_cloud, camera=camera, action_targets=action_targets,
+                        hand_cloud=hand_cloud, camera=camera, camera_sequences=camera_sequences,
+                        action_targets=action_targets,
                     )
                     append_rows(arrays, offset, blocks, reader.num_frames)
                 # 整条输入与关闭成功后才提交来源及段边界。
                 ends.extend((offset + boundaries[1:]).tolist())
                 sources.extend([episode.name] * (len(boundaries) - 1))
                 ranges.extend([[int(a), int(b)] for a, b in pairwise(boundaries)])
+                if camera_sequences is not None and logger.isEnabledFor(logging.INFO):
+                    rows = len(camera_sequences)
+                    processed = 1 + np.count_nonzero(camera_sequences[1:] != camera_sequences[:-1])
+                    hits = rows - processed
+                    logger.info(
+                        "PointCloud export %s: rows=%d, processed=%d, cache_hits=%d, hit_rate=%.1f%%",
+                        episode.name, rows, processed, hits, 100 * hits / rows,
+                    )
             except RawDataError as exc:
                 if ends:
                     for array in arrays.values():

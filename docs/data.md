@@ -25,6 +25,8 @@ python scripts/export_zarr.py episodes/my_task \
 
 `joint_state` 来自实测关节反馈。导出 `action` 或 `action_ee` 时，每个采集段的首行都须有完整提交的臂手目标，段内无新提交时沿用本段最近的目标。仅导出观测时无需动作标签。每帧选中的点云须包含有限值，且至少有一个点的 XYZ 向量非零。
 
+导出场景点云 `point_cloud` 时，每条 Raw 按 `timing/rows` 中的 `camera_sequence` 识别相机帧。首次遇到一个序号时，用该行的深度和解码 RGB 计算点云。后续引用同一帧的行复用该点云，跨处理批次和采集段也一样。每个控制行仍写入一行所选字段，RGB 和深度按行读取。每条成功导出点云的 Raw 会记录控制行数、处理帧数、复用行数和复用比例。
+
 任一选中字段在任一行不合格，整条源 Raw 都会被拒绝，包括已经处理的块。成功输出的 `meta/episode_ends` 仅反映获接纳 Raw 原有的采集断段，`rejected_episodes` 记录被拒绝的来源和原因。所有 Raw 均被拒绝时导出失败。
 
 ## 真机回放
