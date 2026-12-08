@@ -62,18 +62,6 @@ class ArmTiming:
         self.servo = SharedRing(ctx, SERVO_DTYPE, ceil(TRACE_WINDOW_S * arm.servo_hz))
         self.feedback = SharedRing(ctx, FEEDBACK_DTYPE, ceil(TRACE_WINDOW_S * arm.feedback_hz))
 
-    def record_servo(self, *, scheduled_ns, sdk_started_ns, sdk_finished_ns, goal_published_ns, qpos, succeeded):
-        self.servo.write(
-            scheduled_ns=scheduled_ns, sdk_started_ns=sdk_started_ns, sdk_finished_ns=sdk_finished_ns,
-            goal_published_ns=goal_published_ns, qpos=qpos, succeeded=succeeded,
-        )
-
-    def record_feedback(self, *, started_ns, finished_ns, qpos, qvel, succeeded):
-        self.feedback.write(
-            started_ns=started_ns, finished_ns=finished_ns,
-            qpos=qpos if succeeded else 0.0, qvel=qvel if succeeded else 0.0, succeeded=succeeded,
-        )
-
 
 class TeleopTiming:
     def __init__(self, path, *, mode, control_hz, arm, motion):

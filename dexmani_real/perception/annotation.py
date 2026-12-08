@@ -33,7 +33,7 @@ def track_episode(
     poses = np.empty((frames, objects, 4, 4), np.float32)
     valid = np.empty((frames, objects), bool)
     quality: list[tuple[dict[str, float | int | None], ...]] = []
-    for index, rgb in enumerate(reader.iter_rgb_frames()):
+    for index, rgb in enumerate(reader.iter_rgb_frames(timing)):
         if index and sequences[index] == sequences[index - 1]:
             poses[index] = poses[index - 1]
             quality.append(quality[-1])
@@ -116,7 +116,7 @@ def repair_short_gaps(
     row_end = dict(zip(rows, np.r_[rows[1:], len(poses)], strict=True))
     cached = {}
     last_anchor = max(gaps)
-    for after, rgb in enumerate(reader.iter_rgb_frames()):
+    for after, rgb in enumerate(reader.iter_rgb_frames(timing)):
         if after in needed:
             cached[after] = RGBDFrame.from_camera(
                 camera, {"rgb": rgb, "depth": depth[after], "timestamp_ns": times[after]},

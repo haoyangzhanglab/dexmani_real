@@ -67,7 +67,6 @@ class Robot:
         self.defer_hand_crc = defer_hand_crc
         self.arm: ArmProcess | None = None
         self.hand: XHandProcess | None = None
-        self.last_submission: CommandSubmission | None = None
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
         self._unconfirmed_hand_write_ns = 0
@@ -224,27 +223,23 @@ class Robot:
         on_failure: Callable[[dict], None] | None = None,
     ) -> CommandSubmission:
         """返回本次完整提交的回执，失败时记录各设备已发生的副作用。"""
-        previous = self.last_submission
         attempt = CommandSubmission(
-            previous.sequence + 1 if previous is not None else 1, time.monotonic_ns(), expires_ns, command,
+            time.monotonic_ns(), expires_ns, command,
             arm_expires_ns=expires_ns if arm_expires_ns is None else arm_expires_ns,
         )
-        self.last_submission = attempt
         try:
-            self._validate_command(attempt)
             try:
-                self._submit_validated(attempt)
-            except BaseException:
-                self.motion.stop_signal.set()
-                raise
+                self._submit_command(attempt)
+                attempt.stage = "complete"
             finally:
                 if self.timing is not None:
+                    accepted = attempt.stage == "complete"
                     record_optional_timing(
                         self.timing, "command_submit", timestamp_ns=attempt.attempt_ns,
                         finished_ns=time.monotonic_ns(), arm_published_ns=attempt.arm_published_ns,
-                        accepted=attempt.stage == "submission_return", expires_ns=attempt.arm_expires_ns,
-                        qpos=command.arm_qpos, hold=command.arm_hold,
-                        on_secondary_interrupt=self.motion.request_emergency_stop if attempt.stage != "submission_return" else None,
+                        accepted=accepted, expires_ns=attempt.arm_expires_ns, hold=command.arm_hold,
+                        qpos=command.arm_qpos if attempt.arm_published_ns is not None else None,
+                        on_secondary_interrupt=None if accepted else self.motion.request_emergency_stop,
                     )
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
@@ -256,44 +251,47 @@ class Robot:
                 with optional_diagnostic("submission failure event", on_secondary_interrupt=self.motion.request_emergency_stop):
                     on_failure(attempt.failure_event(exc))
             raise
-        attempt.stage = "complete"
         return attempt
 
-    def _submit_validated(self, attempt: CommandSubmission) -> None:
+    def _submit_command(self, attempt: CommandSubmission) -> None:
         command, expires_ns = attempt.command, attempt.expires_ns
         hand_target = command.hand_qpos
         timing = self.timing
-        attempt.stage = "runtime_precheck"
-        self.check_motion_allowed()
-        if command.arm_qpos is not None or command.arm_hold:
-            attempt.stage = "arm_publication"
-            attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
-                command, expires_ns=attempt.arm_expires_ns,
-                publish_by_ns=attempt.hand_deadline_ns if attempt.hand_deadline_ns is not None else expires_ns,
-            )
-        if hand_target is not None:
-            # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
-            attempt.stage = "hand_submission"
-            hand = cast("XHandProcess", self.hand)
-            try:
-                with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
-                    hand.submit(
-                        hand_target, feedback_timestamp_ns=cast(int, attempt.hand_feedback_timestamp_ns),
-                        deadline_ns=cast(int, attempt.hand_deadline_ns),
-                        check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
-                    )
-                    attempt.hand_confirmed = True
-            finally:
-                if timing is not None:
-                    record_optional_timing(
-                        timing, "hand_send", timestamp_ns=hand.send_started_ns if attempt.hand_writes else None,
-                        finished_ns=attempt.hand_writes[-1].reply_ns if attempt.hand_writes else None,
-                        arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
-                        on_secondary_interrupt=self.motion.request_emergency_stop if not attempt.hand_confirmed else None,
-                    )
-        attempt.stage = "runtime_postcheck"
-        self.check_motion_allowed()
-        attempt.stage = "submission_return"
+        self._validate_command(attempt)
+        try:
+            attempt.stage = "runtime_precheck"
+            self.check_motion_allowed()
+            if command.arm_qpos is not None or command.arm_hold:
+                attempt.stage = "arm_publication"
+                attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
+                    command, expires_ns=attempt.arm_expires_ns,
+                    publish_by_ns=attempt.hand_deadline_ns if attempt.hand_deadline_ns is not None else expires_ns,
+                )
+            if hand_target is not None:
+                # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
+                attempt.stage = "hand_submission"
+                hand = cast("XHandProcess", self.hand)
+                try:
+                    with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
+                        hand.submit(
+                            hand_target, feedback_timestamp_ns=cast(int, attempt.hand_feedback_timestamp_ns),
+                            deadline_ns=cast(int, attempt.hand_deadline_ns),
+                            check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
+                        )
+                        attempt.hand_confirmed = True
+                finally:
+                    if timing is not None:
+                        record_optional_timing(
+                            timing, "hand_send", timestamp_ns=hand.send_started_ns if attempt.hand_writes else None,
+                            finished_ns=attempt.hand_writes[-1].reply_ns if attempt.hand_writes else None,
+                            arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
+                            on_secondary_interrupt=self.motion.request_emergency_stop if not attempt.hand_confirmed else None,
+                        )
+            attempt.stage = "runtime_postcheck"
+            self.check_motion_allowed()
+        except BaseException:
+            self.motion.stop_signal.set()
+            raise
 
     def _validate_command(self, attempt: CommandSubmission) -> None:
         """组合命令格式、设备可用性和待刷新反馈先于任一设备副作用。"""

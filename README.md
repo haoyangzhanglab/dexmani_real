@@ -8,7 +8,7 @@ DexMani Real 面向 xArm7 与 XHand 的真机灵巧操作研究，负责 VR 遥�
 
 ```bash
 python -m pip install -e '.[control,geometry,interactive,visualization]'
-python -m pip install pytest
+python -m pip install pytest -e 'third_party/cordvip_geometry[mesh]'
 python scripts/collect_teleop.py --print-config
 python scripts/run_policy.py --print-config
 ```
@@ -52,6 +52,8 @@ XHand SDK 由独立的子进程序列化访问。它以 30 Hz 主动读取反馈
 2. **构建训练数据。** 按策略需要补充手物交互（HOI）标注，从 Raw 导出所需的 Zarr 数据。
 3. **训练与部署。** 用 Zarr 训练策略，加载训练所得 Checkpoint，根据真机反馈闭环执行。可通过独立 DAgger 入口在同轮中接管并采集人工纠正。[部署与人工干预](docs/policy_deployment.md)
 4. **检查与回放。** 可视化检查录制，或选择关节目标完整的连续段进行真机回放。
+
+可用 `python scripts/keyboard_jog.py` 单独进行键盘笛卡尔点动，步长和控制周期由 `RealConfig.jog` 配置。
 
 以 `pour` 为例，先采集示教，再按训练配置选择导出字段。下例导出关节状态和动作。部署时使用对应训练得到的检查点，回放时将示例路径替换为实际录制目录。
 

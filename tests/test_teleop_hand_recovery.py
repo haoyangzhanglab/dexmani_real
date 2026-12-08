@@ -5,13 +5,34 @@ import numpy as np
 import pytest
 
 from dexmani_real.config.real import RealConfig
+from dexmani_real.control.actions import ActionResult
 from dexmani_real.data.recorder import EpisodeRecorder
-from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
+from dexmani_real.robot.commands import (
+    CommandSubmission,
+    FeedbackUnavailable,
+    HandCommandUnconfirmed,
+    HandWrite,
+    RobotCommand,
+)
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.teleop.loop import TeleopLoop
 from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES
-from dexmani_real.teleop.vr import VRController
+from dexmani_real.teleop.vr import VRController, VRTarget
+
+
+def test_vr_commit_uses_the_device_timestamps():
+    retargeter = Mock()
+    controller = VRController(Mock(), retargeter, RealConfig().teleop, np.eye(3))
+    arm, hand = np.zeros(7), np.ones(12)
+    target = VRTarget(ActionResult(arm, hand), arm, np.zeros(3), hand)
+    receipt = CommandSubmission(
+        10, 50, RobotCommand(arm, hand), 50, stage="complete", arm_published_ns=20,
+        hand_confirmed=True, hand_writes=[HandWrite(reply_ns=30, return_code=0)],
+    )
+    controller.commit(receipt, target)
+    assert controller.ik_reference.submitted_ns == 20
+    retargeter.commit.assert_called_once_with(hand, timestamp_ns=30, filter_state=None)
 
 
 @pytest.fixture

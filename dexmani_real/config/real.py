@@ -19,7 +19,7 @@ from dexmani_real.config.perception import (
 from dexmani_real.config.sensor import CameraConfig, VRConfig
 from dexmani_real.config.teleop import (
     HandRetargetingConfig,
-    KeyboardTeleopConfig,
+    JogConfig,
     TeleopConfig,
 )
 from dexmani_real.config.xarm7 import ArmConfig
@@ -33,7 +33,7 @@ class RealConfig:
     hand: HandConfig = field(default_factory=HandConfig)
     motion: MotionConfig = field(default_factory=MotionConfig)
     teleop: TeleopConfig = field(default_factory=TeleopConfig)
-    keyboard_teleop: KeyboardTeleopConfig = field(default_factory=KeyboardTeleopConfig)
+    jog: JogConfig = field(default_factory=JogConfig)
     vr: VRConfig = field(default_factory=VRConfig)
     camera: CameraConfig = field(default_factory=CameraConfig)
     pointcloud: PointCloudConfig = field(default_factory=PointCloudConfig)

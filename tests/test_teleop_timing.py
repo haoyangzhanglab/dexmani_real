@@ -5,17 +5,12 @@ from dexmani_real.runtime.timing_analysis import summarize_control
 
 class HandTimingTests(unittest.TestCase):
     def test_latencies_and_outcomes_are_reported_per_event(self):
-        samples = []
-        for event, duration_ms, succeeded in (
-            ("hand_feedback", 10, True), ("hand_send", 2, False),
-            ("hand_feedback", 30, False), ("hand_send", 6, False), ("hand_feedback", 20, True),
-        ):
-            start_ns = (len(samples) + 1) * 1_000_000_000
-            samples.append({
-                "event": event, "timestamp_ns": start_ns, "finished_ns": start_ns + duration_ms * 1_000_000,
-                "succeeded": succeeded,
-            })
-        summary = summarize_control(samples)
+        def sample(ms, succeeded, **fields):
+            return {"timestamp_ns": 10, "finished_ns": 10 + ms * 1_000_000, "succeeded": succeeded, **fields}
+
+        reads = [sample(10, True), sample(30, False), sample(20, True)]
+        writes = [sample(2, False, event="hand_send"), sample(6, False, event="hand_send")]
+        summary = summarize_control(writes, reads)
         for event, total, successes, failures, p50, p95, p99, maximum in (
             ("hand_feedback", 3, 2, 1, 20, 29, 29.8, 30),
             ("hand_send", 2, 0, 2, 4, 5.8, 5.96, 6),
@@ -36,7 +31,7 @@ class HandTimingTests(unittest.TestCase):
             {"event": "control_miss", "slots": 3}, {"event": "control_skip"},
             {"event": "hand_retarget", "timestamp_ns": 0, "finished_ns": 2_500_000, "succeeded": False},
             {"event": "xhand_crc", "counts": counts},
-        ])
+        ], [])
         for event in ("hand_feedback", "hand_send"):
             with self.subTest(event=event):
                 self.assertEqual(summary[event], {
@@ -59,7 +54,7 @@ def test_summary_joins_servo_calls_to_partial_publications_and_excludes_idle_per
         return {"samples": rows, "dropped": 0}
 
     trace = {
-        "metadata": {"servo_hz": 100, "mode": "keyboard"},
+        "metadata": {"servo_hz": 100, "mode": "jog"},
         "control": samples(
             {"event": "control_tick", "timestamp_ns": 1_000_000},
             {"event": "command_submit", "timestamp_ns": 2_000_000, "arm_published_ns": 3_000_000,

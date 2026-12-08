@@ -90,7 +90,16 @@ class ExportSegmentTests(unittest.TestCase):
                 (second / "hoi.h5").unlink()
             dest = self.root / f"default_{all_have_hoi}.zarr"
             result = export_zarr(self.root, dest, processing=self.processing)
-            data = zarr.open_group(str(dest), mode="r")["data"]
+            group = zarr.open_group(str(dest), mode="r")
+            data = group["data"]
+            metadata = group.attrs["data_processing"]
+            self.assertEqual(metadata["point_cloud"]["xyz_unit"], "m")
+            if all_have_hoi:
+                self.assertEqual(metadata["object_pointcloud"], {
+                    "num_points": HOI_NUM_POINTS, "joint_state_source": "raw_observation_row",
+                })
+            else:
+                self.assertNotIn("object_pointcloud", metadata)
             expected = set(FIELD_INPUTS) if all_have_hoi else set(FIELD_INPUTS) - {"object_pointcloud"}
             self.assertEqual(set(data.array_keys()), expected)
             self.assertTrue(all(a.shape[0] == 8 for _, a in data.arrays()))
@@ -118,7 +127,7 @@ class ExportSegmentTests(unittest.TestCase):
         depth = group["data/depth"][:]
         for episode, start, end in ((self.episode, 0, 4), (second, 4, 10)):
             with RawReader(episode) as reader:
-                np.testing.assert_array_equal(rgb[start:end], list(reader.iter_rgb_frames()))
+                np.testing.assert_array_equal(rgb[start:end], list(reader.iter_rgb_frames(reader.read_timing())))
                 np.testing.assert_array_equal(depth[start:end], reader["depth"][:])
         for call, row in zip(process.call_args_list, [0, 1, 2, 3, 4, 7, 9], strict=True):
             np.testing.assert_array_equal(call.args[0], depth[row])
@@ -244,8 +253,12 @@ class ExportSegmentTests(unittest.TestCase):
         rr.TimeSequenceColumn.side_effect = rr.TimeNanosColumn.side_effect = lambda name, values: values
         with patch.dict("sys.modules", rerun=rr), patch("scripts.visualize_episode.episode_blueprint"), \
                 patch("scripts.visualize_episode.log_camera_geometry"), patch("scripts.visualize_episode.log_series") as log:
-            viewer = EpisodeVisualizer(str(self.episode), table_plane_path=None, max_frames=3)
-            viewer.close()
+            with RawReader(self.episode) as reader:
+                viewer = EpisodeVisualizer(reader, table_plane_path=None, max_frames=3)
+                with patch.object(viewer, "log_step") as log_step:
+                    viewer.show()
+            self.assertEqual([call.args[0] for call in log_step.call_args_list], [0, 1, 2])
+            rr.disconnect.assert_called_once()
         series = {call.args[0]: call for call in log.call_args_list}
         for key, offset in [("action_arm_joint_target", 1), ("action_hand_joint_target", 3)]:
             call = series[f"action/{key}"]

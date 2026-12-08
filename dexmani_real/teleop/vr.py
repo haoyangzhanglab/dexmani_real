@@ -5,6 +5,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
+from typing import cast
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -18,7 +19,7 @@ from dexmani_real.geometry.pose import (
     XYZW_TO_WXYZ,
     Pose,
 )
-from dexmani_real.robot.commands import hand_reference_from_feedback
+from dexmani_real.robot.commands import CommandSubmission, hand_reference_from_feedback
 from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
 from dexmani_real.utils.timing import optional_diagnostic
 
@@ -204,17 +205,19 @@ class VRController:
             filter_state if result.arm_qpos is not None else None,
         )
 
-    def commit(self, command, target: VRTarget, *, arm_published_ns, submit_end_ns):
+    def commit(self, submission: CommandSubmission, target: VRTarget):
+        command = submission.command
+        arm_published_ns, hand_reply_ns = submission.action_timing
         accepted = target.action.arm_qpos is not None
         if self.hand_retargeter is not None:
             # 普通遥操作拒解时可以重新提交上一条完整命令。
             q = target.retarget_qpos if accepted else command.hand_qpos
             self.hand_retargeter.commit(
                 q,
-                timestamp_ns=submit_end_ns,
+                timestamp_ns=hand_reply_ns,
                 filter_state=target.filter_state,
             )
-        self.ik_reference = IKReference(command.arm_qpos, target.ik_anchor, arm_published_ns)
+        self.ik_reference = IKReference(cast(np.ndarray, command.arm_qpos), target.ik_anchor, arm_published_ns)
         if accepted and target.action.eef_pose is not None:
             assert self.wrist is not None
             self.wrist.accept(target.action.eef_pose, target.discarded_position_m)

@@ -5,9 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import sys
 import time
-from itertools import islice
 from pathlib import Path
 from typing import cast
 
@@ -70,7 +68,7 @@ def print_episode_info(episode_path: str, *, hoi: bool = True) -> None:
 class EpisodeVisualizer:
     def __init__(
         self,
-        episode_path: str,
+        reader: RawReader,
         *,
         table_plane_path: str | Path | None,
         max_frames: int | None = None,
@@ -81,63 +79,62 @@ class EpisodeVisualizer:
         if max_frames is not None and max_frames <= 0:
             raise ValueError("max_frames must be positive")
 
-        episode_name = Path(episode_path).stem
+        self.reader = reader
+        self.frame_count = self.reader.num_frames
+        if self.frame_count <= 0:
+            raise ValueError("episode must contain at least one row")
+        if max_frames is not None:
+            self.frame_count = min(self.frame_count, max_frames)
+        show_hoi = hoi and (self.reader.path / "hoi.h5").is_file()
+        timing = self.timing = reader.read_timing(stop=self.frame_count)
+        self.time_ns = timing["observation_ns"] - timing["observation_ns"][0]
+
+        self.object_cloud = None
+        if show_hoi:
+            self.object_cloud = self.reader["object_pointcloud"]
+            self.hoi_valid = self.reader.read_hoi_validity(stop=self.frame_count)
+
+        if not self.reader.rgb_path.is_file():
+            raise FileNotFoundError(self.reader.rgb_path)
+        self.depth = self.reader["depth"]
+
+        self.camera_model = self.reader.read_camera()
+        self.image_maps = init_undistort_maps(self.camera_model.color)
+        self.T_xarm_base_from_color = self.camera_model.T_xarm_base_from_color
+        if pointcloud_config is not None and self.T_xarm_base_from_color is None:
+            logger.warning("No camera extrinsics: camera point cloud disabled")
+        self.pointcloud_processor = None
+        if pointcloud_config is not None and self.T_xarm_base_from_color is not None:
+            table_plane = load_table_plane(table_plane_path) if pointcloud_config.remove_table else None
+            self.pointcloud_processor = PointCloudProcessor(
+                depth_scale_m=self.camera_model.depth_scale_m,
+                intrinsics=self.camera_model.color,
+                T_xarm_base_from_color=self.T_xarm_base_from_color,
+                table_plane_abcd=table_plane,
+                config=pointcloud_config,
+            )
+            logger.info(
+                "Canonical point cloud enabled: N=%d table=%s",
+                pointcloud_config.num_points,
+                "enabled" if table_plane is not None else "disabled",
+            )
+
+        logger.info("Frames=%d", self.frame_count)
+
+        self.arm_fk = ArmFK()
+        self.hand_fk = HandFK()
+        self.hand_cloud = HandPointCloud(self.hand_fk, hand_pointcloud_config.num_points)
+        self.state = self.preload_state(timing)
+
+    def show(self):
+        import rerun as rr
+
+        name = self.reader.path.name
+        self.rr = rr
+        rr.init(f"DexMani - {name}", recording_id=f"{name}-{time.time_ns()}")
         try:
-            self.reader = RawReader(episode_path)
-            self.frame_count = self.reader.num_frames
-            if self.frame_count <= 0:
-                raise ValueError("episode must contain at least one row")
-            if max_frames is not None:
-                self.frame_count = min(self.frame_count, max_frames)
-            show_hoi = hoi and (self.reader.path / "hoi.h5").is_file()
-            timing = self.reader.read_timing(stop=self.frame_count)
-            self.time_ns = timing["observation_ns"] - timing["observation_ns"][0]
-
-            self.object_cloud = None
-            if show_hoi:
-                self.object_cloud = self.reader["object_pointcloud"]
-                self.hoi_valid = self.reader.read_hoi_validity(stop=self.frame_count)
-
-            if not self.reader.rgb_path.is_file():
-                raise FileNotFoundError(self.reader.rgb_path)
-            self.depth = self.reader["depth"]
-
-            self.camera_model = self.reader.read_camera()
-            self.image_maps = init_undistort_maps(self.camera_model.color)
-            self.T_xarm_base_from_color = self.camera_model.T_xarm_base_from_color
-            if pointcloud_config is not None and self.T_xarm_base_from_color is None:
-                logger.warning("No camera extrinsics: camera point cloud disabled")
-            self.pointcloud_processor = None
-            if pointcloud_config is not None and self.T_xarm_base_from_color is not None:
-                table_plane = load_table_plane(table_plane_path) if pointcloud_config.remove_table else None
-                self.pointcloud_processor = PointCloudProcessor(
-                    depth_scale_m=self.camera_model.depth_scale_m,
-                    intrinsics=self.camera_model.color,
-                    T_xarm_base_from_color=self.T_xarm_base_from_color,
-                    table_plane_abcd=table_plane,
-                    config=pointcloud_config,
-                )
-                logger.info(
-                    "Canonical point cloud enabled: N=%d table=%s",
-                    pointcloud_config.num_points,
-                    "enabled" if table_plane is not None else "disabled",
-                )
-
-            logger.info("Frames=%d", self.frame_count)
-
-            self.arm_fk = ArmFK()
-            self.hand_fk = HandFK()
-            self.hand_cloud = HandPointCloud(self.hand_fk, hand_pointcloud_config.num_points)
-            self.state = self.preload_state(timing)
-
-            import rerun as rr
-
-            app_id = f"DexMani - {episode_name}"
-            rec_id = f"{episode_name}-{time.time_ns()}"
-            rr.init(app_id, recording_id=rec_id)
-            self.rr = rr
             rr.spawn()
-            series_groups = self.log_recording_data(timing)
+            series_groups = self.log_recording_data(self.timing)
             rr.send_blueprint(
                 episode_blueprint(
                     series_groups.items(),
@@ -145,9 +142,10 @@ class EpisodeVisualizer:
                 ),
                 make_active=True, make_default=True,
             )
-        except BaseException as exc:
-            self.close(exc)
-            raise
+            for step, rgb in enumerate(self.reader.iter_rgb_frames(self.timing)):
+                self.log_step(step, rgb)
+        finally:
+            rr.disconnect()
 
     def preload_state(self, timing: np.ndarray) -> dict[str, np.ndarray]:
         targets = self.reader.read_action_targets(timing)
@@ -253,26 +251,6 @@ class EpisodeVisualizer:
             return
         log_points("pcd", self.pointcloud_processor.process(depth, rgb))
 
-    def close(self, error: BaseException | None = None) -> None:
-        failure = error
-        for attribute, method, stage in (
-            ("reader", "close", "reader_close"), ("rr", "disconnect", "rerun_disconnect"),
-        ):
-            resource = getattr(self, attribute, None)
-            if resource is None:
-                continue
-            try:
-                getattr(resource, method)()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                else:
-                    logger.exception("%s also failed", stage)
-            else:
-                setattr(self, attribute, None)
-        if failure is not None and error is None:
-            raise failure
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -318,21 +296,14 @@ def main(argv: list[str] | None = None) -> int:
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()
-    viz = EpisodeVisualizer(
-        str(episode_path),
-        table_plane_path=runtime.environment.table_plane_path,
-        max_frames=args.max_frames,
-        hoi=not args.no_hoi,
-        pointcloud_config=runtime.pointcloud if args.point_cloud else None,
-        hand_pointcloud_config=runtime.hand_pointcloud,
-    )
-    try:
-        logger.info("Logging %d frames to Rerun...", viz.frame_count)
-        stop = viz.frame_count if viz.frame_count < viz.reader.num_frames else None
-        for step, rgb in enumerate(islice(viz.reader.iter_rgb_frames(), stop)):
-            viz.log_step(step, rgb)
-    finally:
-        viz.close(sys.exc_info()[1])
+    with RawReader(episode_path) as reader:
+        viz = EpisodeVisualizer(
+            reader, table_plane_path=runtime.environment.table_plane_path,
+            max_frames=args.max_frames, hoi=not args.no_hoi,
+            pointcloud_config=runtime.pointcloud if args.point_cloud else None,
+            hand_pointcloud_config=runtime.hand_pointcloud,
+        )
+        viz.show()
     logger.info("数据已发送，脚本结束；可在 Rerun 中继续浏览。")
     return 0
 

@@ -73,6 +73,21 @@ def command(robot):
     return RobotCommand(robot.arm_config.home_qpos, robot.hand_config.home_qpos_rad)
 
 
+def test_malformed_target_records_a_rejection_before_either_device(session):
+    robot, bus, arm = session
+    failures = []
+    with pytest.raises(ValueError, match="finite"):
+        robot.send_action(RobotCommand(np.full(7, np.nan), robot.hand_config.home_qpos_rad),
+                          expires_ns=after(0.1), on_failure=failures.append)
+    assert failures[0]["outcome"] == "rejected_before_any_submission"
+    event = robot.timing.events[-1]
+    assert event["event"] == "command_submit" and not event["accepted"]
+    assert event["arm_published_ns"] is None
+    arm.submit.assert_not_called()
+    assert bus.writes.value == 0
+    robot.timing.write()  # 非有限的请求不能破坏时序 JSON。
+
+
 def test_submission_home_and_close(session):
     robot, bus, arm = session
     assert bus.pid.value == robot.hand.process.pid != os.getpid()
@@ -135,18 +150,19 @@ def test_feedback_timestamps_units_validity_and_crc(session):
 def test_crc_retry_and_original_sdk_error(session):
     robot, bus, _ = session
     bus.mode.value = b"write_crc"
-    robot.send_action(command(robot), expires_ns=after(0.16))
-    writes = robot.last_submission.hand_writes
+    receipt = robot.send_action(command(robot), expires_ns=after(0.16))
+    writes = receipt.hand_writes
     assert [w.return_code for w in writes] == [COMMUNICATION_CRC_ERROR_CODE, 0]
     assert writes[1].reply_ns > writes[0].reply_ns
-    assert robot.last_submission.action_timing[1] == writes[1].reply_ns
+    assert receipt.action_timing[1] == writes[1].reply_ns
     assert robot.hand.crc_counts["write_recoveries"] == 1
     bus.mode.value = b"write_error"
+    failures = []
     with pytest.raises(XHandError) as fault:
-        robot.send_action(command(robot), expires_ns=after(0.15))
+        robot.send_action(command(robot), expires_ns=after(0.15), on_failure=failures.append)
+    failure, = failures
     assert (fault.value.operation, fault.value.code, fault.value.message) == ("send", 4243, "fake SDK code 4243")
-    assert robot.last_submission.hand_writes[0].return_code == 4243 and not robot.last_submission.hand_confirmed
-    assert robot.last_submission.action_timing[1] == 0
+    assert failure["hand_writes"][0]["return_code"] == 4243 and failure["hand_status"] == "write_attempted_unconfirmed"
     assert robot.hand_feedback_pending
     assert robot.hand.crc_counts["unconfirmed_writes"] == 1
     with pytest.raises(FeedbackUnavailable, match="unconfirmed submission"):
@@ -164,10 +180,12 @@ def test_blocked_read_expires_queued_command_before_sdk_entry(session):
     robot.service_feedback()
     assert time.monotonic() - started < 0.5
     assert robot.read_hand()["timestamp_ns"][0] < time.monotonic_ns()
+    failures = []
     with pytest.raises(CommandExpired):
-        robot.send_action(command(robot), expires_ns=after(0.045))
-    assert not robot.last_submission.hand_writes and bus.writes.value == 0
-    assert robot.last_submission.hand_status == "rejected_before_write"
+        robot.send_action(command(robot), expires_ns=after(0.045), on_failure=failures.append)
+    failure, = failures
+    assert not failure["hand_writes"] and bus.writes.value == 0
+    assert failure["hand_status"] == "rejected_before_write"
     assert robot.motion.stop_signal.is_set()
     hand = robot.hand
     with pytest.raises(RobotError, match="unconfirmed"):
@@ -206,8 +224,8 @@ def test_unconfirmed_motion_never_consumes_a_late_reply(session, mode):
     failure, = failures
     assert failure["arm_status"] == "published_to_mailbox" and failure["outcome"] == "submission_unknown"
     assert failure["hand_writes"] == [{"return_code": None, "reply_ns": None}]
-    assert not robot.last_submission.hand_confirmed
-    stats = summarize_control(robot.timing.events)["hand_send"]
+    assert failure["hand_status"] == "write_attempted_unconfirmed"
+    stats = summarize_control(robot.timing.events, copy_samples(robot.timing.hand_feedback)["samples"])["hand_send"]
     assert stats["failed_samples"] == 1 and stats["max_ms"] is None
     with pytest.raises(RobotError):
         hand.send_position(
@@ -220,7 +238,7 @@ def test_unconfirmed_motion_never_consumes_a_late_reply(session, mode):
     if mode == b"late":
         bus.mode.value = b""
         wait_for(lambda: hand.io.writes[0].reply_ns > 0)
-        assert hand.io.writes[0].reply_ns > robot.last_submission.hand_deadline_ns
+        assert hand.io.writes[0].reply_ns > failure["hand_deadline_ns"]
         assert hand.io.writes[0].return_code == 0
         with pytest.raises(HandCommandUnconfirmed):
             robot.close()
@@ -234,10 +252,12 @@ def test_unconfirmed_motion_never_consumes_a_late_reply(session, mode):
 @pytest.mark.parametrize("session", [(b"wrong_id", True)], indirect=True)
 def test_mismatched_ack_retires_owner(session):
     robot, _, _ = session
+    failures = []
     with pytest.raises(HandCommandUnconfirmed, match="unexpected XHand reply") as mismatch:
-        robot.send_action(command(robot), expires_ns=after(0.12))
-    assert not robot.hand.is_connected and not robot.last_submission.hand_confirmed
-    assert robot.last_submission.hand_writes[0].return_code == 0
+        robot.send_action(command(robot), expires_ns=after(0.12), on_failure=failures.append)
+    failure, = failures
+    assert not robot.hand.is_connected and failure["hand_status"] == "write_attempted_unconfirmed"
+    assert failure["hand_writes"][0]["return_code"] == 0
     with pytest.raises(RobotError) as retired:
         robot.check_health()
     assert retired.value.__cause__ is mismatch.value
@@ -340,10 +360,12 @@ def test_abort_during_inflight_write_preserves_timely_sdk_ack(session):
             bus.mode.value = b""
 
     robot.check_services = stop_during_write
+    failures = []
     with pytest.raises(OperationCancelled):
-        robot.send_action(command(robot), expires_ns=after(0.15))
-    assert robot.last_submission.hand_confirmed
-    assert robot.last_submission.stage == "runtime_postcheck"
+        robot.send_action(command(robot), expires_ns=after(0.15), on_failure=failures.append)
+    failure, = failures
+    assert failure["hand_status"] == "sdk_reply_received"
+    assert failure["failure_stage"] == "runtime_postcheck" and failure["outcome"] == "complete_submission"
     assert bus.writes.value == 1
 
 
@@ -400,9 +422,11 @@ def test_first_read_hang_times_out_and_sigkill_reaps_owner(monkeypatch):
 def test_owner_dies_inside_send(session):
     robot, bus, arm = session
     bus.mode.value = b"write_exit"
+    failures = []
     with pytest.raises(HandCommandUnconfirmed, match="owner exited"):
-        robot.send_action(command(robot), expires_ns=after(0.15))
-    assert robot.last_submission.hand_status == "write_attempted_unconfirmed"
+        robot.send_action(command(robot), expires_ns=after(0.15), on_failure=failures.append)
+    failure, = failures
+    assert failure["hand_status"] == "write_attempted_unconfirmed"
     assert robot.motion.stop_signal.is_set()
     with pytest.raises(RobotError, match="38"):
         robot.close()
@@ -501,9 +525,9 @@ def test_arm_lease_does_not_extend_mailbox_publication_or_hand_write(session):
     io = ArmChannels(ctx, stop_signal=ctx.Event(), emergency_signal=ctx.Event())
     arm.submit.side_effect = io.publish_goal
     deadline, lease = after(0.1), after(0.6)
-    robot.send_action(command(robot), expires_ns=deadline, arm_expires_ns=lease)
+    receipt = robot.send_action(command(robot), expires_ns=deadline, arm_expires_ns=lease)
     assert io.take_goal()["expires_ns"] == lease
-    assert robot.last_submission.hand_deadline_ns <= deadline
+    assert receipt.hand_deadline_ns <= deadline
     with pytest.raises(CommandExpired):
         robot.send_action(command(robot), expires_ns=time.monotonic_ns(), arm_expires_ns=lease)
     assert io.take_goal() is None and bus.writes.value == 1
@@ -537,12 +561,13 @@ def test_crc_recovers_between_parent_validation_and_hand_submission(session, con
             robot.read_hand()
 
     robot.check_services = recover_after_validation
+    failures = []
     with pytest.raises(FeedbackUnavailable, match="read CRC"):
-        robot.send_action(command(robot), expires_ns=after(1))
-    attempt = robot.last_submission
-    assert attempt.hand_feedback_timestamp_ns == stamp
-    assert attempt.hand_deadline_ns == stamp + int(robot.hand_config.feedback_max_age_s * 1e9)
-    assert attempt.outcome == "partial_submission" and attempt.hand_writes == []
+        robot.send_action(command(robot), expires_ns=after(1), on_failure=failures.append)
+    failure, = failures
+    assert failure["hand_feedback_timestamp_ns"] == stamp
+    assert failure["hand_deadline_ns"] == stamp + int(robot.hand_config.feedback_max_age_s * 1e9)
+    assert failure["outcome"] == "partial_submission" and failure["hand_writes"] == []
     assert bus.writes.value == 0
     assert robot.hand_feedback_pending == (not consume_recovery)
     assert robot.motion.stop_signal.is_set()

@@ -22,12 +22,9 @@ TRACKING_MESH_NAME = "mesh_tracking.obj"
 
 
 def tracking_mesh_path(task: Path, name: str) -> Path:
-    source = task / name / METRIC_MESH_PATH
-    path = source.with_name(TRACKING_MESH_NAME)
+    path = task / name / METRIC_MESH_PATH.with_name(TRACKING_MESH_NAME)
     if not path.is_file():
         raise FileNotFoundError(f"缺少跟踪网格 {path}，请先运行 prepare_task.py")
-    if path.stat().st_mtime_ns != source.stat().st_mtime_ns:
-        raise ValueError(f"跟踪网格已过期 {path}，请重新运行 prepare_task.py")
     return path
 
 

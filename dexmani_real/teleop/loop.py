@@ -483,17 +483,14 @@ class TeleopLoop:
                     command = RobotCommand(result.arm_qpos, result.hand_qpos)
                     expires_ns = candidate_deadline_ns
                 submission = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
-                submit_end_ns = time.monotonic_ns()
-                self.controller.commit(
-                    command, target, arm_published_ns=cast(int, submission.arm_published_ns), submit_end_ns=submit_end_ns,
-                )
+                self.controller.commit(submission, target)
                 self.last_command = command
                 self.target_deadline_ns = expires_ns
                 if self.vr_recovery_samples is not None:
                     self.vr_recovery_samples = None
                     logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
                     if timing is not None:
-                        timing.add("vr_resumed", timestamp_ns=submit_end_ns, vr_sequence_id=cast(dict, row.vr)["sequence_id"])
+                        timing.add("vr_resumed", vr_sequence_id=cast(dict, row.vr)["sequence_id"])
                 elif first_target:
                     logger.info("Teleop first target submitted")
                     self.audio.play("begin")

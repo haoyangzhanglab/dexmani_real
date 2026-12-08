@@ -116,21 +116,22 @@ def run_replay(
             check_input(robot, keyboard)
             submit_now_ns = time.monotonic_ns()
             submission = None
+            failure: dict = {}
             command = RobotCommand(arm, hand)
             try:
                 submission = robot.send_action(
                     command,
                     expires_ns=max(submit_now_ns, row_deadline_ns) + COMMAND_LEASE_NS,
+                    on_failure=failure.update if timing is not None else None,
                 )
                 sent_count += 1
                 dwell_started_ns = time.monotonic_ns() if last_row else 0
             finally:
                 if timing is not None:
-                    attempt = robot.last_submission
                     record_optional_timing(
                         timing, "replay_row", timestamp_ns=submit_now_ns, finished_ns=time.monotonic_ns(),
                         raw_row=trajectory.raw_start_row + i,
-                        arm_published_ns=attempt.arm_published_ns if attempt is not None and attempt.command is command else None,
+                        arm_published_ns=submission.arm_published_ns if submission is not None else failure.get("arm_published_ns"),
                         accepted=submission is not None,
                         on_secondary_interrupt=motion.request_emergency_stop if submission is None else None,
                     )

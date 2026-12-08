@@ -7,6 +7,7 @@ import logging
 from collections.abc import Iterable
 from contextlib import ExitStack
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import h5py
 import numpy as np
@@ -37,6 +38,9 @@ from dexmani_real.robot.model import (
     XHAND_TACTILE_SCALE_DIVISOR,
 )
 from dexmani_real.utils.timing import sampling_clock_ns
+
+if TYPE_CHECKING:
+    from av.container import InputContainer
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +84,7 @@ class RawReader:
     def __init__(self, episode_path: str | Path):
         self.path = published_raw_path(Path(episode_path).expanduser())
         self.rgb_path = self.path / "rgb.mp4"
-        self._video = None
+        self._video: InputContainer | None = None
         self.dataset_cache: dict[str, h5py.Dataset] = {}
         self._hoi_file = None
         with ExitStack() as files:
@@ -255,8 +259,8 @@ class RawReader:
                 f"got {divisor!r}"
             )
 
-    def iter_rgb_frames(self):
-        """按 Raw 行读取图像，核对纳秒 PTS，消费结束时检查帧数。"""
+    def iter_rgb_frames(self, timing: np.ndarray):
+        """按已校验时间表的前缀解码；完整读取时同时核对视频帧数。"""
         import av
 
         if self._video is None:
@@ -269,17 +273,17 @@ class RawReader:
             self._video = video
         self._video.seek(0)
         expected = (self.meta["camera_color_height"], self.meta["camera_color_width"], 3)
-        elapsed_ns = self["timing/rows"].fields("control_ns")[:]
-        elapsed_ns -= elapsed_ns[:1]
+        control_ns = timing["control_ns"]
         frames = self._video.decode(video=0)
-        for index in range(self.num_frames):
+        for index, stamp in enumerate(control_ns):
             frame = next(frames, None)
             if frame is None:
                 raise RawDataError(f"Raw {self.rgb_path}: RGB missing at row {index}")
-            if frame.time_base != RGB_TIME_BASE or frame.pts != elapsed_ns[index]:
+            elapsed_ns = int(stamp - control_ns[0])
+            if frame.time_base != RGB_TIME_BASE or frame.pts != elapsed_ns:
                 raise RawDataError(
                     f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
-                    f"expected {elapsed_ns[index]} ns, got PTS {frame.pts} with time base {frame.time_base}"
+                    f"expected {elapsed_ns} ns, got PTS {frame.pts} with time base {frame.time_base}"
                 )
             image = frame.to_ndarray(format="rgb24")
             if image.shape != expected:
@@ -288,7 +292,7 @@ class RawReader:
                 )
             yield image
             del image, frame
-        if next(frames, None) is not None:
+        if len(timing) == self.num_frames and next(frames, None) is not None:
             raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
 
     def close(self):

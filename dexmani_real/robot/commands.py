@@ -44,7 +44,6 @@ class HandWrite:
 
 @dataclass
 class CommandSubmission:
-    sequence: int
     attempt_ns: int
     expires_ns: int
     command: RobotCommand
@@ -85,10 +84,11 @@ class CommandSubmission:
 
     @property
     def outcome(self) -> str:
-        if self.stage == "complete":
-            return "complete_submission"
-        if self.arm_publication_uncertain or self.hand_status == "write_attempted_unconfirmed":
+        arm, hand = self.arm_status, self.hand_status
+        if arm is None or hand == "write_attempted_unconfirmed":
             return "submission_unknown"
+        if arm != "not_submitted" and hand in {"sdk_reply_received", "not_requested"}:
+            return "complete_submission"
         if self.arm_published_ns is not None or self.hand_confirmed:
             return "partial_submission"
         return "rejected_before_any_submission"
@@ -106,12 +106,13 @@ class CommandSubmission:
             return values.tolist()
 
         return {
-            "attempt_sequence": self.sequence, "attempt_ns": self.attempt_ns, "expires_ns": int(self.expires_ns),
+            "attempt_ns": self.attempt_ns, "expires_ns": int(self.expires_ns),
             "arm_joint_names": XARM7_JOINT_NAMES, "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
             "requested_arm_rad": positions(self.command.arm_qpos), "arm_hold": bool(self.command.arm_hold),
             "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": self.arm_status,
             "arm_published_ns": self.arm_published_ns, "hand_status": self.hand_status,
+            "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
             "outcome": self.outcome, "failure_stage": self.stage,

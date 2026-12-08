@@ -21,11 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     target = mesh_path.with_name(TRACKING_MESH_NAME)
-    source_mtime_ns = mesh_path.stat().st_mtime_ns
-    current = target.is_file() and target.stat().st_mtime_ns == source_mtime_ns
     axis = scaling.get("size_axis")
-    if current and axis is None:
-        return
     from cordvip_geometry.mesh import MAX_MESH_FACES, load_mesh, simplify_mesh
 
     mesh = load_mesh(mesh_path)
@@ -33,8 +29,6 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
         size = scaling["size_meters"]
         if not np.isclose(mesh.extents["xyz".index(axis)], size, rtol=1e-4, atol=1e-6):
             raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size} m 不一致")
-    if current:
-        return
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -49,7 +43,6 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
                 vertices_rgb = np.column_stack((reduced.vertices, rgb))
                 np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
                 np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
-        os.utime(temporary, ns=(source_mtime_ns, source_mtime_ns))
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -99,7 +92,7 @@ def prepare_task(task):
 
         pending.append((obj, image_path, mesh_path, directory / "reconstruction", scaling, parameters))
     if not pending:
-        print(f"复用任务 Mesh：{task}")
+        print(f"已由现有米制网格准备跟踪资产：{task}")
         return
 
     import torch

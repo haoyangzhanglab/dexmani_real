@@ -8,7 +8,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from dexmani_real.calibration.table_plane import normalize_table_plane
-from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
+from dexmani_real.config.perception import (
+    HOI_NUM_POINTS,
+    HandCloudConfig,
+    PointCloudConfig,
+)
 from dexmani_real.geometry.camera import CameraIntrinsics, deproject_depth, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 
@@ -224,11 +228,14 @@ def pointcloud_metadata(
 ) -> dict[str, dict[str, Any]]:
     """导出和部署共用的实际点云配置及固定滤波参数。"""
     metadata: dict[str, dict[str, Any]] = {}
+    if "object_pointcloud" in fields:
+        metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS}
     if "hand_pointcloud" in fields:
         metadata["hand_pointcloud"] = {"num_points": hand.num_points}
     if "point_cloud" not in fields:
         return metadata
     metadata["point_cloud"] = {
+        "xyz_unit": "m",
         "config": {**asdict(scene), "workspace": list(scene.workspace)},
         "depth_range_m": list(DEPTH_RANGE_M),
         "edge_jump_m": EDGE_JUMP_M,

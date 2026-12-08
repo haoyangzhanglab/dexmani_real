@@ -160,10 +160,10 @@ def iter_canonical_blocks(
     hand_fk,
     hand_cloud,
     camera,
-    camera_sequences: np.ndarray | None,
+    timing: np.ndarray,
     action_targets: np.ndarray | None,
 ):
-    frames = reader.num_frames
+    frames = len(timing)
     fields = specs.keys()
     fk_joint_fields = ["arm_qpos"] if ARM_OBSERVATION_FK_FIELDS.intersection(fields) else []
     if hand_fk is not None:
@@ -174,7 +174,7 @@ def iter_canonical_blocks(
         name: FIELD_INPUTS[name][0]
         for name in fields & {"finger_tactile_force", "taxel_tactile_force", "object_pointcloud"}
     }
-    if camera_sequences is not None:
+    if "point_cloud" in fields:
         last_camera_sequence = None
         last_cloud = None
         snapshot = camera["snapshot"]
@@ -188,7 +188,7 @@ def iter_canonical_blocks(
         )
     chunk_frames = min(MAX_BATCH_FRAMES, max(1, PROCESSING_BYTES // row_bytes))
     # 视频容器归 RawReader 所有，退出 reader 上下文时统一关闭。
-    images = reader.iter_rgb_frames() if "rgb" in inputs else None
+    images = reader.iter_rgb_frames(timing) if "rgb" in inputs else None
     with raw_input():
         sources = {name: reader[name] for name in inputs - {"rgb", *ACTION_TARGET_FIELDS}}
     for start in range(0, frames, chunk_frames):
@@ -206,15 +206,15 @@ def iter_canonical_blocks(
         if images is not None:
             if "rgb" in fields:
                 block["rgb"] = np.empty((count, *specs["rgb"][0]), dtype=np.uint8)
-            if camera_sequences is not None:
+            if "point_cloud" in fields:
                 block["point_cloud"] = np.empty((count, *specs["point_cloud"][0]), dtype=np.float32)
             for offset, index in enumerate(range(start, end)):
                 with raw_input():
                     raw_rgb = next(images)
                 if "rgb" in fields:
                     block["rgb"][offset] = pinhole_rgb(raw_rgb, camera["image_maps"])
-                if camera_sequences is not None:
-                    sequence = camera_sequences[index]
+                if "point_cloud" in fields:
+                    sequence = timing["camera_sequence"][index]
                     if sequence != last_camera_sequence:
                         last_cloud = processor.process(raw["depth"][offset], raw_rgb)
                         if not len(last_cloud):
@@ -304,10 +304,8 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
             if not valid.all():
                 raise RawDataError(f"HOI contains invalid rows: first at {int(np.flatnonzero(~valid)[0])}")
         timing = reader.read_timing(source_clocks=clocks)
-        # 只保留序号列，避免其视图在整个导出期间持有完整的结构化时间表。
-        camera_sequences = timing["camera_sequence"].copy() if "point_cloud" in fields else None
         action_targets = held_joint_targets(reader, boundaries, timing) if include_actions else None
-        return action_targets, export_camera(reader, fields), camera_sequences, boundaries, reader.control_hz
+        return action_targets, export_camera(reader, fields), timing, boundaries, reader.control_hz
 
 
 def export_zarr(
@@ -351,7 +349,7 @@ def export_zarr(
                 with raw_input():
                     reader = RawReader(episode)
                 with reader:
-                    action_targets, camera, camera_sequences, boundaries, hz = prepare_raw(
+                    action_targets, camera, timing, boundaries, hz = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
                     specs = canonical_array_specs(fields, processing, camera)
@@ -374,7 +372,7 @@ def export_zarr(
                             raise RawDataError("inconsistent field shape")
                     blocks = iter_canonical_blocks(
                         reader, processing, specs=specs, inputs=inputs, arm_fk=arm_fk, hand_fk=hand_fk,
-                        hand_cloud=hand_cloud, camera=camera, camera_sequences=camera_sequences,
+                        hand_cloud=hand_cloud, camera=camera, timing=timing,
                         action_targets=action_targets,
                     )
                     append_rows(arrays, offset, blocks, reader.num_frames)
@@ -382,7 +380,8 @@ def export_zarr(
                 ends.extend((offset + boundaries[1:]).tolist())
                 sources.extend([episode.name] * (len(boundaries) - 1))
                 ranges.extend([[int(a), int(b)] for a, b in pairwise(boundaries)])
-                if camera_sequences is not None and logger.isEnabledFor(logging.INFO):
+                if "point_cloud" in fields and logger.isEnabledFor(logging.INFO):
+                    camera_sequences = timing["camera_sequence"]
                     rows = len(camera_sequences)
                     processed = 1 + np.count_nonzero(camera_sequences[1:] != camera_sequences[:-1])
                     hits = rows - processed
@@ -401,7 +400,7 @@ def export_zarr(
             raise ValueError(f"all Raw episodes rejected: {rejected}")
         metadata = pointcloud_metadata(fields, processing.pointcloud, processing.hand_pointcloud, processing.table_plane_abcd)
         if "object_pointcloud" in fields and {"arm_qpos", "hand_qpos"}.intersection(inputs):
-            metadata["object_pointcloud"] = {"joint_state_source": "raw_observation_row"}
+            metadata["object_pointcloud"]["joint_state_source"] = "raw_observation_row"
         selection = {"rejected_episodes": rejected, "excluded_episodes": sorted(excluded)}
         root.attrs.update(**selection, source_episodes=sources, source_row_ranges=ranges, data_processing=metadata)
         root.create_group("meta").create_dataset("episode_ends", data=np.asarray(ends, dtype=np.int64))

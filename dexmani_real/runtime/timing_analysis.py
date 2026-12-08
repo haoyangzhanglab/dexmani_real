@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Iterable
-from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -14,42 +12,41 @@ from dexmani_real.robot.model import ARM_JOINT_SHAPE
 from dexmani_real.utils.timing import percentiles_ms, sample_is_fresh
 
 
-def summarize_control(samples: Iterable[dict]) -> dict:
-    io_events = ("hand_feedback", "hand_send")
-    durations_ns: dict[str, list[int]] = {event: [] for event in (*io_events, "hand_retarget")}
-    failures = dict.fromkeys(durations_ns, 0)
-    counts = dict.fromkeys(durations_ns, 0)
+def summarize_control(control, hand_feedback) -> dict:
+    writes, retargets = [], []
     missed_slots = skipped_ticks = 0
     crc_counts = None
-    for sample in samples:
-        event = sample["event"]
-        if event in durations_ns:
-            if sample["finished_ns"] is not None:
-                durations_ns[event].append(sample["finished_ns"] - sample["timestamp_ns"])
-            counts[event] += 1
-            failures[event] += not sample["succeeded"]
+    for row in control:
+        event = row["event"]
+        if event == "hand_send":
+            writes.append(row)
+        elif event == "hand_retarget":
+            retargets.append(row)
         elif event == "control_miss":
-            missed_slots += sample["slots"]
+            missed_slots += row["slots"]
         elif event == "control_skip":
             skipped_ticks += 1
         elif event == "xhand_crc":
-            crc_counts = sample["counts"]
+            crc_counts = row["counts"]
+
     summary = {
         "control_missed_slots": missed_slots,
         "control_skipped_ticks": skipped_ticks,
         "xhand_session_crc_counts": crc_counts,
     }
-    for event in io_events:
+    for event, rows in (("hand_feedback", hand_feedback), ("hand_send", writes)):
+        elapsed = [r["finished_ns"] - r["timestamp_ns"] for r in rows if r["finished_ns"] is not None]
+        successes = sum(r["succeeded"] for r in rows)
         summary[event] = {
-            "samples": counts[event],
-            **{f"{key}_ms": value for key, value in percentiles_ms(durations_ns[event]).items()},
-            "successful_samples": counts[event] - failures[event],
-            "failed_samples": failures[event],
+            "samples": len(rows),
+            **{f"{key}_ms": value for key, value in percentiles_ms(elapsed).items()},
+            "successful_samples": successes,
+            "failed_samples": len(rows) - successes,
         }
-    if durations_ns["hand_retarget"]:
+    if retargets:
         summary["hand_retarget"] = {
-            "duration_ms": _milliseconds(durations_ns["hand_retarget"]),
-            "failed_samples": failures["hand_retarget"],
+            "duration_ms": _milliseconds([r["finished_ns"] - r["timestamp_ns"] for r in retargets]),
+            "failed_samples": sum(not r["succeeded"] for r in retargets),
         }
     return summary
 
@@ -209,9 +206,8 @@ def summarize_timing(trace: dict) -> dict:
         "feedback": trace["feedback"]["dropped"],
         "hand_feedback": trace["hand_feedback"]["dropped"],
     }
-    hand_reads = (dict(row, event="hand_feedback") for row in trace["hand_feedback"]["samples"])
-    summary.update(summarize_control(chain(control["samples"], hand_reads)))
-    if trace["metadata"].get("mode") == "replay":
+    summary.update(summarize_control(control["samples"], trace["hand_feedback"]["samples"]))
+    if trace["metadata"]["mode"] == "replay":
         summary["replay"] = _summarize_replay(trace, by_goal)
     return summary
 

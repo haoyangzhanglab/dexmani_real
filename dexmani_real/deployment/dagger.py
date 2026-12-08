@@ -388,17 +388,11 @@ class DaggerRollout(Rollout):
                 return
         command = RobotCommand(result.arm_qpos, result.hand_qpos)
         submission = self._submit_action(command, expires_ns=expires)
-        submit_end_ns = time.monotonic_ns()
         issue = self._recorder.append(row, submission)
         if issue is not None:
             self.stop(issue)
             return
-        self.controller.commit(
-            command,
-            target,
-            arm_published_ns=submission.arm_published_ns,
-            submit_end_ns=submit_end_ns,
-        )
+        self.controller.commit(submission, target)
         if self.phase != "EXPERT":
             self.hold_ns = None
             self.phase = "EXPERT"

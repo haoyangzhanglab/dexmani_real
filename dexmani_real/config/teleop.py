@@ -41,7 +41,7 @@ class TeleopConfig:
 
 
 @dataclass(frozen=True)
-class KeyboardTeleopConfig:
+class JogConfig:
     control_hz: float = 30.0
     # 点动及 braking/hold 目标每个控制步续租。
     target_max_age_s: float = 0.25
@@ -53,7 +53,7 @@ class KeyboardTeleopConfig:
         for name in ("target_max_age_s", "delta_pos_m", "delta_rpy_rad"):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"keyboard {name} must be finite and positive")
+                raise ValueError(f"jog {name} must be finite and positive")
         margin = self.workspace_command_margin_m
         if not np.isfinite(margin) or margin < 0:
             raise ValueError("workspace_command_margin_m must be finite and non-negative")

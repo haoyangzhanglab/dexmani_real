@@ -99,9 +99,10 @@ class ArmController:
                 with optional_diagnostic(
                     "arm feedback timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
                 ):
-                    self.timing.record_feedback(
+                    self.timing.feedback.write(
                         started_ns=started, finished_ns=finished,
-                        qpos=self.status["qpos"], qvel=self.status["qvel"], succeeded=succeeded,
+                        qpos=self.status["qpos"] if succeeded else 0.0,
+                        qvel=self.status["qvel"] if succeeded else 0.0, succeeded=succeeded,
                     )
 
     def wait_settled(
@@ -325,7 +326,7 @@ class ArmController:
             with optional_diagnostic(
                 "arm servo timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
             ):
-                self.timing.record_servo(
+                self.timing.servo.write(
                     scheduled_ns=scheduled_ns, sdk_started_ns=started_ns, sdk_finished_ns=finished_ns,
                     goal_published_ns=int(goal["published_ns"]), qpos=q, succeeded=succeeded,
                 )

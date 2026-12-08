@@ -42,7 +42,7 @@ class KeyboardJog:
     def run(self):
         configure_logging()
         validate_robot_config(self.runtime)
-        config = self.runtime.keyboard_teleop
+        config = self.runtime.jog
         self.period_ns = config.validate()
         solver = IKSolver(
             self.runtime.arm, self.runtime.environment,
@@ -52,10 +52,10 @@ class KeyboardJog:
         margin = config.workspace_command_margin_m
         lower, upper = workspace[:, 0] + margin, workspace[:, 1] - margin
         if np.any(lower >= upper):
-            raise ValueError("keyboard workspace command margin leaves no interior workspace")
+            raise ValueError("jog workspace command margin leaves no interior workspace")
         timing = (
             TeleopTiming(
-                self.timing_output, mode="keyboard", control_hz=config.control_hz,
+                self.timing_output, mode="jog", control_hz=config.control_hz,
                 arm=self.runtime.arm, motion=self.runtime.motion,
             ) if self.timing_output is not None else None
         )
@@ -98,7 +98,7 @@ class KeyboardJog:
                     try:
                         timing.write()
                     except Exception:
-                        logger.exception("keyboard timing output failed")
+                        logger.exception("jog timing output failed")
                         shutdown_clean = False
             finally:
                 for stage, error in close_errors:
@@ -131,13 +131,13 @@ class KeyboardJog:
         self.keys.check_health()
 
     def prepare_jog(self, cancel_epoch):
-        self.jog.clear_reference()
+        self.jog.ik_reference = None
         self.robot.prepare_streaming(cancel_epoch)
         if not self.motion.operation_current(cancel_epoch) or self.motion.stop_signal.is_set():
             raise OperationCancelled("jog cancelled during preparation")
         self.robot.send_action(
             RobotCommand(arm_hold=True),
-            expires_ns=time.monotonic_ns() + int(self.runtime.keyboard_teleop.target_max_age_s * 1e9),
+            expires_ns=time.monotonic_ns() + int(self.runtime.jog.target_max_age_s * 1e9),
         )
         if self.jog.timing is not None:
             self.jog.timing.add("jog_ready")
@@ -216,9 +216,6 @@ class CartesianJog:
         self.timing = timing
         self.target_rejection: Callable[[np.ndarray], str | None] | None = None
 
-    def clear_reference(self):
-        self.ik_reference = None
-
     def step(self, robot: Robot, keys, runtime, *, scheduled_ns=None):
         """发布点动目标或减速保持；故障由会话边界记录、撤权并收尾。"""
         timing = self.timing
@@ -280,7 +277,7 @@ class CartesianJog:
                 cast(np.ndarray, command.arm_qpos), anchor, cast(int, submission.arm_published_ns)
             )
         else:
-            self.clear_reference()
+            self.ik_reference = None
 
     def propose(
         self, pressed_keys, measured_qpos, *, control_ns, trace_control_ns=None

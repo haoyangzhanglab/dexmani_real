@@ -8,6 +8,8 @@
 2. **标注示教。** 选择已记录 RGB-D 和相机外参的 Raw。标注按原始行对齐，结果写入每条录制的 `hoi.h5`，供导出物体点云时使用。[实验数据](data.md)
 3. **在线部署。** 需要物体点云的策略通过 `--task-dir` 使用与标注时相同的任务资产，保持点序和坐标系一致。[策略部署](policy_deployment.md)
 
+更新米制网格后，运行 `python scripts/cordvip/prepare_task.py --task-dir TASK` 重新生成跟踪网格，再用 `python scripts/cordvip/sample_template.py --task-dir TASK --overwrite` 为新实验采样模板。修改模板可能改变点序，已有训练和部署应使用原任务资产。运行跟踪时读取准备好的网格、模板和任务清单。
+
 苹果和香蕉任务的模板准备好后，可用以下命令标注该任务的示教。
 
 ```bash
