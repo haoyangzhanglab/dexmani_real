@@ -413,7 +413,7 @@ class TeleopLoop:
         recorder = self.recording.recorder
         timing = self.timing
         episode_cancel_epoch = self.episode_cancel_epoch
-        submitted_command = None
+        submission = None
         compute_start_ns = time.monotonic_ns()
         first_target = self.target_deadline_ns is None
         initializing_anchor = self.controller.wrist is None
@@ -456,8 +456,8 @@ class TeleopLoop:
                 self.vr_hold_since_ns = time.monotonic_ns()
 
         def append_row():
-            if recorder is not None and submitted_command is not None:
-                issue = recorder.append(row, submitted_command)
+            if recorder is not None and submission is not None:
+                issue = recorder.append(row, submission)
                 if issue is not None:
                     self.request_episode_end(issue)
 
@@ -503,7 +503,7 @@ class TeleopLoop:
                 submit_start_ns = time.monotonic_ns() if timing is not None else None
                 try:
                     arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
-                    submitted_command = command
+                    submission = self.robot.last_submission
                 finally:
                     submit_end_ns = time.monotonic_ns()
                     if timing is not None:
@@ -515,9 +515,9 @@ class TeleopLoop:
                             arm_published_ns=arm_published_ns,
                             goal_qpos=command.arm_qpos,
                             hold=command.arm_hold,
-                            accepted=submitted_command is not None,
+                            accepted=submission is not None,
                             rejection_reason=reason,
-                            on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop if submitted_command is None else None,
+                            on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop if submission is None else None,
                         )
                 self.controller.commit(
                     command, target, arm_published_ns=cast(int, arm_published_ns), submit_end_ns=submit_end_ns,

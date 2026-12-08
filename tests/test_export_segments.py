@@ -2,7 +2,7 @@ import shutil
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
@@ -36,7 +36,7 @@ class ExportSegmentTests(unittest.TestCase):
         self.processing = ExportConfig(pointcloud=PointCloudConfig(remove_table=False))
         self.write_episode(self.episode, (1, None, 2, None), [2, 3, 5, 6])
 
-    def write_episode(self, episode, targets, sequences):
+    def write_episode(self, episode, targets, sequences, *, action_timing=None):
         episode.mkdir()
         intrinsics = CameraIntrinsics(16, 16, 100, 100, 7.5, 7.5, "none", (0,) * 5)
         snapshot = CameraSnapshot("test", intrinsics, 0.001, self.transform)
@@ -61,7 +61,9 @@ class ExportSegmentTests(unittest.TestCase):
                 }
                 row = Observation(arm, hand, camera, None, None, stamp, control_timestamp_ns=stamp)
                 command = None if target is None else RobotCommand(np.full(7, target), np.full(12, target))
-                writer.append_frame(row, command, segment_start=i in (0, 2))
+                timing = (stamp + 1, stamp + 3) if command is not None else (0, 0)
+                writer.append_frame(row, command, segment_start=i in (0, 2),
+                                    action_timing=timing if action_timing is None else action_timing)
             writer.finish("complete", xhand_crc_counts={})
         finally:
             writer.close()
@@ -180,9 +182,85 @@ class ExportSegmentTests(unittest.TestCase):
         with h5py.File(self.episode / "data.h5", "r+") as f:
             for name in ACTION_TARGET_FIELDS:
                 f[name][2] = np.nan
+            timing = f["timing/rows"][2]
+            timing["action_arm_publish_ns"] = timing["action_hand_sdk_reply_ns"] = 0
+            f["timing/rows"][2] = timing
         dest = self.root / "export.zarr"
         with self.assertRaisesRegex(ValueError, "segment start row 2"):
             export_zarr(self.episode, dest, fields=["action"], processing=ExportConfig())
         result = export_zarr(self.episode, dest, fields=["joint_state"], processing=ExportConfig())
         self.assertEqual(result["total_frames"], 4)
         self.assertEqual(result["rejected_episodes"], [])
+
+    def test_action_timing_across_batch_flush(self):
+        episode = self.root / "episode_long"
+        targets = [i if i % 3 != 1 else None for i in range(41)]
+        self.write_episode(episode, targets, list(range(1, 42)))
+        with RawReader(episode) as reader:
+            timing = reader.read_timing()
+            actual = reader.read_action_targets(timing)
+            for i, target in enumerate(targets):
+                stamp = (i + 1) * 50_000_000
+                self.assertEqual(timing["observation_ns"][i], stamp)
+                self.assertEqual(timing["action_arm_publish_ns"][i], stamp + 1 if target is not None else 0)
+                self.assertEqual(timing["action_hand_sdk_reply_ns"][i], stamp + 3 if target is not None else 0)
+                np.testing.assert_array_equal(actual[i], np.full(19, np.nan if target is None else target))
+
+    def test_writer_rejects_out_of_order_submission(self):
+        for i, timing in enumerate(((49_999_999, 50_000_001), (50_000_002, 50_000_001))):
+            with self.subTest(timing=timing), self.assertRaisesRegex(ValueError, "arm publication <= hand reply"):
+                self.write_episode(self.root / f"invalid_{i}", [1], [1], action_timing=timing)
+
+    def test_visualizer_uses_device_submission_times_and_keeps_raw_row_indices(self):
+        from scripts.visualize_episode import EpisodeVisualizer
+
+        rr = Mock()
+        rr.TimeSequenceColumn.side_effect = rr.TimeNanosColumn.side_effect = lambda name, values: values
+        with patch.dict("sys.modules", rerun=rr), patch("scripts.visualize_episode.episode_blueprint"), \
+                patch("scripts.visualize_episode.log_camera_geometry"), patch("scripts.visualize_episode.log_series") as log:
+            viewer = EpisodeVisualizer(str(self.episode), table_plane_path=None, max_frames=3)
+            viewer.close()
+        series = {call.args[0]: call for call in log.call_args_list}
+        for key, offset in [("action_arm_joint_target", 1), ("action_hand_joint_target", 3)]:
+            call = series[f"action/{key}"]
+            steps, times = call.kwargs["indexes"]
+            np.testing.assert_array_equal(steps, [0, 2])
+            np.testing.assert_array_equal(times, [offset, 100_000_000 + offset])
+            np.testing.assert_array_equal(call.args[1][:, 0], [1, 2])
+        np.testing.assert_array_equal(series["state/arm_qpos"].kwargs["indexes"][1], [0, 50_000_000, 100_000_000])
+
+    def test_reader_rejects_invalid_action_timing(self):
+        for arm, hand, error in [(0, 5, "incomplete_action_timing"), (1, 2, "before_observation"),
+                                 (50_000_002, 50_000_001, "before_arm_publication")]:
+            with self.subTest(error=error):
+                with h5py.File(self.episode / "data.h5", "r+") as f:
+                    row = f["timing/rows"][0]
+                    row["action_arm_publish_ns"], row["action_hand_sdk_reply_ns"] = arm, hand
+                    f["timing/rows"][0] = row
+                with RawReader(self.episode) as reader, self.assertRaisesRegex(ValueError, error + " at row 0"):
+                    reader.read_timing()
+
+    def test_reader_rejects_timestamped_missing_target(self):
+        with h5py.File(self.episode / "data.h5", "r+") as f:
+            f["action_hand_joint_target"][0] = np.nan
+        with RawReader(self.episode) as reader, self.assertRaisesRegex(ValueError, "timing at row 0"):
+            reader.read_action_targets(reader.read_timing())
+
+    def test_device_semantics_for_joint_and_eef_exports(self):
+        bad = shutil.copytree(self.episode, self.root / "episode_1")
+        for field, device in [("action", "hand"), ("action_ee", "arm")]:
+            key = f"{device}_action_semantics"
+            with h5py.File(bad / "data.h5", "r+") as f:
+                saved = f["meta"].attrs[key]
+                f["meta"].attrs[key] = "other"
+            dest = self.root / field
+            result = export_zarr(self.root, dest, fields=[field], processing=self.processing)
+            rejected, = result["rejected_episodes"]
+            self.assertEqual(rejected["episode"], bad.name)
+            self.assertIn(key, rejected["reason"])
+            group = zarr.open_group(str(dest), mode="r")
+            self.assertEqual(group.attrs["arm_action_semantics"], "q_goal_mailbox_published")
+            self.assertEqual(group.attrs["hand_action_semantics"], "q_goal_sdk_write_acknowledged")
+            self.assertEqual(group.attrs["action_semantics"], "held_accepted_joint_target")
+            with h5py.File(bad / "data.h5", "r+") as f:
+                f["meta"].attrs[key] = saved

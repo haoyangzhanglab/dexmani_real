@@ -3,6 +3,7 @@
 import numpy as np
 
 from dexmani_real.geometry.camera import (
+    CameraSnapshot,
     camera_features,
     init_undistort_maps,
     pinhole_rgb,
@@ -18,9 +19,6 @@ OBSERVATION_FIELDS = {
 
 
 class ObservationBuilder:
-    last_rgb_sequence: int | None
-    last_rgb: np.ndarray | None
-
     def __init__(self, info, runtime):
         fields = self.fields = tuple(info.observation_fields)
         unknown = set(fields) - OBSERVATION_FIELDS
@@ -37,6 +35,20 @@ class ObservationBuilder:
         self.camera_static = bool({"camera_intrinsic", "camera_extrinsic"}.intersection(fields))
         self.camera_parameters = {}
         self.arm_fk, self.hand_fk, self.hand_cloud = create_geometry(fields, runtime.hand_pointcloud.num_points)
+
+    def configure_camera(self, camera: CameraSnapshot) -> None:
+        self.rgb_maps = init_undistort_maps(camera.color) if "rgb" in self.fields else None
+        self.last_rgb_sequence: int | None = None
+        self.last_rgb: np.ndarray | None = None
+        extrinsic = camera.T_xarm_base_from_color if "camera_extrinsic" in self.fields else None
+        if "camera_extrinsic" in self.fields and extrinsic is None:
+            raise ValueError("camera_extrinsic requires camera extrinsics")
+        self.camera_parameters = camera_features(
+            intrinsic=camera.color.matrix() if "camera_intrinsic" in self.fields else None,
+            base_from_color=extrinsic,
+        )
+        for values in self.camera_parameters.values():
+            values.setflags(write=False)
 
     def project(self, row):
         values = {}
@@ -64,20 +76,6 @@ class ObservationBuilder:
         for value in values.values():
             value.flags.writeable = False
         return values
-
-    def configure_camera(self, camera) -> None:
-        self.rgb_maps = init_undistort_maps(camera.color) if "rgb" in self.fields else None
-        self.last_rgb_sequence = None
-        self.last_rgb = None
-        extrinsic = camera.T_xarm_base_from_color if "camera_extrinsic" in self.fields else None
-        if "camera_extrinsic" in self.fields and extrinsic is None:
-            raise ValueError("camera_extrinsic requires camera extrinsics")
-        self.camera_parameters = camera_features(
-            intrinsic=camera.color.matrix() if "camera_intrinsic" in self.fields else None,
-            base_from_color=extrinsic,
-        )
-        for values in self.camera_parameters.values():
-            values.setflags(write=False)
 
     def build(self, rows):
         fields = self.fields

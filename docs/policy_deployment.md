@@ -19,6 +19,8 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 
 策略根据实测观测预测动作。关节策略直接给出关节目标，末端策略用逆运动学求机械臂关节目标。两者的 XHand 目标都按 SDK 顺序使用 12 个关节角，单位为弧度。XHand 目标越界超过舍入容差，或末端旋转无效时，本轮结束，原因见会话结果中的 `termination_details`。
 
+仅请求关节或触觉且关闭 Raw 录制时，会话跳过相机初始化。场景点云 `point_cloud` 与对应的 RGB 共用来源帧序号和时间。Worker 发布首个处理结果即就绪；策略运行时遇到空点云会以 `pointcloud_invalid` 结束本轮。预测窗口须为形状 `(future_steps, control_action_dim)` 的有限实数数组，校验通过后才交给调度器。
+
 按 **S** 或 **C** 结束本轮，按 **Q** 保存并退出，按 **Esc** 急停退出。
 
 跳过控制槽后，下一次有效观测会填满模型历史窗口。启用 Raw 录制时，从下一次完整提交的臂手目标开始新段。
@@ -33,7 +35,7 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 
 Async 观测或动作映射跨过控制槽时，跳过该槽动作，在当前槽重新采样和选取动作。若执行窗口也已耗尽，系统尝试在交接槽接续，否则保持臂手、清空观测历史和 IK 参考，进入 `RESUMING`。旧推理沿用原始 deadline。按时完成的旧结果会丢弃，超时则将 `prediction_expired` 写入 `termination_details` 并结束本轮。确认保持后，策略用新观测重置模型上下文，首条新动作完整提交后恢复运行。
 
-每轮结果的 `inference_ms.count` 是预测任务的耗时样本数，包括正常返回和异常退出的调用，不包括预热。`p50`、`p95`、`p99` 和 `max` 以毫秒统计 `PolicyWorker._predict` 的执行时间，从构建观测开始，包含必要的 `reset_episode`，直到 `PolicyRuntime.predict` 返回或任务抛出异常。GPU kernel 没有单独计时，设备动作提交和执行在计时范围之外。
+每轮结果的 `inference_ms.count` 是预测任务的耗时样本数，包括正常返回和异常退出的调用，不包括预热。`p50`、`p95`、`p99` 和 `max` 以毫秒统计 `PolicyWorker._predict` 的执行时间，从构建观测开始，包含必要的 `reset_episode`，直到预测结果通过动作窗口校验或任务抛出异常。GPU kernel 没有单独计时，设备动作提交和执行在计时范围之外。
 
 可将 p95、p99 与 `prefetch_steps × control_dt_s` 换算成同一单位比较，再结合 `skipped_slots` 和结束原因判断错过交接的原因。指定 `--output` 后，有效配置写入 `run_config.yaml`，各轮结果写入 `session_result.json`。
 

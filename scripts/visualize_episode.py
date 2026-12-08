@@ -25,6 +25,7 @@ from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pin
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
 from dexmani_real.perception.pointcloud import PointCloudProcessor
+from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.utils.table_plane import load_table_plane
 from dexmani_real.utils.visualization.rerun import (
     episode_blueprint,
@@ -36,13 +37,6 @@ from dexmani_real.utils.visualization.rerun import (
 
 logger = logging.getLogger("dexmani_real.cli.visualize_episode")
 
-
-RAW_JOINT_SERIES = (
-    ("State", "arm_qpos"),
-    ("State", "hand_qpos"),
-    ("Action", "action_arm_joint_target"),
-    ("Action", "action_hand_joint_target"),
-)
 
 FINGERTIP_COLORS: tuple[tuple[int, int, int], ...] = (
     (255, 60, 60),  # thumb  — red
@@ -98,8 +92,8 @@ class EpisodeVisualizer:
             if max_frames is not None:
                 self.frame_count = min(self.frame_count, max_frames)
             show_hoi = hoi and (self.reader.path / "hoi.h5").is_file()
-            stamps = self.reader.read_timing(stop=self.frame_count)["observation_ns"]
-            self.time_ns = stamps - stamps[0]
+            timing = self.reader.read_timing(stop=self.frame_count)
+            self.time_ns = timing["observation_ns"] - timing["observation_ns"][0]
 
             self.object_cloud = None
             if show_hoi:
@@ -136,7 +130,7 @@ class EpisodeVisualizer:
             self.arm_fk = ArmFK()
             self.hand_fk = HandFK()
             self.hand_cloud = HandPointCloud(self.hand_fk, hand_pointcloud_config.num_points)
-            self.state = self.preload_state()
+            self.state = self.preload_state(timing)
 
             import rerun as rr
 
@@ -145,25 +139,7 @@ class EpisodeVisualizer:
             rr.init(app_id, recording_id=rec_id)
             self.rr = rr
             rr.spawn()
-            series = []
-            series_groups: dict[str, list[str]] = {}
-            force_labels = tuple(f"{axis} (SDK / 255)" for axis in ("Fx", "Fy", "Fz"))
-            joint_series = (
-                (group, f"{group.lower()}/{field}", field, None) for group, field in RAW_JOINT_SERIES
-            )
-            for group, path, key, labels in (
-                *joint_series,
-                ("Contact Force", "state/hand_contact_mag", "hand_contact_mag",
-                 tuple(f"{finger} (SDK / 255)" for finger in TACTILE_FINGER_ORDER.split(","))),
-                ("Contact Force", "state/hand_force_thumb", "hand_force_thumb", force_labels),
-                ("Contact Force", "state/hand_force_index", "hand_force_index", force_labels),
-            ):
-                values = self.state[key]
-                if labels is None:
-                    labels = tuple(str(i) for i in range(values.shape[1]))
-                series.append((path, values, labels))
-                series_groups.setdefault(group, []).append(path)
-            self.log_recording_data(series)
+            series_groups = self.log_recording_data(timing)
             rr.send_blueprint(
                 episode_blueprint(
                     series_groups.items(),
@@ -175,9 +151,13 @@ class EpisodeVisualizer:
             self.close(exc)
             raise
 
-    def preload_state(self) -> dict[str, np.ndarray]:
+    def preload_state(self, timing: np.ndarray) -> dict[str, np.ndarray]:
+        targets = self.reader.read_action_targets(timing)
         state = {
-            field: self.reader[field][: self.frame_count] for _, field in RAW_JOINT_SERIES
+            "arm_qpos": self.reader["arm_qpos"][:self.frame_count],
+            "hand_qpos": self.reader["hand_qpos"][:self.frame_count],
+            "action_arm_joint_target": targets[:, :ARM_DOF],
+            "action_hand_joint_target": targets[:, ARM_DOF:],
         }
 
         contact = self.reader["hand_contact"][: self.frame_count]
@@ -187,15 +167,37 @@ class EpisodeVisualizer:
 
         return state
 
-    def log_recording_data(self, series: list[tuple[str, np.ndarray, tuple[str, ...]]]) -> None:
+    def log_recording_data(self, timing: np.ndarray) -> dict[str, list[str]]:
         steps = np.arange(self.frame_count)
-        indexes = [
-            self.rr.TimeSequenceColumn("step", steps),
-            self.rr.TimeNanosColumn("time", self.time_ns),
-        ]
-        for path, values, labels in series:
-            log_series(path, values, labels=labels, indexes=indexes)
+        groups: dict[str, list[str]] = {}
+        force_labels = tuple(f"{axis} (SDK / 255)" for axis in ("Fx", "Fy", "Fz"))
+        finger_labels = tuple(f"{finger} (SDK / 255)" for finger in TACTILE_FINGER_ORDER.split(","))
+        for group, field, clock, labels in (
+            ("State", "arm_qpos", None, None),
+            ("State", "hand_qpos", None, None),
+            ("Action", "action_arm_joint_target", "action_arm_publish_ns", None),
+            ("Action", "action_hand_joint_target", "action_hand_sdk_reply_ns", None),
+            ("Contact Force", "hand_contact_mag", None, finger_labels),
+            ("Contact Force", "hand_force_thumb", None, force_labels),
+            ("Contact Force", "hand_force_index", None, force_labels),
+        ):
+            path = f"{'action' if clock else 'state'}/{field}"
+            groups.setdefault(group, []).append(path)
+            values = self.state[field]
+            row_ids, times = steps, self.time_ns
+            if clock:
+                stamps = timing[clock]
+                submitted = stamps != 0
+                if not submitted.any():
+                    continue
+                row_ids, values = steps[submitted], values[submitted]
+                times = stamps[submitted] - timing["observation_ns"][0]
+            log_series(path, values, labels=labels or tuple(map(str, range(values.shape[1]))), indexes=[
+                self.rr.TimeSequenceColumn("step", row_ids),
+                self.rr.TimeNanosColumn("time", times),
+            ])
         log_camera_geometry(self.camera_model.color, self.T_xarm_base_from_color)
+        return groups
 
     def log_step(self, step_idx: int, rgb: np.ndarray) -> None:
         self.rr.set_time_sequence("step", step_idx)

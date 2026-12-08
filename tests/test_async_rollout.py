@@ -69,9 +69,13 @@ def rollout_setup(monkeypatch, request):
     )
     build = Mock(side_effect=lambda rows: rows)
     worker = PolicyWorker(None, build_observation=build)
-    worker.model = Mock()
+    worker.model = Mock(info=info)
     robot = Mock(hand_feedback_pending=False)
-    robot.send_action.side_effect = lambda *args, **kwargs: clock()
+    def submit(command, **kwargs):
+        robot.last_submission = Mock(stage="complete", command=command, action_timing=(clock(), clock()))
+        return clock()
+
+    robot.send_action.side_effect = submit
     observations = Mock(needs=ObservationNeeds())
     observations.project.side_effect = lambda row: row.control_timestamp_ns
     roll = Rollout(
@@ -509,9 +513,13 @@ def test_hand_limits_at_submission(session, excess):
         lower[2] - excess
     )  # The experimental thumb limit is inside the rated range.
     action[:, 8] = upper[1] + excess
-    s.roll.model.model.predict.return_value = action
-    s.executor.finish()
-    s.tick(1)
+    if not np.isfinite(excess):
+        # Exercise the physical target boundary directly; worker rejection is tested separately.
+        assert s.roll.prepare_command(action[0], s.roll.robot.read_state()) is None
+    else:
+        s.roll.model.model.predict.return_value = action
+        s.executor.finish()
+        s.tick(1)
     if 0 <= excess <= MODEL_HAND_ROUNDOFF_RAD:
         hand = s.roll.robot.send_action.call_args.args[0].hand_qpos
         assert hand[2] == lower[2] and hand[1] == upper[1]
@@ -519,3 +527,27 @@ def test_hand_limits_at_submission(session, excess):
     else:
         assert s.roll.finished
         s.roll.robot.send_action.assert_not_called()
+
+
+@pytest.mark.parametrize("actions", [
+    np.zeros(19), np.zeros((1, 8, 19)), np.zeros((8, 18)), np.zeros((7, 19)),
+    np.full((8, 19), np.nan), np.full((8, 19), np.inf), np.full((8, 19), -np.inf),
+    np.full((8, 19), "0"), np.zeros((8, 19), complex), np.zeros((8, 19), bool),
+])
+def test_invalid_prediction_raises_before_scheduler_or_submission(session, actions):
+    s = session
+    s.roll.scheduler.receive = Mock()
+    s.roll.model.model.predict.return_value = actions
+    s.executor.finish()
+    with pytest.raises(ValueError, match="shape|numeric|Nonfinite"):
+        s.tick(1)
+    s.roll.scheduler.receive.assert_not_called()
+    s.roll.robot.send_action.assert_not_called()
+
+
+def test_valid_prediction_preserves_array(session):
+    actions = np.ones((8, 19), dtype=np.float64)
+    worker = session.roll.model
+    worker.model.predict.return_value = actions
+    session.executor.finish()
+    assert worker.poll().result()[0] is actions

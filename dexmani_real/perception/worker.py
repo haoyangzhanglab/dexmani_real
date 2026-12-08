@@ -5,6 +5,8 @@ from __future__ import annotations
 import time
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
+
 from dexmani_real.config.perception import PointCloudConfig
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.perception.pointcloud import PointCloudProcessor
@@ -35,6 +37,7 @@ def run_pointcloud_worker(
     pointcloud_ring = cast("SharedRing", shared.pointcloud_ring)
     publish_rgb = "rgb" in pointcloud_ring.field_names
 
+    empty_cloud = np.full((pointcloud.num_points, 6), np.nan, dtype=np.float32)
     while shared.is_running.value:
         if camera_ring.latest_sequence <= last_camera_sequence:
             time.sleep(IDLE_POLL_S)
@@ -48,11 +51,11 @@ def run_pointcloud_worker(
         last_camera_sequence = camera_sequence
 
         cloud = processor.process(data["depth"], data["rgb"])
-        if not len(cloud):
-            continue
+        valid = len(cloud) > 0
         pointcloud_ring.write(
             source_camera_sequence=camera_sequence,
             timestamp_ns=data["timestamp_ns"],
-            point_cloud=cloud,
+            valid=valid,
+            point_cloud=cloud if valid else empty_cloud,
             **({"rgb": data["rgb"]} if publish_rgb else {}),
         )

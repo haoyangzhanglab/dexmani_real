@@ -20,7 +20,9 @@ from dexmani_real.geometry.camera import (
 )
 from dexmani_real.geometry.pose import ROTATION_ATOL, validate_rigid_transform
 from dexmani_real.robot.model import (
+    ARM_DOF,
     ARM_JOINT_SHAPE,
+    HAND_DOF,
     HAND_JOINT_SHAPE,
     HAND_TACTILE_FORCE_SHAPE,
     HAND_TACTILE_SUM_SHAPE,
@@ -43,7 +45,10 @@ class RawDataError(ValueError):
     """输入 Raw 不满足完整示教的数据契约。"""
 
 
-ARM_ACTION_SEMANTICS = "q_goal_confirmed_submission"
+ACTION_SEMANTICS = {
+    "arm_action_semantics": "q_goal_mailbox_published",
+    "hand_action_semantics": "q_goal_sdk_write_acknowledged",
+}
 ACTION_TARGET_FIELDS = ("action_arm_joint_target", "action_hand_joint_target")
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 
@@ -88,6 +93,8 @@ TIMING_ROW_DTYPE = np.dtype(
             "tactile_dense_ns",
             "camera_ns",
             "camera_sequence",
+            "action_arm_publish_ns",
+            "action_hand_sdk_reply_ns",
         )
     ]
 )
@@ -130,7 +137,7 @@ def encode_raw_row(row, submitted_command):
     }
 
 
-def encode_timing_row(row):
+def encode_timing_row(row, action_timing):
     hand = row.hand
     return (
         int(row.observation_timestamp_ns),
@@ -141,6 +148,7 @@ def encode_timing_row(row):
         int(hand["tactile_dense_timestamp_ns"][0].min()),
         int(row.camera["timestamp_ns"]),
         int(row.camera["ring_sequence"]),
+        *action_timing,
     )
 
 
@@ -297,7 +305,7 @@ class RawWriter:
         self.meta.attrs.update(
             termination_reason="recording_incomplete",
             control_hz=self.control_hz,
-            arm_action_semantics=ARM_ACTION_SEMANTICS,
+            **ACTION_SEMANTICS,
             joint_units="rad",
             arm_joint_names=json.dumps(XARM7_JOINT_NAMES),
             hand_joint_names=json.dumps(XHAND_SDK_JOINT_NAMES),
@@ -350,12 +358,19 @@ class RawWriter:
         )
         self.video.open()
 
-    def append_frame(self, row, submitted_command, segment_start: bool):
+    def append_frame(self, row, submitted_command, segment_start: bool, action_timing: tuple[int, int]):
         values = encode_raw_row(row, submitted_command)
         if "vr_landmarks" in self.datasets:
             values.update({name: row.vr[name.removeprefix("vr_")] for name in VR_DATASET_SPECS})
         rgb, depth = row.camera["rgb"], row.camera["depth"]
-        timing = encode_timing_row(row)
+        if submitted_command is None:
+            if action_timing != (0, 0):
+                raise ValueError("Raw observation without a command has submission timing")
+        else:
+            publish, reply = action_timing
+            if publish <= 0 or not row.observation_timestamp_ns <= publish <= reply:
+                raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
+        timing = encode_timing_row(row, action_timing)
         values["depth"] = depth
         for name, array in self.arrays.items():
             array[self.buffered] = values[name]
@@ -548,7 +563,11 @@ class RawReader:
         """读取所选时间行，校验指定来源。请求相机时间时同时校验来源序列。"""
         rows = self["timing/rows"][:stop]
         control, observation = rows["control_ns"], rows["observation_ns"]
+        arm_publish, hand_reply = rows["action_arm_publish_ns"], rows["action_hand_sdk_reply_ns"]
         for bad, detail, offset in (
+            ((arm_publish == 0) != (hand_reply == 0), "incomplete_action_timing", 0),
+            ((arm_publish != 0) & (arm_publish < observation), "action_before_observation", 0),
+            (hand_reply < arm_publish, "hand_reply_before_arm_publication", 0),
             ((control < 0) | (observation < control), "invalid_control_or_observation_clock", 0),
             (np.diff(control) <= 0, "control_clock_not_increasing", 1),
             (observation[1:] <= observation[:-1], "observation_clock_not_increasing", 1),
@@ -571,6 +590,21 @@ class RawReader:
                 source = "camera sequence or timestamp" if key == "camera_ns" else f"source timestamp: {key}"
                 raise RawDataError(f"Raw {self.path}: invalid {source} at row {indices[0]}")
         return rows
+
+    def read_action_targets(self, timing: np.ndarray, *, start: int = 0, stop: int | None = None) -> np.ndarray:
+        """按已校验的时间表读取连续行，核对完整提交与全 NaN 目标。"""
+        submitted = timing["action_arm_publish_ns"][start:stop] != 0
+        targets = np.empty((len(submitted), ARM_DOF + HAND_DOF), dtype=np.float64)
+        arm, hand = (self[name] for name in ACTION_TARGET_FIELDS)
+        if len(targets):
+            rows = np.s_[start:start + len(targets)]
+            arm.read_direct(targets, source_sel=rows, dest_sel=np.s_[:, :ARM_DOF])
+            hand.read_direct(targets, source_sel=rows, dest_sel=np.s_[:, ARM_DOF:])
+        valid = np.where(submitted, np.isfinite(targets).all(axis=1), np.isnan(targets).all(axis=1))
+        bad = np.flatnonzero(~valid)
+        if bad.size:
+            raise RawDataError(f"Raw joint targets disagree with submission timing at row {start + bad[0]}")
+        return targets
 
     @property
     def segment_starts(self) -> np.ndarray:
@@ -598,11 +632,11 @@ class RawReader:
                 self.validate_joint_metadata("arm", XARM7_JOINT_NAMES)
             elif name in {"hand_qpos", "action_hand_joint_target"}:
                 self.validate_joint_metadata("hand", XHAND_SDK_JOINT_NAMES)
-            if (
-                name in ACTION_TARGET_FIELDS
-                and self.meta["arm_action_semantics"] != ARM_ACTION_SEMANTICS
-            ):
-                raise RawDataError(f"Raw arm_action_semantics: expected {ARM_ACTION_SEMANTICS}")
+            if name in ACTION_TARGET_FIELDS:
+                key = "arm_action_semantics" if name == "action_arm_joint_target" else "hand_action_semantics"
+                expected_semantics = ACTION_SEMANTICS[key]
+                if self.meta.get(key) != expected_semantics:
+                    raise RawDataError(f"Raw {key}: expected {expected_semantics}, got {self.meta.get(key)!r}")
             array = self.data_file[name]
             import h5py
             if not isinstance(array, h5py.Dataset):

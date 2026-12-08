@@ -85,6 +85,7 @@ def test_submission_home_and_close(session):
     published = robot.send_action(target, expires_ns=after(0.15))
     submission = robot.last_submission
     write, = submission.hand_writes
+    assert submission.action_timing == (published, write.reply_ns)
     assert before <= published <= robot.hand.io.writes[0].started_ns <= write.reply_ns <= submission.hand_deadline_ns
     assert submission.outcome == "complete_submission" and submission.hand_confirmed and write.return_code == 0
     np.testing.assert_array_equal(bus.target, target.hand_qpos)
@@ -138,12 +139,14 @@ def test_crc_retry_and_original_sdk_error(session):
     writes = robot.last_submission.hand_writes
     assert [w.return_code for w in writes] == [COMMUNICATION_CRC_ERROR_CODE, 0]
     assert writes[1].reply_ns > writes[0].reply_ns
+    assert robot.last_submission.action_timing[1] == writes[1].reply_ns
     assert robot.hand.crc_counts["write_recoveries"] == 1
     bus.mode.value = b"write_error"
     with pytest.raises(XHandError) as fault:
         robot.send_action(command(robot), expires_ns=after(0.15))
     assert (fault.value.operation, fault.value.code, fault.value.message) == ("send", 4243, "fake SDK code 4243")
     assert robot.last_submission.hand_writes[0].return_code == 4243 and not robot.last_submission.hand_confirmed
+    assert robot.last_submission.action_timing[1] == 0
     assert robot.hand_feedback_pending
     assert robot.hand.crc_counts["unconfirmed_writes"] == 1
 

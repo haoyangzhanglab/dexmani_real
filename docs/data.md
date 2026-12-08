@@ -10,6 +10,17 @@
 | `policy_rollout` | 使用 `--record-raw` 时，每个连续段从首次完整提交臂手目标的观测开始记录。段内没有新提交的行，动作字段为 NaN。 |
 | `dagger_intervention` | 仅记录人工控制时完整提交的臂手目标及对应观测，含 VR 输入。整轮没有专家动作时不保留 Raw。 |
 
+**动作时间与语义。** `timing/rows` 的两个动作时间均使用主机单调时钟，单位为 ns。
+
+| 时间字段 | 对应元数据 | 记录事件 |
+| --- | --- | --- |
+| `action_arm_publish_ns` | `arm_action_semantics=q_goal_mailbox_published` | xArm 目标成功发布到邮箱。新目标可覆盖尚未被伺服线程消费的目标。 |
+| `action_hand_sdk_reply_ns` | `hand_action_semantics=q_goal_sdk_write_acknowledged` | XHand 最后一次成功 SDK 写入的回执。实际关节位置见反馈字段。 |
+
+完整提交行满足 `observation_ns <= action_arm_publish_ns <= action_hand_sdk_reply_ns`。段内无新提交时，两个动作时间均为零，两组目标均为 NaN。重发目标使用本次提交时间。导出 `action` 或 `action_ee` 时，Zarr 根属性保留两个设备的动作语义，并以 `action_semantics=held_accepted_joint_target` 标记段内保持规则。
+
+使用 `scripts/visualize_episode.py` 查看 Raw 时，动作曲线分别按邮箱发布时间和 SDK 回执时间绘制，时间零点取首行观测时刻。横轴切换到 `step` 可查看动作对应的原始行号。段内无提交的行只显示观测。
+
 **VR 时间与序号。** `vr_sequence_id` 标识主机发布的一条组合观测。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识其中的右腕包和关键点包。两路独立更新，复用一个包时沿用其序号和接收时刻。接收时间来自主机单调时钟，`vr_recv_ts_ns` 取两路中的较早值。头显的光学采样时刻未知。
 
 ## 导出训练数据

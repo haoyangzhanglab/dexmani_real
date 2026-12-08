@@ -10,6 +10,7 @@ import numpy as np
 
 from dexmani_real.data.raw import RawReader
 from dexmani_real.robot.commands import validate_arm_target, validate_hand_target
+from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.robot.system import (
     validate_robot_config,
     validate_xhand_target_rate,
@@ -36,7 +37,7 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
     if not runtime.hand.enabled:
         raise ValueError("replay requires XHand")
     with RawReader(episode_path) as reader:
-        reader.read_timing()
+        timing = reader.read_timing()
         starts = reader.segment_starts
         if not len(starts):
             raise ValueError("replay requires nonempty targets")
@@ -53,8 +54,8 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
         hz = reader.control_hz
         validate_xhand_target_rate(hz)
         # RawReader 检查绝对目标语义、关节顺序、单位及行形状。
-        arm = reader["action_arm_joint_target"][start:end]
-        hand = reader["action_hand_joint_target"][start:end]
+        targets = reader.read_action_targets(timing, start=start, stop=end)
+        arm, hand = targets[:, :ARM_DOF], targets[:, ARM_DOF:]
         for name, targets, validate, lower, upper in (
             ("arm", arm, validate_arm_target, runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
             ("hand", hand, validate_hand_target, runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad),

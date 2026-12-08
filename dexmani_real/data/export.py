@@ -21,6 +21,7 @@ from dexmani_real.config.perception import (
     PointCloudConfig,
 )
 from dexmani_real.data.raw import (
+    ACTION_SEMANTICS,
     ACTION_TARGET_FIELDS,
     RawDataError,
     RawReader,
@@ -277,18 +278,10 @@ def raw_input():
         raise
 
 
-def held_joint_targets(reader, boundaries):
+def held_joint_targets(reader, boundaries, timing):
     """使用最近一次完整提交的目标，保留 float64 以供动作 FK。"""
-    arm, hand = (reader[name] for name in ACTION_TARGET_FIELDS)
-    targets = np.empty((reader.num_frames, ARM_DOF + HAND_DOF), dtype=np.float64)
-    arm.read_direct(targets, dest_sel=np.s_[:, :ARM_DOF])
-    hand.read_direct(targets, dest_sel=np.s_[:, ARM_DOF:])
-    accepted = np.isfinite(targets).all(axis=1)
-    missing = np.isnan(targets).all(axis=1)
-    invalid = np.flatnonzero(~(accepted | missing))
-    if len(invalid):
-        raise RawDataError(f"Raw joint targets must be all finite or all NaN at row {invalid[0]}")
-
+    targets = reader.read_action_targets(timing)
+    missing = timing["action_arm_publish_ns"] == 0
     for start, end in pairwise(boundaries):
         absent = missing[start:end]
         if absent[0]:
@@ -314,7 +307,7 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
         timing = reader.read_timing(source_clocks=clocks)
         # 只保留序号列，避免其视图在整个导出期间持有完整的结构化时间表。
         camera_sequences = timing["camera_sequence"].copy() if "point_cloud" in fields else None
-        action_targets = held_joint_targets(reader, boundaries) if include_actions else None
+        action_targets = held_joint_targets(reader, boundaries, timing) if include_actions else None
         return action_targets, export_camera(reader, fields), camera_sequences, boundaries, reader.control_hz
 
 
@@ -447,7 +440,7 @@ def create_store(store, camera, *, specs, control_hz, task_name):
     if {"finger_tactile_force", "taxel_tactile_force"}.intersection(fields):
         root.attrs["tactile_scale_divisor"] = XHAND_TACTILE_SCALE_DIVISOR
     if {"action", "action_ee"}.intersection(fields):
-        root.attrs["action_semantics"] = "held_accepted_joint_target"
+        root.attrs.update(action_semantics="held_accepted_joint_target", **ACTION_SEMANTICS)
     if "fingertip_xyz" in fields:
         root.attrs["fingertip_link_names"] = list(XHAND_FINGERTIP_LINK_NAMES)
     if {"rgb", "depth"}.intersection(fields):

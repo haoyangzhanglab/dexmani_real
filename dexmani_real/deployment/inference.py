@@ -7,8 +7,9 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
+
 if TYPE_CHECKING:
-    import numpy as np
     from dexmani_policy.deployment import PolicyRuntime
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
@@ -60,9 +61,17 @@ class PolicyWorker:
         started_ns = time.monotonic_ns()
         try:
             observation = self.build_observation(rows)
+            model = cast("PolicyRuntime", self.model)
             if reset_episode:
-                cast("PolicyRuntime", self.model).reset_episode()
-            actions = cast("PolicyRuntime", self.model).predict(observation, **kwargs)
+                model.reset_episode()
+            actions = np.asarray(model.predict(observation, **kwargs))
+            expected = (model.info.future_steps, model.info.control_action_dim)
+            if actions.shape != expected:
+                raise ValueError(f"Policy action shape: expected {expected}, got {actions.shape}")
+            if actions.dtype.kind not in "fiu":
+                raise ValueError(f"Policy actions require a real numeric dtype, got {actions.dtype}")
+            if not np.isfinite(actions).all():
+                raise ValueError("Nonfinite policy actions")
         finally:
             finished_ns = time.monotonic_ns()
             durations_ns.append(finished_ns - started_ns)

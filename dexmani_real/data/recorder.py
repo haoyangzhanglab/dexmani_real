@@ -13,7 +13,7 @@ from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, Literal
 
 from dexmani_real.data.raw import RawWriter, camera_metadata, validate_task_label
-from dexmani_real.robot.commands import RobotCommand
+from dexmani_real.robot.commands import CommandSubmission, RobotCommand
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.utils.io import publish, write_json
 from dexmani_real.utils.log import error_detail
@@ -90,7 +90,7 @@ class EpisodeRecorder:
         self.data_dir = Path(data_dir)
         self.control_hz = float(control_hz)
         self.thread: threading.Thread | None = None
-        self.queue: Queue[tuple[Observation, RobotCommand | None, bool]] = Queue(maxsize=16)
+        self.queue: Queue[tuple[Observation, RobotCommand | None, bool, tuple[int, int]]] = Queue(maxsize=16)
         self.ready = threading.Event()
         self._writer_done = threading.Event()
         self._errors: list[tuple[str, BaseException]] = []
@@ -234,16 +234,22 @@ class EpisodeRecorder:
         self.check_error()
 
     def append(
-        self, row: Observation, submitted_command: RobotCommand | None = None, *, quality_issue: str | None = None,
+        self, row: Observation, submission: CommandSubmission | None = None, *, quality_issue: str | None = None,
     ) -> str | None:
         """接纳观测和已完整提交的目标。质量拒绝或队列满时返回终段原因。"""
         self.check_error()
         if quality_issue is None:
-            if self.pending_segment_start and submitted_command is None:
-                return None
+            if submission is None:
+                if self.pending_segment_start:
+                    return None
+                command, timing = None, (0, 0)
+            else:
+                if submission.stage != "complete":
+                    raise ValueError("Raw action requires a completed submission")
+                command, timing = submission.command, submission.action_timing
             # 数组已脱离共享缓冲，入队后生产者不再修改。
             try:
-                self.queue.put_nowait((row, submitted_command, self.pending_segment_start))
+                self.queue.put_nowait((row, command, self.pending_segment_start, timing))
             except Full:
                 quality_issue = "recording_queue_full"
             else:

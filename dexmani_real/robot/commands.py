@@ -58,6 +58,12 @@ class CommandSubmission:
     message: str | None = None
 
     @property
+    def action_timing(self) -> tuple[int, int]:
+        """Host timestamps of the mailbox publication and the confirmed SDK write."""
+        reply = self.hand_writes[-1].reply_ns if self.hand_confirmed and self.hand_writes else None
+        return self.arm_published_ns or 0, reply or 0
+
+    @property
     def arm_status(self) -> str | None:
         if self.arm_publication_uncertain:
             return None

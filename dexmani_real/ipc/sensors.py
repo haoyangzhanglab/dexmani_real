@@ -38,6 +38,7 @@ def pointcloud_dtype(num_points: int, rgb_dtype: np.dtype | None) -> np.dtype:
     fields: list[tuple] = [
         ("source_camera_sequence", "<u8"),
         ("timestamp_ns", "<u8"),
+        ("valid", "?"),
         ("point_cloud", "<f4", (num_points, 6)),
     ]
     if rgb_dtype is not None:

@@ -33,7 +33,11 @@ class DaggerRecoveryTests(unittest.TestCase):
         runtime = RealConfig(execution=ExecutionConfig(control_dt_s=0.05, action_steps=4))
         robot = Mock(hand_feedback_pending=False)
         robot.read_state.side_effect = self.observation
-        robot.send_action.side_effect = lambda *args, **kwargs: self.now
+        def submit(command, **kwargs):
+            robot.last_submission = Mock(stage="complete", command=command, action_timing=(self.now, self.now + 3))
+            return self.now
+
+        robot.send_action.side_effect = submit
         controller = Mock(config=runtime.teleop)
         controller.hand_retargeter.anchor_step.return_value = np.zeros(12)
         controller.compute_target.return_value.action = ActionResult(np.zeros(7), np.zeros(12))
@@ -333,8 +337,9 @@ class DaggerRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "controller commit failed"):
             for _ in range(12):
                 self.tick()
-        row, command, segment_start = roll.recording.recorder.queue.get_nowait()
+        row, command, segment_start, timing = roll.recording.recorder.queue.get_nowait()
         self.assertEqual(row.control_timestamp_ns, self.now)
+        self.assertEqual(timing, (self.now, self.now + 3))
         self.assertIs(command, roll.robot.send_action.call_args.args[0])
         self.assertTrue(segment_start)
 

@@ -339,10 +339,10 @@ class PolicySession:
                 self.process_context, self.runtime.camera, self.camera_calibration_path, may_start=self.startup_allowed,
                 load_extrinsics=load_extrinsics,
             )
+            self.observations.configure_camera(self.camera_snapshot)
             if not (needs.camera_worker or self.record_raw):
                 self.sensors.shutdown(self.runtime_state.motion)
                 self.sensors.channels = None
-        self.observations.configure_camera(self.camera_snapshot)
         if needs.hoi:
             from dexmani_real.perception.hoi_worker import run_hoi_worker
 

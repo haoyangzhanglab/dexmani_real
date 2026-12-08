@@ -49,9 +49,9 @@ class Observation:
     vr: dict | None
     point_cloud: np.ndarray | None
     observation_timestamp_ns: int
-    pointcloud_timestamp_ns: int | None = None
     control_timestamp_ns: int = -1
     hoi: dict | None = None
+    pointcloud_valid: bool | None = None
 
 
 def read_observation(
@@ -69,22 +69,25 @@ def read_observation(
         )
     elif needs.point_cloud:
         cloud_fields = ("point_cloud", *camera_fields) if include_visual_payloads else ()
-        cloud_result = channels.pointcloud_ring.read(
-            fields=("timestamp_ns", "source_camera_sequence", *cloud_fields),
+        ring = channels.pointcloud_ring
+        latest = ring.latest_sequence
+        cloud_result = ring.read(
+            fields=("valid", "timestamp_ns", "source_camera_sequence", *cloud_fields),
         )
-        cloud = cloud_result[0] if cloud_result is not None else None
+        # 复制竞争时 Ring 可退回旧快照；它不能代表已发布的新处理状态。
+        if cloud_result is not None and cloud_result[1] >= latest:
+            cloud = cloud_result[0]
     camera = None
-    if needs.camera_fields:
-        if needs.hoi or needs.point_cloud:
-            source = hoi if needs.hoi else cloud
-            if source is not None:
-                camera = {
-                    "timestamp_ns": int(source["timestamp_ns"]),
-                    "ring_sequence": int(source["source_camera_sequence"]),
-                    **{name: source[name] for name in camera_fields},
-                }
-        else:
-            camera = read_camera_frame(channels, fields=camera_fields)
+    if needs.point_cloud or needs.hoi:
+        source = hoi if needs.hoi else cloud
+        if source is not None:
+            camera = {
+                "timestamp_ns": int(source["timestamp_ns"]),
+                "ring_sequence": int(source["source_camera_sequence"]),
+                **{name: source[name] for name in camera_fields},
+            }
+    elif needs.camera_fields:
+        camera = read_camera_frame(channels, fields=camera_fields)
     vr_result = channels.vr_ring.read() if needs.vr else None
     observed_ns = time.monotonic_ns()
     hand = expire_tactile(state.hand, max_age_s=robot.hand_config.tactile_max_age_s, now_ns=observed_ns)
@@ -94,10 +97,10 @@ def read_observation(
         hoi=hoi,
         camera=camera,
         vr=dict(vr_result[0], sequence_id=vr_result[1]) if vr_result is not None else None,
-        point_cloud=cloud["point_cloud"] if cloud is not None and include_visual_payloads else None,
+        pointcloud_valid=bool(cloud["valid"]) if cloud is not None else None,
+        point_cloud=cloud["point_cloud"] if cloud is not None and cloud["valid"] and include_visual_payloads else None,
         observation_timestamp_ns=observed_ns,
         control_timestamp_ns=control_ns,
-        pointcloud_timestamp_ns=int(cloud["timestamp_ns"]) if cloud is not None else None,
     )
 
 
@@ -143,9 +146,11 @@ def check_observation(row, runtime, needs, *, now_ns=None):
     if needs.hoi:
         issues.extend(_hoi_issues(row.hoi, runtime, now))
     elif needs.point_cloud:
-        if row.pointcloud_timestamp_ns is None:
+        if row.pointcloud_valid is None:
             issues.append("pointcloud_unavailable")
-        elif not sample_is_fresh(row.pointcloud_timestamp_ns, runtime.camera.max_frame_age_s, now):
+        elif not row.pointcloud_valid:
+            issues.append("pointcloud_invalid")
+        elif not sample_is_fresh(row.camera["timestamp_ns"], runtime.camera.max_frame_age_s, now):
             issues.append("pointcloud_stale")
     elif needs.camera_fields:
         if row.camera is None:

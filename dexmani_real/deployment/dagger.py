@@ -402,7 +402,7 @@ class DaggerRollout(Rollout):
         command = RobotCommand(result.arm_qpos, result.hand_qpos)
         published = self._submit_action(command, expires_ns=expires)
         submit_end_ns = time.monotonic_ns()
-        issue = self._recorder.append(row, command)
+        issue = self._recorder.append(row, self.robot.last_submission)
         if issue is not None:
             self.stop(issue)
             return

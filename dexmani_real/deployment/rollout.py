@@ -233,7 +233,7 @@ class Rollout:
             observed_ns = time.monotonic_ns()
             hand = expire_tactile(row.hand, max_age_s=self.runtime.hand.tactile_max_age_s, now_ns=observed_ns)
             raw = replace(
-                row, hand=hand, camera=camera, point_cloud=None, pointcloud_timestamp_ns=None,
+                row, hand=hand, camera=camera, point_cloud=None, pointcloud_valid=None,
                 hoi=None, observation_timestamp_ns=observed_ns,
             )
         return row, raw
@@ -618,7 +618,7 @@ class Rollout:
                 return
         row, raw = self.sample_observation()
         quality_issue = self.recording_issue(raw) if recorder is not None else None
-        submitted_command = None
+        submission = None
 
         def append_row():
             if not self.record_policy_rows:
@@ -626,8 +626,8 @@ class Rollout:
             still_running = (
                 self.state == "RUNNING" and not self.finished and not self.runtime_state.motion.stop_signal.is_set()
             )
-            if recorder is not None and (submitted_command is not None or quality_issue is not None or still_running):
-                issue = recorder.append(raw, submitted_command, quality_issue=quality_issue)
+            if recorder is not None and (submission is not None or quality_issue is not None or still_running):
+                issue = recorder.append(raw, submission, quality_issue=quality_issue)
                 if issue is not None:
                     self.stop(issue)
 
@@ -660,7 +660,7 @@ class Rollout:
                     return
                 expires_ns = min(deadline_ns, now + COMMAND_LEASE_NS)
                 arm_published_ns = self._submit_action(command, expires_ns=expires_ns)
-                submitted_command = command
+                submission = self.robot.last_submission
                 if self.duration_expired():
                     return
                 if anchor is not None:
