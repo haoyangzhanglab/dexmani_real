@@ -46,7 +46,7 @@ def rollout_setup(monkeypatch, request):
         "dexmani_real.deployment.inference.ThreadPoolExecutor",
         lambda **kwargs: executor,
     )
-    steps, prefetch = getattr(request, "param", (3, 1))
+    mode, steps, prefetch = getattr(request, "param", ("async", 3, 1))
     info = SimpleNamespace(
         control_dt_s=0.05,
         n_action_steps=steps,
@@ -58,7 +58,7 @@ def rollout_setup(monkeypatch, request):
     )
     cfg = resolve_deployment_config(
         info,
-        RealConfig(execution=ExecutionConfig(mode="async", prefetch_steps=prefetch)),
+        RealConfig(execution=ExecutionConfig(mode=mode, prefetch_steps=prefetch)),
     )
     mapper = ActionMapper.for_mode(
         "joint",
@@ -147,10 +147,10 @@ def session(rollout_setup):
 @pytest.mark.parametrize(
     "rollout_setup, prefetch, handoffs",
     [
-        ((8, None), 4, (8, 12, 16, 20, 24)),
-        ((5, None), 4, (6, 10, 14, 18, 22)),
-        ((3, None), 3, (4, 7, 10, 13, 16)),
-        ((8, 2), 2, (8, 14, 20, 26, 32)),
+        (("async", 8, None), 4, (8, 12, 16, 20, 24)),
+        (("async", 5, None), 4, (6, 10, 14, 18, 22)),
+        (("async", 3, None), 3, (4, 7, 10, 13, 16)),
+        (("async", 8, 2), 2, (8, 14, 20, 26, 32)),
     ],
     indirect=["rollout_setup"],
 )
@@ -182,7 +182,7 @@ def test_continuous_handoff_needs_no_hold(session, prefetch, handoffs):
     s.roll.model.model.reset_episode.assert_called_once()
 
 
-@pytest.mark.parametrize("rollout_setup", [(3, 2)], indirect=True)
+@pytest.mark.parametrize("rollout_setup", [("async", 3, 2)], indirect=True)
 def test_observation_work_crossing_handoff_can_use_a_ready_prediction(session):
     s = session
     s.complete(0)
@@ -378,7 +378,7 @@ def test_mapping_that_crosses_handoff_never_submits_old_action(session):
 
 
 @pytest.mark.parametrize("stage, request_slot", [("observation", 3), ("mapping", 2)])
-@pytest.mark.parametrize("rollout_setup", [(3, 2)], indirect=True)
+@pytest.mark.parametrize("rollout_setup", [("async", 3, 2)], indirect=True)
 def test_async_overrun_within_window_skips_elapsed_action(
     session, monkeypatch, stage, request_slot
 ):
@@ -551,3 +551,97 @@ def test_valid_prediction_preserves_array(session):
     worker.model.predict.return_value = actions
     session.executor.finish()
     assert worker.poll().result()[0] is actions
+
+
+@pytest.mark.parametrize("rollout_setup", [("sync", 8, None)], indirect=True)
+def test_two_sync_chunks_bridge_inference_with_only_the_last_arm_target(session):
+    s = session
+    s.tick(2)
+    s.complete(0)
+    for slot in range(3, 11):
+        s.tick(slot)
+        kwargs = s.roll.robot.send_action.call_args.kwargs
+        assert kwargs["expires_ns"] == s.roll.scheduler.started_ns + 11 * s.roll.scheduler.dt_ns
+        if slot < 10:
+            assert kwargs["arm_expires_ns"] == kwargs["expires_ns"]
+    s.tick(11)
+    assert kwargs["arm_expires_ns"] == s.roll.scheduler.query.deadline_ns
+    s.tick(13)
+    s.complete(20)
+    for slot in range(14, 22):
+        s.tick(slot)
+    assert s.targets() == [*range(8), *range(20, 28)]
+    assert not s.roll.finished
+
+
+@pytest.mark.parametrize("rollout_setup", [("sync", 2, None)], indirect=True)
+def test_unconfirmed_sync_submission_does_not_consume_last_action(session):
+    s = session
+    s.complete(0)
+    s.tick(1)
+    plan = s.roll.scheduler.plan
+    assert plan.cursor == 1
+    s.roll.robot.send_action.side_effect = HandCommandUnconfirmed("missing hand acknowledgement")
+    s.tick(2)
+    assert plan.cursor == 1 and s.roll.finished
+    assert s.roll.result.termination_details == "missing hand acknowledgement"
+
+
+def test_pending_between_slots_brakes_and_retires_inflight_prediction(session):
+    s = session
+    s.complete(0)
+    for slot in (1, 2, 3):
+        s.tick(slot)
+    robot = s.roll.robot
+    robot.hand_feedback_pending = True
+    s.clock.return_value += 1
+    s.roll.step()
+    assert s.roll.state == "RESUMING" and s.targets() == [1, 2, 3, None]
+    assert not s.roll.history and s.roll.scheduler.query is None
+    s.complete(40)
+    s.tick(4)
+    robot.hold_hand.assert_not_called()
+    assert s.targets() == [1, 2, 3, None]
+    robot.hand_feedback_pending = False
+    s.tick(5)
+    robot.hold_hand.assert_called_once_with(check_abort=s.roll.check_motion)
+    assert s.roll.state == "RESUMING"
+    s.complete(20)
+    assert s.build.call_args.args[0] == (s.clock(),) * 3
+    s.tick(6)
+    assert s.targets() == [1, 2, 3, None, 21] and s.roll.state == "RUNNING"
+
+
+@pytest.mark.parametrize("rollout_setup", [("sync", 1, None)], indirect=True)
+def test_last_arm_target_respects_two_second_lease(rollout_setup):
+    s = rollout_setup
+    scheduler = s.roll.scheduler
+    scheduler.dt_ns = 230_000_000
+    scheduler.started_ns = s.clock()
+    s.tick(0)
+    s.complete(0)
+    s.tick(1)
+    args = s.roll.robot.send_action.call_args.kwargs
+    assert args["expires_ns"] == s.clock() + 8 * scheduler.dt_ns
+    assert args["arm_expires_ns"] == s.clock() + 2_000_000_000
+
+
+def test_second_feedback_interruption_discards_resuming_query(session):
+    s = session
+    robot = s.roll.robot
+    robot.hand_feedback_pending = True
+    s.roll.step()
+    s.complete(0)
+    robot.hand_feedback_pending = False
+    s.tick(1)
+    assert s.roll.state == "RESUMING" and s.roll.scheduler.query is not None
+    robot.hand_feedback_pending = True
+    s.roll.step()
+    s.complete(20)
+    assert s.roll.scheduler.query is None
+    robot.hand_feedback_pending = False
+    s.tick(2)
+    s.complete(40)
+    s.tick(3)
+    assert robot.hold_hand.call_count == 2
+    assert s.targets() == [None, 41]

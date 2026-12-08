@@ -151,7 +151,7 @@ class XHandCRC(ctypes.Structure):
     """Single-writer counters, readable while the next SDK call is blocked."""
 
     _counts = ("read_errors", "write_errors", "read_recoveries", "write_recoveries")
-    _fields_ = [(name, ctypes.c_int64) for name in (*_counts, "consecutive_read_crc")]
+    _fields_ = [(name, ctypes.c_int64) for name in (*_counts, "consecutive_read_crc", "last_read_crc_ns")]
 
     def counts(self):
         return {name: getattr(self, name) for name in self._counts}
@@ -434,6 +434,7 @@ class XHand:
             code = int(error.error_code)
             if code != COMMUNICATION_CRC_ERROR_CODE:
                 break
+            self.crc.last_read_crc_ns = query_started_ns
             self.crc.consecutive_read_crc += 1
             self.crc.read_errors += 1
             self.warn_limited("read_crc", "XHand read CRC; payload discarded")

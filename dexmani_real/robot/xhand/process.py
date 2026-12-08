@@ -207,8 +207,8 @@ class XHandProcess:
         return {**self.io.crc.counts(), "unconfirmed_writes": self._unconfirmed_writes}
 
     @property
-    def consecutive_read_crc(self):
-        return self.io.crc.consecutive_read_crc
+    def last_read_crc_ns(self) -> int:
+        return self.io.crc.last_read_crc_ns
 
     def check_error(self):
         if self._fault is not None:

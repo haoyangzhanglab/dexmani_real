@@ -70,8 +70,9 @@ class ArmChannels:
         self.goal = ctx.RawArray("b", GOAL_DTYPE.itemsize)
         self.status = ctx.RawArray("b", ARM_STATE_DTYPE.itemsize)
 
-    def publish_goal(self, command: RobotCommand, *, expires_ns: int) -> int:
-        if not self.goal_lock.acquire(timeout=max(0, expires_ns - time.monotonic_ns()) / 1e9):
+    def publish_goal(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
+        publish_by_ns = min(publish_by_ns, expires_ns)
+        if not self.goal_lock.acquire(timeout=max(0, publish_by_ns - time.monotonic_ns()) / 1e9):
             raise CommandExpired("arm target publication expired waiting for mailbox")
         try:
             if (
@@ -81,7 +82,7 @@ class ArmChannels:
             ):
                 raise OperationCancelled("arm target run cancelled")
             published_ns = time.monotonic_ns()
-            if published_ns >= expires_ns:
+            if published_ns >= publish_by_ns:
                 raise CommandExpired("arm target deadline expired")
             np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)[0] = (
                 True,

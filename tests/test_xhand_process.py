@@ -119,7 +119,7 @@ def test_feedback_timestamps_units_validity_and_crc(session):
     assert partial["tactile_aggregate_timestamp_ns"][1] == partial["timestamp_ns"]
     np.testing.assert_array_equal(partial["tactile_dense"][1], good["tactile_dense"][0, 1])
     bus.mode.value = b"read_crc"
-    wait_for(lambda: robot.hand.consecutive_read_crc > 0)
+    wait_for(lambda: robot.hand.last_read_crc_ns > 0)
     last = robot.read_hand()
     sequence = robot.hand.io.feedback.latest_sequence
     assert robot.hand_feedback_pending
@@ -455,3 +455,55 @@ def test_explicit_reads_do_not_postpone_periodic_feedback(session):
         assert hand.feedback_next_ns <= time.monotonic_ns() + FEEDBACK_PERIOD_NS
     sequence = hand.io.feedback.latest_sequence
     wait_for(lambda: hand.io.feedback.latest_sequence > sequence)
+
+
+def test_pending_requires_new_measured_frame_before_hand_hold(session):
+    robot, bus, arm = session
+    bus.mode.value = b"read_crc"
+    wait_for(lambda: robot.hand.last_read_crc_ns > 0)
+    assert robot.hand_feedback_pending
+    with pytest.raises(FeedbackUnavailable):
+        robot.send_action(command(robot), expires_ns=after(0.15))
+    assert not arm.submit.called and bus.writes.value == 0
+    robot.send_action(RobotCommand(arm_hold=True), expires_ns=after(0.15))
+    assert arm.submit.call_args.args[0].arm_hold and bus.writes.value == 0
+    bus.mode.value = b""
+    wait_for(lambda: robot.hand.crc_counts["read_recoveries"] == 1)
+    assert robot.hand_feedback_pending  # Parent still holds the pre-CRC frame.
+    def consumed_recovery():
+        robot.service_feedback()
+        return not robot.hand_feedback_pending
+
+    wait_for(consumed_recovery)
+    assert robot.hold_hand(check_abort=robot.check_motion_allowed)
+    np.testing.assert_allclose(bus.target, robot.read_hand()["qpos"][0])
+
+
+def test_arm_lease_does_not_extend_mailbox_publication_or_hand_write(session):
+    import multiprocessing as mp
+
+    from dexmani_real.robot.xarm7.protocol import ArmChannels
+
+    robot, bus, arm = session
+    ctx = mp.get_context("spawn")
+    io = ArmChannels(ctx, stop_signal=ctx.Event(), emergency_signal=ctx.Event())
+    arm.submit.side_effect = io.publish_goal
+    deadline, lease = after(0.1), after(0.6)
+    robot.send_action(command(robot), expires_ns=deadline, arm_expires_ns=lease)
+    assert io.take_goal()["expires_ns"] == lease
+    assert robot.last_submission.hand_deadline_ns <= deadline
+    with pytest.raises(CommandExpired):
+        robot.send_action(command(robot), expires_ns=time.monotonic_ns(), arm_expires_ns=lease)
+    assert io.take_goal() is None and bus.writes.value == 1
+
+
+def test_crc_between_parent_polls_invalidates_consumed_frame(session):
+    robot, bus, arm = session
+    bus.mode.value = b"read_crc_once"
+    wait_for(lambda: robot.hand.crc_counts["read_recoveries"] == 1)
+    # No parent read or pending check took place during the failed query.
+    with pytest.raises(FeedbackUnavailable):
+        robot.send_action(command(robot), expires_ns=after(0.15))
+    assert not arm.submit.called and bus.writes.value == 0
+    robot.hand.get_state()
+    assert not robot.hand_feedback_pending

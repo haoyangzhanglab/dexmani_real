@@ -12,7 +12,7 @@ class RecorderSegmentTests(unittest.TestCase):
     def setUp(self):
         self.recorder = EpisodeRecorder(".", control_hz=20, hand=None)
         self.command = RobotCommand(np.zeros(7), np.ones(12))
-        self.submission = CommandSubmission(1, 10, 20, self.command, stage="complete", arm_published_ns=11,
+        self.submission = CommandSubmission(1, 10, 20, self.command, arm_expires_ns=20, stage="complete", arm_published_ns=11,
                                             hand_confirmed=True, hand_writes=[HandWrite(13, 0)])
 
     def test_first_row_and_first_row_after_gap_wait_for_a_command(self):

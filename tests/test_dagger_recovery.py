@@ -140,6 +140,46 @@ class DaggerRecoveryTests(unittest.TestCase):
         np.testing.assert_array_equal(command.arm_qpos, np.ones(7))
         np.testing.assert_array_equal(command.hand_qpos, np.ones(12))
 
+    def test_expert_crc_brakes_then_reanchors_after_confirmed_hold(self):
+        roll = self.rollout
+        roll.toggle()
+        for _ in range(12):
+            self.tick()
+            if roll.phase == "EXPERT":
+                break
+        self.assertEqual(roll.phase, "EXPERT")
+        roll.robot.hold_hand.reset_mock()
+        roll.robot.send_action.reset_mock()
+        roll.robot.hand_feedback_pending = True
+        roll.step()  # Fault observed between expert control slots.
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+        self.tick()
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+        self.assertIsNone(roll.hold_ns)
+        roll.robot.hold_hand.assert_not_called()
+        self.assertEqual(roll.robot.send_action.call_count, 1)
+        self.assertTrue(roll.robot.send_action.call_args.args[0].arm_hold)
+        self.assertTrue(roll._recorder.pending_segment_start)
+        roll.robot.hand_feedback_pending = False
+        self.tick()
+        roll.robot.hold_hand.assert_called_once_with(check_abort=roll.check_motion)
+        self.assertEqual(roll.hold_ns, self.now)
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+
+        def new_vr_frame(*args, **kwargs):
+            row = self.observation()
+            row.vr["landmarks"][0, 0] = self.now * 1e-12
+            return row
+
+        with patch("dexmani_real.deployment.dagger.read_observation", side_effect=new_vr_frame):
+            for _ in range(12):
+                self.tick()
+                if roll.phase == "EXPERT":
+                    break
+        self.assertEqual(roll.phase, "EXPERT")
+        self.assertEqual(roll.robot.send_action.call_count, 2)
+        self.assertFalse(roll.robot.send_action.call_args.args[0].arm_hold)
+
     def test_unconfirmed_hand_hold_blocks_return(self):
         self.rollout.robot.hold_hand.return_value = False
         with self.assertRaisesRegex(FeedbackUnavailable, "hold not confirmed"):

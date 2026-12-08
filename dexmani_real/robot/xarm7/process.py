@@ -173,11 +173,11 @@ class ArmProcess:
         frame.flags.writeable = False
         return frame
 
-    def submit(self, command: RobotCommand, *, expires_ns: int) -> int:
+    def submit(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
         self.check_error()
         if not self.is_connected:
             raise RuntimeError("arm unavailable for target submission")
-        return self.io.publish_goal(command, expires_ns=expires_ns)
+        return self.io.publish_goal(command, expires_ns=expires_ns, publish_by_ns=publish_by_ns)
 
     def resume(self, cancel_epoch, *, deadline_ns):
         """旧发布调用已返回；确认停止、清空邮箱后才恢复设备接纳。"""

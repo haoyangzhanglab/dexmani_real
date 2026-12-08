@@ -15,10 +15,9 @@ from dexmani_real.control.actions import ActionMapper, StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import robot_recording_parameters
 from dexmani_real.data.recorder import EpisodeRecorder
-from dexmani_real.deployment.rollout import HOLD_REFRESH_S, Rollout
+from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.deployment.session import PolicySession
 from dexmani_real.robot.commands import (
-    FeedbackUnavailable,
     HandTargetRejected,
     RobotCommand,
 )
@@ -151,7 +150,7 @@ class DaggerRollout(Rollout):
     def _begin_return(self):
         self._clear_policy_context()
         self.phase = "RETURN_PENDING"
-        self._hold()
+        self._handover_hold(start=True)
 
     def _expert_lease_expired(self):
         if self.phase == "EXPERT" and time.monotonic_ns() >= self.expert_deadline_ns:
@@ -159,15 +158,17 @@ class DaggerRollout(Rollout):
             return True
         return False
 
-    def _hold(self, *, reset_settling: bool = True) -> None:
-        published_ns = self._submit_arm_hold()
-        if not self.robot.hold_hand(check_abort=self.check_motion):
-            raise FeedbackUnavailable("XHand position hold not confirmed")
-        self.hand_hold_pending = False
-        if reset_settling:
+    def _handover_hold(self, *, start: bool) -> None:
+        if start:
+            self.next_hold_ns = 0
+        if start or self.hand_hold_pending:
+            self.hold_ns = None
+        self._refresh_hold()
+        if self.hand_hold_pending:
+            self.hold_ns = None
+        elif self.hold_ns is None:
             self.hold_ns = time.monotonic_ns()
             self.arm_standstill.reset()
-        self.next_hold_ns = published_ns + int(HOLD_REFRESH_S * 1e9)
 
     def _enter_hoi_hold(self):
         if self.hold_ns is not None:
@@ -176,24 +177,18 @@ class DaggerRollout(Rollout):
             self.hold_ns = None
         super()._enter_hoi_hold()
 
-    def _refresh_hold(self) -> None:
-        if self.hold_ns is None:
-            super()._refresh_hold()
-        elif time.monotonic_ns() >= self.next_hold_ns:
-            self._hold(reset_settling=False)
-
     def _begin_takeover(self, *, recovering):
         if self.phase == "EXPERT":
             if self._expert_lease_expired():
                 return
             self._recorder.mark_gap()
         self.phase = "TAKEOVER_PENDING"
-        self._hold()
+        self._handover_hold(start=True)
         self.previous_vr = None
         self.vr_epoch = self.sensors.channels.vr_connection_epoch.value
         self.recovery_wrist_times: deque[int] | None = deque(maxlen=VR_RECOVERY_SAMPLES) if recovering else None
         self._reset_settling()
-        logger.info("已提交臂手位置保持，等待停稳和 VR 锚定。")
+        logger.info("已请求接管，等待臂手保持、停稳和 VR 锚定。")
 
     def _reset_settling(self):
         self.controller.clear()
@@ -212,10 +207,7 @@ class DaggerRollout(Rollout):
         if self.duration_expired() or self._expert_lease_expired():
             return
         if self.phase != "EXPERT":
-            if self.hold_ns is None:
-                self._hold()
-            else:
-                self._refresh_hold()
+            self._handover_hold(start=self.hold_ns is None and not self.hand_hold_pending)
             # 反馈服务可快于策略时钟；等待时也观察缓存，但同一来源时间不会增加停稳时长。
             state = self.robot.read_state()
             self._require_device_feedback(state)
@@ -236,14 +228,15 @@ class DaggerRollout(Rollout):
                 if self.state == "RUNNING":
                     self.hold_ns = None
                 return
-        skipped = self._advance_control_slot()
-        if skipped is None:
-            return
-        if self.robot.hand_feedback_pending:
+        if self.hand_hold_pending or self.robot.hand_feedback_pending:
             if self.phase == "EXPERT":
                 self._begin_takeover(recovering=True)
             else:
                 self._reset_settling()
+            self._advance_control_slot()
+            return
+        skipped = self._advance_control_slot()
+        if skipped is None:
             return
         if skipped:
             if self.phase == "EXPERT":
@@ -258,7 +251,7 @@ class DaggerRollout(Rollout):
                 self.stop(str(exc))
 
     def _settled_after_hold(self, row):
-        if not joints_sampled_since(row, self.hold_ns, hand_enabled=True):
+        if self.hold_ns is None or not joints_sampled_since(row, self.hold_ns, hand_enabled=True):
             return False
         settled = self.arm_standstill.observe(row.arm, observed_ns=time.monotonic_ns())
         return settled and not self.robot.hand_feedback_pending

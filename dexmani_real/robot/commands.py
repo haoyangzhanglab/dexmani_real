@@ -48,6 +48,7 @@ class CommandSubmission:
     attempt_ns: int
     expires_ns: int
     command: RobotCommand
+    arm_expires_ns: int
     stage: str = "validation"
     arm_published_ns: int | None = None
     arm_publication_uncertain: bool = False
@@ -108,6 +109,7 @@ class CommandSubmission:
         return {
             "attempt_sequence": self.sequence, "attempt_ns": self.attempt_ns, "expires_ns": int(self.expires_ns),
             "arm_joint_names": XARM7_JOINT_NAMES, "hand_joint_names": XHAND_SDK_JOINT_NAMES,
+            "arm_expires_ns": self.arm_expires_ns,
             "requested_arm_rad": positions(self.command.arm_qpos), "arm_hold": bool(self.command.arm_hold),
             "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": self.arm_status,
             "arm_published_ns": self.arm_published_ns, "hand_status": self.hand_status,

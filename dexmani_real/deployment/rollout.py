@@ -14,7 +14,7 @@ import numpy as np
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
 from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
-from dexmani_real.deployment.scheduler import ActionScheduler, WindowEnd
+from dexmani_real.deployment.scheduler import ActionScheduler, SelectedAction, WindowEnd
 from dexmani_real.geometry.pose import (
     EEF_POSE_DIM,
     DegenerateRotationError,
@@ -369,7 +369,7 @@ class Rollout:
     def _finish_expired_window(self, end: WindowEnd) -> None:
         polled_ns = time.monotonic_ns()
         self._poll_prediction()
-        if self.scheduler.replace_expired(time.monotonic_ns()):
+        if self.scheduler.adopt_at_time(time.monotonic_ns()):
             return
         if end == "prediction_expired":
             self.stop(end)
@@ -384,7 +384,7 @@ class Rollout:
             return
         self._hold_policy("RESUMING")
 
-    def _select_action(self) -> tuple[np.ndarray, int] | None:
+    def _select_action(self) -> SelectedAction | None:
         now = time.monotonic_ns()
         decision = self.scheduler.select(now)
         if decision.window_end is not None:
@@ -525,10 +525,14 @@ class Rollout:
         self.next_hold_ns = 0
         self._refresh_hold()
 
-    def _submit_action(self, command: RobotCommand, *, expires_ns: int) -> int | None:
+    def _submit_action(
+        self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
+    ) -> int | None:
         recorder = self.recording.recorder
         record = recorder.submission_failures.append if recorder is not None else self._record_failure
-        return self.robot.send_action(command, expires_ns=expires_ns, on_failure=record)
+        return self.robot.send_action(
+            command, expires_ns=expires_ns, arm_expires_ns=arm_expires_ns, on_failure=record,
+        )
 
     def _record_failure(self, event: dict) -> None:
         self.result.submission_failures.append(event)
@@ -548,7 +552,9 @@ class Rollout:
             published = self._submit_arm_hold()
             self.next_hold_ns = published + int(HOLD_REFRESH_S * 1e9)
             self.hand_hold_pending = True
-        if self.hand_hold_pending and not self.robot.hand_feedback_pending:
+        if self.robot.hand_feedback_pending:
+            self.hand_hold_pending = True
+        elif self.hand_hold_pending:
             self.hand_hold_pending = not self.robot.hold_hand(check_abort=self.check_motion)
             if self.hand_hold_pending and not self.robot.hand_feedback_pending:
                 raise FeedbackUnavailable("XHand position hold not confirmed")
@@ -569,11 +575,12 @@ class Rollout:
                 self._enter_hoi_hold()
         if self.state != "RUNNING":
             self._refresh_hold()
-        if self.hand_hold_pending or self.robot.hand_feedback_pending:
-            if self._advance_control_slot() is not None:
-                self._clear_policy_context()
-                if recorder is not None:
-                    recorder.mark_gap()
+        elif self.robot.hand_feedback_pending:
+            self._hold_policy("RESUMING")
+        if self.hand_hold_pending:
+            # 包括保持过程中再次中断的恢复预测。
+            self._clear_policy_context()
+            self._advance_control_slot()
             self._poll_prediction()
             return
         if self.state == "HOI_HOLD":
@@ -646,8 +653,7 @@ class Rollout:
                 selected = self._select_action()
                 if selected is None:
                     return
-                action, deadline_ns = selected
-                prepared = self.prepare_command(action, row)
+                prepared = self.prepare_command(selected.action, row)
                 if prepared is None:
                     return
                 command, anchor = prepared
@@ -658,8 +664,11 @@ class Rollout:
                     return
                 if self.scheduler.async_slot_elapsed(now):
                     return
-                expires_ns = min(deadline_ns, now + COMMAND_LEASE_NS)
-                arm_published_ns = self._submit_action(command, expires_ns=expires_ns)
+                lease_end = now + COMMAND_LEASE_NS
+                arm_published_ns = self._submit_action(
+                    command, expires_ns=min(selected.submit_by_ns, lease_end),
+                    arm_expires_ns=min(selected.arm_expires_ns, lease_end),
+                )
                 submission = self.robot.last_submission
                 if self.duration_expired():
                     return

@@ -30,8 +30,15 @@ class ActionChunk:
 
 
 @dataclass(frozen=True)
+class SelectedAction:
+    action: np.ndarray
+    submit_by_ns: int
+    arm_expires_ns: int
+
+
+@dataclass(frozen=True)
 class Decision:
-    selected: tuple[np.ndarray, int] | None = None
+    selected: SelectedAction | None = None
     request: Prediction | None = None
     window_end: WindowEnd | None = None
 
@@ -108,11 +115,14 @@ class ActionScheduler:
             if now_ns < plan.deadline_ns and plan.cursor < min(self.action_steps, len(plan.actions)):
                 return False
             offset = plan.cursor - query.request_cursor
-        self.plan = ActionChunk(query.result[offset:], slot, query.deadline_ns)
+        deadline = query.deadline_ns
+        if self.mode == "sync":
+            deadline = self._slot_time(slot + self.future_steps)
+        self.plan = ActionChunk(query.result[offset:], slot, deadline)
         self.query = None
         return True
 
-    def replace_expired(self, now_ns: int) -> bool:
+    def adopt_at_time(self, now_ns: int) -> bool:
         """在当前时刻尝试接续；已做过映射的动作只能在下一槽重新选择。"""
         return self._adopt((now_ns - self._slot_time(0)) // self.dt_ns, now_ns)
 
@@ -136,6 +146,10 @@ class ActionScheduler:
         if self.async_slot_elapsed(now_ns):
             return Decision(window_end=self.window_end(now_ns))
         slot = self.last_slot
+        if self.mode == "sync" and self.query is not None and now_ns >= self.next_step_ns:
+            # 投影跨槽：现在接纳结果，当前实际槽由下次 advance 采样执行。
+            self.adopt_at_time(now_ns)
+            return Decision(window_end=self.window_end(now_ns))
         self._adopt(slot, now_ns)
         end = self.window_end(now_ns)
         if end is not None:
@@ -154,7 +168,11 @@ class ActionScheduler:
                 request = self._request(prefix=plan.actions[index:].copy())
             else:
                 request = self._request(handoff=plan.anchor_slot + limit)
-        return Decision(selected=(plan.actions[index], plan.deadline_ns), request=request)
+        arm_expires_ns = plan.deadline_ns
+        if mode == "sync" and index == limit - 1:
+            # 下一槽请求，再下一槽起可接纳。末目标只延续至该预测的原定上限。
+            arm_expires_ns = self._slot_time(slot + 2 + self.future_steps)
+        return Decision(selected=SelectedAction(plan.actions[index], plan.deadline_ns, arm_expires_ns), request=request)
 
     def commit(self) -> None:
         """本槽选中的动作已完整提交；接续或清空后不能再确认旧动作。"""

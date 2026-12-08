@@ -58,11 +58,11 @@ def test_async_prefetch_adopts_at_handoff_with_observation_offset():
     s.accept_request(tick(s, 0).request)
     s.receive(np.arange(8), s.started_ns)
     first = tick(s, 1)
-    assert first.selected[0] == 1
+    assert first.selected.action == 1
     assert first.request.prefix is None and first.request.handoff_slot == 4
     s.accept_request(first.request)
     s.receive(np.arange(100, 108), s.started_ns + s.dt_ns)
-    assert [tick(s, i).selected[0] for i in (2, 3, 4)] == [2, 3, 103]
+    assert [tick(s, i).selected.action for i in (2, 3, 4)] == [2, 3, 103]
 
 
 def test_initial_async_request_keeps_observation_slot_after_slow_projection():
@@ -73,7 +73,7 @@ def test_initial_async_request_keeps_observation_slot_after_slow_projection():
     assert request.slot == 0 and request.deadline_ns == s.started_ns + 8 * s.dt_ns
     s.accept_request(request)
     s.receive(np.arange(8), ready_ns)
-    assert tick(s, 2).selected[0] == 2
+    assert tick(s, 2).selected.action == 2
 
 
 def test_async_cannot_adopt_a_prepared_chunk_after_a_skipped_handoff():
@@ -94,20 +94,20 @@ def test_rtc_prefix_offset_counts_submissions_through_a_skip():
     s = scheduler("rtc", prefetch=2)
     s.accept_request(tick(s, 0).request)
     s.receive(np.arange(8), s.started_ns)
-    assert tick(s, 1).selected[0] == 0
+    assert tick(s, 1).selected.action == 0
     s.commit()
     second = tick(s, 2)
     np.testing.assert_array_equal(second.request.prefix, np.arange(1, 8))
     assert second.request.request_cursor == 1 and second.request.delay_steps == 2
     s.accept_request(second.request)
     s.commit()
-    assert tick(s, 5).selected[0] == 2
+    assert tick(s, 5).selected.action == 2
     s.commit()
     waiting = tick(s, 6)
     assert waiting.window_end is None and waiting.selected is None
     assert s.query is second.request
     s.receive(np.arange(100, 108), s.started_ns + 6 * s.dt_ns)
-    assert tick(s, 7).selected[0] == 102
+    assert tick(s, 7).selected.action == 102
 
 
 def test_sync_starts_next_query_only_after_the_last_commit():
@@ -116,8 +116,58 @@ def test_sync_starts_next_query_only_after_the_last_commit():
     s.receive(np.arange(8), s.started_ns)
     for slot, expected in [(1, 0), (4, 1)]:
         decision = tick(s, slot)
-        assert decision.request is None and decision.selected[0] == expected
+        assert decision.request is None and decision.selected.action == expected
         s.commit()
     next_chunk = tick(s, 5)
     assert next_chunk.window_end is None and next_chunk.selected is None
     assert next_chunk.request.prefix is None and next_chunk.request.handoff_slot == 6
+
+
+@pytest.mark.parametrize("first_slot", [1, 3])
+def test_sync_full_window_starts_at_adoption(first_slot):
+    s = scheduler("sync", steps=8)
+    request = tick(s, 0).request
+    s.accept_request(request)
+    s.receive(np.arange(8), s.started_ns + first_slot * s.dt_ns - 1)
+    for index in range(8):
+        decision = tick(s, first_slot + index)
+        assert decision.request is None
+        assert decision.selected.action == index
+        assert decision.selected.submit_by_ns == s.started_ns + (first_slot + 8) * s.dt_ns
+        s.commit()
+    assert tick(s, first_slot + 8).request is not None
+
+
+@pytest.mark.parametrize("finish_offset", [-1, 0, 1])
+def test_sync_prediction_requires_timely_completion_and_adoption(finish_offset):
+    s = scheduler("sync")
+    request = tick(s, 0).request
+    s.accept_request(request)
+    s.receive(np.arange(8), request.deadline_ns + finish_offset)
+    assert (request.result is None) == (finish_offset >= 0)
+    decision = tick(s, 9)
+    assert decision.selected is None and decision.window_end == "prediction_expired"
+
+
+def test_sync_skipped_slots_do_not_extend_execution():
+    s = scheduler("sync", steps=8)
+    s.accept_request(tick(s, 0).request)
+    s.receive(np.arange(8), s.started_ns + 2 * s.dt_ns)
+    assert tick(s, 3).selected.action == 0
+    s.commit()
+    assert tick(s, 10).selected.action == 1
+    s.commit()
+    assert tick(s, 11).window_end == "prediction_expired"
+
+
+def test_sync_slow_projection_adopts_in_current_slot_only_once():
+    s = scheduler("sync", steps=8)
+    s.accept_request(tick(s, 0).request)
+    s.receive(np.arange(8), s.started_ns + s.dt_ns)
+    s.advance(s.started_ns + s.dt_ns)
+    crossed = s.started_ns + 3 * s.dt_ns
+    assert s.select(crossed).selected is None
+    selected = tick(s, 3).selected
+    assert selected.action == 0 and selected.submit_by_ns == crossed + 8 * s.dt_ns
+    s.commit()
+    assert tick(s, 4).selected.action == 1

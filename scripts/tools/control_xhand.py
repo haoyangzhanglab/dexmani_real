@@ -110,7 +110,7 @@ class XHandDiagnostic(XHandProcess):
         while True:
             state = self.latest_feedback()[0]
             now_ns = self.check_active(deadline_ns)
-            if not self.consecutive_read_crc and sample_is_fresh(
+            if int(state["timestamp_ns"]) > self.last_read_crc_ns and sample_is_fresh(
                 state["timestamp_ns"], self.cfg.feedback_max_age_s, now_ns,
             ):
                 return state

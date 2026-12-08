@@ -87,7 +87,7 @@ class Robot:
         self.last_submission: CommandSubmission | None = None
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
-        self._hand_refresh_after_ns = 0
+        self._unconfirmed_hand_write_ns = 0
         self.feedback_next_ns = 0
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
 
@@ -140,7 +140,7 @@ class Robot:
             )
             self._hand_hold_tor_max = self.hand_config.tor_max
             self.hand.connect(cancel_requested=cancelled)
-            self._hand_refresh_after_ns = 0
+            self._unconfirmed_hand_write_ns = 0
             self.feedback_next_ns = self.hand.feedback_next_ns
         self.connected = True
         self._read_initial_state(cancel_requested=cancelled)
@@ -172,8 +172,9 @@ class Robot:
     @property
     def hand_feedback_pending(self) -> bool:
         """读 CRC 尚未恢复，或写入结果未明确后尚无有效关节反馈。"""
-        return self.hand is not None and (
-            self.hand.consecutive_read_crc > 0 or self.hand.feedback_timestamp_ns <= self._hand_refresh_after_ns
+        hand = self.hand
+        return hand is not None and hand.feedback_timestamp_ns <= max(
+            hand.last_read_crc_ns, self._unconfirmed_hand_write_ns,
         )
 
     def read_state(self) -> RobotState:
@@ -245,12 +246,14 @@ class Robot:
         self.check_motion_allowed()
 
     def send_action(
-        self, command: RobotCommand, *, expires_ns: int, on_failure: Callable[[dict], None] | None = None,
+        self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
+        on_failure: Callable[[dict], None] | None = None,
     ) -> int | None:
         """完整提交后返回臂邮箱发布时间；失败时将本次事实交给调用方，再传播原异常。"""
         previous = self.last_submission
         attempt = CommandSubmission(
             previous.sequence + 1 if previous is not None else 1, time.monotonic_ns(), expires_ns, command,
+            arm_expires_ns=expires_ns if arm_expires_ns is None else arm_expires_ns,
         )
         self.last_submission = attempt
         try:
@@ -263,7 +266,7 @@ class Robot:
             finally:
                 if self.timing is not None and attempt.arm_published_ns is not None:
                     record_optional_timing(
-                        self.timing, "arm_publish", timestamp_ns=attempt.arm_published_ns, expires_ns=expires_ns,
+                        self.timing, "arm_publish", timestamp_ns=attempt.arm_published_ns, expires_ns=attempt.arm_expires_ns,
                         qpos=command.arm_qpos, hold=command.arm_hold,
                         on_secondary_interrupt=self.motion.request_emergency_stop if attempt.stage != "submission_return" else None,
                     )
@@ -292,7 +295,9 @@ class Robot:
             attempt.hand_deadline_ns = min(expires_ns, self._hand_feedback_deadline_ns())
         if command.arm_qpos is not None or command.arm_hold:
             attempt.stage = "arm_publication"
-            attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(command, expires_ns=expires_ns)
+            attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
+                command, expires_ns=attempt.arm_expires_ns, publish_by_ns=expires_ns,
+            )
         if hand_target is not None:
             # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
             attempt.stage = "hand_submission"
@@ -352,7 +357,7 @@ class Robot:
             if writes:
                 self._hand_hold_tor_max = tor_max
                 if not confirmed:
-                    self._hand_refresh_after_ns = time.monotonic_ns()
+                    self._unconfirmed_hand_write_ns = time.monotonic_ns()
                     self.feedback_next_ns = 0
 
     def send_hand_home(self, qpos, *, deadline_ns, check_abort) -> bool:
