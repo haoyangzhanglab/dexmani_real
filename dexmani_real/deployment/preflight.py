@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
 
 
-def _resolve_execution(info, execution: ExecutionConfig) -> ExecutionConfig:
+def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> ExecutionConfig:
     if execution.mode not in {"sync", "async", "rtc"}:
         raise ValueError("execution.mode must be sync, async or rtc")
     if execution.mode == "rtc" and not info.supports_rtc:
@@ -54,18 +54,18 @@ def _resolve_execution(info, execution: ExecutionConfig) -> ExecutionConfig:
         )
     prefetch_steps = execution.prefetch_steps
     if prefetch_steps is None:
-        prefetch_steps = min(action_steps, prediction_steps - 1) if execution.mode == "async" else 1
-    if execution.mode != "sync":
-        if (
-            type(prefetch_steps) is not int
-            or not 1 <= prefetch_steps <= action_steps
-        ):
-            raise ValueError(
-                "async/rtc require integer 1 <= d <= A_exec; "
-                f"A_exec={action_steps}, P={prediction_steps}, d={prefetch_steps}"
-            )
-        if prefetch_steps >= prediction_steps:
-            raise ValueError("async/rtc require d < P so a prediction tail remains at handoff")
+        prefetch_steps = (
+            min(action_steps, prediction_steps // 2) if execution.mode == "async" else 1
+        )
+    if execution.mode != "sync" and (
+        type(prefetch_steps) is not int
+        or not 1 <= prefetch_steps <= action_steps
+        or prefetch_steps >= prediction_steps
+    ):
+        raise ValueError(
+            f"{execution.mode} execution.prefetch_steps={prefetch_steps!r} requires an integer "
+            f"in [1, action_steps={action_steps}] and < future_steps={prediction_steps}"
+        )
     if execution.mode == "rtc":
         cap = execution.rtc_guidance_cap
         if (
@@ -76,7 +76,7 @@ def _resolve_execution(info, execution: ExecutionConfig) -> ExecutionConfig:
     return replace(execution, control_dt_s=dt, action_steps=action_steps, prefetch_steps=prefetch_steps)
 
 
-def resolve_deployment_config(info, runtime: RealConfig) -> RealConfig:
+def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConfig:
     control_dim = {"joint": ARM_DOF + HAND_DOF, "eef": EEF_POSE_DIM + HAND_DOF}.get(info.action_mode)
     if control_dim is None:
         raise ValueError(f"Real deployment does not support action_mode={info.action_mode!r}; use joint or eef")

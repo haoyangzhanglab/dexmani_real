@@ -111,7 +111,7 @@ class Rollout:
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
         self.next_hold_ns = 0
         self.hand_hold_pending = False
-        self.retired_deadline_ns: int | None = None
+        self.retired_deadline_ns: int | None = None  # 已失效但尚未回收的预测的原始截止时间。
         self.prediction_durations_ns: list[int] = []
 
     @property
@@ -319,7 +319,6 @@ class Rollout:
                     raise OperationCancelled("policy warmup cancelled")
 
             wait_for_model(self.model, stage="policy warmup", service=service_warmup)
-            self.model.warmed_up = True
         if self.record_raw:
             poll_operator()
             if not self.preparation_valid():
@@ -351,7 +350,7 @@ class Rollout:
         self.result.started_utc = utc_now()
         logger.info("Policy control loop started; waiting for the first prediction")
 
-    def poll_model(self) -> None:
+    def _poll_prediction(self) -> None:
         deadline = self.retired_deadline_ns
         # 用同一次轮询的起点判断超时，避免把轮询后的线程抢占算作推理超时。
         expired = deadline is not None and time.monotonic_ns() >= deadline
@@ -360,29 +359,29 @@ class Rollout:
             if expired:
                 self.stop("prediction_expired")
             return
+        self.retired_deadline_ns = None
         actions, finished_ns = future.result()
         if deadline is None:
             self.scheduler.receive(actions, finished_ns)
-        else:
-            self.retired_deadline_ns = None
-            # 旧结果永不接纳；截止判断使用 worker 完成时刻。
-            if finished_ns >= deadline:
-                self.stop("prediction_expired")
+        elif finished_ns >= deadline:
+            self.stop("prediction_expired")
 
     def _finish_expired_window(self, end: WindowEnd) -> None:
         polled_ns = time.monotonic_ns()
-        self.poll_model()
+        self._poll_prediction()
         if self.scheduler.replace_expired(time.monotonic_ns()):
             return
         if end == "prediction_expired":
             self.stop(end)
             return
         query = self.scheduler.query
-        if query is not None and query.result is None:
-            if polled_ns >= query.deadline_ns or self.model.future is None:
-                self.stop("prediction_expired")
-                return
-            self.retired_deadline_ns = query.deadline_ns
+        if (
+            query is not None
+            and query.result is None
+            and (polled_ns >= query.deadline_ns or self.model.future is None)
+        ):
+            self.stop("prediction_expired")
+            return
         self._hold_policy("RESUMING")
 
     def _select_action(self) -> tuple[np.ndarray, int] | None:
@@ -507,6 +506,8 @@ class Rollout:
 
     def _clear_policy_context(self):
         """清除控制侧上下文，等在途推理回收后再重置模型。"""
+        if self.scheduler.query is not None and self.model.future is not None:
+            self.retired_deadline_ns = self.scheduler.query.deadline_ns
         self.history.clear()
         self.scheduler.clear()
         self.ik_reference = None
@@ -573,7 +574,7 @@ class Rollout:
                 self._clear_policy_context()
                 if recorder is not None:
                     recorder.mark_gap()
-            self.poll_model()
+            self._poll_prediction()
             return
         if self.state == "HOI_HOLD":
             # 即使旧推理未完成，也不能掩盖设备或其他输入故障。
@@ -587,7 +588,9 @@ class Rollout:
             if issues and not is_recoverable_hoi_failure(issues):
                 self.stop("model_input: " + "; ".join(issues))
                 return
-            self.poll_model()
+            self._poll_prediction()
+            if self.finished:
+                return
             self._advance_control_slot()
             if not issues and self.model.future is None:
                 self.state = "RESUMING"
@@ -605,12 +608,12 @@ class Rollout:
         recorder = self.recording.recorder
         skipped = self._advance_control_slot()
         if skipped is None:
-            self.poll_model()
+            self._poll_prediction()
             return
         if skipped and self.record_policy_rows and recorder is not None:
             recorder.mark_gap()
-        if self.scheduler.reset_pending and self.model.future is not None:
-            self.poll_model()
+        if self.retired_deadline_ns is not None:
+            self._poll_prediction()
             if self.finished or self.model.future is not None:
                 return
         row, raw = self.sample_observation()
@@ -638,7 +641,7 @@ class Rollout:
                 self.check_motion()
                 if self.duration_expired():
                     return
-                self.poll_model()
+                self._poll_prediction()
                 # 本 tick 固定选中的目标，映射后重查同一预测窗口。
                 selected = self._select_action()
                 if selected is None:
@@ -652,6 +655,8 @@ class Rollout:
                 end = self.scheduler.window_end(now)
                 if end is not None:
                     self._finish_expired_window(end)
+                    return
+                if self.scheduler.async_slot_elapsed(now):
                     return
                 expires_ns = min(deadline_ns, now + COMMAND_LEASE_NS)
                 arm_published_ns = self._submit_action(command, expires_ns=expires_ns)

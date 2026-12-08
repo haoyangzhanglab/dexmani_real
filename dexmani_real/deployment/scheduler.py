@@ -63,6 +63,9 @@ class ActionScheduler:
     def next_step_ns(self) -> int:
         return self._slot_time(self.last_slot + 1)
 
+    def async_slot_elapsed(self, now_ns: int) -> bool:
+        return self.mode == "async" and now_ns >= self.next_step_ns
+
     def advance(self, now_ns: int) -> int | None:
         """到槽时返回实际跳过的槽数；未到下一槽时返回 None。"""
         next_step_ns = self.next_step_ns
@@ -128,6 +131,10 @@ class ActionScheduler:
 
     def select(self, now_ns: int) -> Decision:
         """为 advance 已接纳的槽选择动作，同时给出预取请求。"""
+        if self.plan is None and self.query is None:
+            return Decision(request=self._request())
+        if self.async_slot_elapsed(now_ns):
+            return Decision(window_end=self.window_end(now_ns))
         slot = self.last_slot
         self._adopt(slot, now_ns)
         end = self.window_end(now_ns)
@@ -135,8 +142,6 @@ class ActionScheduler:
             return Decision(window_end=end)
         plan = self.plan
         if plan is None:
-            if self.query is None:
-                return Decision(request=self._request())
             return Decision()
         mode = self.mode
         index = slot - plan.anchor_slot if mode == "async" else plan.cursor

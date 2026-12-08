@@ -26,12 +26,16 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 | `execution.mode` | 动作交接 | 未指定 `prefetch_steps` 时 |
 | --- | --- | --- |
 | `sync` | 当前窗口最后一个动作完整提交后，再发起预测。 | 忽略预取参数 |
-| `async` | 在交接槽接纳新预测，按距请求观测已过去的槽数取动作。错过交接就保持臂手。 | `min(action_steps, future_steps - 1)` |
+| `async` | 在交接槽接纳新预测，按距请求观测已过去的槽数取动作。错过交接就保持臂手。 | `min(action_steps, future_steps // 2)` |
 | `rtc` | 预取时传入剩余动作前缀，交接时按实际已提交的动作数对齐。 | 1 步 |
 
-Async 窗口耗尽时，系统清空旧计划、观测历史和 IK 参考，进入 `RESUMING`。若旧推理仍在运行，系统保持臂手并等到该请求原有的 deadline。按时完成的旧结果会丢弃，超时则以 `prediction_expired` 结束本轮。确认保持后，策略用新观测重置模型上下文，首条新动作完整提交后恢复运行。
+在 `--config` 指定的 Python 文件里显式设置 `execution.prefetch_steps` 会覆盖 Async 或 RTC 默认值。取值须满足 `1 <= prefetch_steps <= action_steps` 且小于 `future_steps`。`--print-config` 显示声明值，加载检查点后才会解析默认值。
 
-每轮结果的 `inference_ms` 记录已完成预测的次数及 p50、p95、p99、最大耗时，覆盖观测转换、必要的上下文重置和模型推理。预热单独执行。可将 p95、p99 与 `prefetch_steps × control_dt_s` 换算成同一单位比较，再结合 `skipped_slots` 和结束原因判断错过交接的原因。指定 `--output` 后，有效配置写入 `run_config.yaml`，各轮结果写入 `session_result.json`。
+Async 观测或动作映射跨过控制槽时，跳过该槽动作，在当前槽重新采样和选取动作。若执行窗口也已耗尽，系统尝试在交接槽接续，否则保持臂手、清空观测历史和 IK 参考，进入 `RESUMING`。旧推理沿用原始 deadline。按时完成的旧结果会丢弃，超时则将 `prediction_expired` 写入 `termination_details` 并结束本轮。确认保持后，策略用新观测重置模型上下文，首条新动作完整提交后恢复运行。
+
+每轮结果的 `inference_ms.count` 是预测任务的耗时样本数，包括正常返回和异常退出的调用，不包括预热。`p50`、`p95`、`p99` 和 `max` 以毫秒统计 `PolicyWorker._predict` 的执行时间，从构建观测开始，包含必要的 `reset_episode`，直到 `PolicyRuntime.predict` 返回或任务抛出异常。GPU kernel 没有单独计时，设备动作提交和执行在计时范围之外。
+
+可将 p95、p99 与 `prefetch_steps × control_dt_s` 换算成同一单位比较，再结合 `skipped_slots` 和结束原因判断错过交接的原因。指定 `--output` 后，有效配置写入 `run_config.yaml`，各轮结果写入 `session_result.json`。
 
 ## HOI 观测恢复
 

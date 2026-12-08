@@ -600,8 +600,10 @@ class PolicySession:
                 robot.service_feedback()
                 if not self.runtime_state.motion.accepts_operations:
                     return
-                episode.poll_model()
-                if model.future is None:
+                future = model.poll()
+                if future is not None:
+                    # 停止后只回收任务并传播异常。取消准备时，在途任务可能是预热。
+                    future.result()
                     break
                 if time.monotonic() >= deadline:
                     raise TimeoutError("episode model task remains pending")

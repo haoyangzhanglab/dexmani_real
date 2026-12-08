@@ -12,6 +12,7 @@ from dexmani_real.config.real import RealConfig
 from dexmani_real.control.actions import ActionMapper
 from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.inference import PolicyWorker
+from dexmani_real.deployment.preflight import resolve_deployment_config
 from dexmani_real.deployment.rollout import MODEL_HAND_ROUNDOFF_RAD, Rollout
 from dexmani_real.deployment.session import PolicySession
 from dexmani_real.robot.commands import HandCommandUnconfirmed
@@ -37,7 +38,7 @@ class ManualExecutor:
 
 
 @pytest.fixture
-def session(monkeypatch, request):
+def rollout_setup(monkeypatch, request):
     clock = Mock(return_value=1_000_000_000)
     monkeypatch.setattr("time.monotonic_ns", clock)
     executor = ManualExecutor()
@@ -45,13 +46,19 @@ def session(monkeypatch, request):
         "dexmani_real.deployment.inference.ThreadPoolExecutor",
         lambda **kwargs: executor,
     )
-    cfg = RealConfig(
-        execution=ExecutionConfig(
-            control_dt_s=0.05,
-            action_steps=3,
-            mode="async",
-            prefetch_steps=getattr(request, "param", 1),
-        )
+    steps, prefetch = getattr(request, "param", (3, 1))
+    info = SimpleNamespace(
+        control_dt_s=0.05,
+        n_action_steps=steps,
+        n_obs_steps=3,
+        future_steps=8,
+        action_mode="joint",
+        control_action_dim=19,
+        observation_fields=(),
+    )
+    cfg = resolve_deployment_config(
+        info,
+        RealConfig(execution=ExecutionConfig(mode="async", prefetch_steps=prefetch)),
     )
     mapper = ActionMapper.for_mode(
         "joint",
@@ -70,7 +77,7 @@ def session(monkeypatch, request):
     roll = Rollout(
         Mock(),
         cfg,
-        SimpleNamespace(n_obs_steps=3, future_steps=8, action_mode="joint"),
+        info,
         episode_cancel_epoch=0,
         robot=robot,
         observations=observations,
@@ -84,7 +91,6 @@ def session(monkeypatch, request):
         effective_parameters={},
     )
     roll.runtime_state.motion.stop_signal.is_set.return_value = False
-    roll.scheduler.started_ns = clock()
 
     def read():
         stamp = clock()
@@ -116,7 +122,6 @@ def session(monkeypatch, request):
         commands = [c.args[0] for c in robot.send_action.call_args_list]
         return [None if c.arm_hold else c.arm_qpos[0] * 64 for c in commands]
 
-    tick(0)
     return SimpleNamespace(
         roll=roll,
         clock=clock,
@@ -128,19 +133,52 @@ def session(monkeypatch, request):
     )
 
 
-def test_continuous_handoff_needs_no_hold(session):
+@pytest.fixture
+def session(rollout_setup):
+    rollout_setup.roll.scheduler.started_ns = rollout_setup.clock()
+    rollout_setup.tick(0)
+    return rollout_setup
+
+
+@pytest.mark.parametrize(
+    "rollout_setup, prefetch, handoffs",
+    [
+        ((8, None), 4, (8, 12, 16, 20, 24)),
+        ((5, None), 4, (6, 10, 14, 18, 22)),
+        ((3, None), 3, (4, 7, 10, 13, 16)),
+        ((8, 2), 2, (8, 14, 20, 26, 32)),
+    ],
+    indirect=["rollout_setup"],
+)
+def test_continuous_handoff_needs_no_hold(session, prefetch, handoffs):
     s = session
+    scheduler = s.roll.scheduler
+    assert scheduler.prefetch_steps == prefetch
     s.complete(0)
-    for slot in (1, 2, 3):
-        s.tick(slot)
-    s.complete(20)
-    s.tick(4)
-    assert s.targets() == [1, 2, 3, 21]
+    expected_actions = []
+    first_slot, observation_slot = 1, 0
+    for chunk, handoff in enumerate(handoffs):
+        request_slot = handoff - prefetch
+        for slot in range(first_slot, handoff):
+            s.tick(slot)
+            expected_actions.append(10 * chunk + slot - observation_slot)
+            if slot < request_slot:
+                assert scheduler.query is None
+            else:
+                assert scheduler.query.slot == request_slot
+                assert scheduler.query.handoff_slot == handoff
+        s.clock.return_value = scheduler.started_ns + handoff * scheduler.dt_ns - 1
+        s.complete(10 * (chunk + 1))
+        first_slot, observation_slot = handoff, request_slot
+    s.tick(first_slot)
+    expected_actions.append(10 * len(handoffs) + prefetch)
+    assert s.targets() == expected_actions
+    assert s.roll.state == "RUNNING" and not s.roll.finished
     s.roll.robot.hold_hand.assert_not_called()
     s.roll.model.model.reset_episode.assert_called_once()
 
 
-@pytest.mark.parametrize("session", [2], indirect=True)
+@pytest.mark.parametrize("rollout_setup", [(3, 2)], indirect=True)
 def test_observation_work_crossing_handoff_can_use_a_ready_prediction(session):
     s = session
     s.complete(0)
@@ -215,6 +253,17 @@ def test_retired_result_is_discarded_even_when_polled_after_deadline(session):
     s.tick(12)
     assert s.targets() == [1, 2, 3, None, 21] and s.roll.state == "RUNNING"
     assert s.roll.snapshot_result().inference_ms["count"] == 3
+
+
+def test_failed_retired_prediction_releases_worker_and_propagates_error(session):
+    s = session
+    starve_with_future(s)
+    s.roll.model.model.predict.side_effect = ValueError("prediction failed")
+    s.executor.finish()
+    with pytest.raises(ValueError, match="prediction failed"):
+        s.tick(6)
+    assert s.roll.model.future is None and s.roll.retired_deadline_ns is None
+    assert s.targets() == [1, 2, 3, None]
 
 
 @pytest.mark.parametrize("finish_offset_ns", [-1, 0, None])
@@ -322,6 +371,60 @@ def test_mapping_that_crosses_handoff_never_submits_old_action(session):
     mapper.map_joint = slow_mapping
     s.tick(3)
     assert s.roll.state == "RESUMING" and s.targets() == [1, 2, None]
+
+
+@pytest.mark.parametrize("stage, request_slot", [("observation", 3), ("mapping", 2)])
+@pytest.mark.parametrize("rollout_setup", [(3, 2)], indirect=True)
+def test_async_overrun_within_window_skips_elapsed_action(
+    session, monkeypatch, stage, request_slot
+):
+    s = session
+    s.complete(0)
+    s.tick(1)
+    owner, method = (
+        (s.roll.observations, "project")
+        if stage == "observation"
+        else (s.roll.action_mapper, "map_joint")
+    )
+    original = getattr(owner, method)
+
+    def slow(*args):
+        s.clock.return_value += s.roll.scheduler.dt_ns
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, method, slow)
+        s.tick(2)
+    assert s.targets() == [1]
+    s.roll.step()  # Still in slot 3.
+    assert s.roll.scheduler.query.slot == request_slot
+    s.complete(20)
+    s.tick(4)
+    assert s.targets() == [1, 3, 20 + 4 - request_slot]
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_episode_cleanup_reclaims_interrupted_warmup(rollout_setup, failure):
+    s = rollout_setup
+    roll, worker = s.roll, s.roll.model
+    run = PolicySession(roll.runtime, None)
+    run.episode, run.model, run.robot = roll, worker, roll.robot
+    run.poll_operator = Mock()
+    if failure:
+        worker.model.warmup.side_effect = ValueError("warmup failed")
+    worker.warmup((1,))
+    roll.stop("operator input")
+    s.executor.finish()
+    if failure:
+        with pytest.raises(ValueError, match="warmup failed"):
+            run.finish_episode()
+        assert not worker.warmed_up
+    else:
+        run.finish_episode()
+        assert worker.warmed_up and run.episode is None
+    assert worker.future is None
+    assert roll.result.termination_reason == "start_cancelled"
+    assert roll.snapshot_result().inference_ms["count"] == 0
 
 
 def test_unconfirmed_first_recovery_action_ends_the_episode(session):

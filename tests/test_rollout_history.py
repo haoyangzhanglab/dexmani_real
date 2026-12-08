@@ -59,18 +59,26 @@ class RolloutHistoryTests(unittest.TestCase):
         self.assertFalse(scheduler.reset_pending)
         self.assertEqual(rollout.model.mock_calls, [])
 
-    def test_hoi_hold_waits_for_valid_input_and_retired_future_across_skip(self):
+    def start_hoi_hold_with_prediction(self):
         rollout = self.rollout
+        self.scheduler.advance(self.clock())
+        query = self.scheduler.select(self.clock()).request
+        self.scheduler.accept_request(query)
+        old_future = rollout.model.future = Future()
+        rollout.model.poll.side_effect = lambda: PolicyWorker.poll(rollout.model)
         rollout.observations.needs = ObservationNeeds(hoi=True)
         rollout._submit_arm_hold = Mock(return_value=self.clock())
         rollout._enter_hoi_hold()
         row = SimpleNamespace(hoi=None)
         rollout.sample_observation = Mock(return_value=(row, row))
-        old_future = rollout.model.future = Future()
-        rollout.model.poll.side_effect = lambda: PolicyWorker.poll(rollout.model)
+        return row, query, old_future
+
+    def test_hoi_hold_waits_for_valid_input_and_retired_future_across_skip(self):
+        rollout = self.rollout
+        row, _, old_future = self.start_hoi_hold_with_prediction()
         self.clock.return_value += 3 * self.scheduler.dt_ns
         rollout.step()
-        self.assertEqual(rollout.result.skipped_slots, 3)
+        self.assertEqual(rollout.result.skipped_slots, 2)
         self.assertEqual(rollout.state, "HOI_HOLD")
         row.hoi = {"timestamp_ns": self.clock()}
         rollout.step()
@@ -81,6 +89,17 @@ class RolloutHistoryTests(unittest.TestCase):
         self.assertFalse(rollout.history)
         self.assertTrue(self.scheduler.reset_pending)
         rollout.model.predict.assert_not_called()
+
+    def test_hoi_recovery_cannot_resume_an_expired_prediction(self):
+        roll = self.rollout
+        row, query, future = self.start_hoi_hold_with_prediction()
+        self.clock.return_value = query.deadline_ns
+        row.hoi = {"timestamp_ns": self.clock()}
+        future.set_result((np.ones((16, 19)), self.clock()))
+        roll.step()
+        self.assertEqual(roll.result.termination_details, "prediction_expired")
+        self.assertEqual(roll.state, "HOI_HOLD")
+        roll.model.predict.assert_not_called()
 
     def test_skipped_slot_starts_raw_segment_on_next_submission(self):
         roll = self.rollout

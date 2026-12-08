@@ -33,23 +33,24 @@ def tick(s, slot):
 
 
 @pytest.mark.parametrize(
-    "mode,steps,prefetch,expected",
+    "mode,horizon,prefetch,expected",
     [
-        ("async", 3, None, 3),
-        ("async", 8, None, 7),
-        ("async", 3, 1, 1),
-        ("rtc", 3, None, 1),
-        ("rtc", 3, 2, 2),
+        ("async", 7, None, 3),
+        ("rtc", 8, None, 1),
+        ("rtc", 8, 2, 2),
     ],
 )
-def test_resolved_prefetch(mode, steps, prefetch, expected):
-    assert scheduler(mode, steps=steps, prefetch=prefetch).prefetch_steps == expected
+def test_resolved_prefetch(mode, horizon, prefetch, expected):
+    s = scheduler(mode, steps=horizon, horizon=horizon, prefetch=prefetch)
+    assert s.prefetch_steps == expected
 
 
-@pytest.mark.parametrize("horizon,prefetch", [(1, None), (4, 4), (4, 0)])
-def test_async_requires_a_prediction_tail_and_valid_prefetch(horizon, prefetch):
-    with pytest.raises(ValueError, match="async/rtc require"):
-        scheduler("async", steps=horizon, horizon=horizon, prefetch=prefetch)
+@pytest.mark.parametrize(
+    "steps,horizon,prefetch", [(1, 1, None), (4, 4, 4), (4, 4, 0), (2, 8, 3)]
+)
+def test_async_requires_a_prediction_tail_and_valid_prefetch(steps, horizon, prefetch):
+    with pytest.raises(ValueError, match=r"async execution\.prefetch_steps"):
+        scheduler("async", steps=steps, horizon=horizon, prefetch=prefetch)
 
 
 def test_async_prefetch_adopts_at_handoff_with_observation_offset():
@@ -62,6 +63,17 @@ def test_async_prefetch_adopts_at_handoff_with_observation_offset():
     s.accept_request(first.request)
     s.receive(np.arange(100, 108), s.started_ns + s.dt_ns)
     assert [tick(s, i).selected[0] for i in (2, 3, 4)] == [2, 3, 103]
+
+
+def test_initial_async_request_keeps_observation_slot_after_slow_projection():
+    s = scheduler("async")
+    s.advance(s.started_ns)
+    ready_ns = s.started_ns + s.dt_ns
+    request = s.select(ready_ns).request
+    assert request.slot == 0 and request.deadline_ns == s.started_ns + 8 * s.dt_ns
+    s.accept_request(request)
+    s.receive(np.arange(8), ready_ns)
+    assert tick(s, 2).selected[0] == 2
 
 
 def test_async_cannot_adopt_a_prepared_chunk_after_a_skipped_handoff():

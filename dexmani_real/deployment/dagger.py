@@ -140,7 +140,6 @@ class DaggerRollout(Rollout):
         ):
             return
         if self.phase == "POLICY" and self.state in ("RUNNING", "RESUMING"):
-            self.retired_deadline_ns = None  # 人工接管结束策略等待，旧结果仍由 worker 回收。
             self._clear_policy_context()
             self._begin_takeover(recovering=False)
         elif self.phase == "EXPERT" and not self._expert_lease_expired():
@@ -224,7 +223,9 @@ class DaggerRollout(Rollout):
             if self.phase == "POLICY" and not settled:
                 self._begin_return()
             if self.phase == "RETURN_PENDING":
-                self.poll_model()
+                self._poll_prediction()
+                if self.finished:
+                    return
                 if not settled or self.model.future is not None:
                     self._advance_control_slot()
                     return
@@ -236,7 +237,6 @@ class DaggerRollout(Rollout):
                     self.hold_ns = None
                 return
         skipped = self._advance_control_slot()
-        self.poll_model()
         if skipped is None:
             return
         if self.robot.hand_feedback_pending:

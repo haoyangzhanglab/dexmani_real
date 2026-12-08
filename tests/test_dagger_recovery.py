@@ -1,5 +1,6 @@
 import unittest
 from concurrent.futures import Future
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -142,16 +143,24 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.rollout.hold_ns)
         self.model.predict.assert_not_called()
 
-    def test_takeover_during_async_starvation_and_toggle_during_return(self):
+    def start_async_prefetch(self, horizon):
         roll = self.rollout
-        roll.scheduler = ActionScheduler(
-            ExecutionConfig(mode="async", control_dt_s=0.05, action_steps=2, prefetch_steps=1), 64,
+        execution = replace(
+            roll.runtime.execution, mode="async", action_steps=2, prefetch_steps=1
         )
+        roll.runtime = replace(roll.runtime, execution=execution)
+        roll.policy_info.future_steps = horizon
+        roll.scheduler = ActionScheduler(execution, horizon)
         roll.scheduler.started_ns = self.now
         roll.step()
-        self.model.future.set_result((np.ones((64, 19)), self.now))
+        self.model.future.set_result((np.ones((horizon, 19)), self.now))
         self.tick()
         self.tick()
+        return roll.scheduler.query
+
+    def test_takeover_during_async_starvation_and_toggle_during_return(self):
+        roll = self.rollout
+        query = self.start_async_prefetch(64)
         retired = self.model.future
         self.tick()
         self.assertEqual((roll.phase, roll.state), ("POLICY", "RESUMING"))
@@ -162,18 +171,109 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertFalse(roll.history)
         roll.toggle()
         self.assertEqual(roll.phase, "TAKEOVER_PENDING")
-        retired.set_result((np.zeros((64, 19)), self.now))
+        self.assertEqual(roll.retired_deadline_ns, query.deadline_ns)
         for _ in range(12):
             self.tick()
             if roll.phase == "EXPERT":
                 break
         self.assertEqual(roll.phase, "EXPERT")
+        self.assertIs(self.model.future, retired)
         roll.toggle()
         self.assertEqual(roll.phase, "RETURN_PENDING")
+        self.assertEqual(roll.retired_deadline_ns, query.deadline_ns)
         held = roll.robot.send_action.call_count
         roll.toggle()
         self.assertEqual(roll.phase, "RETURN_PENDING")
         self.assertEqual(roll.robot.send_action.call_count, held)
+        while self.now + roll.scheduler.dt_ns < query.deadline_ns:
+            self.tick()
+        self.assertFalse(roll.finished)
+        self.assertIs(self.model.future, retired)
+        self.assertTrue(roll.arm_standstill.stable_since(self.now))
+        self.now = query.deadline_ns
+        retired.set_result((np.zeros((64, 19)), self.now))
+        roll.step()
+        self.assertEqual(roll.result.termination_details, "prediction_expired")
+        self.assertEqual(roll.phase, "RETURN_PENDING")
+
+    def return_after_prefetch_deadline(self, finish_offset_ns):
+        roll = self.rollout
+        deadline = self.start_async_prefetch(8).deadline_ns
+        retired = self.model.future
+        self.model.poll.reset_mock()
+        roll.toggle()
+        self.assertEqual(roll.retired_deadline_ns, deadline)
+        self.assertIsNone(roll.scheduler.query)
+        if finish_offset_ns is not None:
+            self.now = deadline + finish_offset_ns
+            retired.set_result((np.full((8, 19), 2.0), self.now))
+        self.now = deadline + 1
+        roll.step()
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+        for _ in range(10):
+            self.tick()
+        self.assertFalse(roll.finished)
+        self.assertEqual(roll.phase, "EXPERT")
+        self.model.poll.assert_not_called()
+        self.assertIs(self.model.future, retired)
+        roll.toggle()
+        self.assertEqual(roll.phase, "RETURN_PENDING")
+        self.assertEqual(roll.retired_deadline_ns, deadline)
+        roll.robot.send_action.reset_mock()
+        roll.step()
+        roll.robot.send_action.assert_not_called()
+        self.assertEqual(self.model.predict.call_count, 2)
+
+    def test_return_discards_prefetch_finished_before_deadline(self):
+        self.return_after_prefetch_deadline(-1)
+        roll = self.rollout
+        self.assertIsNone(roll.retired_deadline_ns)
+        self.assertIsNone(self.model.future)
+        for _ in range(10):
+            self.tick()
+            if self.model.future is not None:
+                break
+        self.assertEqual(roll.state, "RESUMING")
+        self.model.predict.assert_called_with(
+            (self.now,) * roll.policy_info.n_obs_steps,
+            reset_episode=True,
+            durations_ns=roll.prediction_durations_ns,
+        )
+        self.model.future.set_result((np.ones((8, 19)), self.now))
+        self.tick()
+        self.assertEqual(roll.state, "RUNNING")
+        command = roll.robot.send_action.call_args.args[0]
+        np.testing.assert_array_equal(command.arm_qpos, np.ones(7))
+        np.testing.assert_array_equal(command.hand_qpos, np.ones(12))
+
+    def test_return_rejects_prefetch_finished_after_deadline(self):
+        self.return_after_prefetch_deadline(1)
+        self.assertEqual(self.rollout.result.termination_details, "prediction_expired")
+
+    def test_return_expires_unfinished_prefetch(self):
+        self.return_after_prefetch_deadline(None)
+        self.assertEqual(self.rollout.result.termination_details, "prediction_expired")
+
+    def test_takeover_with_already_collected_prefetch(self):
+        roll = self.rollout
+        query = self.start_async_prefetch(8)
+        self.model.future.set_result((np.zeros((8, 19)), self.now))
+        roll.step()
+        self.assertIsNotNone(query.result)
+        self.assertIsNone(self.model.future)
+        roll.toggle()
+        self.assertIsNone(roll.retired_deadline_ns)
+        for _ in range(10):
+            self.tick()
+        self.assertEqual(roll.phase, "EXPERT")
+        roll.toggle()
+        for _ in range(10):
+            self.tick()
+        self.assertEqual(roll.state, "RESUMING")
+        self.assertTrue(self.model.predict.call_args.kwargs["reset_episode"])
+        self.model.future.set_result((np.ones((8, 19)), self.now))
+        self.tick()
+        self.assertEqual(roll.state, "RUNNING")
 
     def test_unconfirmed_renewal_fails_before_recovery_can_continue(self):
         roll = self.rollout

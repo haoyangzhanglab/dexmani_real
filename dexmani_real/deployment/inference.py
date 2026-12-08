@@ -51,6 +51,7 @@ class PolicyWorker:
     def _warmup(self, rows, **kwargs):
         observation = self.build_observation(rows)
         cast("PolicyRuntime", self.model).warmup(observation, **kwargs)
+        self.warmed_up = True
 
     def warmup(self, rows, **kwargs):
         self._submit(self._warmup, rows, **kwargs)
