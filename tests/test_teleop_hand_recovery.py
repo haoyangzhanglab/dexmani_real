@@ -1,0 +1,152 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from dexmani_real.config.real import RealConfig
+from dexmani_real.data.recorder import EpisodeRecorder
+from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
+from dexmani_real.runtime.observation import Observation
+from dexmani_real.runtime.state import SessionState
+from dexmani_real.teleop.loop import TeleopLoop
+from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES
+from dexmani_real.teleop.vr import VRController
+
+
+@pytest.fixture
+def teleop(monkeypatch):
+    clock = Mock(return_value=1_000_000_000)
+    monkeypatch.setattr("time.monotonic_ns", clock)
+    cfg = RealConfig()
+    robot = Mock(hand_feedback_pending=False)
+    mapper, retargeter = Mock(), Mock()
+    quat = np.array([1., 0., 0., 0.])
+    mapper.solver.workspace = np.tile([-1, 1], (3, 1))
+    mapper.solver.compute_eef_pose_base.return_value = SimpleNamespace(p=np.zeros(3), q=quat)
+    controller = VRController(mapper, retargeter, cfg.teleop, np.eye(3))
+    action = SimpleNamespace(arm_qpos=np.zeros(7), hand_qpos=np.ones(12), rejection_reason=None)
+    controller.compute_target = Mock(return_value=SimpleNamespace(action=action))
+    controller.commit = Mock()
+    loop = TeleopLoop(SessionState(), cfg, robot, control_dt_ns=50_000_000, task_label="test",
+                      sensors=Mock(), controller=controller, recording_dir=None, max_duration_s=None,
+                      keyboard=Mock(), audio=Mock())
+    loop.episode_cancel_epoch = loop.runtime_state.motion.cancel_epoch
+    loop.episode_vr_epoch = loop.sensors.channels.vr_connection_epoch.value = 1
+    loop.last_command = loop.target_deadline_ns = loop.hold_reason = None
+    recorder = loop.recording.recorder = EpisodeRecorder(".", control_hz=20, hand=None)
+    recorder.mark_gap = Mock(wraps=recorder.mark_gap)
+
+    def submit(command, **kwargs):
+        robot.last_submission = Mock(stage="complete", command=command, action_timing=(clock(), clock()))
+        return clock()
+
+    robot.send_action.side_effect = submit
+    arm_vel = np.zeros(7)
+
+    def read(*args, **kwargs):
+        now = clock()
+        vr = {
+            "recv_ts_ns": now, "connection_epoch": 1, "sequence_id": now,
+            "wrist_recv_ts_ns": now, "wrist_sequence_id": now, "wrist_quat_wxyz": quat,
+            "wrist_pos": np.zeros(3), "landmarks": np.full((21, 3), now),
+        }
+        arm = {"timestamp_ns": [now], "qpos": [np.zeros(7)], "qvel": [arm_vel]}
+        hand = {"timestamp_ns": [now], "qpos": [np.full(12, now / 1e10)]}
+        return Observation(arm, hand, None, vr, None, now, now)
+
+    monkeypatch.setattr("dexmani_real.teleop.loop.read_observation", read)
+
+    def tick():
+        clock.return_value += loop.control_dt_ns
+        loop.run_control_tick()
+
+    return SimpleNamespace(loop=loop, robot=robot, tick=tick, clock=clock, recorder=recorder,
+                           controller=controller, retargeter=retargeter, arm_vel=arm_vel)
+
+
+def test_feedback_gap_brakes_before_next_slot_and_reanchors_from_measurements(teleop):
+    s = teleop
+    s.tick()
+    s.tick()
+    _, first, start, _ = s.recorder.queue.get_nowait()
+    assert start and first.hand_qpos is not None
+    original_wrist = s.controller.wrist
+    s.robot.hand_feedback_pending = True
+    s.clock.return_value += 1
+    s.loop.run_control_tick()
+    assert s.robot.send_action.call_args.args[0].arm_hold
+    assert s.loop.target_deadline_ns == s.clock() + 250_000_000
+    assert s.controller.wrist is None
+    for _ in range(3):
+        s.tick()
+    assert all(call.args[0].arm_hold and call.args[0].hand_qpos is None
+               for call in s.robot.send_action.call_args_list[1:])
+    s.controller.compute_target.assert_called_once()
+    s.robot.hold_hand.assert_not_called()
+    s.recorder.mark_gap.assert_called_once()
+    assert s.recorder.queue.empty()
+
+    s.robot.hand_feedback_pending = False
+    s.tick()
+    s.robot.hold_hand.assert_called_once_with(check_abort=s.robot.check_motion_allowed)
+    s.arm_vel[:] = 1
+    for _ in range(VR_RECOVERY_SAMPLES + 1):
+        s.tick()
+    s.arm_vel[:] = 0
+    for _ in range(VR_RECOVERY_SAMPLES - 1):
+        s.tick()
+    assert s.controller.wrist is None and s.recorder.queue.empty()
+    s.controller.compute_target.assert_called_once()
+    s.tick()
+    row, resumed, start, _ = s.recorder.queue.get_nowait()
+    assert start and resumed is s.loop.last_command
+    assert s.controller.wrist is not None and s.controller.wrist is not original_wrist
+    actual = s.retargeter.reset.call_args.kwargs["initial_qpos"]
+    np.testing.assert_array_equal(actual, row.hand["qpos"][0])
+    assert not np.array_equal(actual, first.hand_qpos)
+    assert s.loop.vr_recovery_samples is None
+    s.tick()
+    assert not s.recorder.queue.get_nowait()[2] and s.recorder.queue.empty()
+    s.recorder.mark_gap.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["ttl", "unconfirmed"])
+def test_feedback_gap_before_first_target_keeps_existing_stop_rules(teleop, failure):
+    s = teleop
+    s.robot.hand_feedback_pending = True
+    s.tick()
+    s.robot.send_action.assert_not_called()
+    s.robot.hold_hand.assert_not_called()
+    if failure == "ttl":
+        error = FeedbackUnavailable("current hand feedback unavailable/stale")
+        s.robot.service_feedback.side_effect = error
+        assert not s.loop.service_episode(0)
+    else:
+        error = HandCommandUnconfirmed("XHand write attempted; acknowledgement missed deadline")
+        s.robot.hold_hand.side_effect = error
+        s.robot.hand_feedback_pending = False
+        s.tick()
+        s.robot.hold_hand.assert_called_once()
+    assert s.loop.runtime_state.motion.stop_signal.is_set()
+    assert s.loop.termination_details[-1]["reason"] == str(error)
+    s.controller.compute_target.assert_not_called()
+    assert s.recorder.queue.empty()
+
+
+@pytest.mark.parametrize("has_target", [False, True])
+def test_wrist_jump_holds_an_established_grasp_or_measures_the_first_hold(teleop, monkeypatch, has_target):
+    s = teleop
+    s.tick()
+    if has_target:
+        s.tick()
+    monkeypatch.setattr("dexmani_real.teleop.loop.vr_motion", lambda *args, **kwargs: (True, False, True))
+    s.tick()
+    hold = s.robot.send_action.call_args.args[0]
+    assert hold.arm_hold and hold.hand_qpos is None
+    assert s.controller.wrist is None and s.loop.vr_recovery_samples == 0
+    if has_target:
+        s.robot.hold_hand.assert_not_called()
+    else:
+        s.robot.hold_hand.assert_called_once_with(check_abort=s.robot.check_motion_allowed)
+    assert s.loop.vr_hold_since_ns == s.clock()

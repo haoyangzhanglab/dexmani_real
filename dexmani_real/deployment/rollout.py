@@ -483,6 +483,12 @@ class Rollout:
             self.stop(f"action_rejected: {decoded.rejection_reason}")
             return None
         command = RobotCommand(decoded.arm_qpos, decoded.hand_qpos)
+        # IK 结束时旧目标可能已触发 Owner 停止，观测也可能同时过期。
+        if (self.scheduler.mode == "sync" and self.scheduler.window_end(time.monotonic_ns()) == "prediction_expired"
+                and self.runtime_state.motion.operation_current(self.episode_cancel_epoch)):
+            self.robot.check_health()
+            self.stop("prediction_expired")
+            return None
         self.check_motion()
         if self.duration_expired():
             return None
@@ -665,9 +671,10 @@ class Rollout:
                 if self.scheduler.async_slot_elapsed(now):
                     return
                 lease_end = now + COMMAND_LEASE_NS
+                arm_expires_ns = min(selected.arm_expires_ns, lease_end)
                 arm_published_ns = self._submit_action(
                     command, expires_ns=min(selected.submit_by_ns, lease_end),
-                    arm_expires_ns=min(selected.arm_expires_ns, lease_end),
+                    arm_expires_ns=arm_expires_ns,
                 )
                 submission = self.robot.last_submission
                 if self.duration_expired():
@@ -676,7 +683,7 @@ class Rollout:
                     self.ik_reference = IKReference(
                         cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns),
                     )
-                self.scheduler.commit()
+                self.scheduler.commit(arm_expires_ns)
                 if self.state == "RESUMING":
                     self.state = "RUNNING"
             except HandCommandUnconfirmed as exc:

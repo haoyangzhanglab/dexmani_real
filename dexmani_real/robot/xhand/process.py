@@ -20,7 +20,6 @@ from dexmani_real.robot.commands import (
     HandWrite,
     OperationCancelled,
     RobotError,
-    validate_hand_qpos,
 )
 from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_MIN_RAD
 from dexmani_real.robot.xhand.driver import (
@@ -112,8 +111,6 @@ def _run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     if time.monotonic_ns() >= deadline_ns:
                         raise CommandExpired(f"XHand {op} expired before SDK entry")
                     check_abort()
-                    if op in ("submit", "send_position", "hold") and io.crc.consecutive_read_crc:
-                        raise FeedbackUnavailable("fresh XHand feedback pending after read CRC")
                     if op in ("calibrate", "reset"):
                         cache.clear_tactile()
                         publish()
@@ -276,28 +273,31 @@ class XHandProcess:
         sequence = self._rpc("read", deadline_ns, check_abort=check_abort, retry_crc=retry_crc)
         return self.latest_feedback(minimum_sequence=sequence) if sequence is not None else None
 
-    def submit(self, target, *, deadline_ns, check_abort, writes):
+    def submit(self, target: np.ndarray, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort, writes) -> int:
         """Streaming submission also observes the arm's shared stop signal at SDK entry."""
         return self._rpc("submit", deadline_ns, check_abort=check_abort, writes=writes,
-                         target=target, tor_max=self.cfg.tor_max)
+                         feedback_timestamp_ns=feedback_timestamp_ns, target=target, tor_max=self.cfg.tor_max)
 
-    def send_position(self, target, *, tor_max, deadline_ns, check_abort=None, writes=None):
+    def send_position(
+        self, target: np.ndarray, *, tor_max: tuple[int, ...], feedback_timestamp_ns: int,
+        deadline_ns: int, check_abort=None, writes=None,
+    ) -> int:
         return self._rpc("send_position", deadline_ns, check_abort=check_abort, writes=writes,
-                         target=target, tor_max=tor_max)
+                         feedback_timestamp_ns=feedback_timestamp_ns, target=target, tor_max=tor_max)
 
-    def hold(self, qpos, *, timestamp_ns, tor_max, check_abort=None, writes=None):
+    def hold(self, sample: np.void, *, tor_max: tuple[int, ...], check_abort=None, writes=None) -> bool:
+        """从同一实测帧取得保持位置和写入期限。"""
+        stamp = int(sample["timestamp_ns"])
         age = self.hold_feedback_max_age_s
-        if not sample_is_fresh(timestamp_ns, age, time.monotonic_ns()):
+        if not sample_is_fresh(stamp, age, time.monotonic_ns()):
             return False
-        try:
-            measured = validate_hand_qpos(qpos)
-        except (TypeError, ValueError, OverflowError) as exc:
-            logger.warning("XHand hold skipped: invalid position feedback (%s)", exc)
+        measured = sample["qpos"]
+        if not np.isfinite(measured).all():  # clip 会把无穷值变成有效的限位目标。
             return False
         target = np.clip(measured, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
         # A streaming hold observes the arm stop signal. Cleanup holds run after stop.
-        self._rpc("submit" if check_abort is not None else "hold", int(timestamp_ns) + int(age * 1e9),
-                  check_abort=check_abort, writes=writes, target=target, tor_max=tor_max)
+        self._rpc("submit" if check_abort is not None else "hold", stamp + int(age * 1e9),
+                  check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target, tor_max=tor_max)
         return True
 
     def reset_tactile_sensors(self, *, cancel_requested=lambda: False):

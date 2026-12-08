@@ -52,6 +52,7 @@ class CommandSubmission:
     stage: str = "validation"
     arm_published_ns: int | None = None
     arm_publication_uncertain: bool = False
+    hand_feedback_timestamp_ns: int | None = None
     hand_deadline_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
     hand_confirmed: bool = False

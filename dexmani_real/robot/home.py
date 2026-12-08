@@ -157,7 +157,9 @@ def home_hand(robot, check) -> np.ndarray:
                 anchor = None
                 consecutive = 0
             if consecutive < HOME_CONSECUTIVE_SAMPLES and not abort_before_send:
-                write_warning = robot.send_hand_home(target, deadline_ns=deadline, check_abort=check)
+                write_warning = robot.send_hand_home(
+                    target, feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check,
+                )
                 submitted = not write_warning
             warned = read_warning or write_warning
             overcurrent_consecutive = overcurrent_consecutive + 1 if warned else 0

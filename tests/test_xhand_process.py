@@ -90,7 +90,10 @@ def test_submission_home_and_close(session):
     assert submission.outcome == "complete_submission" and submission.hand_confirmed and write.return_code == 0
     np.testing.assert_array_equal(bus.target, target.hand_qpos)
     assert tuple(bus.limits) == robot.hand_config.tor_max
-    assert not robot.send_hand_home(target.hand_qpos, deadline_ns=after(0.1), check_abort=lambda: None)
+    assert not robot.send_hand_home(
+        target.hand_qpos, feedback_timestamp_ns=robot.hand.feedback_timestamp_ns,
+        deadline_ns=after(0.1), check_abort=lambda: None,
+    )
     assert max(bus.limits) == 150
     hand = robot.hand
     robot.close()
@@ -149,6 +152,11 @@ def test_crc_retry_and_original_sdk_error(session):
     assert robot.last_submission.action_timing[1] == 0
     assert robot.hand_feedback_pending
     assert robot.hand.crc_counts["unconfirmed_writes"] == 1
+    with pytest.raises(FeedbackUnavailable, match="unconfirmed submission"):
+        robot.send_action(command(robot), expires_ns=after(0.15))
+    fresh = robot.hand.get_state()
+    assert fresh["timestamp_ns"][0] > robot._unconfirmed_hand_write_ns
+    assert not robot.hand_feedback_pending and robot.motion.stop_signal.is_set()
 
 
 def test_blocked_read_expires_queued_command_before_sdk_entry(session):
@@ -205,7 +213,10 @@ def test_unconfirmed_motion_never_consumes_a_late_reply(session, mode):
     stats = summarize_control(robot.timing.events)["hand_send"]
     assert stats["failed_samples"] == 1 and stats["max_ms"] is None
     with pytest.raises(RobotError):
-        hand.send_position(command(robot).hand_qpos, tor_max=hand.cfg.tor_max, deadline_ns=after(0.1))
+        hand.send_position(
+            command(robot).hand_qpos, tor_max=hand.cfg.tor_max,
+            feedback_timestamp_ns=hand.feedback_timestamp_ns, deadline_ns=after(0.1),
+        )
     with pytest.raises(RobotError, match="single-use"):
         hand.connect()
     assert hand.crc_counts["unconfirmed_writes"] == 1
@@ -324,7 +335,10 @@ def test_abort_during_inflight_write_preserves_timely_sdk_ack(session):
     def stop_during_write():
         if bus.blocked.value and bus.mode.value:
             with pytest.raises(RobotError, match="already in flight"):
-                hand.send_position(hand.cfg.home_qpos_rad, tor_max=hand.cfg.tor_max, deadline_ns=after(0.1))
+                hand.send_position(
+                    hand.cfg.home_qpos_rad, tor_max=hand.cfg.tor_max,
+                    feedback_timestamp_ns=hand.feedback_timestamp_ns, deadline_ns=after(0.1),
+                )
             robot.motion.request_stop()
             bus.mode.value = b""
 
@@ -355,7 +369,8 @@ def test_worker_checks_queued_deadline_without_parent_revocation(session):
     bus.mode.value = b"read_block"
     wait_for(lambda: bus.blocked.value)
     deadline = after(0.02)
-    hand.pipe.send((91, "send_position", deadline, {"target": hand.cfg.home_qpos_rad, "tor_max": hand.cfg.tor_max}))
+    hand.pipe.send((91, "send_position", deadline, {"target": hand.cfg.home_qpos_rad, "tor_max": hand.cfg.tor_max,
+                                                    "feedback_timestamp_ns": hand.feedback_timestamp_ns}))
     wait_for(lambda: time.monotonic_ns() >= deadline)
     bus.mode.value = b""
     assert hand.pipe.poll(1)
@@ -402,7 +417,8 @@ def test_oversized_request_cannot_block_sending_to_stalled_reader(session):
     bus.mode.value = b"read_block"
     wait_for(lambda: bus.blocked.value)
     with pytest.raises(ValueError, match="payload"):
-        robot.hand.send_position(np.zeros(200_000), tor_max=robot.hand_config.tor_max, deadline_ns=after(0.1))
+        robot.hand.send_position(np.zeros(200_000), tor_max=robot.hand_config.tor_max,
+                                 feedback_timestamp_ns=robot.hand.feedback_timestamp_ns, deadline_ns=after(0.1))
     assert robot.hand.is_connected and bus.writes.value == 0
 
 
@@ -507,3 +523,48 @@ def test_crc_between_parent_polls_invalidates_consumed_frame(session):
     assert not arm.submit.called and bus.writes.value == 0
     robot.hand.get_state()
     assert not robot.hand_feedback_pending
+
+
+@pytest.mark.parametrize("consume_recovery", [False, True])
+def test_crc_recovers_between_parent_validation_and_hand_submission(session, consume_recovery):
+    robot, bus, _ = session
+    hand = robot.hand
+    stamp = hand.feedback_timestamp_ns
+
+    def recover_after_validation():
+        robot.check_services = None
+        # A synchronous read RPC orders the CRC and its retry before the write RPC.
+        bus.mode.value = b"read_crc_once"
+        assert hand._rpc("read", after(0.15), retry_crc=True) is not None
+        assert hand.io.crc.consecutive_read_crc == 0 and hand.last_read_crc_ns > stamp
+        if consume_recovery:
+            robot.read_hand()
+
+    robot.check_services = recover_after_validation
+    with pytest.raises(FeedbackUnavailable, match="read CRC"):
+        robot.send_action(command(robot), expires_ns=after(1))
+    attempt = robot.last_submission
+    assert attempt.hand_feedback_timestamp_ns == stamp
+    assert attempt.hand_deadline_ns == stamp + int(robot.hand_config.feedback_max_age_s * 1e9)
+    assert attempt.outcome == "partial_submission" and attempt.hand_writes == []
+    assert bus.writes.value == 0
+    assert robot.hand_feedback_pending == (not consume_recovery)
+    assert robot.motion.stop_signal.is_set()
+
+
+def test_stale_hold_is_rejected_even_after_parent_consumes_recovery(session):
+    robot, bus, _ = session
+    hand = robot.hand
+    old = robot.read_hand()[0]
+    bus.mode.value = b"read_crc_once"
+    fresh = hand.get_state()[0]
+    assert old["timestamp_ns"] <= hand.last_read_crc_ns < fresh["timestamp_ns"]
+    with pytest.raises(FeedbackUnavailable, match="HOME"):
+        robot.send_hand_home(hand.cfg.home_qpos_rad, feedback_timestamp_ns=int(old["timestamp_ns"]),
+                             deadline_ns=after(0.1), check_abort=lambda: None)
+    with pytest.raises(FeedbackUnavailable, match="read CRC"):
+        hand.hold(old, tor_max=hand.cfg.tor_max)
+    assert bus.writes.value == 0
+    assert robot.hold_hand()
+    robot.send_action(command(robot), expires_ns=after(0.15))
+    assert bus.writes.value == 2

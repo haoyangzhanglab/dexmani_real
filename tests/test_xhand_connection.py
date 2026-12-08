@@ -12,7 +12,7 @@ import numpy as np
 from fake_xhand import fake_owner
 
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.robot.commands import HandCommandUnconfirmed
+from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
 from dexmani_real.robot.xhand.driver import XHand, XHandError
 from scripts.tools import control_xhand
 
@@ -112,14 +112,15 @@ class XHandConnectTests(unittest.TestCase):
         self.control.send_command.return_value.error_code = 0
         target = self.hand.cfg.home_qpos_rad
         limits = tuple(range(100, 112))
-        self.hand.send_position(target, tor_max=limits, deadline_ns=time.monotonic_ns() + 10**9)
+        self.hand.send_position(target, tor_max=limits, feedback_timestamp_ns=sample.timestamp_ns,
+                                deadline_ns=time.monotonic_ns() + 10**9)
         self.control.send_command.assert_called_once_with(42, self.hand.command)
         np.testing.assert_array_equal([joint.position for joint in joints], target)
         self.assertEqual(tuple(joint.tor_max for joint in joints), limits)
 
     def test_driver_rejects_late_sdk_success_and_keeps_the_real_reply(self):
-        self.hand.connect()
-        now = 1_000_000_000
+        sample = self.hand.connect()
+        now = sample.timestamp_ns
 
         def late_reply(device_id, command):
             nonlocal now
@@ -128,7 +129,8 @@ class XHandConnectTests(unittest.TestCase):
 
         self.control.send_command.side_effect = late_reply
         with patch("time.monotonic_ns", side_effect=lambda: now), self.assertRaises(HandCommandUnconfirmed):
-            self.hand.send_position(self.positions, tor_max=self.hand.cfg.tor_max, deadline_ns=now + 5_000_000)
+            self.hand.send_position(self.positions, tor_max=self.hand.cfg.tor_max,
+                                    feedback_timestamp_ns=sample.timestamp_ns, deadline_ns=now + 5_000_000)
         self.assertEqual([(w.return_code, w.reply_ns) for w in self.hand.write_slots if w.started_ns], [(0, now)])
 
     def test_missing_initial_feedback_closes_before_command_initialization(self):
@@ -174,3 +176,24 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn("tactile aggregate (SDK / 255)", stdout.getvalue())
         self.assertEqual(bus.writes.value, 0)
         self.assertEqual(bus.closes.value, 1)
+
+    def test_diagnostic_actions_use_the_feedback_that_authorized_the_write(self):
+        config = HandConfig(comm_type="ethercat", device_name="fake0", device_id=42)
+        with fake_owner() as bus:
+            hand = control_xhand.XHandDiagnostic(config)
+            try:
+                before_crc = hand.connect()[0]
+                bus.mode.value = b"read_crc_once"
+                self.assertIsNotNone(hand.get_state())
+                with (
+                    patch.object(hand, "read_fresh_state", return_value=before_crc),
+                    self.assertRaisesRegex(FeedbackUnavailable, "read CRC"),
+                ):
+                    hand.execute_action(config.home_qpos_rad)
+                self.assertEqual(bus.writes.value, 0)
+                hand.execute_action(config.home_qpos_rad)
+                self.assertTrue(hand.hold_required)
+                hand.stop_action()
+                self.assertEqual(bus.writes.value, 2)
+            finally:
+                hand.disconnect()

@@ -120,11 +120,13 @@ class XHandDiagnostic(XHandProcess):
         """执行 action_sequence 已校验的内部目标，提交后以实测反馈确认到位。"""
         deadline_ns = time.monotonic_ns() + int(ACTION_TIMEOUT_S * 1e9)
         state = self.read_fresh_state(action_deadline_ns=deadline_ns)
-        feedback_deadline_ns = int(state["timestamp_ns"]) + int(self.cfg.feedback_max_age_s * 1e9)
+        stamp = int(state["timestamp_ns"])
+        feedback_deadline_ns = stamp + int(self.cfg.feedback_max_age_s * 1e9)
         writes: list[HandWrite] = []
         try:
             code = self.send_position(
-                target, tor_max=self.cfg.tor_max, deadline_ns=min(deadline_ns, feedback_deadline_ns),
+                target, tor_max=self.cfg.tor_max, feedback_timestamp_ns=stamp,
+                deadline_ns=min(deadline_ns, feedback_deadline_ns),
                 check_abort=self.check_active, writes=writes,
             )
         finally:
@@ -164,9 +166,7 @@ class XHandDiagnostic(XHandProcess):
             return
         # 取消后仍查询反馈，用实测位置完成保持收尾。
         frame = self.get_state()
-        if frame is None or not self.hold(
-            frame["qpos"][0], timestamp_ns=int(frame["timestamp_ns"][0]), tor_max=self.cfg.tor_max,
-        ):
+        if frame is None or not self.hold(frame[0], tor_max=self.cfg.tor_max):
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
         self.hold_required = False
         print("  Position hold accepted by SDK")

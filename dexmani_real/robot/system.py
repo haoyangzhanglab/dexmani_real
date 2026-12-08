@@ -173,9 +173,10 @@ class Robot:
     def hand_feedback_pending(self) -> bool:
         """读 CRC 尚未恢复，或写入结果未明确后尚无有效关节反馈。"""
         hand = self.hand
-        return hand is not None and hand.feedback_timestamp_ns <= max(
-            hand.last_read_crc_ns, self._unconfirmed_hand_write_ns,
-        )
+        return hand is not None and self._hand_feedback_pending(hand, hand.feedback_timestamp_ns)
+
+    def _hand_feedback_pending(self, hand: XHandProcess, stamp: int) -> bool:
+        return stamp <= max(hand.last_read_crc_ns, self._unconfirmed_hand_write_ns)
 
     def read_state(self) -> RobotState:
         """消费来源时间不变的反馈缓存，不执行硬件查询。"""
@@ -194,14 +195,13 @@ class Robot:
             if now >= self.feedback_next_ns:
                 self.feedback_next_ns = next_tick_ns(self.feedback_next_ns or now, FEEDBACK_PERIOD_NS, now)
             if self.hand is not None and not self.motion.stop_signal.is_set():
-                self._hand_feedback_deadline_ns()
+                self._hand_feedback_deadline_ns(self.hand.feedback_timestamp_ns)
         except BaseException:
             self.motion.stop_signal.set()
             raise
 
-    def _hand_feedback_deadline_ns(self) -> int:
+    def _hand_feedback_deadline_ns(self, stamp: int) -> int:
         # 命令沿用控制进程已消费的关节样本期限。
-        stamp = self.hand.feedback_timestamp_ns if self.hand is not None else 0
         if not sample_is_fresh(stamp, self.hand_config.feedback_max_age_s, time.monotonic_ns()):
             raise FeedbackUnavailable("current hand feedback unavailable/stale")
         return stamp + int(self.hand_config.feedback_max_age_s * 1e9)
@@ -290,13 +290,11 @@ class Robot:
         timing = self.timing
         attempt.stage = "runtime_precheck"
         self.check_motion_allowed()
-        if hand_target is not None:
-            attempt.stage = "hand_feedback"
-            attempt.hand_deadline_ns = min(expires_ns, self._hand_feedback_deadline_ns())
         if command.arm_qpos is not None or command.arm_hold:
             attempt.stage = "arm_publication"
             attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
-                command, expires_ns=attempt.arm_expires_ns, publish_by_ns=expires_ns,
+                command, expires_ns=attempt.arm_expires_ns,
+                publish_by_ns=attempt.hand_deadline_ns if attempt.hand_deadline_ns is not None else expires_ns,
             )
         if hand_target is not None:
             # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
@@ -305,7 +303,8 @@ class Robot:
             try:
                 with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
                     hand.submit(
-                        hand_target, deadline_ns=cast(int, attempt.hand_deadline_ns),
+                        hand_target, feedback_timestamp_ns=cast(int, attempt.hand_feedback_timestamp_ns),
+                        deadline_ns=cast(int, attempt.hand_deadline_ns),
                         check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
                     )
                     attempt.hand_confirmed = True
@@ -339,8 +338,15 @@ class Robot:
                 raise RobotError("hand device unavailable")
             validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
             attempt.stage = "hand_feedback"
-            if self.hand_feedback_pending:
+            stamp = self.hand.feedback_timestamp_ns
+            if self._hand_feedback_pending(self.hand, stamp):
                 raise FeedbackUnavailable("fresh XHand feedback pending after CRC or unconfirmed submission")
+            attempt.hand_feedback_timestamp_ns = stamp
+            try:
+                attempt.hand_deadline_ns = min(attempt.expires_ns, self._hand_feedback_deadline_ns(stamp))
+            except FeedbackUnavailable:
+                self.motion.stop_signal.set()
+                raise
 
     @contextmanager
     def _hand_submission(
@@ -360,7 +366,7 @@ class Robot:
                     self._unconfirmed_hand_write_ns = time.monotonic_ns()
                     self.feedback_next_ns = 0
 
-    def send_hand_home(self, qpos, *, deadline_ns, check_abort) -> bool:
+    def send_hand_home(self, qpos, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
         """提交最终 HOME 目标，返回是否收到过流告警。"""
         if not self.connected or self.hand is None or not self.hand.is_connected:
             raise RobotError("hand device unavailable")
@@ -368,9 +374,9 @@ class Robot:
         target = validate_hand_target(qpos, self.hand_lower, self.hand_upper)
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
         check_abort()
-        if self.hand_feedback_pending:
-            raise FeedbackUnavailable("HOME requires fresh XHand feedback after CRC")
-        feedback_deadline_ns = self._hand_feedback_deadline_ns()
+        if self._hand_feedback_pending(self.hand, feedback_timestamp_ns):
+            raise FeedbackUnavailable("HOME requires fresh XHand feedback after CRC or unconfirmed submission")
+        feedback_deadline_ns = self._hand_feedback_deadline_ns(feedback_timestamp_ns)
         if time.monotonic_ns() >= deadline_ns:
             raise HomeTimeout("hand HOME budget exhausted before submission")
         from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
@@ -378,7 +384,7 @@ class Robot:
         tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in self.hand_config.tor_max)
         with self._hand_submission(tor_max) as writes:
             code = self.hand.send_position(
-                target, tor_max=tor_max,
+                target, tor_max=tor_max, feedback_timestamp_ns=feedback_timestamp_ns,
                 deadline_ns=min(deadline_ns, feedback_deadline_ns),
                 check_abort=check_abort, writes=writes,
             )
@@ -390,22 +396,16 @@ class Robot:
             return False
         tor_max = self._hand_hold_tor_max or self.hand_config.tor_max
         self._hand_hold_tor_max = tor_max
-        frame = self.read_hand()
-        stamp = int(frame["timestamp_ns"][0]) if frame is not None else 0
-        if self.hand_feedback_pending or not sample_is_fresh(
-            stamp, self.hand.hold_feedback_max_age_s, time.monotonic_ns(),
-        ):
-            frame = self.hand.get_state(
-                deadline_ns=time.monotonic_ns() + int(self.hand.hold_feedback_max_age_s * 1e9),
-                check_abort=check_abort,
-            )
-        if frame is None or self.hand_feedback_pending:
-            return False
+        sample = self.hand.latest_feedback()[0]
+        stamp = int(sample["timestamp_ns"])
+        age = self.hand.hold_feedback_max_age_s
+        if self._hand_feedback_pending(self.hand, stamp) or not sample_is_fresh(stamp, age, time.monotonic_ns()):
+            frame = self.hand.get_state(deadline_ns=time.monotonic_ns() + int(age * 1e9), check_abort=check_abort)
+            if frame is None or self._hand_feedback_pending(self.hand, int(frame["timestamp_ns"][0])):
+                return False
+            sample = frame[0]
         with self._hand_submission(tor_max) as writes:
-            confirmed = self.hand.hold(
-                frame["qpos"][0], timestamp_ns=int(frame["timestamp_ns"][0]),
-                tor_max=tor_max, check_abort=check_abort, writes=writes,
-            )
+            confirmed = self.hand.hold(sample, tor_max=tor_max, check_abort=check_abort, writes=writes)
         if confirmed:
             self._hand_hold_tor_max = None
         return confirmed

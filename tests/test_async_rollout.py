@@ -15,7 +15,7 @@ from dexmani_real.deployment.inference import PolicyWorker
 from dexmani_real.deployment.preflight import resolve_deployment_config
 from dexmani_real.deployment.rollout import MODEL_HAND_ROUNDOFF_RAD, Rollout
 from dexmani_real.deployment.session import PolicySession
-from dexmani_real.robot.commands import HandCommandUnconfirmed
+from dexmani_real.robot.commands import HandCommandUnconfirmed, OperationCancelled
 from dexmani_real.runtime.observation import Observation, ObservationNeeds
 
 
@@ -38,7 +38,12 @@ class ManualExecutor:
 
 
 @pytest.fixture
-def rollout_setup(monkeypatch, request):
+def action_mode():
+    return "joint"
+
+
+@pytest.fixture
+def rollout_setup(monkeypatch, request, action_mode):
     clock = Mock(return_value=1_000_000_000)
     monkeypatch.setattr("time.monotonic_ns", clock)
     executor = ManualExecutor()
@@ -52,16 +57,17 @@ def rollout_setup(monkeypatch, request):
         n_action_steps=steps,
         n_obs_steps=3,
         future_steps=8,
-        action_mode="joint",
-        control_action_dim=19,
+        action_mode=action_mode,
+        control_action_dim=21 if action_mode == "eef" else 19,
         observation_fields=(),
     )
     cfg = resolve_deployment_config(
         info,
         RealConfig(execution=ExecutionConfig(mode=mode, prefetch_steps=prefetch)),
     )
+    monkeypatch.setattr("dexmani_real.control.actions.IKSolver", Mock())
     mapper = ActionMapper.for_mode(
-        "joint",
+        action_mode,
         arm=cfg.arm,
         hand=cfg.hand,
         motion=cfg.motion,
@@ -99,7 +105,7 @@ def rollout_setup(monkeypatch, request):
     def read():
         stamp = clock()
         return Observation(
-            {"timestamp_ns": [stamp]},
+            {"timestamp_ns": [stamp], "qpos": [np.zeros(7)]},
             {"timestamp_ns": [stamp]},
             {"timestamp_ns": stamp},
             None,
@@ -116,9 +122,11 @@ def rollout_setup(monkeypatch, request):
         roll.step()
 
     def complete(base):
-        actions = np.zeros((8, 19))
-        actions[:, 0] = (base + np.arange(8)) / 64
-        actions[:, 7:] = (mapper.hand_lower + mapper.hand_upper) / 2
+        actions = np.zeros((info.future_steps, info.control_action_dim))
+        actions[:, 0] = (base + np.arange(info.future_steps)) / 64
+        if action_mode == "eef":
+            actions[:, 3:9] = [1, 0, 0, 0, 1, 0]
+        actions[:, -12:] = (mapper.hand_lower + mapper.hand_upper) / 2
         worker.model.predict.return_value = actions
         executor.finish()
 
@@ -624,6 +632,8 @@ def test_last_arm_target_respects_two_second_lease(rollout_setup):
     args = s.roll.robot.send_action.call_args.kwargs
     assert args["expires_ns"] == s.clock() + 8 * scheduler.dt_ns
     assert args["arm_expires_ns"] == s.clock() + 2_000_000_000
+    s.tick(2)
+    assert scheduler.query.deadline_ns == args["arm_expires_ns"]
 
 
 def test_second_feedback_interruption_discards_resuming_query(session):
@@ -645,3 +655,77 @@ def test_second_feedback_interruption_discards_resuming_query(session):
     s.tick(3)
     assert robot.hold_hand.call_count == 2
     assert s.targets() == [None, 41]
+
+
+@pytest.mark.parametrize("action_mode", ["eef"])
+@pytest.mark.parametrize("offset_ns, mapping_slots", [(-1, 1), (0, 1), (1, 1), (1, 7)])
+@pytest.mark.parametrize("rollout_setup", [("sync", 2, None)], indirect=True)
+def test_sync_eef_handoff_requires_submission_before_old_goal_expires(session, offset_ns, mapping_slots):
+    s = session
+    roll, scheduler = s.roll, s.roll.scheduler
+    mapper = roll.action_mapper
+    mapper.solver.workspace = np.tile([-1, 1], (3, 1))
+    mapper.solver.measured_reference.side_effect = np.asarray
+
+    def solve(pose, *args, **kwargs):
+        return SimpleNamespace(qpos=np.full(7, pose.p[0]), reason=None, diagnostics=None)
+
+    mapper.solver.solve.side_effect = solve
+
+    s.complete(0)
+    s.tick(1)
+    s.tick(2)
+    assert s.targets() == [0, 1] and scheduler.plan is None
+    last_publication = roll.robot.send_action.call_args
+    deadline = last_publication.kwargs["arm_expires_ns"]
+    s.tick(3)
+    assert deadline == scheduler.query.deadline_ns
+    s.clock.return_value = deadline - mapping_slots * scheduler.dt_ns - 1
+    s.complete(20)
+
+    plans = []
+
+    def slow_ik(*args, **kwargs):
+        assert s.clock() < deadline and scheduler.query is None
+        plans.append(scheduler.plan)
+        s.clock.return_value = deadline + offset_ns
+        if mapping_slots > 1:
+            # The arm owner already observed the old goal expiring during IK.
+            roll.runtime_state.motion.stop_signal.is_set.return_value = True
+        return solve(*args, **kwargs)
+
+    mapper.solver.solve.side_effect = slow_ik
+    s.clock.return_value += 1
+    roll.step()
+    plan, = plans
+    if offset_ns < 0:
+        assert plan.cursor == 1 and s.targets() == [0, 1, 20]
+        assert roll.robot.send_action.call_args.kwargs["expires_ns"] == deadline
+        mapper.solver.solve.side_effect = solve
+        s.clock.return_value = deadline
+        roll.step()
+        assert s.targets() == [0, 1, 20, 21] and not roll.finished
+    else:
+        assert plan.cursor == 0 and s.targets() == [0, 1]
+        assert roll.robot.send_action.call_args == last_publication
+        assert roll.finished and roll.result.termination_details == "prediction_expired"
+        roll.runtime_state.motion.stop_signal.set.assert_called()
+
+
+@pytest.mark.parametrize("rollout_setup", [("sync", 2, None)], indirect=True)
+def test_operator_stop_during_sync_mapping_preserves_cancellation(session):
+    s = session
+    s.complete(0)
+    mapper = s.roll.action_mapper
+    map_joint = mapper.map_joint
+
+    def interrupt(*args):
+        s.clock.return_value = s.roll.scheduler.plan.deadline_ns
+        s.roll.runtime_state.motion.operation_current.return_value = False
+        s.roll.robot.check_motion_allowed.side_effect = OperationCancelled("operator stop")
+        return map_joint(*args)
+
+    mapper.map_joint = interrupt
+    with pytest.raises(OperationCancelled, match="operator stop"):
+        s.tick(1)
+    s.roll.robot.send_action.assert_not_called()

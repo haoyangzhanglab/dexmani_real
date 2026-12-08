@@ -89,6 +89,7 @@ class TeleopLoop:
         self.wrist_control_ns: int
         self.pose_repeat = VRPoseRepeatMonitor(runtime.teleop.vr_stale_threshold_s, timing)
         self.vr_recovery_samples: int | None = None
+        self.hand_hold_pending = False
         self.vr_hold_since_ns: int
 
         self.recording = TrialRecording(runtime_state)
@@ -104,6 +105,7 @@ class TeleopLoop:
             self.robot.stop()
         with motion.cleanup_stage(self.errors, "control_reset"):
             self.previous_vr = None
+            self.hand_hold_pending = False
             self.pose_repeat.reset()
             self.vr_recovery_samples = None
             self.controller.clear()
@@ -409,16 +411,14 @@ class TeleopLoop:
             if self.handle_operator_command(event):
                 break
 
-    def execute_control_step(self, row, *, tracking=True, begin_hold=False):
+    def execute_control_step(self, control_ns: int, row: Observation | None = None, *, begin_hold=False):
+        """按本拍来源时间限制租期；仅跟踪动作携带用于映射和录制的观测。"""
         recorder = self.recording.recorder
         timing = self.timing
         episode_cancel_epoch = self.episode_cancel_epoch
         submission = None
         compute_start_ns = time.monotonic_ns()
-        first_target = self.target_deadline_ns is None
-        initializing_anchor = self.controller.wrist is None
-
-        candidate_deadline_ns = row.control_timestamp_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
+        candidate_deadline_ns = control_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
         arm_published_ns = None
 
         def record_failure(event: dict) -> None:
@@ -444,16 +444,22 @@ class TeleopLoop:
             return self.check_vr_connection()
 
         def send_hold():
-            self.robot.send_action(
-                RobotCommand(arm_hold=True), expires_ns=candidate_deadline_ns, on_failure=record_failure,
-            )
-            self.target_deadline_ns = candidate_deadline_ns
-            if begin_hold:
-                # XHand 自行保持已提交的抓握目标。首条命令之前才需按反馈保持。
-                if (self.last_command is None and self.runtime.hand.enabled
-                        and not self.robot.hold_hand(check_abort=self.robot.check_motion_allowed)):
-                    raise FeedbackUnavailable("VR pause: XHand position hold not confirmed")
-                self.vr_hold_since_ns = time.monotonic_ns()
+            if self.target_deadline_ns is not None or begin_hold:
+                self.robot.send_action(
+                    RobotCommand(arm_hold=True), expires_ns=candidate_deadline_ns, on_failure=record_failure,
+                )
+                self.target_deadline_ns = candidate_deadline_ns
+            if begin_hold and self.runtime.hand.enabled and self.last_command is None:
+                self.hand_hold_pending = True
+            if self.hand_hold_pending:
+                if self.robot.hand_feedback_pending:
+                    return
+                if not self.robot.hold_hand(check_abort=self.robot.check_motion_allowed):
+                    raise FeedbackUnavailable("XHand position hold not confirmed")
+                self.hand_hold_pending = False
+            elif not begin_hold:
+                return
+            self.vr_hold_since_ns = time.monotonic_ns()
 
         def append_row():
             if recorder is not None and submission is not None:
@@ -463,10 +469,12 @@ class TeleopLoop:
 
         with self.recording.control_tick(append_row, self.errors):
             try:
-                if not tracking:
+                if row is None:
                     if may_submit():
                         send_hold()
                     return
+                first_target = self.target_deadline_ns is None
+                initializing_anchor = self.controller.wrist is None
                 if initializing_anchor:
                     hand_target = self.last_command.hand_qpos if self.last_command is not None else None
                     self.controller.reset(row, hand_target=hand_target)
@@ -528,16 +536,14 @@ class TeleopLoop:
                     self.vr_recovery_samples = None
                     logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
                     if timing is not None:
-                        timing.add("vr_resumed", timestamp_ns=submit_end_ns, vr_sequence_id=row.vr["sequence_id"])
+                        timing.add("vr_resumed", timestamp_ns=submit_end_ns, vr_sequence_id=cast(dict, row.vr)["sequence_id"])
                 elif first_target:
                     logger.info("Teleop first target submitted")
                     self.audio.play("begin")
             except StartPoseRejected as exc:
                 logger.warning("%s", exc)
                 self.request_episode_end(str(exc))
-            except IKReferenceError as exc:
-                self.request_episode_end(str(exc))
-            except (FeedbackUnavailable, CommandExpired, HandCommandUnconfirmed) as exc:
+            except (IKReferenceError, FeedbackUnavailable, CommandExpired, HandCommandUnconfirmed) as exc:
                 self.request_episode_end(str(exc))
             except OperationCancelled as exc:
                 # 先检查 SDK/worker 故障，再即时登记已入队的终止意图。
@@ -620,16 +626,19 @@ class TeleopLoop:
         now_ns = time.monotonic_ns()
         if self.record_duration_expired(now_ns) or self.runtime_state.motion.stop_signal.is_set():
             return
-        if self.next_tick_ns is not None and now_ns < self.next_tick_ns:
-            return
+        hand_pending = self.robot.hand_feedback_pending
         planned_ns = now_ns if self.next_tick_ns is None else self.next_tick_ns
-        self.next_tick_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
+        if now_ns < planned_ns:
+            if not hand_pending or self.hand_hold_pending:
+                return
+        else:
+            self.next_tick_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
         timing = self.timing
-        missed_slots = (self.next_tick_ns - planned_ns) // self.control_dt_ns - 1
-        if self.vr_recovery_samples is not None and (missed_slots > 0 or self.robot.hand_feedback_pending):
+        missed_slots = max(0, (now_ns - planned_ns) // self.control_dt_ns)
+        if self.vr_recovery_samples is not None and missed_slots > 0:
             self.vr_recovery_samples = 0
         if missed_slots > 0:
-            if recorder is not None:
+            if recorder is not None and not hand_pending and self.vr_recovery_samples is None:
                 recorder.mark_gap()
             if timing is not None:
                 timing.add("control_miss", timestamp_ns=now_ns, scheduled_ns=planned_ns, slots=missed_slots)
@@ -638,11 +647,19 @@ class TeleopLoop:
                 timing.add("control_skip", timestamp_ns=now_ns, scheduled_ns=planned_ns, reason="target_expired")
             self.request_episode_end("target_expired")
             return
-        if self.robot.hand_feedback_pending:
+        if hand_pending:
+            if not self.hand_hold_pending:
+                if recorder is not None and self.vr_recovery_samples is None:
+                    recorder.mark_gap()
+                self.controller.clear()
+                self.last_command = None  # reset() will anchor the hand to measured qpos.
+                self.previous_vr = None
+                self.vr_recovery_samples = 0
+                self.hand_hold_pending = True
             if timing is not None:
                 timing.add("control_skip", timestamp_ns=now_ns, scheduled_ns=planned_ns, reason="hand_feedback_pending")
-            if recorder is not None:
-                recorder.mark_gap()
+            if self.target_deadline_ns is not None:
+                self.execute_control_step(now_ns)
             return
         row = read_observation(self.sensors.channels, self.robot, needs=self.capture_needs)
         issues = self.admit_observation(row)
@@ -668,10 +685,10 @@ class TeleopLoop:
         elif issues:
             self.request_episode_end("control_sources: " + "; ".join(issues))
             return
-        if not issues and self.accept_vr_observation(row):
-            self.execute_control_step(row)
+        if not self.hand_hold_pending and not issues and self.accept_vr_observation(row):
+            self.execute_control_step(row.control_timestamp_ns, row)
         elif self.vr_recovery_samples is not None:
-            self.execute_control_step(row, tracking=False, begin_hold=not paused)
+            self.execute_control_step(row.control_timestamp_ns, begin_hold=not paused)
         elif self.target_deadline_ns is not None and self.pending_termination_reason is None:
             if recorder is not None:
                 recorder.mark_gap()

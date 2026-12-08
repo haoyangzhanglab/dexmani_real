@@ -89,7 +89,7 @@ def test_teleop_records_fresh_times_for_resubmitted_target(monkeypatch):
     robot.send_action.side_effect = submit
     for i, timing in enumerate(timings):
         row = SimpleNamespace(control_timestamp_ns=100 + i)
-        loop.execute_control_step(row)
+        loop.execute_control_step(row.control_timestamp_ns, row)
         saved, cmd, start, stamps = recorder.queue.get_nowait()
         assert saved is row and cmd is robot.send_action.call_args.args[0]
         assert stamps == timing and start == (i == 0)

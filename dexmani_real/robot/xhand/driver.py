@@ -15,6 +15,7 @@ import numpy as np
 from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     CommandExpired,
+    FeedbackUnavailable,
     HandCommandUnconfirmed,
     OperationCancelled,
     RobotError,
@@ -488,12 +489,15 @@ class XHand:
         return state
 
     def send_position(
-        self, target: np.ndarray, *, tor_max: tuple[int, ...], deadline_ns: int, check_abort=None,
+        self, target: np.ndarray, *, tor_max: tuple[int, ...], feedback_timestamp_ns: int,
+        deadline_ns: int, check_abort=None,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if not self.is_connected:
             raise RuntimeError("XHand command path is not initialized")
-        # 普通运动和 HOME 由 Robot 校验操作限位，实测位置保持使用额定限位。
+        if feedback_timestamp_ns <= self.crc.last_read_crc_ns:
+            raise FeedbackUnavailable("XHand write requires feedback newer than the last read CRC")
+        # 普通目标已校验操作限位，实测位置保持使用额定限位。
         target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
         for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
             joint.tor_max = int(limit)

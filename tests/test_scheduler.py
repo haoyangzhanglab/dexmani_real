@@ -94,15 +94,17 @@ def test_rtc_prefix_offset_counts_submissions_through_a_skip():
     s = scheduler("rtc", prefetch=2)
     s.accept_request(tick(s, 0).request)
     s.receive(np.arange(8), s.started_ns)
-    assert tick(s, 1).selected.action == 0
-    s.commit()
+    first = tick(s, 1).selected
+    assert first.action == 0
+    s.commit(first.arm_expires_ns)
     second = tick(s, 2)
     np.testing.assert_array_equal(second.request.prefix, np.arange(1, 8))
     assert second.request.request_cursor == 1 and second.request.delay_steps == 2
     s.accept_request(second.request)
-    s.commit()
-    assert tick(s, 5).selected.action == 2
-    s.commit()
+    s.commit(second.selected.arm_expires_ns)
+    third = tick(s, 5).selected
+    assert third.action == 2
+    s.commit(third.arm_expires_ns)
     waiting = tick(s, 6)
     assert waiting.window_end is None and waiting.selected is None
     assert s.query is second.request
@@ -117,7 +119,7 @@ def test_sync_starts_next_query_only_after_the_last_commit():
     for slot, expected in [(1, 0), (4, 1)]:
         decision = tick(s, slot)
         assert decision.request is None and decision.selected.action == expected
-        s.commit()
+        s.commit(decision.selected.arm_expires_ns)
     next_chunk = tick(s, 5)
     assert next_chunk.window_end is None and next_chunk.selected is None
     assert next_chunk.request.prefix is None and next_chunk.request.handoff_slot == 6
@@ -134,7 +136,7 @@ def test_sync_full_window_starts_at_adoption(first_slot):
         assert decision.request is None
         assert decision.selected.action == index
         assert decision.selected.submit_by_ns == s.started_ns + (first_slot + 8) * s.dt_ns
-        s.commit()
+        s.commit(decision.selected.arm_expires_ns)
     assert tick(s, first_slot + 8).request is not None
 
 
@@ -153,10 +155,12 @@ def test_sync_skipped_slots_do_not_extend_execution():
     s = scheduler("sync", steps=8)
     s.accept_request(tick(s, 0).request)
     s.receive(np.arange(8), s.started_ns + 2 * s.dt_ns)
-    assert tick(s, 3).selected.action == 0
-    s.commit()
-    assert tick(s, 10).selected.action == 1
-    s.commit()
+    first = tick(s, 3).selected
+    assert first.action == 0
+    s.commit(first.arm_expires_ns)
+    second = tick(s, 10).selected
+    assert second.action == 1
+    s.commit(second.arm_expires_ns)
     assert tick(s, 11).window_end == "prediction_expired"
 
 
@@ -169,5 +173,5 @@ def test_sync_slow_projection_adopts_in_current_slot_only_once():
     assert s.select(crossed).selected is None
     selected = tick(s, 3).selected
     assert selected.action == 0 and selected.submit_by_ns == crossed + 8 * s.dt_ns
-    s.commit()
+    s.commit(selected.arm_expires_ns)
     assert tick(s, 4).selected.action == 1

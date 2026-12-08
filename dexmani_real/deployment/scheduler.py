@@ -53,6 +53,7 @@ class ActionScheduler:
         self.dt_ns = round(cast(float, execution.control_dt_s) * 1e9)
         self.started_ns: int | None = None
         self.last_slot = -1
+        self._sync_handoff_deadline_ns: int | None = None
         self.plan: ActionChunk | None = None
         self.query: Prediction | None = None
         self.reset_pending = True
@@ -60,6 +61,7 @@ class ActionScheduler:
     def clear(self) -> None:
         """使动作和在途结果失效，保留试次时间网格。"""
         self.plan = self.query = None
+        self._sync_handoff_deadline_ns = None
         self.reset_pending = True
 
     def _slot_time(self, slot: int) -> int:
@@ -82,10 +84,16 @@ class ActionScheduler:
         self.last_slot += skipped + 1
         return skipped
 
+    def _submit_by_ns(self, window_deadline_ns: int) -> int:
+        if self._sync_handoff_deadline_ns is None:
+            return window_deadline_ns
+        return min(window_deadline_ns, self._sync_handoff_deadline_ns)
+
     def _request(self, *, handoff: int | None = None, prefix: np.ndarray | None = None) -> Prediction:
         slot = self.last_slot
         first = slot + int(self.mode != "async" and prefix is None)
-        deadline = self._slot_time(first + self.future_steps)
+        # 上个 Sync 末目标已提交时，跳槽或延迟接纳都不能推迟交接期限。
+        deadline = self._submit_by_ns(self._slot_time(first + self.future_steps))
         return Prediction(
             slot=slot, handoff_slot=first if handoff is None else handoff,
             deadline_ns=deadline, request_cursor=self.plan.cursor if self.plan else 0, prefix=prefix,
@@ -129,15 +137,15 @@ class ActionScheduler:
     def window_end(self, now_ns: int) -> WindowEnd | None:
         plan = self.plan
         if plan is None:
-            if self.query is not None and now_ns >= self.query.deadline_ns:
-                return "prediction_expired"
+            deadline = self.query.deadline_ns if self.query is not None else self._sync_handoff_deadline_ns
         elif self.mode == "async":
             limit = min(self.action_steps, len(plan.actions))
             if now_ns >= min(plan.deadline_ns, self._slot_time(plan.anchor_slot + limit)):
                 return "async_starved"
-        elif now_ns >= plan.deadline_ns:
-            return "prediction_expired"
-        return None
+            return None
+        else:
+            deadline = self._submit_by_ns(plan.deadline_ns)
+        return "prediction_expired" if deadline is not None and now_ns >= deadline else None
 
     def select(self, now_ns: int) -> Decision:
         """为 advance 已接纳的槽选择动作，同时给出预取请求。"""
@@ -168,17 +176,21 @@ class ActionScheduler:
                 request = self._request(prefix=plan.actions[index:].copy())
             else:
                 request = self._request(handoff=plan.anchor_slot + limit)
+        submit_by_ns = self._submit_by_ns(plan.deadline_ns)
         arm_expires_ns = plan.deadline_ns
         if mode == "sync" and index == limit - 1:
             # 下一槽请求，再下一槽起可接纳。末目标只延续至该预测的原定上限。
             arm_expires_ns = self._slot_time(slot + 2 + self.future_steps)
-        return Decision(selected=SelectedAction(plan.actions[index], plan.deadline_ns, arm_expires_ns), request=request)
+        return Decision(selected=SelectedAction(plan.actions[index], submit_by_ns, arm_expires_ns), request=request)
 
-    def commit(self) -> None:
+    def commit(self, arm_expires_ns: int) -> None:
         """本槽选中的动作已完整提交；接续或清空后不能再确认旧动作。"""
         if self.mode == "async":
             return
         plan = cast(ActionChunk, self.plan)
         plan.cursor += 1
-        if self.mode == "sync" and plan.cursor == min(len(plan.actions), self.action_steps):
-            self.plan = None
+        if self.mode == "sync":
+            self._sync_handoff_deadline_ns = None
+            if plan.cursor == min(len(plan.actions), self.action_steps):
+                self._sync_handoff_deadline_ns = arm_expires_ns
+                self.plan = None
