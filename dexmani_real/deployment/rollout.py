@@ -14,7 +14,7 @@ import numpy as np
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
 from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
-from dexmani_real.deployment.scheduler import ActionScheduler
+from dexmani_real.deployment.scheduler import ActionScheduler, WindowEnd
 from dexmani_real.geometry.pose import (
     EEF_POSE_DIM,
     DegenerateRotationError,
@@ -48,6 +48,7 @@ from dexmani_real.runtime.observation import (
 )
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.utils.log import error_detail
+from dexmani_real.utils.timing import percentiles_ms
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class EpisodeResult:
     raw: dict | None = None
     submission_failures: list[dict] = field(default_factory=list)
     skipped_slots: int = 0
+    inference_ms: dict[str, int | float | None] = field(default_factory=dict)
     discard_requested: bool = False
 
 
@@ -108,6 +110,9 @@ class Rollout:
         self.ik_reference: IKReference | None = None
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
         self.next_hold_ns = 0
+        self.hand_hold_pending = False
+        self.retired_deadline_ns: int | None = None
+        self.prediction_durations_ns: list[int] = []
 
     @property
     def finished(self):
@@ -149,6 +154,8 @@ class Rollout:
             self.result.discard_requested = self.recording.discard_requested
         self.result.raw = self.recording.raw_result()
         self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
+        durations = self.prediction_durations_ns.copy()
+        self.result.inference_ms = {"count": len(durations), **percentiles_ms(durations)}
         return self.result
 
     def record_error(self, stage: str, error: BaseException) -> None:
@@ -345,23 +352,45 @@ class Rollout:
         logger.info("Policy control loop started; waiting for the first prediction")
 
     def poll_model(self) -> None:
+        deadline = self.retired_deadline_ns
+        # 用同一次轮询的起点判断超时，避免把轮询后的线程抢占算作推理超时。
+        expired = deadline is not None and time.monotonic_ns() >= deadline
         future = self.model.poll()
         if future is None:
+            if expired:
+                self.stop("prediction_expired")
             return
-        self.scheduler.receive(future.result())
+        actions, finished_ns = future.result()
+        if deadline is None:
+            self.scheduler.receive(actions, finished_ns)
+        else:
+            self.retired_deadline_ns = None
+            # 旧结果永不接纳；截止判断使用 worker 完成时刻。
+            if finished_ns >= deadline:
+                self.stop("prediction_expired")
 
-    def _finish_expired_window(self, now_ns: int) -> None:
+    def _finish_expired_window(self, end: WindowEnd) -> None:
+        polled_ns = time.monotonic_ns()
         self.poll_model()
-        if not self.scheduler.replace_expired(now_ns):
-            self.stop("prediction_expired")
+        if self.scheduler.replace_expired(time.monotonic_ns()):
+            return
+        if end == "prediction_expired":
+            self.stop(end)
+            return
+        query = self.scheduler.query
+        if query is not None and query.result is None:
+            if polled_ns >= query.deadline_ns or self.model.future is None:
+                self.stop("prediction_expired")
+                return
+            self.retired_deadline_ns = query.deadline_ns
+        self._hold_policy("RESUMING")
 
     def _select_action(self) -> tuple[np.ndarray, int] | None:
         now = time.monotonic_ns()
         decision = self.scheduler.select(now)
-        if decision.stop_reason == "prediction_expired":
-            self._finish_expired_window(now)
-        elif decision.stop_reason is not None:
-            self.stop(decision.stop_reason)
+        if decision.window_end is not None:
+            self._finish_expired_window(decision.window_end)
+            return None
         request = decision.request
         if request is not None:
             prefix = request.prefix
@@ -372,7 +401,8 @@ class Rollout:
             rows = tuple(self.history)
             self.check_motion()
             if time.monotonic_ns() < request.deadline_ns:
-                self.model.predict(rows, reset_episode=self.scheduler.reset_pending, **kwargs)
+                self.model.predict(rows, reset_episode=self.scheduler.reset_pending,
+                                   durations_ns=self.prediction_durations_ns, **kwargs)
                 self.scheduler.accept_request(request)
             elif decision.selected is None:
                 self.stop("prediction_expired")
@@ -426,7 +456,7 @@ class Rollout:
             return hand
         lower, upper = mapper.hand_lower, mapper.hand_upper
         target = validate_hand_target(hand, lower - MODEL_HAND_ROUNDOFF_RAD, upper + MODEL_HAND_ROUNDOFF_RAD)
-        return np.where(target < lower, lower, np.where(target > upper, upper, target))
+        return np.clip(target, lower, upper)
 
     def prepare_command(self, action, row) -> tuple[RobotCommand, np.ndarray | None] | None:
         anchor = None
@@ -482,13 +512,15 @@ class Rollout:
         self.ik_reference = None
 
     def _enter_hoi_hold(self):
-        if self.state == "HOI_HOLD":
-            return
-        # 首条恢复动作提交前的再次遮挡仍属于同一个恢复区间。
+        if self.state != "HOI_HOLD":
+            self._hold_policy("HOI_HOLD")
+
+    def _hold_policy(self, state: Literal["HOI_HOLD", "RESUMING"]):
+        # 首条恢复动作提交前的再次中断仍属于同一个采集断段。
         if self.state == "RUNNING" and self.recording.recorder is not None:
             self.recording.recorder.mark_gap()
-        self.state = "HOI_HOLD"
         self._clear_policy_context()
+        self.state = state
         self.next_hold_ns = 0
         self._refresh_hold()
 
@@ -511,16 +543,14 @@ class Rollout:
         return cast(int, published)
 
     def _refresh_hold(self):
-        if time.monotonic_ns() < self.next_hold_ns:
-            return
-        published = self._submit_arm_hold()
-        self.next_hold_ns = published + int(HOLD_REFRESH_S * 1e9)
-        if self.robot.hand_feedback_pending:
-            return
-        if not self.robot.hold_hand(check_abort=self.check_motion):
-            if self.robot.hand_feedback_pending:
-                return
-            raise FeedbackUnavailable("HOI HOLD XHand position hold not confirmed")
+        if time.monotonic_ns() >= self.next_hold_ns:
+            published = self._submit_arm_hold()
+            self.next_hold_ns = published + int(HOLD_REFRESH_S * 1e9)
+            self.hand_hold_pending = True
+        if self.hand_hold_pending and not self.robot.hand_feedback_pending:
+            self.hand_hold_pending = not self.robot.hold_hand(check_abort=self.check_motion)
+            if self.hand_hold_pending and not self.robot.hand_feedback_pending:
+                raise FeedbackUnavailable("XHand position hold not confirmed")
 
     def step(self):
         """由 run 在反馈服务与健康检查成功后调用。"""
@@ -538,7 +568,7 @@ class Rollout:
                 self._enter_hoi_hold()
         if self.state != "RUNNING":
             self._refresh_hold()
-        if self.robot.hand_feedback_pending:
+        if self.hand_hold_pending or self.robot.hand_feedback_pending:
             if self._advance_control_slot() is not None:
                 self._clear_policy_context()
                 if recorder is not None:
@@ -581,7 +611,7 @@ class Rollout:
             recorder.mark_gap()
         if self.scheduler.reset_pending and self.model.future is not None:
             self.poll_model()
-            if self.model.future is not None:
+            if self.finished or self.model.future is not None:
                 return
         row, raw = self.sample_observation()
         quality_issue = self.recording_issue(raw) if recorder is not None else None
@@ -619,8 +649,9 @@ class Rollout:
                     return
                 command, anchor = prepared
                 now = time.monotonic_ns()
-                if now >= deadline_ns:
-                    self._finish_expired_window(now)
+                end = self.scheduler.window_end(now)
+                if end is not None:
+                    self._finish_expired_window(end)
                     return
                 expires_ns = min(deadline_ns, now + COMMAND_LEASE_NS)
                 arm_published_ns = self._submit_action(command, expires_ns=expires_ns)

@@ -18,7 +18,7 @@ from dexmani_real.ipc.ring import SharedRing
 from dexmani_real.robot.model import ARM_JOINT_SHAPE
 from dexmani_real.robot.xhand.feedback import FEEDBACK_PERIOD_NS
 from dexmani_real.utils.io import publish, write_json
-from dexmani_real.utils.timing import sample_is_fresh
+from dexmani_real.utils.timing import percentiles_ms, sample_is_fresh
 
 TRACE_WINDOW_S = 120
 
@@ -83,14 +83,9 @@ def summarize_control(samples: list[dict]) -> dict:
         "xhand_session_crc_counts": crc_counts,
     }
     for event in io_events:
-        durations = durations_ns[event]
-        latency = _milliseconds(durations)
         summary[event] = {
             "samples": counts[event],
-            **{
-                f"{key}_ms": latency[key] if latency is not None else None
-                for key in ("p50", "p95", "p99", "max")
-            },
+            **{f"{key}_ms": value for key, value in percentiles_ms(durations_ns[event]).items()},
             "successful_samples": counts[event] - failures[event],
             "failed_samples": failures[event],
         }
@@ -254,15 +249,8 @@ def summarize_arm_tracking(trace: dict) -> dict:
     return summary
 
 
-def _milliseconds(durations_ns) -> dict | None:
-    values = np.asarray(durations_ns, dtype=np.float64) / 1e6
-    if not values.size:
-        return None
-    p50, p95, p99 = np.percentile(values, (50, 95, 99))
-    return {
-        "samples": values.size, "p50": float(p50), "p95": float(p95),
-        "p99": float(p99), "max": float(values.max()),
-    }
+def _milliseconds(durations_ns: list[int]) -> dict | None:
+    return {"samples": len(durations_ns), **percentiles_ms(durations_ns)} if durations_ns else None
 
 
 def _replay_endpoint(event, feedback, *, max_age_s):

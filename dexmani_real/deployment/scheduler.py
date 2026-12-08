@@ -1,11 +1,13 @@
 """按固定的试次时钟选择动作和预测窗口。时间均由调用方提供。"""
 
 from dataclasses import dataclass
-from typing import cast
+from typing import Literal, cast
 
 import numpy as np
 
 from dexmani_real.config.deployment import ExecutionConfig
+
+WindowEnd = Literal["async_starved", "prediction_expired"]
 
 
 @dataclass
@@ -31,7 +33,7 @@ class ActionChunk:
 class Decision:
     selected: tuple[np.ndarray, int] | None = None
     request: Prediction | None = None
-    stop_reason: str | None = None
+    window_end: WindowEnd | None = None
 
 
 class ActionScheduler:
@@ -39,7 +41,7 @@ class ActionScheduler:
         # preflight 已解析 checkpoint 默认值。
         self.mode = execution.mode
         self.action_steps = cast(int, execution.action_steps)
-        self.prefetch_steps = execution.prefetch_steps
+        self.prefetch_steps = cast(int, execution.prefetch_steps)  # 仅 Async / RTC 使用
         self.future_steps = future_steps
         self.dt_ns = round(cast(float, execution.control_dt_s) * 1e9)
         self.started_ns: int | None = None
@@ -84,8 +86,8 @@ class ActionScheduler:
         self.query = request
         self.reset_pending = False
 
-    def receive(self, actions: np.ndarray) -> None:
-        if self.query is not None:
+    def receive(self, actions: np.ndarray, finished_ns: int) -> None:
+        if self.query is not None and finished_ns < self.query.deadline_ns:
             self.query.result = actions
 
     def _adopt(self, slot: int, now_ns: int) -> bool:
@@ -95,6 +97,8 @@ class ActionScheduler:
             return False
         offset = 0
         if self.mode == "async":
+            if self.plan is not None and now_ns >= self._slot_time(query.handoff_slot + 1):
+                return False
             offset = slot - query.slot
         elif self.mode == "rtc" and self.plan is not None:
             plan = self.plan
@@ -109,24 +113,36 @@ class ActionScheduler:
         """在当前时刻尝试接续；已做过映射的动作只能在下一槽重新选择。"""
         return self._adopt((now_ns - self._slot_time(0)) // self.dt_ns, now_ns)
 
+    def window_end(self, now_ns: int) -> WindowEnd | None:
+        plan = self.plan
+        if plan is None:
+            if self.query is not None and now_ns >= self.query.deadline_ns:
+                return "prediction_expired"
+        elif self.mode == "async":
+            limit = min(self.action_steps, len(plan.actions))
+            if now_ns >= min(plan.deadline_ns, self._slot_time(plan.anchor_slot + limit)):
+                return "async_starved"
+        elif now_ns >= plan.deadline_ns:
+            return "prediction_expired"
+        return None
+
     def select(self, now_ns: int) -> Decision:
         """为 advance 已接纳的槽选择动作，同时给出预取请求。"""
         slot = self.last_slot
         self._adopt(slot, now_ns)
+        end = self.window_end(now_ns)
+        if end is not None:
+            return Decision(window_end=end)
         plan = self.plan
         if plan is None:
             if self.query is None:
                 return Decision(request=self._request())
-            if now_ns >= self.query.deadline_ns:
-                return Decision(stop_reason="prediction_expired")
             return Decision()
-        if now_ns >= plan.deadline_ns:
-            return Decision(stop_reason="prediction_expired")
         mode = self.mode
         index = slot - plan.anchor_slot if mode == "async" else plan.cursor
         limit = min(self.action_steps, len(plan.actions))
         if index >= limit:
-            return Decision(stop_reason="prediction exhausted" if self.query is None else None)
+            return Decision()  # RTC 已提交完整窗口，等待在途 prefix。
         request = None
         if self.query is None and mode != "sync" and index >= limit - self.prefetch_steps:
             if mode == "rtc":

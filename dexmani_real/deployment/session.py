@@ -162,9 +162,9 @@ class PolicySession:
 
     @staticmethod
     def log_episode(result: EpisodeResult) -> None:
-        logger.info("第 %03d 段控制结束\nDuration: %.1f s\nEnd reason: %s\nDetails: %s\nSkipped slots: %d",
+        logger.info("第 %03d 段控制结束\nDuration: %.1f s\nEnd reason: %s\nDetails: %s\nSkipped slots: %d\nInference (ms): %s",
                     result.index, result.duration_s, result.termination_reason,
-                    result.termination_details, result.skipped_slots)
+                    result.termination_details, result.skipped_slots, result.inference_ms)
         level, text = format_recording_result(result.raw)
         logger.log(level, "%s", text)
 

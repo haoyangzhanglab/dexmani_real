@@ -1,0 +1,418 @@
+import json
+from concurrent.futures import Future
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+
+from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real.config.real import RealConfig
+from dexmani_real.control.actions import ActionMapper
+from dexmani_real.data.recorder import EpisodeRecorder
+from dexmani_real.deployment.inference import PolicyWorker
+from dexmani_real.deployment.rollout import MODEL_HAND_ROUNDOFF_RAD, Rollout
+from dexmani_real.deployment.session import PolicySession
+from dexmani_real.robot.commands import HandCommandUnconfirmed
+from dexmani_real.runtime.observation import Observation, ObservationNeeds
+
+
+class ManualExecutor:
+    """Advance the worker independently of the control clock."""
+
+    def submit(self, func, *args, **kwargs):
+        self.run = partial(func, *args, **kwargs)
+        self.future = Future()
+        self.future.set_running_or_notify_cancel()
+        return self.future
+
+    def finish(self):
+        try:
+            result = self.run()
+        except ValueError as exc:
+            self.future.set_exception(exc)
+        else:
+            self.future.set_result(result)
+
+
+@pytest.fixture
+def session(monkeypatch, request):
+    clock = Mock(return_value=1_000_000_000)
+    monkeypatch.setattr("time.monotonic_ns", clock)
+    executor = ManualExecutor()
+    monkeypatch.setattr(
+        "dexmani_real.deployment.inference.ThreadPoolExecutor",
+        lambda **kwargs: executor,
+    )
+    cfg = RealConfig(
+        execution=ExecutionConfig(
+            control_dt_s=0.05,
+            action_steps=3,
+            mode="async",
+            prefetch_steps=getattr(request, "param", 1),
+        )
+    )
+    mapper = ActionMapper.for_mode(
+        "joint",
+        arm=cfg.arm,
+        hand=cfg.hand,
+        motion=cfg.motion,
+        environment=cfg.environment,
+    )
+    build = Mock(side_effect=lambda rows: rows)
+    worker = PolicyWorker(None, build_observation=build)
+    worker.model = Mock()
+    robot = Mock(hand_feedback_pending=False)
+    robot.send_action.side_effect = lambda *args, **kwargs: clock()
+    observations = Mock(needs=ObservationNeeds())
+    observations.project.side_effect = lambda row: row.control_timestamp_ns
+    roll = Rollout(
+        Mock(),
+        cfg,
+        SimpleNamespace(n_obs_steps=3, future_steps=8, action_mode="joint"),
+        episode_cancel_epoch=0,
+        robot=robot,
+        observations=observations,
+        sensors=Mock(),
+        action_mapper=mapper,
+        model=worker,
+        max_duration_s=None,
+        index=1,
+        output_dir=None,
+        record_raw=False,
+        effective_parameters={},
+    )
+    roll.runtime_state.motion.stop_signal.is_set.return_value = False
+    roll.scheduler.started_ns = clock()
+
+    def read():
+        stamp = clock()
+        return Observation(
+            {"timestamp_ns": [stamp]},
+            {"timestamp_ns": [stamp]},
+            {"timestamp_ns": stamp},
+            None,
+            None,
+            stamp,
+            control_timestamp_ns=stamp,
+        )
+
+    robot.read_state.side_effect = read
+    roll.read_observations = lambda **kwargs: (read(), read())
+
+    def tick(slot):
+        clock.return_value = roll.scheduler.started_ns + slot * roll.scheduler.dt_ns
+        roll.step()
+
+    def complete(base):
+        actions = np.zeros((8, 19))
+        actions[:, 0] = (base + np.arange(8)) / 64
+        actions[:, 7:] = (mapper.hand_lower + mapper.hand_upper) / 2
+        worker.model.predict.return_value = actions
+        executor.finish()
+
+    def targets():
+        commands = [c.args[0] for c in robot.send_action.call_args_list]
+        return [None if c.arm_hold else c.arm_qpos[0] * 64 for c in commands]
+
+    tick(0)
+    return SimpleNamespace(
+        roll=roll,
+        clock=clock,
+        tick=tick,
+        complete=complete,
+        targets=targets,
+        executor=executor,
+        build=build,
+    )
+
+
+def test_continuous_handoff_needs_no_hold(session):
+    s = session
+    s.complete(0)
+    for slot in (1, 2, 3):
+        s.tick(slot)
+    s.complete(20)
+    s.tick(4)
+    assert s.targets() == [1, 2, 3, 21]
+    s.roll.robot.hold_hand.assert_not_called()
+    s.roll.model.model.reset_episode.assert_called_once()
+
+
+@pytest.mark.parametrize("session", [2], indirect=True)
+def test_observation_work_crossing_handoff_can_use_a_ready_prediction(session):
+    s = session
+    s.complete(0)
+    s.tick(1)
+    s.tick(2)
+    s.complete(20)
+
+    def project(row):
+        s.clock.return_value += s.roll.scheduler.dt_ns
+        return row.control_timestamp_ns
+
+    s.roll.observations.project.side_effect = project
+    s.tick(3)
+    assert s.targets() == [1, 2]
+    s.roll.observations.project.side_effect = lambda row: row.control_timestamp_ns
+    s.roll.step()
+    assert s.targets() == [1, 2, 22]
+    s.roll.robot.hold_hand.assert_not_called()
+
+
+def test_missed_prefetch_holds_and_starts_a_new_recorded_segment(session):
+    s = session
+    roll = s.roll
+    recorder = roll.recording.recorder = EpisodeRecorder(".", control_hz=20, hand=None)
+    s.complete(0)
+    s.tick(1)
+    assert recorder.queue.get_nowait()[2]
+    roll.ik_reference = object()
+    s.tick(4)
+    assert roll.state == "RESUMING" and not roll.history and roll.ik_reference is None
+    assert (
+        roll.scheduler.plan is None
+        and roll.scheduler.query is None
+        and roll.scheduler.reset_pending
+    )
+    assert s.targets() == [1, None] and recorder.queue.empty()
+    roll.robot.hold_hand.assert_called_once_with(check_abort=roll.check_motion)
+    s.tick(5)
+    s.complete(20)
+    assert s.build.call_args.args[0] == (s.clock(),) * 3
+    s.tick(6)
+    assert s.targets() == [1, None, 21] and roll.state == "RUNNING"
+    assert recorder.queue.get_nowait()[2]
+    assert roll.result.skipped_slots == 2
+
+
+def starve_with_future(s):
+    s.complete(0)
+    for slot in (1, 2, 3):
+        s.tick(slot)
+    retired = s.roll.model.future
+    deadline = s.roll.scheduler.query.deadline_ns
+    s.tick(4)
+    assert s.targets() == [1, 2, 3, None] and retired.running()
+    assert s.roll.state == "RESUMING" and s.roll.scheduler.query is None
+    s.tick(5)
+    assert s.roll.model.future is retired and not s.roll.history
+    return deadline
+
+
+def test_retired_result_is_discarded_even_when_polled_after_deadline(session):
+    s = session
+    deadline = starve_with_future(s)
+    s.clock.return_value = deadline - 1
+    s.complete(40)
+    s.tick(11)  # slot 3 request + 8 prediction steps
+    assert not s.roll.finished and s.roll.state == "RESUMING"
+    assert s.targets() == [1, 2, 3, None]
+    s.complete(20)
+    assert s.build.call_args.args[0] == (s.clock(),) * 3
+    assert s.roll.model.model.reset_episode.call_count == 2
+    s.tick(12)
+    assert s.targets() == [1, 2, 3, None, 21] and s.roll.state == "RUNNING"
+    assert s.roll.snapshot_result().inference_ms["count"] == 3
+
+
+@pytest.mark.parametrize("finish_offset_ns", [-1, 0, None])
+def test_first_control_tick_after_both_handoff_and_deadline(session, finish_offset_ns):
+    s = session
+    s.complete(0)
+    for slot in (1, 2, 3):
+        s.tick(slot)
+    if finish_offset_ns is not None:
+        s.clock.return_value = s.roll.scheduler.query.deadline_ns + finish_offset_ns
+        s.complete(40)
+    s.tick(12)
+    if finish_offset_ns != -1:
+        assert s.roll.result.termination_details == "prediction_expired"
+        assert s.targets() == [1, 2, 3]
+        return
+    assert not s.roll.finished and s.roll.state == "RESUMING"
+    assert s.targets() == [1, 2, 3, None]
+    s.tick(13)
+    s.complete(20)
+    assert s.build.call_args.args[0] == (s.clock(),) * 3
+    s.tick(14)
+    assert s.targets() == [1, 2, 3, None, 21]
+
+
+def test_recovery_confirms_hand_hold_as_soon_as_feedback_recovers(session):
+    s = session
+    robot = s.roll.robot
+    s.complete(0)
+    s.tick(1)
+    attempts = []
+
+    def hold_hand(**kwargs):
+        attempts.append(s.clock())
+        robot.hand_feedback_pending = len(attempts) == 1
+        return not robot.hand_feedback_pending
+
+    robot.hold_hand.side_effect = hold_hand
+    s.tick(4)
+    s.tick(5)
+    assert s.roll.state == "RESUMING" and s.roll.model.future is None
+    assert len(attempts) == 1
+    robot.hand_feedback_pending = False
+    s.tick(6)
+    assert attempts == [
+        s.roll.scheduler.started_ns + 4 * s.roll.scheduler.dt_ns,
+        s.clock(),
+    ]
+    s.complete(20)
+    assert s.build.call_args.args[0] == (s.clock(),) * 3
+    s.tick(7)
+    assert s.targets() == [1, None, 21] and s.roll.state == "RUNNING"
+
+
+@pytest.mark.parametrize("late_result", [False, True])
+def test_retired_future_original_deadline_terminates_wait(session, late_result):
+    s = session
+    deadline = starve_with_future(s)
+    s.clock.return_value = deadline - 1
+    s.roll.step()
+    assert not s.roll.finished
+    s.clock.return_value = deadline
+    if late_result:
+        s.complete(40)
+    s.roll.step()
+    assert s.roll.result.termination_details == "prediction_expired"
+    assert s.targets() == [1, 2, 3, None]
+    assert s.roll.model.model.reset_episode.call_count == 1
+
+
+def test_worker_completes_while_control_is_preempted_at_deadline(session, monkeypatch):
+    s = session
+    deadline = starve_with_future(s)
+    s.clock.return_value = deadline - 1
+    poll = s.roll.model.poll
+
+    def poll_then_yield():
+        future = poll()
+        s.complete(40)
+        s.clock.return_value = deadline
+        return future
+
+    with monkeypatch.context() as patch:
+        patch.setattr(s.roll.model, "poll", poll_then_yield)
+        s.roll.step()
+    assert not s.roll.finished
+    s.tick(11)
+    s.complete(20)
+    s.tick(12)
+    assert s.targets() == [1, 2, 3, None, 21]
+
+
+def test_mapping_that_crosses_handoff_never_submits_old_action(session):
+    s = session
+    s.complete(0)
+    s.tick(1)
+    s.tick(2)
+    mapper = s.roll.action_mapper
+    map_joint = mapper.map_joint
+
+    def slow_mapping(arm, hand):
+        s.clock.return_value += s.roll.scheduler.dt_ns
+        return map_joint(arm, hand)
+
+    mapper.map_joint = slow_mapping
+    s.tick(3)
+    assert s.roll.state == "RESUMING" and s.targets() == [1, 2, None]
+
+
+def test_unconfirmed_first_recovery_action_ends_the_episode(session):
+    s = session
+    s.complete(0)
+    s.tick(1)
+    s.tick(4)
+    s.tick(5)
+    s.complete(20)
+    s.roll.robot.send_action.side_effect = HandCommandUnconfirmed(
+        "missing hand acknowledgement"
+    )
+    s.tick(6)
+    assert s.roll.result.termination_details == "missing hand acknowledgement"
+    assert s.roll.state == "RESUMING"
+
+
+def test_prediction_timing_includes_conversion_reset_and_inference(session):
+    s = session
+
+    def consume(ms, result=None):
+        s.clock.return_value += ms * 1_000_000
+        return result
+
+    s.build.side_effect = lambda rows: consume(2, rows)
+    policy = s.roll.model.model
+    policy.reset_episode.side_effect = lambda: consume(3)
+    policy.predict.side_effect = lambda rows: consume(5, policy.predict.return_value)
+    s.complete(0)
+    for slot in (1, 2, 3):
+        s.tick(slot)
+    s.complete(20)
+    assert s.roll.snapshot_result().inference_ms == pytest.approx(
+        {"count": 2, "p50": 8.5, "p95": 9.85, "p99": 9.97, "max": 10}
+    )
+
+
+def test_failed_prediction_timing_reaches_session_result(session, tmp_path):
+    s = session
+    assert s.roll.snapshot_result().inference_ms == {
+        "count": 0,
+        "p50": None,
+        "p95": None,
+        "p99": None,
+        "max": None,
+    }
+
+    def fail(rows):
+        s.clock.return_value += 2_000_000
+        raise ValueError("invalid model input")
+
+    s.build.side_effect = fail
+    s.executor.finish()
+    with pytest.raises(ValueError, match="invalid model input"):
+        s.tick(1)
+    run = PolicySession(s.roll.runtime, None)
+    run.output_dir = tmp_path
+    run.episodes.append(s.roll.snapshot_result())
+    run.save_results()
+    saved = json.loads((tmp_path / "session_result.json").read_text())["episodes"][0]
+    assert saved["inference_ms"] == {"count": 1, "p50": 2, "p95": 2, "p99": 2, "max": 2}
+    assert saved["skipped_slots"] == 0
+
+
+@pytest.mark.parametrize(
+    "excess",
+    [
+        0,
+        MODEL_HAND_ROUNDOFF_RAD,
+        MODEL_HAND_ROUNDOFF_RAD * 2,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ],
+)
+def test_hand_limits_at_submission(session, excess):
+    s = session
+    lower, upper = s.roll.action_mapper.hand_lower, s.roll.action_mapper.hand_upper
+    action = np.zeros((8, 19))
+    action[:, 7:] = lower
+    action[:, 9] = (
+        lower[2] - excess
+    )  # The experimental thumb limit is inside the rated range.
+    action[:, 8] = upper[1] + excess
+    s.roll.model.model.predict.return_value = action
+    s.executor.finish()
+    s.tick(1)
+    if 0 <= excess <= MODEL_HAND_ROUNDOFF_RAD:
+        hand = s.roll.robot.send_action.call_args.args[0].hand_qpos
+        assert hand[2] == lower[2] and hand[1] == upper[1]
+        assert not s.roll.finished
+    else:
+        assert s.roll.finished
+        s.roll.robot.send_action.assert_not_called()

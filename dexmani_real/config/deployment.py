@@ -16,7 +16,8 @@ class ExecutionConfig:
     # None 使用 checkpoint n_action_steps；显式值须在 [1, future_steps] 内。
     action_steps: int | None = None
     mode: str = "sync"
-    prefetch_steps: int = 1
+    # None 在加载 checkpoint 后解析；Async 使用可用预取窗口，RTC 使用一步。
+    prefetch_steps: int | None = None
     rtc_guidance_cap: float = 10.0
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25

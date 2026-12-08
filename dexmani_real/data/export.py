@@ -455,7 +455,7 @@ def create_store(store, camera, *, specs, control_hz, task_name):
 
 
 def append_rows(arrays, offset, blocks, frames):
-    """追加内部生成的块，检查转换后的有限性；写盘错误直接传播。"""
+    """检查导出值有限、每帧点云含有效 XYZ。写盘错误直接传播。"""
     for array in arrays.values():
         array.resize((offset + frames, *array.shape[1:]))
     count = 0
@@ -467,6 +467,11 @@ def append_rows(arrays, offset, blocks, frames):
                 if not valid.all():
                     row = count + int(np.flatnonzero(~valid)[0])
                     raise RawDataError(f"canonical {name}: nonfinite values at row {row}")
+            if name in ("point_cloud", "hand_pointcloud", "object_pointcloud"):
+                empty = ~values[..., :3].any(axis=(1, 2))
+                if empty.any():
+                    row = count + int(np.flatnonzero(empty)[0])
+                    raise RawDataError(f"canonical {name}: all XYZ are zero at row {row}")
             arrays[name][offset + count : offset + count + rows] = values
         count += rows
         # 同步写入完成后释放消费者引用，避免与下一块分配重叠。

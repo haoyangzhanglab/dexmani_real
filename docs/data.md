@@ -21,7 +21,11 @@ python scripts/export_zarr.py episodes/my_task \
   --fields action joint_state --output datasets/my_task.zarr
 ```
 
-`joint_state` 来自实测关节反馈。导出 `action` 或 `action_ee` 时，每个连续段的首行都须有完整提交的臂手目标。段内无新提交时沿用本段最近的目标。任一段首缺少目标，导出会拒绝整条 Raw 并报告段首行号。成功导出其余录制后，可在 `rejected_episodes` 查看拒绝原因。只导出观测时无需动作标签。导出物体点云前需完成 [HOI 标注](object_reconstruction.md)。
+省略 `--fields` 时默认导出全部支持字段。如果任一选中的 Raw 缺少 `hoi.h5`，默认字段仅排除 `object_pointcloud`。显式指定 `--fields` 时，所有选中的 Raw 都按指定字段校验。导出物体点云前需完成 [HOI 标注](object_reconstruction.md)。
+
+`joint_state` 来自实测关节反馈。导出 `action` 或 `action_ee` 时，每个采集段的首行都须有完整提交的臂手目标，段内无新提交时沿用本段最近的目标。仅导出观测时无需动作标签。每帧选中的点云须包含有限值，且至少有一个点的 XYZ 向量非零。
+
+任一选中字段在任一行不合格，整条源 Raw 都会被拒绝，包括已经处理的块。成功输出的 `meta/episode_ends` 仅反映获接纳 Raw 原有的采集断段，`rejected_episodes` 记录被拒绝的来源和原因。所有 Raw 均被拒绝时导出失败。
 
 ## 真机回放
 

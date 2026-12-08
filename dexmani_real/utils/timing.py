@@ -4,7 +4,23 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Sequence
 from contextlib import contextmanager
+
+import numpy as np
+
+
+def percentiles_ms(durations_ns: Sequence[int]) -> dict[str, float | None]:
+    if not durations_ns:
+        return dict.fromkeys(("p50", "p95", "p99", "max"))
+    values = np.asarray(durations_ns, dtype=np.float64) / 1e6
+    p50, p95, p99 = np.percentile(values, (50, 95, 99))
+    return {
+        "p50": float(p50),
+        "p95": float(p95),
+        "p99": float(p99),
+        "max": float(values.max()),
+    }
 
 
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:

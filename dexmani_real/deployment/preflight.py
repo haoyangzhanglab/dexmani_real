@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
 
 
-def validate_execution_config(info, execution: ExecutionConfig) -> None:
+def _resolve_execution(info, execution: ExecutionConfig) -> ExecutionConfig:
     if execution.mode not in {"sync", "async", "rtc"}:
         raise ValueError("execution.mode must be sync, async or rtc")
     if execution.mode == "rtc" and not info.supports_rtc:
@@ -33,7 +33,7 @@ def validate_execution_config(info, execution: ExecutionConfig) -> None:
         if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
             raise ValueError("hoi_max_age_s requires a finite positive value")
 
-    dt = execution.control_dt_s
+    dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
     if (
         (type(dt) is not int and type(dt) is not float)
         or not 1 <= dt * 1e9 < math.inf
@@ -46,14 +46,16 @@ def validate_execution_config(info, execution: ExecutionConfig) -> None:
             f"shorter than the policy command lease ({COMMAND_LEASE_NS} ns)"
         )
     prediction_steps = info.future_steps
-    action_steps = execution.action_steps
+    action_steps = info.n_action_steps if execution.action_steps is None else execution.action_steps
     if type(action_steps) is not int or not 1 <= action_steps <= prediction_steps:
         raise ValueError(
             f"execution.action_steps={action_steps!r} requires an integer in "
             f"[1, Checkpoint future_steps={prediction_steps}]"
         )
+    prefetch_steps = execution.prefetch_steps
+    if prefetch_steps is None:
+        prefetch_steps = min(action_steps, prediction_steps - 1) if execution.mode == "async" else 1
     if execution.mode != "sync":
-        prefetch_steps = execution.prefetch_steps
         if (
             type(prefetch_steps) is not int
             or not 1 <= prefetch_steps <= action_steps
@@ -71,6 +73,7 @@ def validate_execution_config(info, execution: ExecutionConfig) -> None:
             or not math.isfinite(cap) or cap < 0
         ):
             raise ValueError("rtc_guidance_cap requires a finite nonnegative value")
+    return replace(execution, control_dt_s=dt, action_steps=action_steps, prefetch_steps=prefetch_steps)
 
 
 def resolve_deployment_config(info, runtime: RealConfig) -> RealConfig:
@@ -79,14 +82,7 @@ def resolve_deployment_config(info, runtime: RealConfig) -> RealConfig:
         raise ValueError(f"Real deployment does not support action_mode={info.action_mode!r}; use joint or eef")
     if info.control_action_dim != control_dim:
         raise ValueError(f"Real {info.action_mode} deployment requires control_action_dim={control_dim}")
-    action_steps = runtime.execution.action_steps
-    execution = replace(
-        runtime.execution,
-        action_steps=info.n_action_steps if action_steps is None else action_steps,
-        control_dt_s=(info.control_dt_s if runtime.execution.control_dt_s is None
-                      else runtime.execution.control_dt_s),
-    )
-    validate_execution_config(info, execution)
+    execution = _resolve_execution(info, runtime.execution)
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
     if "point_cloud" in info.observation_fields:

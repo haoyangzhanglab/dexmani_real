@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
+    import numpy as np
     from dexmani_policy.deployment import PolicyRuntime
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
@@ -54,14 +55,20 @@ class PolicyWorker:
     def warmup(self, rows, **kwargs):
         self._submit(self._warmup, rows, **kwargs)
 
-    def _predict(self, rows, *, reset_episode, **kwargs):
-        observation = self.build_observation(rows)
-        if reset_episode:
-            cast("PolicyRuntime", self.model).reset_episode()
-        return cast("PolicyRuntime", self.model).predict(observation, **kwargs)
+    def _predict(self, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> tuple["np.ndarray", int]:
+        started_ns = time.monotonic_ns()
+        try:
+            observation = self.build_observation(rows)
+            if reset_episode:
+                cast("PolicyRuntime", self.model).reset_episode()
+            actions = cast("PolicyRuntime", self.model).predict(observation, **kwargs)
+        finally:
+            finished_ns = time.monotonic_ns()
+            durations_ns.append(finished_ns - started_ns)
+        return actions, finished_ns
 
-    def predict(self, rows, *, reset_episode: bool, **kwargs) -> None:
-        self._submit(self._predict, rows, reset_episode=reset_episode, **kwargs)
+    def predict(self, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> None:
+        self._submit(self._predict, rows, reset_episode=reset_episode, durations_ns=durations_ns, **kwargs)
 
     def poll(self) -> Future | None:
         if self.future is None or not self.future.done():

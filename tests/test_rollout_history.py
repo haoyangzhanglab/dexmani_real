@@ -21,7 +21,7 @@ class RolloutHistoryTests(unittest.TestCase):
         patched = patch("time.monotonic_ns", self.clock)
         patched.start()
         self.addCleanup(patched.stop)
-        execution = ExecutionConfig(control_dt_s=0.05, action_steps=8, mode="rtc")
+        execution = ExecutionConfig(control_dt_s=0.05, action_steps=8, mode="rtc", prefetch_steps=1)
         self.rollout = Rollout(
             Mock(), RealConfig(execution=execution), SimpleNamespace(n_obs_steps=3, future_steps=16),
             episode_cancel_epoch=0, robot=Mock(hand_feedback_pending=False),
@@ -75,7 +75,7 @@ class RolloutHistoryTests(unittest.TestCase):
         row.hoi = {"timestamp_ns": self.clock()}
         rollout.step()
         self.assertEqual(rollout.state, "HOI_HOLD")
-        old_future.set_result(np.ones((16, 19)))
+        old_future.set_result((np.ones((16, 19)), self.clock()))
         rollout.step()
         self.assertEqual(rollout.state, "RESUMING")
         self.assertFalse(rollout.history)
@@ -100,7 +100,7 @@ class RolloutHistoryTests(unittest.TestCase):
         roll.step()
         self.assertIsNotNone(self.scheduler.query)
         self.assertTrue(recorder.queue.empty())
-        self.scheduler.receive(np.zeros((16, 19)))
+        self.scheduler.receive(np.zeros((16, 19)), self.clock())
         self.clock.return_value += self.scheduler.dt_ns
         roll.step()
         row, submitted, segment_start = recorder.queue.get_nowait()

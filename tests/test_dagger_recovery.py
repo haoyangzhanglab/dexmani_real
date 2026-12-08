@@ -12,6 +12,7 @@ from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.dagger import DaggerRollout
 from dexmani_real.deployment.inference import PolicyWorker
 from dexmani_real.deployment.rollout import HOLD_REFRESH_S
+from dexmani_real.deployment.scheduler import ActionScheduler
 from dexmani_real.robot.commands import FeedbackUnavailable, HandCommandUnconfirmed
 from dexmani_real.runtime.observation import Observation, ObservationNeeds
 
@@ -66,7 +67,7 @@ class DaggerRecoveryTests(unittest.TestCase):
                            observation_timestamp_ns=self.now, control_timestamp_ns=self.now,
                            hoi={"timestamp_ns": self.now} if self.hoi_visible else None)
 
-    def start_prediction(self, rows, *, reset_episode):
+    def start_prediction(self, rows, *, reset_episode, durations_ns):
         self.assertIsNone(self.model.future)
         self.model.future = Future()
 
@@ -102,13 +103,14 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertTrue(roll.arm_standstill.stable_since(self.now))
         self.assertIs(self.model.future, retired)
         self.assertIsNone(roll.scheduler.query)
-        retired.set_result(np.zeros((64, 19)))
+        retired.set_result((np.zeros((64, 19)), self.now))
         self.tick()
         query = roll.scheduler.query
         self.assertIsNotNone(query)
         self.assertIsNone(old_query.result)
         self.assertIsNone(query.result)
-        self.model.predict.assert_called_with((self.now,) * roll.policy_info.n_obs_steps, reset_episode=True)
+        self.model.predict.assert_called_with((self.now,) * roll.policy_info.n_obs_steps,
+                                              reset_episode=True, durations_ns=roll.prediction_durations_ns)
 
         started = self.now
         next_hold = roll.next_hold_ns
@@ -125,7 +127,7 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertEqual(roll.robot.send_action.call_count, 1)
         self.assertTrue(roll.robot.send_action.call_args.args[0].arm_hold)
 
-        self.model.future.set_result(np.ones((64, 19)))
+        self.model.future.set_result((np.ones((64, 19)), self.now))
         self.tick()
         self.assertEqual(roll.state, "RUNNING")
         self.assertIsNone(roll.hold_ns)
@@ -139,6 +141,39 @@ class DaggerRecoveryTests(unittest.TestCase):
             self.rollout._begin_return()
         self.assertIsNone(self.rollout.hold_ns)
         self.model.predict.assert_not_called()
+
+    def test_takeover_during_async_starvation_and_toggle_during_return(self):
+        roll = self.rollout
+        roll.scheduler = ActionScheduler(
+            ExecutionConfig(mode="async", control_dt_s=0.05, action_steps=2, prefetch_steps=1), 64,
+        )
+        roll.scheduler.started_ns = self.now
+        roll.step()
+        self.model.future.set_result((np.ones((64, 19)), self.now))
+        self.tick()
+        self.tick()
+        retired = self.model.future
+        self.tick()
+        self.assertEqual((roll.phase, roll.state), ("POLICY", "RESUMING"))
+        for _ in range(20):
+            self.tick()
+        self.assertEqual(roll.robot.hold_hand.call_count, 2)
+        self.assertIs(self.model.future, retired)
+        self.assertFalse(roll.history)
+        roll.toggle()
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+        retired.set_result((np.zeros((64, 19)), self.now))
+        for _ in range(12):
+            self.tick()
+            if roll.phase == "EXPERT":
+                break
+        self.assertEqual(roll.phase, "EXPERT")
+        roll.toggle()
+        self.assertEqual(roll.phase, "RETURN_PENDING")
+        held = roll.robot.send_action.call_count
+        roll.toggle()
+        self.assertEqual(roll.phase, "RETURN_PENDING")
+        self.assertEqual(roll.robot.send_action.call_count, held)
 
     def test_unconfirmed_renewal_fails_before_recovery_can_continue(self):
         roll = self.rollout
@@ -157,7 +192,7 @@ class DaggerRecoveryTests(unittest.TestCase):
         for _ in range(10):
             self.tick()
         self.assertEqual(self.rollout.state, "RESUMING")
-        self.model.future.set_result(np.ones((64, 19)))
+        self.model.future.set_result((np.ones((64, 19)), self.now))
         self.rollout.robot.send_action.reset_mock()
 
     @patch("dexmani_real.deployment.rollout.check_hoi_status", return_value=[])
@@ -187,7 +222,7 @@ class DaggerRecoveryTests(unittest.TestCase):
             self.tick()
         self.assertIsNotNone(roll.scheduler.query)
         self.assertTrue(self.model.predict.call_args.kwargs["reset_episode"])
-        self.model.future.set_result(np.ones((64, 19)))
+        self.model.future.set_result((np.ones((64, 19)), self.now))
         self.tick()
         self.assertEqual(roll.state, "RUNNING")
 

@@ -139,7 +139,8 @@ class DaggerRollout(Rollout):
             or self.duration_expired()
         ):
             return
-        if self.phase == "POLICY" and self.state == "RUNNING":
+        if self.phase == "POLICY" and self.state in ("RUNNING", "RESUMING"):
+            self.retired_deadline_ns = None  # 人工接管结束策略等待，旧结果仍由 worker 回收。
             self._clear_policy_context()
             self._begin_takeover(recovering=False)
         elif self.phase == "EXPERT" and not self._expert_lease_expired():
@@ -163,6 +164,7 @@ class DaggerRollout(Rollout):
         published_ns = self._submit_arm_hold()
         if not self.robot.hold_hand(check_abort=self.check_motion):
             raise FeedbackUnavailable("XHand position hold not confirmed")
+        self.hand_hold_pending = False
         if reset_settling:
             self.hold_ns = time.monotonic_ns()
             self.arm_standstill.reset()
