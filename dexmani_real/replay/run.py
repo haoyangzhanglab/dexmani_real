@@ -23,7 +23,7 @@ from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.state import MotionAuthority
-from dexmani_real.runtime.teleop_timing import TeleopTiming
+from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.utils.timing import record_optional_timing
 
 logger = logging.getLogger(__name__)
@@ -115,10 +115,10 @@ def run_replay(
             robot.service_feedback()
             check_input(robot, keyboard)
             submit_now_ns = time.monotonic_ns()
-            arm_published_ns = None
+            submission = None
             command = RobotCommand(arm, hand)
             try:
-                arm_published_ns = robot.send_action(
+                submission = robot.send_action(
                     command,
                     expires_ns=max(submit_now_ns, row_deadline_ns) + COMMAND_LEASE_NS,
                 )
@@ -131,8 +131,8 @@ def run_replay(
                         timing, "replay_row", timestamp_ns=submit_now_ns, finished_ns=time.monotonic_ns(),
                         raw_row=trajectory.raw_start_row + i,
                         arm_published_ns=attempt.arm_published_ns if attempt is not None and attempt.command is command else None,
-                        accepted=arm_published_ns is not None,
-                        on_secondary_interrupt=motion.request_emergency_stop if arm_published_ns is None else None,
+                        accepted=submission is not None,
+                        on_secondary_interrupt=motion.request_emergency_stop if submission is None else None,
                     )
             if not last_row:
                 wait_until(row_deadline_ns, robot, keyboard)

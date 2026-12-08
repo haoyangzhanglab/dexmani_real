@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.data.raw import RawReader
-from dexmani_real.robot.commands import validate_arm_target, validate_hand_target
-from dexmani_real.robot.model import ARM_DOF
-from dexmani_real.robot.system import (
+from dexmani_real.config.validation import (
     validate_robot_config,
     validate_xhand_target_rate,
 )
+from dexmani_real.data.raw_reader import RawReader
+from dexmani_real.robot.commands import validate_arm_target, validate_hand_target
+from dexmani_real.robot.model import ARM_DOF
 
 if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig

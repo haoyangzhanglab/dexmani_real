@@ -8,13 +8,13 @@ from typing import TYPE_CHECKING, cast
 
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.perception import HOI_NUM_POINTS
-from dexmani_real.geometry.pose import EEF_POSE_DIM
-from dexmani_real.robot.commands import COMMAND_LEASE_NS
-from dexmani_real.robot.model import ARM_DOF, HAND_DOF
-from dexmani_real.robot.system import (
+from dexmani_real.config.validation import (
     validate_robot_config,
     validate_xhand_target_rate,
 )
+from dexmani_real.geometry.pose import EEF_POSE_DIM
+from dexmani_real.robot.commands import COMMAND_LEASE_NS
+from dexmani_real.robot.model import ARM_DOF, HAND_DOF
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo

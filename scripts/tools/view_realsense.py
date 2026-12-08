@@ -42,7 +42,7 @@ class RealSenseViewer:
 
     def ensure_cloud_transform(self) -> np.ndarray:
         if self.base_from_color is None:
-            from dexmani_real.utils.camera_calibrate.extrinsics import (
+            from dexmani_real.calibration.camera.extrinsics import (
                 load_camera_extrinsics,
             )
 
@@ -58,7 +58,7 @@ class RealSenseViewer:
             base_from_color = self.ensure_cloud_transform()
             table_plane = None
             if self.pointcloud_config.remove_table:
-                from dexmani_real.utils.table_plane import load_table_plane
+                from dexmani_real.calibration.table_plane import load_table_plane
 
                 table_plane = load_table_plane(self.table_plane_path)
             self.processor = PointCloudProcessor(
@@ -73,7 +73,7 @@ class RealSenseViewer:
             DEPTH_RANGE_M,
             build_raw_point_cloud,
         )
-        from dexmani_real.utils.visualization.image import ImageViewer, rgbd_panel
+        from dexmani_real.visualization.image import ImageViewer, rgbd_panel
 
         print("P=开关点云 S=切换 raw/processed Q/Esc=退出；关闭点云窗口后 RGB-D 预览继续。")
         cloud_enabled = self.args.cloud is not None
@@ -106,7 +106,7 @@ class RealSenseViewer:
                     cloud_viewer.close()
                     cloud_viewer = None
                 if cloud_enabled and cloud_viewer is None:
-                    from dexmani_real.utils.visualization.pointcloud import (
+                    from dexmani_real.visualization.pointcloud import (
                         PointCloudViewer,
                     )
 

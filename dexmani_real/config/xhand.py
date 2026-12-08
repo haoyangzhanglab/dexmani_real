@@ -7,12 +7,14 @@ from math import isfinite, radians
 
 import numpy as np
 
-from dexmani_real.robot.commands import validate_hand_qpos, validate_hand_target
+from dexmani_real.robot.commands import validate_hand_target
 from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_RATED_QPOS_MAX_RAD,
     XHAND_RATED_QPOS_MIN_RAD,
 )
+
+FEEDBACK_PERIOD_NS = round(1e9 / 30)
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,9 @@ class HandConfig:
         for name in ("kp", "tor_max"):
             object.__setattr__(self, name, tuple(map(native_int, getattr(self, name))))
 
+    def validate(self) -> None:
+        from dexmani_real.geometry.kinematics import validate_xhand_urdf
+
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
         if self.device_name is not None:
@@ -104,9 +109,6 @@ class HandConfig:
         ):
             raise ValueError("hand device_id must be an integer in [0, 255]")
 
-    def validate(self) -> None:
-        from dexmani_real.geometry.kinematics import validate_xhand_urdf
-
         integer_fields = [("ki", 0), ("kd", 0)]
         if self.comm_type == "serial":
             integer_fields.append(("baudrate", 1))
@@ -115,7 +117,6 @@ class HandConfig:
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")
         self.validate_limits()
-        validate_hand_qpos(self.home_qpos_rad)
         validate_xhand_urdf()
         if len(self.kp) != HAND_DOF or any(
             not isinstance(value, int) or isinstance(value, bool) or value <= 0

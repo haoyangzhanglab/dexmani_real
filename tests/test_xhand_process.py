@@ -20,13 +20,10 @@ from dexmani_real.robot.home import home_hand
 from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
 from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE, XHandError
-from dexmani_real.robot.xhand.feedback import FEEDBACK_PERIOD_NS, HAND_STATE_DTYPE
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
 from dexmani_real.runtime.state import MotionAuthority
-from dexmani_real.runtime.teleop_timing import (
-    TeleopTiming,
-    copy_samples,
-    summarize_control,
-)
+from dexmani_real.runtime.timing_analysis import summarize_control
+from dexmani_real.runtime.trace import TeleopTiming, copy_samples
 
 
 def after(seconds):
@@ -82,8 +79,8 @@ def test_submission_home_and_close(session):
     assert robot.hand.ctx.get_start_method() == "spawn"
     before = time.monotonic_ns()
     target = command(robot)
-    published = robot.send_action(target, expires_ns=after(0.15))
-    submission = robot.last_submission
+    submission = robot.send_action(target, expires_ns=after(0.15))
+    published = submission.arm_published_ns
     write, = submission.hand_writes
     assert submission.action_timing == (published, write.reply_ns)
     assert before <= published <= robot.hand.io.writes[0].started_ns <= write.reply_ns <= submission.hand_deadline_ns
@@ -468,9 +465,8 @@ def test_explicit_reads_do_not_postpone_periodic_feedback(session):
     hand = robot.hand
     for _ in range(4):
         assert hand.get_state() is not None
-        assert hand.feedback_next_ns <= time.monotonic_ns() + FEEDBACK_PERIOD_NS
     sequence = hand.io.feedback.latest_sequence
-    wait_for(lambda: hand.io.feedback.latest_sequence > sequence)
+    wait_for(lambda: hand.io.feedback.latest_sequence > sequence, timeout=0.1)
 
 
 def test_pending_requires_new_measured_frame_before_hand_hold(session):

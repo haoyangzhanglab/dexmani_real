@@ -22,8 +22,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_hand:
         runtime = replace(runtime, hand=replace(runtime.hand, enabled=False))
 
-    from dexmani_real.teleop.keyboard import KeyboardTeleop
-    return KeyboardTeleop(runtime, timing_output=args.timing_output).run()
+    from dexmani_real.teleop.jog import KeyboardJog
+    return KeyboardJog(runtime, timing_output=args.timing_output).run()
 
 
 if __name__ == "__main__":

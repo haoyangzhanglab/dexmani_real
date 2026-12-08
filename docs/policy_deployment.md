@@ -17,7 +17,7 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 
 ## 运行与停止
 
-策略根据实测观测预测动作。关节策略直接给出关节目标，末端策略用逆运动学求机械臂关节目标。两者的 XHand 目标都按 SDK 顺序使用 12 个关节角，单位为弧度。XHand 目标越界超过舍入容差，或末端旋转无效时，本轮结束，原因见会话结果中的 `termination_details`。
+策略根据实测观测预测动作。关节策略直接给出关节目标，末端策略用逆运动学求机械臂关节目标。两者的 XHand 目标都按 SDK 顺序使用 12 个关节角，单位为弧度。策略解码只修正模型浮点舍入造成的边界误差。Robot 在发布任一设备目标前检查最终臂手限位与手部反馈授权。手部目标超限或末端旋转无效时，本轮结束，原因见会话结果中的 `termination_details`。
 
 仅请求关节或触觉且关闭 Raw 录制时，会话跳过相机初始化。场景点云 `point_cloud` 与对应的 RGB 共用来源帧序号和时间。Worker 发布首个处理结果即就绪；策略运行时遇到空点云会以 `pointcloud_invalid` 结束本轮。预测窗口须为形状 `(future_steps, control_action_dim)` 的有限实数数组，校验通过后才交给调度器。
 

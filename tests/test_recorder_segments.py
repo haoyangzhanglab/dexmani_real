@@ -83,8 +83,7 @@ def test_teleop_records_fresh_times_for_resubmitted_target(monkeypatch):
 
     def submit(command, **kwargs):
         timing = next(replies)
-        robot.last_submission = Mock(stage="complete", command=command, action_timing=timing)
-        return timing[0]
+        return Mock(stage="complete", command=command, arm_published_ns=timing[0], action_timing=timing)
 
     robot.send_action.side_effect = submit
     for i, timing in enumerate(timings):

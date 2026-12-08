@@ -10,6 +10,7 @@ from typing import Literal, cast
 
 import numpy as np
 
+from dexmani_real.calibration.vr_heading import load_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.control.actions import ActionMapper, StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
@@ -37,7 +38,6 @@ from dexmani_real.teleop.tracking import (
     vr_motion,
 )
 from dexmani_real.teleop.vr import VRController
-from dexmani_real.utils.vr_heading import load_vr_transform
 
 logger = logging.getLogger(__name__)
 EXPERT_NEEDS = replace(RAW_RECORDING_NEEDS, vr=True)
@@ -72,13 +72,7 @@ class DaggerPolicySession(PolicySession):
         mapper = (
             self.action_mapper
             if self.info.action_mode == "eef"
-            else ActionMapper.for_mode(
-                "eef",
-                arm=runtime.arm,
-                hand=runtime.hand,
-                motion=runtime.motion,
-                environment=runtime.environment,
-            )
+            else ActionMapper("eef", runtime)
         )
         self.controller = VRController(
             mapper,
@@ -393,16 +387,16 @@ class DaggerRollout(Rollout):
                 self._begin_takeover(recovering=self.recovery_wrist_times is not None)
                 return
         command = RobotCommand(result.arm_qpos, result.hand_qpos)
-        published = self._submit_action(command, expires_ns=expires)
+        submission = self._submit_action(command, expires_ns=expires)
         submit_end_ns = time.monotonic_ns()
-        issue = self._recorder.append(row, self.robot.last_submission)
+        issue = self._recorder.append(row, submission)
         if issue is not None:
             self.stop(issue)
             return
         self.controller.commit(
             command,
             target,
-            arm_published_ns=published,
+            arm_published_ns=submission.arm_published_ns,
             submit_end_ns=submit_end_ns,
         )
         if self.phase != "EXPERT":

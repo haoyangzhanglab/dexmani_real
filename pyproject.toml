@@ -16,7 +16,6 @@ dependencies = [
     "av>=10",
     "opencv-python>=4.8",
     "fpsample==0.3.3",
-    "tqdm",
 ]
 
 [project.optional-dependencies]

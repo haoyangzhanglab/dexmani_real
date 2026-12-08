@@ -112,9 +112,9 @@ class RolloutHistoryTests(unittest.TestCase):
         roll.sample_observation = sample
         roll.prepare_command = Mock(return_value=(command, None))
         roll.model.poll.return_value = None
-        roll.robot.last_submission = Mock(stage="complete", command=command,
+        receipt = Mock(stage="complete", command=command,
                                          action_timing=(self.clock() + 11, self.clock() + 13))
-        recorder.append(sample()[0], roll.robot.last_submission)
+        recorder.append(sample()[0], receipt)
         recorder.queue.get_nowait()
 
         self.clock.return_value += 3 * self.scheduler.dt_ns
@@ -123,8 +123,9 @@ class RolloutHistoryTests(unittest.TestCase):
         self.assertTrue(recorder.queue.empty())
         self.scheduler.receive(np.zeros((16, 19)), self.clock())
         self.clock.return_value += self.scheduler.dt_ns
-        roll.robot.send_action.return_value = self.clock() + 1
-        roll.robot.last_submission.action_timing = (self.clock() + 1, self.clock() + 3)
+        roll.robot.send_action.return_value = receipt
+        receipt.arm_published_ns = self.clock() + 1
+        receipt.action_timing = (self.clock() + 1, self.clock() + 3)
         roll.step()
         row, submitted, segment_start, timing = recorder.queue.get_nowait()
         self.assertEqual(row.observation_timestamp_ns, self.clock())

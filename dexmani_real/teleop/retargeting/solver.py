@@ -181,25 +181,14 @@ class HandRetargeter:
         self.reference = qpos, int(timestamp_ns)
         self.reset_landmark_filter()
 
-    def retarget(
-        self,
-        landmarks: np.ndarray,
-        *,
-        timestamp_ns: int,
-        anchor: tuple[np.ndarray, np.ndarray] | None = None,
-    ) -> tuple[np.ndarray | None, str | None]:
-        """Solve a pose without packet metadata (unfiltered input)."""
-        q, error, _ = self.propose_target(landmarks, timestamp_ns=timestamp_ns, anchor=anchor)
-        return q, (str(error) or type(error).__name__) if error is not None else None
-
     def propose_target(
         self,
         landmarks: np.ndarray,
         *,
         timestamp_ns: int,
         anchor: tuple[np.ndarray, np.ndarray] | None = None,
-        filter_timestamp_ns: int | None = None,
-        sequence_id: int | None = None,
+        filter_timestamp_ns: int,
+        sequence_id: int,
     ) -> tuple[np.ndarray | None, Exception | None, HandLandmarkFilterState | None]:
         reference = self.reference
         if reference is None:
@@ -215,7 +204,7 @@ class HandRetargeter:
 
     def anchor_step(
         self, landmarks, previous, period_s, *,
-        filter_timestamp_ns: int | None = None, sequence_id: int | None = None,
+        filter_timestamp_ns: int, sequence_id: int,
     ):
         """在保持期间细化人手估计；估计帧成功后提交滤波状态。"""
         q, _, state = self._solve(
@@ -228,7 +217,7 @@ class HandRetargeter:
 
     def _solve(
         self, landmarks, q_prev, dt_s, *, anchor=None,
-        filter_timestamp_ns=None, sequence_id=None,
+        filter_timestamp_ns, sequence_id,
     ):
         calibration = self.calibration
         if calibration is None:
@@ -244,10 +233,6 @@ class HandRetargeter:
             tolerance = self.config.bone_length_tolerance
             directions = calibration.calibrated_directions(points, tolerance)
             if self.landmark_filter is not None:
-                if filter_timestamp_ns is None or sequence_id is None:
-                    raise HandGeometryRejected(
-                        "One Euro filtering requires the landmark packet sequence and host receive timestamp"
-                    )
                 state = self.landmark_filter.propose(
                     points,
                     calibration,
@@ -287,7 +272,7 @@ class HandRetargeter:
                 raise ValueError("hand solver objective is non-finite")
             solution = validate_hand_target(solution, lower, upper)
             if alpha != 1.0:
-                solution = validate_hand_target(q_prev + alpha * (solution - q_prev), *self.limits.T)
+                solution = np.clip(q_prev + alpha * (solution - q_prev), *self.limits.T)
             return solution, None, state
         except (nlopt.RoundoffLimited, HandGeometryRejected, HandTargetRejected) as exc:
             return None, exc, None

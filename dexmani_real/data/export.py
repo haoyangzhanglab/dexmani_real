@@ -6,7 +6,6 @@ import logging
 import os
 import shutil
 import tempfile
-from concurrent.futures import CancelledError
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
@@ -15,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
+from dexmani_real.calibration.table_plane import normalize_table_plane
 from dexmani_real.config.perception import (
     HOI_NUM_POINTS,
     HandCloudConfig,
@@ -24,11 +24,10 @@ from dexmani_real.data.raw import (
     ACTION_SEMANTICS,
     ACTION_TARGET_FIELDS,
     RawDataError,
-    RawReader,
     decode_camera_extrinsic,
-    discover_episode_dirs,
     validate_task_label,
 )
+from dexmani_real.data.raw_reader import RawReader, discover_episode_dirs
 from dexmani_real.geometry.camera import (
     camera_features,
     depth_scales_match,
@@ -55,7 +54,6 @@ from dexmani_real.robot.model import (
     XHAND_TACTILE_SCALE_DIVISOR,
 )
 from dexmani_real.utils.io import publish
-from dexmani_real.utils.table_plane import normalize_table_plane
 
 CANONICAL_FORMAT = "dexmani.real.canonical"
 logger = logging.getLogger(__name__)
@@ -269,6 +267,7 @@ def raw_input():
             for detail in (
                 "file signature not found",
                 "truncated file",
+                "bad byte number in an address",
                 "inflate() failed",
                 "filter returned failure",
                 "checksum",
@@ -312,7 +311,7 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
 
 
 def export_zarr(
-    input_root, output_path, *, processing, fields=None, exclude=(), progress_callback=None
+    input_root, output_path, *, processing, fields=None, exclude=()
 ):
     target = Path(output_path).expanduser().absolute()
     if os.path.lexists(target):
@@ -345,9 +344,8 @@ def export_zarr(
     ranges: list[list[int]] = []
     rejected: list[dict[str, str]] = []
     try:
-        for index, episode in enumerate(selected):
-            if progress_callback is not None:
-                progress_callback(index, len(selected))
+        for index, episode in enumerate(selected, start=1):
+            logger.info("Exporting %d/%d: %s", index, len(selected), episode.name)
             offset = ends[-1] if ends else 0
             try:
                 with raw_input():
@@ -415,13 +413,6 @@ def export_zarr(
             logger.exception("export staging cleanup also failed: %s", staging)
         raise
 
-    if progress_callback is not None:
-        try:
-            progress_callback(len(selected), len(selected))
-        except CancelledError:
-            raise
-        except Exception:
-            logger.warning("Published %s but final progress notification failed", target, exc_info=True)
     return {
         "path": str(target), "source_count": len(set(sources)), "episode_count": len(ends),
         "total_frames": ends[-1], **selection,

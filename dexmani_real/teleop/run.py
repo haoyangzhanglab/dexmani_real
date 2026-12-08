@@ -9,19 +9,23 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real import ASSET_DIR
+from dexmani_real.calibration.camera.extrinsics import (
+    load_optional_camera_extrinsics,
+)
+from dexmani_real.calibration.vr_heading import load_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.teleop import DEFAULT_TASK_NAME
+from dexmani_real.config.validation import (
+    validate_robot_config,
+    validate_xhand_target_rate,
+)
 from dexmani_real.control.actions import ActionMapper
 from dexmani_real.data.raw import validate_task_label
 from dexmani_real.data.recorder import format_recording_result
 from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.robot.home import home_hand
-from dexmani_real.robot.system import (
-    Robot,
-    validate_robot_config,
-    validate_xhand_target_rate,
-)
+from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
@@ -30,16 +34,12 @@ from dexmani_real.runtime.lifecycle import (
     close_runtime,
 )
 from dexmani_real.runtime.state import SessionState
-from dexmani_real.runtime.teleop_timing import TeleopTiming
+from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.teleop.audio import AudioFeedback, play_wav
 from dexmani_real.teleop.loop import TeleopLoop
 from dexmani_real.teleop.tracking import calibrate_hand
 from dexmani_real.teleop.vr import VRController
-from dexmani_real.utils.camera_calibrate.extrinsics import (
-    load_optional_camera_extrinsics,
-)
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.vr_heading import load_vr_transform
 
 logger = logging.getLogger(__name__)
 
@@ -99,13 +99,7 @@ def run_teleop(
 
         hand_retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
     controller = VRController(
-        ActionMapper.for_mode(
-            "eef",
-            arm=runtime.arm,
-            hand=runtime.hand,
-            motion=runtime.motion,
-            environment=runtime.environment,
-        ),
+        ActionMapper("eef", runtime),
         hand_retargeter,
         runtime.teleop,
         vr_to_robot_rotation,

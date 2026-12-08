@@ -56,8 +56,6 @@ class CommandSubmission:
     hand_deadline_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
     hand_confirmed: bool = False
-    exception_type: str | None = None
-    message: str | None = None
 
     @property
     def action_timing(self) -> tuple[int, int]:
@@ -95,7 +93,7 @@ class CommandSubmission:
             return "partial_submission"
         return "rejected_before_any_submission"
 
-    def failure_event(self) -> dict:
+    def failure_event(self, error: BaseException) -> dict:
         def positions(target):
             if target is None:
                 return None
@@ -117,7 +115,7 @@ class CommandSubmission:
             "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
             "outcome": self.outcome, "failure_stage": self.stage,
-            "exception_type": self.exception_type, "message": self.message,
+            "exception_type": type(error).__name__, "message": str(error),
         }
 
 

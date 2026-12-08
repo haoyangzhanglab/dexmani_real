@@ -2,6 +2,19 @@
 
 DexMani Real 面向 xArm7 与 XHand 的真机灵巧操作研究，负责 VR 遥操作、示教采集、训练数据导出、策略部署和轨迹回放。配套项目负责策略训练并提供模型推理接口。[dexmani_policy](https://github.com/haoyangzhanglab/dexmani_policy)
 
+## 安装与离线检查
+
+在 Linux、Python 3.10 或以上版本的环境中，从仓库根目录安装。机器人模型和标定文件按源码目录定位，建议使用可编辑安装。
+
+```bash
+python -m pip install -e '.[control,geometry,interactive,visualization]'
+python -m pip install pytest
+python scripts/collect_teleop.py --print-config
+python scripts/run_policy.py --print-config
+```
+
+真机实验环境还需安装 xArm Python SDK、厂商的 `xhand_controller`、`pyrealsense2` 和 VR 的 Python SDK。策略部署需要在同一环境安装配套的 `dexmani_policy`，相邻检出时可运行 `python -m pip install -e ../dexmani_policy`。环境配齐后用 `pytest -q` 运行离线回归测试。[VR SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)
+
 ## 整体架构
 
 ```mermaid
@@ -35,20 +48,33 @@ XHand SDK 由独立的子进程序列化访问。它以 30 Hz 主动读取反馈
 
 ## 实验流程
 
-1. **标定与示教。** 标定相机与 VR，采集遥操作示教并保存为 Raw。VR 接收与朝向标定依赖配套的 [Hand Tracking Streamer Python SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。
+1. **标定与示教。** 用 `scripts/calibrate_camera.py` 和 `scripts/calibrate_vr_heading.py` 完成相机外参和 VR 朝向标定，再采集示教。
 2. **构建训练数据。** 按策略需要补充手物交互（HOI）标注，从 Raw 导出所需的 Zarr 数据。
 3. **训练与部署。** 用 Zarr 训练策略，加载训练所得 Checkpoint，根据真机反馈闭环执行。可通过独立 DAgger 入口在同轮中接管并采集人工纠正。[部署与人工干预](docs/policy_deployment.md)
 4. **检查与回放。** 可视化检查录制，或选择关节目标完整的连续段进行真机回放。
+
+以 `pour` 为例，先采集示教，再按训练配置选择导出字段。下例导出关节状态和动作。部署时使用对应训练得到的检查点，回放时将示例路径替换为实际录制目录。
+
+```bash
+python scripts/collect_teleop.py pour --episodes-dir episodes
+python scripts/export_zarr.py episodes/pour --fields joint_state action --output datasets/pour.zarr
+python scripts/run_policy.py /path/to/checkpoint.pt --record-raw --output rollouts/pour
+python scripts/run_policy_with_dagger.py /path/to/checkpoint.pt --output interventions/pour
+python scripts/replay_episode.py episodes/pour/episode_20261209_150000 --segment 0
+```
 
 ## 核心模块
 
 | 模块 | 职责 |
 | --- | --- |
+| [配置](dexmani_real/config/)与[标定](dexmani_real/calibration/) | 设备与实验参数、连接前校验、相机与 VR 坐标标定。 |
+| [几何](dexmani_real/geometry/)与[共享内存](dexmani_real/ipc/) | 坐标变换、运动学、采样和跨进程传感器帧传递。 |
 | [采集](dexmani_real/sensor/)与[感知](dexmani_real/perception/) | 采集相机和 VR 数据，根据实验需求构建几何与点云特征。 |
 | [控制](dexmani_real/control/)与[设备](dexmani_real/robot/) | 将动作转换为受约束的关节目标，管理设备提交、实测反馈和停止。 |
 | [遥操作](dexmani_real/teleop/) | 将操作者的腕部与手部运动映射为机械臂和灵巧手目标。 |
 | [数据](dexmani_real/data/) | 记录实验观测和已提交目标，关联离线标注并导出训练数据。 |
 | [部署](dexmani_real/deployment/)与[回放](dexmani_real/replay/) | 分别执行策略预测的动作和录制中的关节目标，共用设备控制。 |
+| [运行时](dexmani_real/runtime/)与[可视化](dexmani_real/visualization/) | 键盘事件、会话停止、观测时效和时序记录，以及图像、点云和 Rerun 展示。 |
 
 ## 专题文档
 

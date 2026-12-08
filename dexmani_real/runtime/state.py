@@ -78,8 +78,7 @@ class MotionAuthority:
 @dataclass
 class SessionState:
     motion: MotionAuthority = field(default_factory=MotionAuthority)
-    _accepting_discard: bool = field(default=False, init=False, repr=False)
-    _discard_requested: bool = field(default=False, init=False, repr=False)
+    _discard_requested: bool | None = field(default=None, init=False, repr=False)
 
     def begin_trial(self, epoch: int) -> bool:
         """接纳当前操作并开启本段的丢弃意图登记。"""
@@ -88,7 +87,6 @@ class SessionState:
                 return False
             self.motion.stop_signal.set()
             self._discard_requested = False
-            self._accepting_discard = True
             return True
 
     def admit_control(self, epoch: int | None) -> int | None:
@@ -100,12 +98,13 @@ class SessionState:
 
     def request_discard(self) -> None:
         with self.motion.lock:
-            if self._accepting_discard:
+            if self._discard_requested is not None:
                 self._discard_requested = True
             self.motion.request_stop()
 
     def freeze_trial(self) -> bool:
         """冻结本段的丢弃意图，供后续收尾读取。"""
         with self.motion.lock:
-            self._accepting_discard = False
-            return self._discard_requested
+            discard = self._discard_requested is True
+            self._discard_requested = None
+            return discard

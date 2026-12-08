@@ -26,14 +26,14 @@ class HandConfigTests(unittest.TestCase):
                 self.assertEqual(config.device_id, device_id)
         for device_id in (-1, 256, True, False, np.bool_(True), 1.5, np.timedelta64(42, "ns")):
             with self.subTest(device_id=device_id), self.assertRaisesRegex(ValueError, "device_id"):
-                HandConfig(device_id=device_id)
+                HandConfig(device_id=device_id).validate()
 
     def test_ethercat_requires_an_interface_name_and_serial_accepts_a_path(self):
         HandConfig(comm_type="ethercat", device_name="enp3s0").validate()
         with self.assertRaisesRegex(ValueError, "interface name"):
-            HandConfig(comm_type="ethercat", device_name="/dev/ttyUSB0")
+            HandConfig(comm_type="ethercat", device_name="/dev/ttyUSB0").validate()
         with self.assertRaisesRegex(ValueError, "comm_type"):
-            HandConfig(comm_type="unknown", device_name="enp3s0")
+            HandConfig(comm_type="unknown", device_name="enp3s0").validate()
         HandConfig(comm_type="serial", device_name="/dev/ttyUSB0").validate()
 
 

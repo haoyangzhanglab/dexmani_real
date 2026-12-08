@@ -12,7 +12,8 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from typing import TYPE_CHECKING, Literal
 
-from dexmani_real.data.raw import RawWriter, camera_metadata, validate_task_label
+from dexmani_real.data.raw import camera_metadata
+from dexmani_real.data.raw_writer import RawWriter
 from dexmani_real.robot.commands import CommandSubmission, RobotCommand
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.utils.io import publish, write_json
@@ -176,7 +177,6 @@ class EpisodeRecorder:
     ):
         try:
             self.collection_source = collection_source
-            validate_task_label(task_label)
             self.initial_xhand_crc = self.hand.crc_counts
             metadata = {
                 **camera_metadata(camera_snapshot),

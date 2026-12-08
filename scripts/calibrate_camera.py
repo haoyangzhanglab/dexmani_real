@@ -17,8 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from dexmani_real.calibration.camera.interactive import CameraCalibrator
     from dexmani_real.config.real import load_config
-    from dexmani_real.utils.camera_calibrate.interactive import CameraCalibrator
 
     return CameraCalibrator(load_config(args.config), output_path=args.output).run()
 

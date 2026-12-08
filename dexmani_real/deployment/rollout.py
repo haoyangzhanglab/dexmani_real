@@ -24,13 +24,13 @@ from dexmani_real.geometry.pose import (
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.commands import (
     COMMAND_LEASE_NS,
+    CommandSubmission,
     FeedbackUnavailable,
     HandCommandUnconfirmed,
     HandTargetRejected,
     OperationCancelled,
     RobotCommand,
     arm_reference_from_feedback,
-    validate_hand_target,
 )
 from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.robot.xhand.feedback import expire_tactile
@@ -177,8 +177,7 @@ class Rollout:
             try:
                 self.prepare(poll_operator)
                 while not self.finished:
-                    due_ns = min(self.scheduler.next_step_ns, self.robot.feedback_next_ns)
-                    timeout = min(0.005, max(0, due_ns - time.monotonic_ns()) / 1e9)
+                    timeout = min(0.005, max(0, self.scheduler.next_step_ns - time.monotonic_ns()) / 1e9)
                     poll_operator(timeout=timeout)
                     self.robot.service_feedback()
                     self.step()
@@ -450,12 +449,11 @@ class Rollout:
         return False
 
     def _model_hand_target(self, hand):
-        mapper = self.action_mapper
-        if not mapper.hand_enabled:
-            return hand
-        lower, upper = mapper.hand_lower, mapper.hand_upper
-        target = validate_hand_target(hand, lower - MODEL_HAND_ROUNDOFF_RAD, upper + MODEL_HAND_ROUNDOFF_RAD)
-        return np.clip(target, lower, upper)
+        lower = np.asarray(self.runtime.hand.qpos_min_rad)
+        upper = np.asarray(self.runtime.hand.qpos_max_rad)
+        rounded = np.clip(hand, lower, upper)
+        within_roundoff = (hand >= lower - MODEL_HAND_ROUNDOFF_RAD) & (hand <= upper + MODEL_HAND_ROUNDOFF_RAD)
+        return np.where(within_roundoff, rounded, hand)
 
     def prepare_command(self, action, row) -> tuple[RobotCommand, np.ndarray | None] | None:
         anchor = None
@@ -476,7 +474,7 @@ class Rollout:
                 )
                 _, _, anchor, _ = reference
                 decoded = self.action_mapper.map_eef(pose, self._model_hand_target(action[EEF_POSE_DIM:]), reference)
-        except (IKReferenceError, HandTargetRejected) as exc:
+        except IKReferenceError as exc:
             self.stop(str(exc))
             return None
         if decoded.arm_qpos is None:
@@ -533,7 +531,7 @@ class Rollout:
 
     def _submit_action(
         self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
-    ) -> int | None:
+    ) -> CommandSubmission:
         recorder = self.recording.recorder
         record = recorder.submission_failures.append if recorder is not None else self._record_failure
         return self.robot.send_action(
@@ -550,8 +548,8 @@ class Rollout:
         now = time.monotonic_ns()
         if not arm_feedback_fresh(state, self.runtime, now):
             raise FeedbackUnavailable("device feedback: arm_feedback_stale")
-        published = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
-        return cast(int, published)
+        submission = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+        return cast(int, submission.arm_published_ns)
 
     def _refresh_hold(self):
         if time.monotonic_ns() >= self.next_hold_ns:
@@ -672,19 +670,18 @@ class Rollout:
                     return
                 lease_end = now + COMMAND_LEASE_NS
                 arm_expires_ns = min(selected.arm_expires_ns, lease_end)
-                arm_published_ns = self._submit_action(
+                submission = self._submit_action(
                     command, expires_ns=min(selected.submit_by_ns, lease_end),
                     arm_expires_ns=arm_expires_ns,
                 )
-                submission = self.robot.last_submission
                 if self.duration_expired():
                     return
                 if anchor is not None:
                     self.ik_reference = IKReference(
-                        cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns),
+                        cast(np.ndarray, command.arm_qpos), anchor, cast(int, submission.arm_published_ns),
                     )
                 self.scheduler.commit(arm_expires_ns)
                 if self.state == "RESUMING":
                     self.state = "RUNNING"
-            except HandCommandUnconfirmed as exc:
+            except (HandTargetRejected, HandCommandUnconfirmed) as exc:
                 self.stop(str(exc))

@@ -9,15 +9,13 @@ from pathlib import Path
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.perception import HOITrackingConfig
 from dexmani_real.config.real import load_config
-from dexmani_real.data.hoi import write_hoi
+from dexmani_real.data.hoi_annotations import open_hoi_file, write_hoi
 from dexmani_real.data.raw import (
     CAMERA_TIMING_DTYPE,
     CAMERA_TIMING_FIELDS,
     RawDataError,
-    RawReader,
-    discover_episode_dirs,
-    open_hoi_file,
 )
+from dexmani_real.data.raw_reader import RawReader, discover_episode_dirs
 from dexmani_real.perception.annotation import annotate_episode
 from dexmani_real.perception.hoi import (
     load_task_template,

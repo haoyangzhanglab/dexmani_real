@@ -6,8 +6,6 @@ import numpy as np
 
 from dexmani_real.control.ik import IKDiagnostics, IKSolver
 from dexmani_real.geometry.pose import Pose
-from dexmani_real.robot.commands import validate_hand_target
-from dexmani_real.robot.model import ARM_JOINT_SHAPE
 
 
 class StartPoseRejected(ValueError):
@@ -25,61 +23,24 @@ class ActionResult:
 
 
 class ActionMapper:
-    def __init__(
-        self,
-        *,
-        joint_limits,
-        hand_enabled,
-        hand_lower_rad,
-        hand_upper_rad,
-        solver=None,
-    ):
-        self.solver = solver
-        self.joint_limits = joint_limits
-        self.hand_enabled = hand_enabled
-        self.hand_lower = np.array(hand_lower_rad, dtype=np.float64, copy=True) if hand_enabled else None
-        self.hand_upper = np.array(hand_upper_rad, dtype=np.float64, copy=True) if hand_enabled else None
-
-    @classmethod
-    def for_mode(cls, mode, *, arm, hand, motion, environment):
-        """配置关节目标边界或 EEF 几何约束。"""
-        if mode not in ("joint", "eef"):
-            raise ValueError("action mode must be joint or eef")
-        solver = None
+    def __init__(self, mode, runtime):
+        arm = runtime.arm
+        self.joint_limits = np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper))
+        self.solver = None
         if mode == "eef":
-            solver = IKSolver(
-                arm, environment,
-                target_speed=np.deg2rad(motion.ik_target_speed_deg_s),
+            self.solver = IKSolver(
+                arm, runtime.environment, target_speed=np.deg2rad(runtime.motion.ik_target_speed_deg_s),
             )
-        return cls(
-            joint_limits=np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper)),
-            solver=solver,
-            hand_enabled=hand.enabled,
-            hand_lower_rad=hand.qpos_min_rad,
-            hand_upper_rad=hand.qpos_max_rad,
-        )
-
-    def prepare_hand(self, hand):
-        if not self.hand_enabled:
-            if hand is not None:
-                raise ValueError("hand-disabled action mapping must not include a hand intent")
-            return None
-        if hand is None:
-            raise ValueError("hand-enabled action mapping requires a hand intent")
-        return validate_hand_target(hand, self.hand_lower, self.hand_upper)
+        elif mode != "joint":
+            raise ValueError("action mode must be joint or eef")
 
     def map_joint(self, arm, hand):
-        """限制机械臂目标并校验 XHand 的绝对关节目标。"""
-        target = np.asarray(arm, dtype=np.float64)
-        if target.shape != ARM_JOINT_SHAPE or not np.isfinite(target).all():
-            raise ValueError(f"arm preparation requires a finite {ARM_JOINT_SHAPE} target")
-        hand = self.prepare_hand(hand)
-        target = np.clip(target, self.joint_limits[:, 0], self.joint_limits[:, 1])
+        """将策略的机械臂关节目标投影到操作范围。"""
+        target = np.clip(arm, self.joint_limits[:, 0], self.joint_limits[:, 1])
         return ActionResult(target, hand)
 
     def map_eef(self, pose: Pose, hand, reference):
         _, command, anchor, h = reference
-        hand = self.prepare_hand(hand)
         if self.solver is None:
             raise ValueError("EEF mapping requires an online IK solver")
         # 两个调用方均交出刚构造的临时 Pose；位置与四元数已在构造时检查。

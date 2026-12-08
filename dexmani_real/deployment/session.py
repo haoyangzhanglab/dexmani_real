@@ -12,6 +12,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from dexmani_real.calibration.camera.extrinsics import (
+    load_camera_extrinsics,
+    load_optional_camera_extrinsics,
+)
+from dexmani_real.calibration.table_plane import (
+    load_table_plane,
+    resolve_table_plane_path,
+)
 from dexmani_real.config.calibration_data import CAMERAS_PATH
 from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
@@ -48,18 +56,13 @@ from dexmani_real.runtime.lifecycle import (
     SensorWorkers,
     close_runtime,
 )
-from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
+from dexmani_real.runtime.operator_actions import calibrate_tactile, operator_home
 from dexmani_real.runtime.state import (
     RunEndReason,
     SessionState,
 )
-from dexmani_real.utils.camera_calibrate.extrinsics import (
-    load_camera_extrinsics,
-    load_optional_camera_extrinsics,
-)
 from dexmani_real.utils.io import write_json, write_yaml
 from dexmani_real.utils.log import configure_logging, error_detail
-from dexmani_real.utils.table_plane import load_table_plane, resolve_table_plane_path
 
 logger = logging.getLogger(__name__)
 
@@ -270,10 +273,7 @@ class PolicySession:
             self.effective_parameters["hoi_tracking"] = asdict(self.hoi_tracking)
         if camera_required:
             self.effective_parameters["camera_config"] = asdict(runtime.camera)
-        self.action_mapper = ActionMapper.for_mode(
-            self.info.action_mode, arm=self.runtime.arm, hand=self.runtime.hand,
-            motion=self.runtime.motion, environment=self.runtime.environment,
-        )
+        self.action_mapper = ActionMapper(self.info.action_mode, self.runtime)
         if self.output_root is not None:
             self.output_dir = session_directory(self.output_root)
         print(
@@ -311,7 +311,6 @@ class PolicySession:
             check_services=self.check_services,
             hand_tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile,
         )
-        self.operator_actions = OperatorActions(self.robot, self.runtime.environment)
 
     def _create_sensor_channels(self, ctx, **kwargs):
         return SensorChannels(ctx, **kwargs)
@@ -505,13 +504,8 @@ class PolicySession:
                     continue
                 if not self.runtime_state.motion.operation_current(cancel_epoch):
                     continue
-                if self.runtime.hand.enabled:
-                    logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
-                result = self.operator_actions.calibrate_tactile(cancel_epoch)
-                if result.status is OperatorActionStatus.UNSUPPORTED:
-                    logger.info("T ignored: hand is disabled")
-                elif result.status is OperatorActionStatus.CANCELLED:
-                    logger.info("%s", result.error)
+                logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
+                calibrate_tactile(self.robot, cancel_epoch)
                 return None
         return None
 
@@ -527,20 +521,7 @@ class PolicySession:
         # HOME 只由已完成设备初始化的待命循环调用。
         robot = cast(Robot, self.robot)
         logger.info("正在回初始位…")
-        result = self.operator_actions.home(cancel_epoch)
-        if result.status is OperatorActionStatus.UNAVAILABLE:
-            # 底层 HOME 已确认停止；这里检查硬故障并保留操作指令优先级。
-            robot.check_health()
-            self.poll_operator()
-            if not self.runtime_state.motion.operation_current(cancel_epoch):
-                logger.info("回初始位已中断：%s", result.error)
-            else:
-                logger.warning("本次 HOME 未完成：%s", result.error)
-        elif result.status is OperatorActionStatus.CANCELLED:
-            logger.info("回初始位已中断：%s", result.error)
-        elif result.status is OperatorActionStatus.REJECTED:
-            logger.warning("本次 HOME 未完成：%s", result.error)
-        elif result.status is OperatorActionStatus.COMPLETED:
+        if operator_home(robot, self.runtime.environment, cancel_epoch):
             logger.info("已回初始位，按 B 开始。")
         return True
 

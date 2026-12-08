@@ -14,7 +14,6 @@ from dexmani_real.robot.model import (
     XHAND_TACTILE_SCALE_DIVISOR,
 )
 
-FEEDBACK_PERIOD_NS = round(1e9 / 30)
 TACTILE_CHANNELS = ("aggregate", "dense")
 
 HAND_STATE_DTYPE = np.dtype(

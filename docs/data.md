@@ -2,7 +2,7 @@
 
 ## Raw 记录什么
 
-一次录制可包含多个连续段。Raw 分别保存传感器观测、实测关节状态和已提交的关节目标。元数据 `collection_source` 表明每行数据的来源。
+每个已发布的 `episode_*` 目录包含 `data.h5` 和按控制时间写入的 `rgb.mp4`。一次录制可包含多个连续段。Raw 分别保存传感器观测、实测关节状态和已提交的关节目标。元数据 `collection_source` 表明本次录制的来源。离线标注生成同目录的 `hoi.h5`，通过原始相机帧序号、时间和外参与 Raw 对齐。
 
 | 来源 | 记录内容 |
 | --- | --- |
@@ -46,4 +46,16 @@ python scripts/export_zarr.py episodes/my_task \
 
 `scripts/replay_episode.py` 按标称频率重发所选 Raw 段的关节目标。多段录制必须用 `--segment` 指定段号（从 0 开始），且段内每一行都须有完整、有限的臂手目标。回放时按 **S** 或 **Q** 停止退出，按 **Esc** 急停。
 
-遥操作和回放均可用 `--timing-output trace.json` 保存时序记录，用 `python -m dexmani_real.runtime.teleop_timing trace.json` 离线汇总。`hand_feedback` 的成功样本表示本次读到了有效关节反馈，沿用缓存不计为成功。`hand_send` 的成功样本表示手部目标在期限内获得 SDK 确认。两项延迟均按 owner 执行读写的起止时刻统计，单位为毫秒，包含同一次操作内的 CRC 重试。缺少 SDK 回执的写入计入失败次数，耗时留空。反馈沿用实际查询起点，各指触觉保留各自最近有效样本的时间。
+## 时序分析
+
+VR 遥操作、键盘点动和回放均可用 `--timing-output trace.json` 保存事件。文件顶层包含 `metadata`、`control`、`servo`、`feedback` 和 `hand_feedback`。事件使用主机单调时钟，各缓冲区的 `dropped` 是未保留的样本数。统计在退出设备控制后按需计算。
+
+```bash
+python -m dexmani_real.runtime.timing_analysis trace.json
+```
+
+- `control_period_ms` 来自同一轮相邻控制采样或回放行的起始时间差，跳槽会拉长该间隔。
+- `command_submit_ms` 从调用提交边界计至返回或异常，统计进入设备提交流程的命令。按实际邮箱发布时间连接首个伺服调用，可分别查看发布到伺服的延迟、SDK 调用耗时和实测关节跟踪误差。部分提交仍可留下机械臂发布记录。
+- `hand_feedback` 的成功样本表示本次读到了有效关节反馈。`hand_send` 的成功样本表示在期限内获得 SDK 确认。读写耗时按 owner 操作的起止时刻统计，包含同一次操作内的 CRC 重试。缺少回执的写入计入失败次数，耗时留空。反馈来源时间取实际查询起点，各指触觉保留各自最近有效样本的时间。
+
+旧版时序 JSON 使用不同的事件和分组，应使用生成它的提交进行分析。Raw HDF5、HOI 和训练 Zarr 沿用现有格式。

@@ -39,9 +39,9 @@ def calibrate_table_plane(
     config: PointCloudConfig,
     plane_path: Path,
 ) -> tuple[float, float, float, float]:
+    from dexmani_real.calibration.table_plane import save_table_plane
     from dexmani_real.geometry.plane import fit_table_plane
     from dexmani_real.perception.pointcloud import aligned_depth_points_in_base
-    from dexmani_real.utils.table_plane import save_table_plane
 
     depth_scale_m = cast(float, camera.depth_scale_m)
     lower_xy, upper_xy = config.workspace_bounds()[:, :2]
@@ -103,16 +103,16 @@ def calibrate_table_plane(
 
 
 def run_pointcloud_diagnostic(args):
-    from dexmani_real.config.real import load_config
-    from dexmani_real.perception.pointcloud import PointCloudProcessor
-    from dexmani_real.sensor.realsense import RealSenseCamera
-    from dexmani_real.utils.camera_calibrate.extrinsics import load_camera_extrinsics
-    from dexmani_real.utils.log import configure_logging
-    from dexmani_real.utils.table_plane import (
+    from dexmani_real.calibration.camera.extrinsics import load_camera_extrinsics
+    from dexmani_real.calibration.table_plane import (
         load_table_plane,
         resolve_table_plane_path,
     )
-    from dexmani_real.utils.visualization.image import ImageViewer, rgbd_panel
+    from dexmani_real.config.real import load_config
+    from dexmani_real.perception.pointcloud import PointCloudProcessor
+    from dexmani_real.sensor.realsense import RealSenseCamera
+    from dexmani_real.utils.log import configure_logging
+    from dexmani_real.visualization.image import ImageViewer, rgbd_panel
 
     fit_requested = input("Run table calibration? [y/N] ").strip().lower() in {"y", "yes"}
     runtime = load_config(path=args.config)
@@ -170,7 +170,7 @@ def run_pointcloud_diagnostic(args):
         camera.disconnect()
 
     # 采集全部结束且相机成功关闭后才创建静态点云窗口。
-    from dexmani_real.utils.visualization.pointcloud import PointCloudViewer
+    from dexmani_real.visualization.pointcloud import PointCloudViewer
 
     viewer = PointCloudViewer(workspace=config.workspace, base_from_color=base_from_color)
     try:

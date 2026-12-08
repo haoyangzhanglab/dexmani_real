@@ -12,6 +12,15 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from dexmani_real.calibration.camera.aruco import (
+    ARUCO_DICT_NAME,
+    MARKER_ID,
+    MARKER_SIZE_M,
+    ArucoSampler,
+    SampleRejected,
+)
+from dexmani_real.calibration.camera.extrinsics import save_camera_calibration
+from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, solve_hand_eye
 from dexmani_real.control.collision import CollisionModel
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
@@ -21,18 +30,9 @@ from dexmani_real.robot.commands import (
 from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_MIN_RAD
 from dexmani_real.runtime.keyboard import JOG_MOTION_KEYS
 from dexmani_real.sensor.realsense import RealSenseCamera
-from dexmani_real.teleop.keyboard import KeyboardTeleop
-from dexmani_real.utils.camera_calibrate.aruco import (
-    ARUCO_DICT_NAME,
-    MARKER_ID,
-    MARKER_SIZE_M,
-    ArucoSampler,
-    SampleRejected,
-)
-from dexmani_real.utils.camera_calibrate.extrinsics import save_camera_calibration
-from dexmani_real.utils.camera_calibrate.hand_eye import MIN_SAMPLES, solve_hand_eye
+from dexmani_real.teleop.jog import KeyboardJog
 from dexmani_real.utils.timing import sample_is_fresh
-from dexmani_real.utils.visualization.image import ImageViewer
+from dexmani_real.visualization.image import ImageViewer
 
 if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
@@ -54,7 +54,7 @@ def _marker_preview(rgb: np.ndarray, sampler: ArucoSampler) -> tuple[np.ndarray,
     return preview, "OK"
 
 
-class CameraCalibrator(KeyboardTeleop):
+class CameraCalibrator(KeyboardJog):
     def __init__(self, runtime: RealConfig, *, output_path: str | Path):
         super().__init__(replace(runtime, hand=replace(runtime.hand, enabled=False)))
         self.output_path = Path(output_path).expanduser().resolve()

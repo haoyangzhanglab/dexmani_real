@@ -6,7 +6,7 @@ from typing import cast
 
 import numpy as np
 
-from dexmani_real.data.raw import RawReader
+from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.perception.hoi import track_hoi_frame
 from dexmani_real.utils.timing import sample_is_fresh

@@ -11,7 +11,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from dexmani_real.robot.xhand.driver import COMMUNICATION_CRC_ERROR_CODE
-from dexmani_real.robot.xhand.process import _run_hand
+from dexmani_real.robot.xhand.worker import run_hand
 
 
 class Bus:
@@ -128,11 +128,11 @@ def _fake_owner(bus, cfg, channels, defer_crc, io, pipe, timing):
             request, result, error, metadata = message
             send((99 if request == 2 else request, result, error, metadata))
         pipe.send = send_wrong_id
-    _run_hand(cfg, channels, defer_crc, io, pipe, timing)
+    run_hand(cfg, channels, defer_crc, io, pipe, timing)
 
 
 @contextmanager
 def fake_owner():
     bus = Bus()
-    with patch("dexmani_real.robot.xhand.process._run_hand", partial(_fake_owner, bus)):
+    with patch("dexmani_real.robot.xhand.process.run_hand", partial(_fake_owner, bus)):
         yield bus

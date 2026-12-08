@@ -15,6 +15,7 @@ from threading import TIMEOUT_MAX
 import numpy as np
 
 from dexmani_real import ASSET_DIR
+from dexmani_real.calibration.vr_heading import estimate_heading, save_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
 from dexmani_real.geometry.pose import forward_from_quat_wxyz
@@ -28,7 +29,6 @@ from dexmani_real.sensor.vr import (
 )
 from dexmani_real.teleop.audio import play_wav
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.vr_heading import estimate_heading, save_vr_transform
 
 PRINT_INTERVAL_S = 5.0
 DEFAULT_DURATION_S = 10.0

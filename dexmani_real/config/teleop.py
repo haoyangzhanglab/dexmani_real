@@ -49,7 +49,7 @@ class KeyboardTeleopConfig:
     delta_rpy_rad: float = 0.03
     workspace_command_margin_m: float = 0.005
 
-    def validate(self) -> None:
+    def validate(self) -> int:
         for name in ("target_max_age_s", "delta_pos_m", "delta_rpy_rad"):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
@@ -57,6 +57,10 @@ class KeyboardTeleopConfig:
         margin = self.workspace_command_margin_m
         if not np.isfinite(margin) or margin < 0:
             raise ValueError("workspace_command_margin_m must be finite and non-negative")
+        period_ns = sampling_clock_ns(self.control_hz)
+        if period_ns >= int(self.target_max_age_s * 1e9):
+            raise ValueError("jog control period must be shorter than target_max_age_s")
+        return period_ns
 
 
 @dataclass(frozen=True)

@@ -20,11 +20,9 @@ from dexmani_real.robot.commands import (
     validate_arm_target,
     validate_hand_target,
 )
-from dexmani_real.robot.xhand.feedback import FEEDBACK_PERIOD_NS
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S
 from dexmani_real.utils.timing import (
-    next_tick_ns,
     optional_diagnostic,
     record_optional_timing,
     sample_is_fresh,
@@ -35,23 +33,8 @@ logger = logging.getLogger(__name__)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 if TYPE_CHECKING:
-    from dexmani_real.config.real import RealConfig
     from dexmani_real.robot.xarm7.process import ArmProcess
     from dexmani_real.runtime.state import MotionAuthority
-
-
-def validate_robot_config(cfg: "RealConfig") -> None:
-    """连接前校验臂手配置及反馈周期，不读取设备或标定。"""
-    cfg.arm.validate()
-    if cfg.hand.enabled:
-        cfg.hand.validate()
-        if FEEDBACK_PERIOD_NS >= int(cfg.hand.feedback_max_age_s * 1e9):
-            raise ValueError("30 Hz feedback service must fit hand.feedback_max_age_s")
-
-
-def validate_xhand_target_rate(control_hz: float) -> None:
-    if control_hz > 83:
-        raise ValueError("XHand targets exceed the documented 83 Hz upper bound")
 
 
 @dataclass(frozen=True)
@@ -88,7 +71,6 @@ class Robot:
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
         self._unconfirmed_hand_write_ns = 0
-        self.feedback_next_ns = 0
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
 
     def check_health(self) -> None:
@@ -141,7 +123,6 @@ class Robot:
             self._hand_hold_tor_max = self.hand_config.tor_max
             self.hand.connect(cancel_requested=cancelled)
             self._unconfirmed_hand_write_ns = 0
-            self.feedback_next_ns = self.hand.feedback_next_ns
         self.connected = True
         self._read_initial_state(cancel_requested=cancelled)
 
@@ -188,12 +169,7 @@ class Robot:
         """刷新到期反馈并检查设备故障。"""
         try:
             self.check_health()
-            now = time.monotonic_ns()
             self.read_hand()
-            if self.hand is not None:
-                self.feedback_next_ns = self.hand.feedback_next_ns
-            if now >= self.feedback_next_ns:
-                self.feedback_next_ns = next_tick_ns(self.feedback_next_ns or now, FEEDBACK_PERIOD_NS, now)
             if self.hand is not None and not self.motion.stop_signal.is_set():
                 self._hand_feedback_deadline_ns(self.hand.feedback_timestamp_ns)
         except BaseException:
@@ -230,9 +206,7 @@ class Robot:
                 )
             if arm_ready and hand_ready:
                 return
-            wait_ns = min(self.feedback_next_ns, deadline_ns) - time.monotonic_ns()
-            if wait_ns > 0:
-                time.sleep(min(0.01, wait_ns / 1e9))
+            time.sleep(0.005)
             check_wait()
             self.service_feedback()
 
@@ -248,8 +222,8 @@ class Robot:
     def send_action(
         self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
         on_failure: Callable[[dict], None] | None = None,
-    ) -> int | None:
-        """完整提交后返回臂邮箱发布时间；失败时将本次事实交给调用方，再传播原异常。"""
+    ) -> CommandSubmission:
+        """返回本次完整提交的回执，失败时记录各设备已发生的副作用。"""
         previous = self.last_submission
         attempt = CommandSubmission(
             previous.sequence + 1 if previous is not None else 1, time.monotonic_ns(), expires_ns, command,
@@ -264,9 +238,11 @@ class Robot:
                 self.motion.stop_signal.set()
                 raise
             finally:
-                if self.timing is not None and attempt.arm_published_ns is not None:
+                if self.timing is not None:
                     record_optional_timing(
-                        self.timing, "arm_publish", timestamp_ns=attempt.arm_published_ns, expires_ns=attempt.arm_expires_ns,
+                        self.timing, "command_submit", timestamp_ns=attempt.attempt_ns,
+                        finished_ns=time.monotonic_ns(), arm_published_ns=attempt.arm_published_ns,
+                        accepted=attempt.stage == "submission_return", expires_ns=attempt.arm_expires_ns,
                         qpos=command.arm_qpos, hold=command.arm_hold,
                         on_secondary_interrupt=self.motion.request_emergency_stop if attempt.stage != "submission_return" else None,
                     )
@@ -276,13 +252,12 @@ class Robot:
             # 异步中断可能发生在邮箱更新和返回发布时间之间。
             if attempt.stage == "arm_publication" and attempt.arm_published_ns is None and not isinstance(exc, Exception):
                 attempt.arm_publication_uncertain = True
-            attempt.exception_type, attempt.message = type(exc).__name__, str(exc)
             if on_failure is not None:
                 with optional_diagnostic("submission failure event", on_secondary_interrupt=self.motion.request_emergency_stop):
-                    on_failure(attempt.failure_event())
+                    on_failure(attempt.failure_event(exc))
             raise
         attempt.stage = "complete"
-        return attempt.arm_published_ns
+        return attempt
 
     def _submit_validated(self, attempt: CommandSubmission) -> None:
         command, expires_ns = attempt.command, attempt.expires_ns
@@ -364,7 +339,6 @@ class Robot:
                 self._hand_hold_tor_max = tor_max
                 if not confirmed:
                     self._unconfirmed_hand_write_ns = time.monotonic_ns()
-                    self.feedback_next_ns = 0
 
     def send_hand_home(self, qpos, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
         """提交最终 HOME 目标，返回是否收到过流告警。"""

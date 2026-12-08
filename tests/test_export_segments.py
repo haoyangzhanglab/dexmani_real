@@ -9,16 +9,18 @@ import numpy as np
 import zarr
 
 from dexmani_real.config.perception import HOI_NUM_POINTS, PointCloudConfig
+from dexmani_real.config.real import RealConfig
 from dexmani_real.data.export import FIELD_INPUTS, ExportConfig, export_zarr
-from dexmani_real.data.hoi import write_hoi
+from dexmani_real.data.hoi_annotations import write_hoi
 from dexmani_real.data.raw import (
     ACTION_TARGET_FIELDS,
     CAMERA_TIMING_FIELDS,
-    RawReader,
-    RawWriter,
     camera_metadata,
 )
+from dexmani_real.data.raw_reader import RawReader
+from dexmani_real.data.raw_writer import RawWriter
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.replay.trajectory import load_trajectory
 from dexmani_real.robot.commands import RobotCommand
 from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
 from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
@@ -103,14 +105,11 @@ class ExportSegmentTests(unittest.TestCase):
         shape = (self.processing.pointcloud.num_points, 6)
         process.side_effect = [np.full(shape, i, np.float32) for i in range(1, 8)]
         dest = self.root / "cached.zarr"
-        with self.assertLogs("dexmani_real.data.export", level="INFO") as logs:
-            export_zarr(self.root, dest, fields=["point_cloud", "rgb", "depth", "joint_state", "action"],
-                        processing=self.processing)
+        export_zarr(
+            self.root, dest, fields=["point_cloud", "rgb", "depth", "joint_state", "action"],
+            processing=self.processing,
+        )
         self.assertEqual(process.call_count, 4 + 3)
-        self.assertEqual([record.getMessage() for record in logs.records], [
-            "PointCloud export episode_0: rows=4, processed=4, cache_hits=0, hit_rate=0.0%",
-            "PointCloud export episode_1: rows=6, processed=3, cache_hits=3, hit_rate=50.0%",
-        ])
         group = zarr.open_group(str(dest), mode="r")
         clouds = group["data/point_cloud"][:]
         expected = np.array([1, 2, 3, 4, 5, 5, 5, 6, 6, 7])
@@ -158,6 +157,33 @@ class ExportSegmentTests(unittest.TestCase):
         np.testing.assert_array_equal(group["meta/episode_ends"][:], [2, 4])
         expected = np.broadcast_to(np.asarray([1, 1, 2, 2])[:, None], (4, 19))
         np.testing.assert_array_equal(group["data/action"][:], expected)
+
+    def test_replay_reads_only_the_selected_segment_and_requires_a_target_per_row(self):
+        cfg = RealConfig()
+        arm = np.asarray(cfg.arm.home_qpos)
+        hand = np.asarray(cfg.hand.home_qpos_rad)
+        with self.assertRaisesRegex(ValueError, "--segment"):
+            load_trajectory(self.episode, cfg)
+        with h5py.File(self.episode / "data.h5", "r+") as data:
+            data["action_arm_joint_target"][2] = arm
+            data["action_hand_joint_target"][2] = hand
+        with self.assertRaisesRegex(ValueError, "at row 3"):
+            load_trajectory(self.episode, cfg, segment=1)
+        with h5py.File(self.episode / "data.h5", "r+") as data:
+            data["action_arm_joint_target"][3] = arm
+            data["action_hand_joint_target"][3] = hand
+            row = data["timing/rows"][3]
+            row["action_arm_publish_ns"] = row["observation_ns"] + 1
+            row["action_hand_sdk_reply_ns"] = row["observation_ns"] + 2
+            data["timing/rows"][3] = row
+        trajectory = load_trajectory(self.episode, cfg, segment=1)
+        self.assertEqual((trajectory.raw_start_row, trajectory.control_hz), (2, 20))
+        np.testing.assert_array_equal(trajectory.action_arm_joint, [arm, arm])
+        np.testing.assert_array_equal(trajectory.action_hand_joint, [hand, hand])
+        with h5py.File(self.episode / "data.h5", "r+") as data:
+            data["action_hand_joint_target"][3, 0] = cfg.hand.qpos_max_rad[0] + 0.1
+        with self.assertRaisesRegex(ValueError, "action_hand_joint_target at row 3"):
+            load_trajectory(self.episode, cfg, segment=1)
 
     @patch("dexmani_real.data.export.MAX_BATCH_FRAMES", 2)
     def test_first_rejection_leaves_no_rows_or_metadata_for_next_source(self):

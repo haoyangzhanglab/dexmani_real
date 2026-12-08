@@ -9,19 +9,16 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from tqdm import tqdm
-
+from dexmani_real.calibration.table_plane import load_table_plane
 from dexmani_real.config.real import load_config
 from dexmani_real.data.export import (
     FIELD_INPUTS,
     ExportConfig,
     export_zarr,
 )
-from dexmani_real.utils.table_plane import load_table_plane
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -108,37 +105,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()
-    progress = tqdm(desc="Raw to canonical Zarr", unit="episode", file=sys.stderr)
-
-    def update_progress(completed, total):
-        progress.total = total
-        progress.update(completed - progress.n)
-
-    result = None
-    try:
-        result = export_zarr(
-            args.input_root,
-            output_path,
-            processing=processing,
-            fields=args.fields,
-            exclude=tuple(args.exclude),
-            progress_callback=update_progress,
-        )
-    finally:
-        try:
-            progress.close()
-            if result is not None:
-                print(
-                    f"{result['path']}: {result['source_count']} sources, "
-                    f"{result['episode_count']} segments, {result['total_frames']} frames\n"
-                    f"Rejected {len(result['rejected_episodes'])}; "
-                    f"explicitly excluded {len(result['excluded_episodes'])}.",
-                    file=sys.stderr, flush=True,
-                )
-        except (OSError, ValueError):
-            logging.getLogger("dexmani_real.export_zarr").warning(
-                "Could not finish terminal output for %s", output_path, exc_info=True,
-            )
+    result = export_zarr(args.input_root, output_path, processing=processing, fields=args.fields, exclude=args.exclude)
+    logging.getLogger(__name__).info(
+        "Published %s (%d sources, %d segments, %d frames, %d rejected, %d excluded)",
+        result["path"], result["source_count"], result["episode_count"], result["total_frames"],
+        len(result["rejected_episodes"]), len(result["excluded_episodes"]),
+    )
     return 0
 
 

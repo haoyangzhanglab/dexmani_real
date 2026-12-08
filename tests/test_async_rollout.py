@@ -66,20 +66,13 @@ def rollout_setup(monkeypatch, request, action_mode):
         RealConfig(execution=ExecutionConfig(mode=mode, prefetch_steps=prefetch)),
     )
     monkeypatch.setattr("dexmani_real.control.actions.IKSolver", Mock())
-    mapper = ActionMapper.for_mode(
-        action_mode,
-        arm=cfg.arm,
-        hand=cfg.hand,
-        motion=cfg.motion,
-        environment=cfg.environment,
-    )
+    mapper = ActionMapper(action_mode, cfg)
     build = Mock(side_effect=lambda rows: rows)
     worker = PolicyWorker(None, build_observation=build)
     worker.model = Mock(info=info)
     robot = Mock(hand_feedback_pending=False)
     def submit(command, **kwargs):
-        robot.last_submission = Mock(stage="complete", command=command, action_timing=(clock(), clock()))
-        return clock()
+        return Mock(stage="complete", command=command, arm_published_ns=clock(), action_timing=(clock(), clock()))
 
     robot.send_action.side_effect = submit
     observations = Mock(needs=ObservationNeeds())
@@ -126,7 +119,7 @@ def rollout_setup(monkeypatch, request, action_mode):
         actions[:, 0] = (base + np.arange(info.future_steps)) / 64
         if action_mode == "eef":
             actions[:, 3:9] = [1, 0, 0, 0, 1, 0]
-        actions[:, -12:] = (mapper.hand_lower + mapper.hand_upper) / 2
+        actions[:, -12:] = (np.asarray(cfg.hand.qpos_min_rad) + cfg.hand.qpos_max_rad) / 2
         worker.model.predict.return_value = actions
         executor.finish()
 
@@ -514,27 +507,37 @@ def test_failed_prediction_timing_reaches_session_result(session, tmp_path):
 )
 def test_hand_limits_at_submission(session, excess):
     s = session
-    lower, upper = s.roll.action_mapper.hand_lower, s.roll.action_mapper.hand_upper
+    cfg = s.roll.runtime
+    lower, upper = np.asarray(cfg.hand.qpos_min_rad), np.asarray(cfg.hand.qpos_max_rad)
     action = np.zeros((8, 19))
     action[:, 7:] = lower
-    action[:, 9] = (
-        lower[2] - excess
-    )  # The experimental thumb limit is inside the rated range.
+    action[:, 9] = lower[2] - excess
     action[:, 8] = upper[1] + excess
+    # Exercise the real submission boundary, including the order of arm and hand writes.
+    from dexmani_real.robot.system import Robot
+    robot = Robot(cfg.arm, cfg.hand, motion=s.roll.runtime_state.motion)
+    robot.motion.emergency_signal.is_set.return_value = False
+    robot.connected = True
+    robot.arm = Mock(is_connected=True)
+    robot.arm.submit.return_value = s.clock()
+    robot.hand = Mock(is_connected=True, feedback_timestamp_ns=s.clock(), last_read_crc_ns=0)
+    s.roll.robot.send_action.side_effect = robot.send_action
+    s.roll.model.model.predict.return_value = action
+    s.executor.finish()
     if not np.isfinite(excess):
-        # Exercise the physical target boundary directly; worker rejection is tested separately.
-        assert s.roll.prepare_command(action[0], s.roll.robot.read_state()) is None
+        with pytest.raises(ValueError, match="Nonfinite"):
+            s.tick(1)
     else:
-        s.roll.model.model.predict.return_value = action
-        s.executor.finish()
         s.tick(1)
     if 0 <= excess <= MODEL_HAND_ROUNDOFF_RAD:
-        hand = s.roll.robot.send_action.call_args.args[0].hand_qpos
+        hand = robot.hand.submit.call_args.args[0]
         assert hand[2] == lower[2] and hand[1] == upper[1]
         assert not s.roll.finished
     else:
-        assert s.roll.finished
-        s.roll.robot.send_action.assert_not_called()
+        robot.arm.submit.assert_not_called()
+        robot.hand.submit.assert_not_called()
+        if np.isfinite(excess):
+            assert s.roll.finished
 
 
 @pytest.mark.parametrize("actions", [

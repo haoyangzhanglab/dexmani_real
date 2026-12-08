@@ -8,6 +8,7 @@ from math import ceil
 
 import numpy as np
 
+from dexmani_real.calibration.table_plane import load_table_plane
 from dexmani_real.control.collision import CollisionModel
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
@@ -32,7 +33,6 @@ from dexmani_real.robot.xhand.driver import (
     OVERCURRENT_WARNING_CODE,
     XHandError,
 )
-from dexmani_real.utils.table_plane import load_table_plane
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)

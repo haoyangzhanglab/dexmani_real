@@ -15,19 +15,17 @@ os.environ.setdefault("RUST_LOG", "error")
 
 import numpy as np
 
+from dexmani_real.calibration.table_plane import load_table_plane
 from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
 from dexmani_real.config.real import load_config
-from dexmani_real.data.raw import (
-    TACTILE_FINGER_ORDER,
-    RawReader,
-)
+from dexmani_real.data.raw import TACTILE_FINGER_ORDER
+from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pinhole_rgb
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
 from dexmani_real.perception.pointcloud import PointCloudProcessor
 from dexmani_real.robot.model import ARM_DOF
-from dexmani_real.utils.table_plane import load_table_plane
-from dexmani_real.utils.visualization.rerun import (
+from dexmani_real.visualization.rerun import (
     episode_blueprint,
     log_camera_geometry,
     log_points,

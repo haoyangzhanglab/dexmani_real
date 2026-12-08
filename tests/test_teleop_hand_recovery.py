@@ -38,8 +38,7 @@ def teleop(monkeypatch):
     recorder.mark_gap = Mock(wraps=recorder.mark_gap)
 
     def submit(command, **kwargs):
-        robot.last_submission = Mock(stage="complete", command=command, action_timing=(clock(), clock()))
-        return clock()
+        return Mock(stage="complete", command=command, arm_published_ns=clock(), action_timing=(clock(), clock()))
 
     robot.send_action.side_effect = submit
     arm_vel = np.zeros(7)

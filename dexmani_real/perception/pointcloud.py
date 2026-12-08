@@ -7,10 +7,10 @@ from typing import Any, cast
 import numpy as np
 from numpy.typing import NDArray
 
+from dexmani_real.calibration.table_plane import normalize_table_plane
 from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
 from dexmani_real.geometry.camera import CameraIntrinsics, deproject_depth, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
-from dexmani_real.utils.table_plane import normalize_table_plane
 
 DEPTH_RANGE_M = (0.30, 1.50)
 NEIGHBORHOOD_KERNEL = np.ones((3, 3), dtype=np.uint8)

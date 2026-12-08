@@ -9,6 +9,7 @@ from typing import cast
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dexmani_real.config.validation import validate_robot_config
 from dexmani_real.control.ik import (
     IKReference,
     IKReferenceError,
@@ -18,27 +19,22 @@ from dexmani_real.control.ik import (
 )
 from dexmani_real.geometry.pose import Pose, quat_multiply
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
-from dexmani_real.robot.home import HomeConfigurationError
-from dexmani_real.robot.system import Robot, validate_robot_config
+from dexmani_real.robot.home import HomeConfigurationError, HomePathRejected, home_robot
+from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
-from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
 from dexmani_real.runtime.state import MotionAuthority
-from dexmani_real.runtime.teleop_timing import TeleopTiming
+from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import (
-    next_tick_ns,
-    record_optional_timing,
-    sampling_clock_ns,
-)
+from dexmani_real.utils.timing import next_tick_ns
 
 logger = logging.getLogger(__name__)
 
 JOG_CONTROL_KEYS = JOG_MOTION_KEYS | {"q", "r", "esc"}
 
 
-class KeyboardTeleop:
+class KeyboardJog:
     def __init__(self, runtime, *, timing_output=None):
         self.runtime = runtime
         self.timing_output = timing_output
@@ -47,14 +43,7 @@ class KeyboardTeleop:
         configure_logging()
         validate_robot_config(self.runtime)
         config = self.runtime.keyboard_teleop
-        config.validate()
-        self.period_ns = sampling_clock_ns(config.control_hz)
-        lease_ns = int(config.target_max_age_s * 1e9)
-        if self.period_ns >= lease_ns:
-            raise ValueError(
-                f"keyboard_teleop.control_hz gives a {self.period_ns} ns period, which must be "
-                f"shorter than the keyboard_teleop.target_max_age_s command lease ({lease_ns} ns)"
-            )
+        self.period_ns = config.validate()
         solver = IKSolver(
             self.runtime.arm, self.runtime.environment,
             target_speed=np.deg2rad(self.runtime.motion.ik_target_speed_deg_s),
@@ -81,7 +70,6 @@ class KeyboardTeleop:
             self.runtime.arm, self.runtime.hand, motion=self.motion,
             check_services=self.check_services, timing=timing,
         )
-        self.operator_actions = OperatorActions(self.robot, self.runtime.environment)
 
         self.keys = Keyboard(
             motion=self.motion,
@@ -151,6 +139,8 @@ class KeyboardTeleop:
             RobotCommand(arm_hold=True),
             expires_ns=time.monotonic_ns() + int(self.runtime.keyboard_teleop.target_max_age_s * 1e9),
         )
+        if self.jog.timing is not None:
+            self.jog.timing.add("jog_ready")
         logger.info("Keyboard jog ready")
 
     def run_control_loop(self):
@@ -201,20 +191,13 @@ class KeyboardTeleop:
             self.motion.stop_signal.set()
         logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
 
-        result = self.operator_actions.home(cancel_epoch)
-        if result.status is OperatorActionStatus.COMPLETED:
-            logger.info("HOME completed")
-        elif result.status is OperatorActionStatus.REJECTED:
-            if isinstance(result.error, HomeConfigurationError):
-                logger.warning("本次 HOME 未完成：%s", result.error)
-            else:
-                logger.warning(
-                    "机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 R。",
-                    result.error,
-                )
+        try:
+            home_robot(self.robot, environment=self.runtime.environment, cancel_epoch=cancel_epoch)
+        except (HomeConfigurationError, HomePathRejected) as exc:
+            self.robot.check_health()
+            logger.warning("本次 HOME 未完成：%s", exc)
         else:
-            assert result.error is not None
-            raise result.error
+            logger.info("HOME completed")
         if not self.motion.operation_current(cancel_epoch):
             return
         self.prepare_jog(cancel_epoch)
@@ -289,27 +272,12 @@ class CartesianJog:
                     "jog mapping sources expired: " + "; ".join(issues)
                 )
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
-        submit_start_ns = time.monotonic_ns()
-        arm_published_ns = None
-        try:
-            arm_published_ns = robot.send_action(
-                command,
-                expires_ns=submit_start_ns + int(self.config.target_max_age_s * 1e9),
-            )
-        finally:
-            if timing is not None:
-                attempt = robot.last_submission
-                record_optional_timing(
-                    timing, "arm_submit", timestamp_ns=submit_start_ns, control_ns=trace_control_ns,
-                    finished_ns=time.monotonic_ns(),
-                    arm_published_ns=attempt.arm_published_ns if attempt is not None and attempt.command is command else None,
-                    goal_qpos=command.arm_qpos, hold=command.arm_hold,
-                    accepted=arm_published_ns is not None, rejection_reason=rejection_reason,
-                    on_secondary_interrupt=robot.motion.request_emergency_stop if arm_published_ns is None else None,
-                )
+        submission = robot.send_action(
+            command, expires_ns=time.monotonic_ns() + int(self.config.target_max_age_s * 1e9),
+        )
         if target is not None:
             self.ik_reference = IKReference(
-                cast(np.ndarray, command.arm_qpos), anchor, cast(int, arm_published_ns)
+                cast(np.ndarray, command.arm_qpos), anchor, cast(int, submission.arm_published_ns)
             )
         else:
             self.clear_reference()

@@ -21,7 +21,6 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
 )
-from dexmani_real.robot.home import HomePathRejected
 from dexmani_real.runtime.keyboard import TERMINAL_KEY_PRIORITY
 from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
@@ -34,7 +33,7 @@ from dexmani_real.runtime.observation import (
     joints_sampled_since,
     read_observation,
 )
-from dexmani_real.runtime.operator_actions import OperatorActions, OperatorActionStatus
+from dexmani_real.runtime.operator_actions import calibrate_tactile, operator_home
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.teleop.tracking import (
     VR_RECOVERY_SAMPLES,
@@ -65,7 +64,6 @@ class TeleopLoop:
         self.runtime_state = runtime_state
         self.runtime = runtime
         self.robot = robot
-        self.operator_actions = OperatorActions(robot, runtime.environment)
         self.sensors = sensors
         self.capture_needs = (
             replace(RAW_RECORDING_NEEDS, vr=True)
@@ -345,22 +343,15 @@ class TeleopLoop:
         return False
 
     def _calibrate_tactile(self, expected_cancel_epoch):
-        if self.robot.hand_config.enabled:
-            if (
-                self.episode_cancel_epoch is not None or self.recording.recorder is not None
-                or not self.runtime_state.motion.operation_current(expected_cancel_epoch)
-            ):
-                logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
-                return False
-            logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
-        result = self.operator_actions.calibrate_tactile(
-            expected_cancel_epoch, poll_operator=self.poll_terminal_keys,
-        )
-        if result.status is OperatorActionStatus.UNSUPPORTED:
+        if not self.robot.hand_config.enabled:
             logger.info("T ignored: hand is disabled")
             return False
-        if result.status is OperatorActionStatus.CANCELLED:
-            logger.info("%s", result.error)
+        if (self.episode_cancel_epoch is not None or self.recording.recorder is not None
+                or not self.runtime_state.motion.operation_current(expected_cancel_epoch)):
+            logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
+            return False
+        logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
+        calibrate_tactile(self.robot, expected_cancel_epoch, poll_operator=self.poll_terminal_keys)
         return True
 
     def _run_home(self, expected_cancel_epoch):
@@ -375,22 +366,8 @@ class TeleopLoop:
         if not self.poll_blocking_commands():
             logger.info("正在回初始位…")
             self.audio.play("home")
-            result = self.operator_actions.home(expected_cancel_epoch, poll_operator=self.poll_terminal_keys)
-            if result.status is OperatorActionStatus.UNAVAILABLE:
-                # 组合 HOME 已完成停止收尾。
-                interrupted = self.poll_blocking_commands()
-                if interrupted or not self.runtime_state.motion.operation_current(expected_cancel_epoch):
-                    logger.info("HOME cancelled: %s", result.error)
-                else:
-                    logger.warning("本次 HOME 未完成：%s", result.error)
-            elif result.status is OperatorActionStatus.CANCELLED:
-                logger.info("HOME cancelled: %s", result.error)
-            elif result.status is OperatorActionStatus.REJECTED:
-                if isinstance(result.error, HomePathRejected):
-                    logger.warning("机械臂 HOME 路径不可行（%s）。可使用 Jog 手动调整姿态后再次按 H。", result.error)
-                else:
-                    logger.warning("本次 HOME 未完成：%s", result.error)
-            elif result.status is OperatorActionStatus.COMPLETED:
+            if operator_home(self.robot, self.runtime.environment, expected_cancel_epoch,
+                             poll_operator=self.poll_terminal_keys):
                 logger.info("已回初始位。")
                 self.audio.play("home_done")
         self.poll_blocking_commands()
@@ -419,11 +396,8 @@ class TeleopLoop:
         submission = None
         compute_start_ns = time.monotonic_ns()
         candidate_deadline_ns = control_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
-        arm_published_ns = None
 
         def record_failure(event: dict) -> None:
-            nonlocal arm_published_ns
-            arm_published_ns = event["arm_published_ns"]
             if recorder is not None:
                 recorder.submission_failures.append(event)
             else:
@@ -508,27 +482,10 @@ class TeleopLoop:
                 else:
                     command = RobotCommand(result.arm_qpos, result.hand_qpos)
                     expires_ns = candidate_deadline_ns
-                submit_start_ns = time.monotonic_ns() if timing is not None else None
-                try:
-                    arm_published_ns = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
-                    submission = self.robot.last_submission
-                finally:
-                    submit_end_ns = time.monotonic_ns()
-                    if timing is not None:
-                        record_optional_timing(
-                            timing, "arm_submit",
-                            timestamp_ns=submit_start_ns,
-                            finished_ns=submit_end_ns,
-                            control_ns=row.control_timestamp_ns,
-                            arm_published_ns=arm_published_ns,
-                            goal_qpos=command.arm_qpos,
-                            hold=command.arm_hold,
-                            accepted=submission is not None,
-                            rejection_reason=reason,
-                            on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop if submission is None else None,
-                        )
+                submission = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
+                submit_end_ns = time.monotonic_ns()
                 self.controller.commit(
-                    command, target, arm_published_ns=cast(int, arm_published_ns), submit_end_ns=submit_end_ns,
+                    command, target, arm_published_ns=cast(int, submission.arm_published_ns), submit_end_ns=submit_end_ns,
                 )
                 self.last_command = command
                 self.target_deadline_ns = expires_ns
@@ -552,8 +509,9 @@ class TeleopLoop:
                     self.handle_executor_stop(f"control_interrupted: {exc}")
 
     def admit_observation(self, row):
-        issues = check_device_feedback(row, self.runtime) + check_observation(
-            row, self.runtime, self.capture_needs
+        now = time.monotonic_ns()
+        issues = check_device_feedback(row, self.runtime, now_ns=now) + check_observation(
+            row, self.runtime, self.capture_needs, now_ns=now,
         )
         if row.vr is not None and int(row.vr["connection_epoch"]) != self.episode_vr_epoch:
             issues.append("vr_waiting_for_current_connection")

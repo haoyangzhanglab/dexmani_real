@@ -25,17 +25,14 @@ from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_
 from dexmani_real.robot.xhand.driver import (
     CONNECT_TIMEOUT_S,
     SDKWrite,
-    XHand,
     XHandCRC,
 )
 from dexmani_real.robot.xhand.feedback import (
-    FEEDBACK_PERIOD_NS,
     HAND_STATE_DTYPE,
     TACTILE_CHANNELS,
-    XHandFeedback,
 )
-from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import next_tick_ns, optional_diagnostic, sample_is_fresh
+from dexmani_real.robot.xhand.worker import run_hand
+from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
 STARTUP_TIMEOUT_S = CONNECT_TIMEOUT_S + 3.0  # Spawn/import and open precede driver discovery.
@@ -48,113 +45,11 @@ class _HandIO:
         self.stop = motion.stop_signal if motion is not None else None
         self.emergency = motion.emergency_signal if motion is not None else None
         self.feedback = SharedRing(ctx, HAND_STATE_DTYPE, 2)
-        self.next_read_ns = ctx.RawValue("q", 0)
         self.writes = ctx.RawArray(SDKWrite, cfg.crc_retries + 1)
         self.crc = ctx.RawValue(XHandCRC)
         self.ready = ctx.RawValue("b", False)  # Parent has copied the command-initializing sample.
         self.cancel = ctx.RawValue("b", False)
         self.closing = ctx.RawValue("b", False)
-
-
-def _run_hand(cfg, channels, defer_crc, io, pipe, timing):
-    configure_logging()
-    hand = XHand(cfg, tactile_channels=channels, crc=io.crc, write_slots=io.writes)
-    cache = XHandFeedback()
-
-    def cancelled():
-        return (io.cancel.value or io.closing.value
-                or (op in ("connect", "submit", "send_position", "calibrate", "reset")
-                    and io.emergency is not None and io.emergency.is_set()))
-
-    def check_abort():
-        if cancelled() or (op == "submit" and io.stop is not None and io.stop.is_set()):
-            raise OperationCancelled("XHand operation cancelled")
-
-    def lifecycle_cancelled():
-        return cancelled() or time.monotonic_ns() >= deadline_ns
-
-    def publish():
-        return io.feedback.write(**{name: cache.frame[name][0] for name in io.feedback.field_names})
-
-    def read(*, deadline_ns=None, retry_crc):
-        started = time.monotonic_ns()
-        state = None
-        try:
-            state = hand.get_state(deadline_ns=deadline_ns, retry_crc=retry_crc)
-        finally:
-            finished = time.monotonic_ns()
-            if defer_crc and 0 < io.crc.consecutive_read_crc <= cfg.crc_retries:
-                io.next_read_ns.value = finished + round(cfg.crc_retry_interval_s * 1e9)
-            elif io.next_read_ns.value <= finished:
-                # Early explicit reads leave the next periodic slot in place.
-                io.next_read_ns.value = next_tick_ns(io.next_read_ns.value or started, FEEDBACK_PERIOD_NS, finished)
-            if timing is not None:
-                with optional_diagnostic("XHand feedback timing"):
-                    timing.write(timestamp_ns=started, finished_ns=finished, succeeded=state is not None,
-                                 feedback_timestamp_ns=state.timestamp_ns if state is not None else 0)
-        if state is not None:
-            cache.consume(state)
-            return publish()
-        return None
-
-    try:
-        while not io.closing.value:
-            timeout = max(0, io.next_read_ns.value - time.monotonic_ns()) / 1e9 if io.ready.value else 0.005
-            if pipe.poll(min(timeout, FEEDBACK_PERIOD_NS / 1e9)):
-                try:
-                    request_id, op, deadline_ns, args = pipe.recv()
-                except EOFError:
-                    pipe.close()
-                    return
-                result = error = metadata = None
-                try:
-                    if time.monotonic_ns() >= deadline_ns:
-                        raise CommandExpired(f"XHand {op} expired before SDK entry")
-                    check_abort()
-                    if op in ("calibrate", "reset"):
-                        cache.clear_tactile()
-                        publish()
-                    if op == "connect":
-                        state = hand.connect(cancel_requested=lifecycle_cancelled)
-                        cache.consume(state)
-                        result = publish()
-                        io.next_read_ns.value = state.timestamp_ns + FEEDBACK_PERIOD_NS
-                    elif op in ("submit", "send_position", "hold"):
-                        result = hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
-                    elif op == "read":
-                        result = read(**args, deadline_ns=deadline_ns)
-                    elif op == "device_info":
-                        result = hand.device_info()
-                    elif op == "reset":
-                        result = hand.reset_tactile_sensors(cancel_requested=lifecycle_cancelled)
-                    elif op == "calibrate":
-                        result = hand.calibrate_tactile(**args, cancel_requested=lifecycle_cancelled)
-                    else:
-                        raise ValueError(f"unknown XHand operation {op!r}")
-                except Exception as exc:  # noqa: BLE001 -- Return the original SDK exception to its caller.
-                    error = exc
-                if op in ("calibrate", "reset", "connect"):
-                    metadata = hand.tactile_reset_metadata, hand.tactile_calibration_metadata
-                pipe.send((request_id, result, error, metadata))
-                if op == "connect" and error is not None:
-                    return
-            # At most one command before servicing a due feedback read.
-            if io.ready.value and not io.closing.value and time.monotonic_ns() >= io.next_read_ns.value:
-                read(retry_crc=not defer_crc)
-    except Exception as exc:  # noqa: BLE001 -- Periodic feedback faults have no requesting caller.
-        pipe.send((None, None, exc, None))
-    finally:
-        try:
-            hand.disconnect()
-        except Exception as exc:
-            if pipe.closed:
-                raise
-            pipe.send((None, "closed", exc, None))
-        else:
-            if not pipe.closed:
-                pipe.send((None, "closed", None, None))
-        finally:
-            pipe.close()
 
 
 class XHandProcess:
@@ -186,10 +81,6 @@ class XHandProcess:
     @property
     def is_closed(self):
         return self.process is None and self.pipe.closed
-
-    @property
-    def feedback_next_ns(self):
-        return self.io.next_read_ns.value
 
     @property
     def send_started_ns(self):
@@ -233,7 +124,7 @@ class XHandProcess:
             raise RobotError("XHand process is single-use")
         deadline = time.monotonic_ns() + round(STARTUP_TIMEOUT_S * 1e9)
         self.process = self.ctx.Process(
-            target=_run_hand, args=(self.cfg, self.channels, self.defer_crc, self.io, self.child_pipe, self.timing),
+            target=run_hand, args=(self.cfg, self.channels, self.defer_crc, self.io, self.child_pipe, self.timing),
             name="xhand-owner",
         )
         self.process.start()

@@ -34,8 +34,7 @@ class DaggerRecoveryTests(unittest.TestCase):
         robot = Mock(hand_feedback_pending=False)
         robot.read_state.side_effect = self.observation
         def submit(command, **kwargs):
-            robot.last_submission = Mock(stage="complete", command=command, action_timing=(self.now, self.now + 3))
-            return self.now
+            return Mock(stage="complete", command=command, arm_published_ns=self.now, action_timing=(self.now, self.now + 3))
 
         robot.send_action.side_effect = submit
         controller = Mock(config=runtime.teleop)

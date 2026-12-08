@@ -1,6 +1,6 @@
 import unittest
 
-from dexmani_real.runtime.teleop_timing import summarize_control
+from dexmani_real.runtime.timing_analysis import summarize_control
 
 
 class HandTimingTests(unittest.TestCase):
@@ -50,3 +50,30 @@ class HandTimingTests(unittest.TestCase):
             "duration_ms": {"samples": 1, "p50": 2.5, "p95": 2.5, "p99": 2.5, "max": 2.5},
             "failed_samples": 1,
         })
+
+
+def test_summary_joins_servo_calls_to_partial_publications_and_excludes_idle_periods():
+    from dexmani_real.runtime.timing_analysis import summarize_timing
+
+    def samples(*rows):
+        return {"samples": rows, "dropped": 0}
+
+    trace = {
+        "metadata": {"servo_hz": 100, "mode": "keyboard"},
+        "control": samples(
+            {"event": "control_tick", "timestamp_ns": 1_000_000},
+            {"event": "command_submit", "timestamp_ns": 2_000_000, "arm_published_ns": 3_000_000,
+             "finished_ns": 7_000_000, "accepted": False},
+            {"event": "control_tick", "timestamp_ns": 21_000_000},
+            {"event": "jog_ready", "timestamp_ns": 100_000_000},
+            {"event": "control_tick", "timestamp_ns": 120_000_000},
+        ),
+        "servo": samples({"scheduled_ns": 5_000_000, "sdk_started_ns": 5_000_000, "sdk_finished_ns": 6_000_000,
+                          "goal_published_ns": 3_000_000, "succeeded": True}),
+        "feedback": samples(),
+        "hand_feedback": samples(),
+    }
+    dispatch = summarize_timing(trace)["dispatch"]
+    assert dispatch["control_period_ms"]["max"] == 20
+    assert dispatch["command_submit_ms"]["max"] == 5
+    assert dispatch["publish_to_first_servo_ms"]["max"] == 2
