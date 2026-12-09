@@ -20,7 +20,7 @@ from dexmani_real.utils.timing import sample_is_fresh
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
-    from dexmani_real.runtime.state import MotionAuthority
+    from dexmani_real.robot.authority import MotionAuthority
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +84,6 @@ class ArmProcess:
 
     @property
     def stop_reason(self) -> str | None:
-        self.check_error()
         if self.io.stop.is_set():
             return self.io.stop_reason.value.decode() or None
         return None

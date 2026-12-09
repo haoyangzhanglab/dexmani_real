@@ -12,19 +12,14 @@ import numpy as np
 
 from dexmani_real.calibration.vr_heading import load_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
-from dexmani_real.control.actions import ActionMapper, StartPoseRejected
-from dexmani_real.control.ik import IKReferenceError
+from dexmani_real.control.ik import IKReferenceError, IKSolver
 from dexmani_real.data.raw import robot_recording_parameters
 from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.deployment.session import PolicySession
-from dexmani_real.robot.commands import (
-    HandTargetRejected,
-    RobotCommand,
-)
+from dexmani_real.robot.model import HandTargetRejected
 from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
 from dexmani_real.runtime.keyboard import TERMINAL_KEYS
 from dexmani_real.runtime.observation import (
-    RAW_RECORDING_NEEDS,
     VR_NEEDS,
     VR_RECORDING_NEEDS,
     check_observation,
@@ -33,6 +28,7 @@ from dexmani_real.runtime.observation import (
 )
 from dexmani_real.teleop.tracking import (
     VR_RECOVERY_SAMPLES,
+    StartPoseRejected,
     VRPoseRepeatMonitor,
     calibrate_hand,
     vr_motion,
@@ -68,13 +64,8 @@ class DaggerPolicySession(PolicySession):
         config = replace(runtime.teleop, control_hz=1 / dt)
         config.validate()
         runtime.vr.validate()
-        mapper = (
-            self.action_mapper
-            if self.info.action_mode == "eef"
-            else ActionMapper("eef", runtime)
-        )
         self.controller = VRController(
-            mapper,
+            self.solver if self.solver is not None else IKSolver(runtime),
             HandRetargeter(runtime.hand_retargeting, runtime.hand),
             config,
             load_vr_transform(self.vr_transform_path),
@@ -190,14 +181,10 @@ class DaggerRollout(Rollout):
         if self.recovery_wrist_times is not None:
             self.recovery_wrist_times.clear()
 
-    def step(self):
+    def step_active(self):
         if self.state == "HOI_HOLD" or (self.phase == "POLICY" and self.hold_ns is None):
-            return super().step()
-        if self.finished:
-            return
-        self.check_motion()
-        self._recorder.check_error()
-        if self.duration_expired() or self._expert_lease_expired():
+            return super().step_active()
+        if self._expert_lease_expired():
             return
         if self.phase != "EXPERT":
             self._handover_hold(start=self.hold_ns is None and not self.hand_hold_pending)
@@ -217,7 +204,11 @@ class DaggerRollout(Rollout):
                 self.phase = "POLICY"
                 self.state = "RESUMING"
             if self.phase == "POLICY":
-                super().step()
+                self.check_motion()
+                self._recorder.check_error()
+                if self.duration_expired():
+                    return
+                super().step_active()
                 if self.state == "RUNNING":
                     self.hold_ns = None
                 return
@@ -272,9 +263,7 @@ class DaggerRollout(Rollout):
 
     def _valid_sources(self, row):
         self._require_device_feedback(row)
-        issues = check_observation(row, self.runtime, RAW_RECORDING_NEEDS)
-        if issues:
-            self.stop("; ".join(issues))
+        if not self.recording_sources_valid(row):
             return False
         epoch = self.sensors.channels.vr_connection_epoch.value
         if (
@@ -366,9 +355,9 @@ class DaggerRollout(Rollout):
         )
         self.check_motion()
         self._recorder.check_error()
-        result = target.action
+        command = target.command
         settled = True
-        if self.phase == "TAKEOVER_PENDING" and result.arm_qpos is not None:
+        if self.phase == "TAKEOVER_PENDING" and command is not None:
             state = self.robot.read_state()
             self._require_device_feedback(state)
             settled = self._settled_after_hold(state)
@@ -381,14 +370,13 @@ class DaggerRollout(Rollout):
             return
         if self._expert_lease_expired() or not self._valid_sources(row):
             return
-        if result.arm_qpos is None:
-            logger.warning("VR 目标被拒绝，重新锚定：%s", result.rejection_reason)
+        if command is None:
+            logger.warning("VR 目标被拒绝，重新锚定：%s", target.reason)
             self._begin_takeover(recovering=True)
             return
         if not settled:
             self._begin_takeover(recovering=self.recovery_wrist_times is not None)
             return
-        command = RobotCommand(result.arm_qpos, result.hand_qpos)
         submission = self._submit_action(command, expires_ns=expires)
         issue = self._recorder.append(row, submission)
         if issue is not None:

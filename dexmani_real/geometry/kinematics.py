@@ -6,7 +6,6 @@ from math import hypot, isclose, isfinite
 
 import numpy as np
 
-from dexmani_real.robot.commands import validate_hand_qpos
 from dexmani_real.robot.model import (
     ARM_DOF,
     HAND_DOF,
@@ -17,6 +16,7 @@ from dexmani_real.robot.model import (
     XHAND_RATED_QPOS_MIN_RAD,
     XHAND_RIGHT_URDF_PATH,
     XHAND_SDK_JOINT_NAMES,
+    validate_hand_qpos,
 )
 
 

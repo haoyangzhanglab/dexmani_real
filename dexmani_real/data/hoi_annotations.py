@@ -7,7 +7,6 @@ import os
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -16,14 +15,10 @@ from dexmani_real.data.raw import (
     CAMERA_TIMING_DTYPE,
     CAMERA_TIMING_FIELDS,
     RawDataError,
-    decode_camera_extrinsic,
 )
 from dexmani_real.geometry.pose import ROTATION_ATOL, validate_rigid_transform
 from dexmani_real.perception.hoi import transform_task_points, validate_task_template
 from dexmani_real.utils.io import publish
-
-if TYPE_CHECKING:
-    from dexmani_real.data.raw_reader import RawReader
 
 
 def write_hoi(
@@ -104,19 +99,16 @@ def write_hoi(
 
 
 @contextmanager
-def open_hoi_file(reader: RawReader):
+def open_hoi_file(path: Path, raw_timing, base_from_camera):
     """打开并校验与 Raw 对齐的标注，返回文件和已解码的模板。"""
     import h5py
 
-    path = reader.path / "hoi.h5"
-    raw_timing = reader["timing/rows"]
     with h5py.File(path, "r") as annotations:
         transform = annotations.get("base_from_camera")
         if not isinstance(transform, h5py.Dataset) or transform.shape != (4, 4):
             raise RawDataError("HOI base_from_camera must be a (4, 4) dataset")
-        recorded = decode_camera_extrinsic(reader.meta)
         annotated = validate_rigid_transform(transform[()], label="HOI base_from_camera")
-        if not np.allclose(recorded, annotated, atol=ROTATION_ATOL, rtol=0):
+        if not np.allclose(base_from_camera, annotated, atol=ROTATION_ATOL, rtol=0):
             raise RawDataError("HOI base_from_camera conflicts with Raw camera_T_xarm_base_from_color")
         template: dict[str, np.ndarray] = {}
         for key in ("object_names", "offsets", "points_local"):

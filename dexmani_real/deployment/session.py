@@ -24,7 +24,7 @@ from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
     DEFAULT_NUM_EPISODES,
 )
-from dexmani_real.control.actions import ActionMapper
+from dexmani_real.control.ik import IKSolver
 from dexmani_real.data.raw import (
     camera_metadata,
     robot_recording_parameters,
@@ -36,7 +36,7 @@ from dexmani_real.deployment.inference import (
     PolicyWorker,
     wait_for_model,
 )
-from dexmani_real.deployment.observation import ObservationBuilder
+from dexmani_real.deployment.policy_inputs import ObservationBuilder
 from dexmani_real.deployment.preflight import (
     processing_notes,
     resolve_deployment_config,
@@ -214,17 +214,12 @@ class PolicySession:
         return exit_code
 
     def prepare_resources(self):
-        from dexmani_policy.deployment import load_policy
-
         self.keyboard.start()
         if not self.startup_allowed():
             raise OperationCancelled("startup cancelled before model load")
-        self.model = PolicyWorker(
-            lambda: load_policy(self.policy, weights=self.weights, inference_steps=self.inference_steps,
-                                device=self.device, seed=self.seed),
-            build_observation=lambda rows: self.observations.build(rows),
-        )
-        self.model.load()
+        self.model = PolicyWorker()
+        self.model.load(self.policy, weights=self.weights, inference_steps=self.inference_steps,
+                        device=self.device, seed=self.seed)
         self.info = wait_for_model(self.model, stage="policy model load", service=self.check_startup)
         if self.record_raw:
             validate_task_label(self.info.task_name)
@@ -278,7 +273,7 @@ class PolicySession:
             self.effective_parameters["hoi_tracking"] = asdict(self.hoi_tracking)
         if camera_required:
             self.effective_parameters["camera_config"] = asdict(runtime.camera)
-        self.action_mapper = ActionMapper(self.info.action_mode, self.runtime)
+        self.solver = IKSolver(runtime) if self.info.action_mode == "eef" else None
         if self.output_root is not None:
             self.output_dir = session_directory(self.output_root)
         print(
@@ -492,38 +487,19 @@ class PolicySession:
             cancel_epoch = self.keyboard.accept_operation()
             if cancel_epoch is None:
                 return None
+            if self.episode is not None or not self.runtime_state.motion.operation_current(cancel_epoch):
+                continue
             if signal == "b":
-                if self.episode is None and self.runtime_state.motion.operation_current(cancel_epoch):
-                    return cancel_epoch
-            elif signal == "h":
-                if self.run_home(cancel_epoch):
-                    return None
-            elif signal == "t":
-                if self.episode is not None:
-                    logger.warning("T ignored: tactile calibration requires idle")
-                    continue
-                if not self.runtime_state.motion.operation_current(cancel_epoch):
-                    continue
+                return cancel_epoch
+            if signal == "h":
+                logger.info("正在回初始位…")
+                if operator_home(self.robot, self.runtime.environment, cancel_epoch):
+                    logger.info("已回初始位，按 B 开始。")
+            else:
                 logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
                 calibrate_tactile(self.robot, cancel_epoch)
-                return None
+            return None
         return None
-
-    def run_home(self, cancel_epoch) -> bool:
-        """处理空闲态 HOME 请求；返回是否已处理，不表示回位成功。"""
-        home_allowed = (
-            self.episode is None
-            and self.runtime_state.motion.operation_current(cancel_epoch)
-        )
-        if not home_allowed:
-            logger.warning("H 仅限空闲时使用；活动段请先按 S。")
-            return False
-        # HOME 只由已完成设备初始化的待命循环调用。
-        robot = cast(Robot, self.robot)
-        logger.info("正在回初始位…")
-        if operator_home(robot, self.runtime.environment, cancel_epoch):
-            logger.info("已回初始位，按 B 开始。")
-        return True
 
     def run_control_loop(self):
         robot = cast(Robot, self.robot)
@@ -542,7 +518,7 @@ class PolicySession:
                 episode = self.episode = self._create_rollout(
                     self.runtime_state, self.runtime, self.info, episode_cancel_epoch=cancel_epoch,
                     robot=self.robot, sensors=self.sensors, observations=self.observations,
-                    action_mapper=self.action_mapper, model=self.model,
+                    solver=self.solver, model=self.model,
                     max_duration_s=self.max_duration_s,
                     index=len(self.episodes) + 1, output_dir=self.output_dir, record_raw=self.record_raw,
                     effective_parameters={**self.effective_parameters, "actual_processing": self.actual_processing},

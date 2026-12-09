@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.control.actions import ActionResult, StartPoseRejected
 from dexmani_real.control.ik import IKReference, prepare_reference
 from dexmani_real.geometry.hand import prepare_landmarks
 from dexmani_real.geometry.pose import (
@@ -19,7 +18,9 @@ from dexmani_real.geometry.pose import (
     XYZW_TO_WXYZ,
     Pose,
 )
-from dexmani_real.robot.commands import hand_reference_from_feedback
+from dexmani_real.robot.commands import RobotCommand
+from dexmani_real.robot.model import hand_reference_from_feedback
+from dexmani_real.teleop.tracking import StartPoseRejected
 from dexmani_real.utils.timing import optional_diagnostic
 
 if TYPE_CHECKING:
@@ -33,7 +34,9 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class VRTarget:
-    action: ActionResult
+    command: RobotCommand | None
+    reason: str | None
+    pose: Pose
     ik_anchor: np.ndarray
     discarded_position_m: np.ndarray
     retarget_qpos: np.ndarray | None
@@ -71,7 +74,8 @@ class WristMapping:
         relative = previous_rotation.inv() * rotation
         smoothed = previous_rotation * Rotation.from_rotvec(self.config.ema_alpha_rot * relative.as_rotvec())
         alpha_pos = self.config.ema_alpha_pos
-        target = Pose(alpha_pos * position + (1.0 - alpha_pos) * previous.p, smoothed.as_quat()[XYZW_TO_WXYZ])
+        filtered = alpha_pos * position + (1.0 - alpha_pos) * previous.p
+        target = Pose(np.clip(filtered, *self.workspace.T), smoothed.as_quat()[XYZW_TO_WXYZ])
         if timing is not None:
             timing.add(
                 "eef_intent",
@@ -91,8 +95,8 @@ class WristMapping:
 
 
 class VRController:
-    def __init__(self, action_mapper, hand_retargeter, config, vr_to_robot_rot, *, timing=None):
-        self.action_mapper = action_mapper
+    def __init__(self, solver: IKSolver, hand_retargeter, config, vr_to_robot_rot, *, timing=None):
+        self.solver = solver
         self.hand_retargeter = hand_retargeter
         self.config = config
         self.rotation = Rotation.from_matrix(vr_to_robot_rot)
@@ -124,7 +128,7 @@ class VRController:
     def reset(self, row, *, hand_target=None, relative_hand_reference=None):
         self.clear()
         wrist = WristMapping(
-            self.action_mapper.solver, self.config, self.rotation, row.arm["qpos"][0],
+            self.solver, self.config, self.rotation, row.arm["qpos"][0],
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
         )
         if self.hand_retargeter is not None:
@@ -159,12 +163,11 @@ class VRController:
     def compute_target(
         self, row, *, control_ns: int, on_secondary_interrupt: Callable[[], None],
     ) -> VRTarget:
-        reference = prepare_reference(
-            self.action_mapper.solver, self.ik_reference, row.arm["qpos"][0],
+        measured, command, anchor, h = prepare_reference(
+            self.solver, self.ik_reference, row.arm["qpos"][0],
             control_ns=control_ns,
             period_s=1 / self.config.control_hz,
         )
-        measured, command, anchor, h = reference
         if self.wrist is None:
             raise RuntimeError("VR wrist mapping requires a reset anchor")
         target, discarded_position_m = self.wrist.target(
@@ -191,31 +194,32 @@ class VRController:
                 reason = (str(error) or type(error).__name__) if error is not None else None
                 trace.update(succeeded=hand is not None, rejection_reason=reason)
             if hand is None:
-                return VRTarget(ActionResult(None, None, reason), anchor, discarded_position_m, None)
+                return VRTarget(None, reason, target, anchor, discarded_position_m, None)
 
         with self._solver_timing(
             "ik", on_secondary_interrupt, control_ns=row.control_timestamp_ns,
             desired_position_m=target.p, desired_quat_wxyz=target.q, h_s=h,
             reference_qpos=command, measured_qpos=measured, goal_qpos=None,
         ) as trace:
-            result = self.action_mapper.map_eef(target, hand, reference)
+            result = self.solver.solve(target, command, anchor, h=h)
             trace.update(
-                goal_qpos=result.arm_qpos,
-                rejection_reason=result.rejection_reason,
+                goal_qpos=result.qpos,
+                rejection_reason=result.reason,
                 ik_diagnostics=(
-                    asdict(result.ik_diagnostics)
-                    if self.timing is not None and result.ik_diagnostics is not None else None
+                    asdict(result.diagnostics)
+                    if self.timing is not None and result.diagnostics is not None else None
                 ),
             )
         return VRTarget(
-            result, anchor, discarded_position_m, retarget_qpos,
-            filter_state if result.arm_qpos is not None else None,
+            RobotCommand(result.qpos, hand) if result.qpos is not None else None,
+            result.reason, target, anchor, discarded_position_m, retarget_qpos,
+            filter_state if result.qpos is not None else None,
         )
 
     def commit(self, submission: CommandSubmission, target: VRTarget):
         command = submission.command
         arm_published_ns, hand_reply_ns = submission.action_timing
-        accepted = target.action.arm_qpos is not None
+        accepted = target.command is not None
         if self.hand_retargeter is not None:
             # 普通遥操作拒解时可以重新提交上一条完整命令。
             q = target.retarget_qpos if accepted else command.hand_qpos
@@ -225,6 +229,6 @@ class VRController:
                 filter_state=target.filter_state,
             )
         self.ik_reference = IKReference(cast(np.ndarray, command.arm_qpos), target.ik_anchor, arm_published_ns)
-        if accepted and target.action.eef_pose is not None:
+        if accepted:
             assert self.wrist is not None
-            self.wrist.accept(target.action.eef_pose, target.discarded_position_m)
+            self.wrist.accept(target.pose, target.discarded_position_m)

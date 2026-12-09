@@ -14,6 +14,8 @@ Raw 保存一次录制中的观测和已提交目标。Zarr 将 Raw 转成训练
 
 实测关节状态与动作目标分别保存。xArm 的动作时间是目标发布时间，XHand 的动作时间是 SDK 成功写入的回执时间。实际到达位置由反馈记录。各设备保留各自的来源时间，Raw 相机帧与策略使用的派生视觉特征可能来自不同帧。
 
+Raw 保留 RealSense SDK 的畸变模型名称。图像矫正、点云反投影和相机标定支持 `distortion.none` 和 `distortion.brown_conrady`。
+
 ## 导出训练数据
 
 输入可以是单条 Raw，也可以是直接包含 `episode_*` 的目录。输出须为新路径。建议显式指定策略所需的字段。
@@ -35,6 +37,8 @@ python scripts/visualize_episode.py /path/to/episode
 python scripts/replay_episode.py /path/to/episode --segment 0
 ```
 
-回放按录制的标称频率发送绝对关节目标。多段录制须用从 0 开始的 `--segment` 选段，所选段每行都须包含完整、有限的臂手目标。开始前，任一臂手关节的实测位置与首行目标相差超过 10° 时，回放会拒绝启动。
+回放按录制的标称频率发送绝对关节目标。多段录制须用从 0 开始的 `--segment` 选段。连接设备前会核对所选段的每一行是否都有完整提交，并报告缺失提交的 Raw 行号或越限关节。开始前，任一臂手关节的实测位置与首行目标相差超过 10° 时，回放会拒绝启动。
 
 **S** 或 **Q** 停止退出，**Esc** 急停。回放完成且确认停稳后，可按 **H** 回位并退出。
+
+使用 `--timing-output trace.json` 采集时序后，可运行 `python scripts/tools/analyze_timing.py trace.json` 查看控制周期、邮箱发布到首次伺服调用的延迟和跟踪误差。

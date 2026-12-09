@@ -7,11 +7,11 @@ from math import isfinite, radians
 
 import numpy as np
 
-from dexmani_real.robot.commands import validate_hand_target
 from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_RATED_QPOS_MAX_RAD,
     XHAND_RATED_QPOS_MIN_RAD,
+    validate_hand_target,
 )
 
 FEEDBACK_HZ = 30
@@ -91,8 +91,6 @@ class HandConfig:
             object.__setattr__(self, name, tuple(map(native_int, getattr(self, name))))
 
     def validate(self) -> None:
-        from dexmani_real.geometry.kinematics import validate_xhand_urdf
-
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
         if self.device_name is not None:
@@ -117,8 +115,14 @@ class HandConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")
-        self.validate_limits()
-        validate_xhand_urdf()
+        bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad), dtype=np.float64)
+        if bounds.shape != (2, HAND_DOF) or not np.isfinite(bounds).all():
+            raise ValueError("hand command limits must each contain 12 finite values")
+        lower, upper = bounds
+        if np.any(lower >= upper):
+            raise ValueError("hand command limits must have lower < upper")
+        if np.any(lower < XHAND_RATED_QPOS_MIN_RAD) or np.any(upper > XHAND_RATED_QPOS_MAX_RAD):
+            raise ValueError("hand command limits exceed the rated device envelope")
         if len(self.kp) != HAND_DOF or any(
             not isinstance(value, int) or isinstance(value, bool) or value <= 0
             for value in self.kp
@@ -131,8 +135,8 @@ class HandConfig:
             raise ValueError(
                 "hand tor_max must contain twelve integers in [0, 400] (Mode 3 output scale)"
             )
-        if not isfinite(self.feedback_max_age_s) or self.feedback_max_age_s <= 0:
-            raise ValueError("hand feedback_max_age_s must be finite and positive")
+        if not isfinite(self.feedback_max_age_s) or int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
+            raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= 2:
             raise ValueError("hand crc_retries must be an integer in [0, 2]")
         if not isfinite(self.crc_retry_interval_s) or self.crc_retry_interval_s <= 0:
@@ -148,17 +152,6 @@ class HandConfig:
             limits = getattr(self, name)
             if len(limits) != 2 or any(not isfinite(limit) or limit <= 0 for limit in limits):
                 raise ValueError(f"hand {name} must contain two finite positive limits")
-
-    def validate_limits(self) -> None:
-        """实验范围必须包含在硬件额定范围内。"""
-        bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad), dtype=np.float64)
-        if bounds.shape != (2, HAND_DOF) or not np.isfinite(bounds).all():
-            raise ValueError("hand command limits must each contain 12 finite values")
-        lower, upper = bounds
-        if np.any(lower >= upper):
-            raise ValueError("hand command limits must have lower < upper")
-        if np.any(lower < XHAND_RATED_QPOS_MIN_RAD) or np.any(upper > XHAND_RATED_QPOS_MAX_RAD):
-            raise ValueError("hand command limits exceed the rated device envelope")
 
     @property
     def home_qpos_rad(self) -> np.ndarray:

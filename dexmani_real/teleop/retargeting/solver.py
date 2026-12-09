@@ -9,22 +9,19 @@ from dex_retargeting.robot_wrapper import RobotWrapper
 
 from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.control.actions import StartPoseRejected
 from dexmani_real.geometry.hand import (
     FINGER_CHAINS,
     HandGeometryRejected,
     prepare_landmarks,
 )
 from dexmani_real.geometry.kinematics import HandFK
-from dexmani_real.robot.commands import (
-    HandTargetRejected,
-    hand_reference_from_feedback,
-    validate_hand_target,
-)
 from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_FINGERTIP_LINK_NAMES,
     XHAND_SDK_JOINT_NAMES,
+    HandTargetRejected,
+    hand_reference_from_feedback,
+    validate_hand_target,
 )
 from dexmani_real.teleop.retargeting.filtering import (
     HandLandmarkFilter,
@@ -35,6 +32,7 @@ from dexmani_real.teleop.retargeting.landmarks import (
     HandGeometry,
     project_direction,
 )
+from dexmani_real.teleop.tracking import StartPoseRejected
 
 FINGER_FRAME_NAMES = (
     ("right_hand_thumb_rota_link1", "right_hand_thumb_rota_link2"),

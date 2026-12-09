@@ -19,7 +19,7 @@ from dexmani_real.config.validation import (
     validate_robot_config,
     validate_xhand_target_rate,
 )
-from dexmani_real.control.actions import ActionMapper
+from dexmani_real.control.ik import IKSolver
 from dexmani_real.data.raw import validate_task_label
 from dexmani_real.data.recorder import format_recording_result
 from dexmani_real.ipc.sensors import SensorChannels
@@ -62,7 +62,6 @@ def run_teleop(
     period_ns = runtime.teleop.validate()
     if runtime.hand.enabled:
         validate_xhand_target_rate(runtime.teleop.control_hz)
-        runtime.hand.validate_home()
     runtime.vr.validate()
     if record:
         validate_task_label(task_name)
@@ -99,7 +98,7 @@ def run_teleop(
 
         hand_retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
     controller = VRController(
-        ActionMapper("eef", runtime),
+        IKSolver(runtime),
         hand_retargeter,
         runtime.teleop,
         vr_to_robot_rotation,
@@ -274,7 +273,6 @@ def initialize_teleop(loop, ctx, *, cancel_epoch) -> None:
         if loop.poll_blocking_commands() or loop.runtime_state.motion.cancel_epoch != cancel_epoch:
             return False
         loop.robot.service_idle()
-        loop.keyboard.check_health()
         return True
 
     loop.sensors.start_vr(ctx, loop.runtime.vr, hand_enabled=loop.runtime.hand.enabled, may_start=may_start)

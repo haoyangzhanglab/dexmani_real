@@ -35,11 +35,8 @@ class SampleRejected(ValueError):
 
 class ArucoSampler:
     def __init__(self, intrinsics: CameraIntrinsics):
-        model = intrinsics.distortion_model.removeprefix("distortion.")
-        if model not in {"none", "brown_conrady"}:
-            raise ValueError(f"calibration PnP does not support distortion model {intrinsics.distortion_model!r}")
         self.intrinsics = intrinsics.matrix()
-        self.distortion = np.zeros(5) if model == "none" else np.asarray(intrinsics.distortion_coeffs)
+        self.distortion = np.asarray(intrinsics.distortion_coeffs) if intrinsics.has_distortion else np.zeros(5)
         half = MARKER_SIZE_M / 2
         # IPPE_SQUARE 要求左上、右上、右下、左下的标记局部坐标。
         self.corners: np.ndarray = np.array(

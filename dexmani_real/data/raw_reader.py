@@ -207,7 +207,9 @@ class RawReader:
     ) -> tuple[h5py.File, dict[str, np.ndarray]]:
         """复用已校验的标注，可按名称、分段和点序核对模板。"""
         if self._hoi is None:
-            self._hoi = self._files.enter_context(open_hoi_file(self))
+            self._hoi = self._files.enter_context(open_hoi_file(
+                self.path / "hoi.h5", self["timing/rows"], decode_camera_extrinsic(self.meta),
+            ))
         annotations, template = self._hoi
         if expected_template is not None:
             for name, values in template.items():

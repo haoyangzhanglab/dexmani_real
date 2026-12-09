@@ -158,10 +158,10 @@ class XHandProcess:
             raise FeedbackUnavailable("requested XHand feedback unavailable")
         return self._frame
 
-    def get_state(self, *, deadline_ns=None, retry_crc=True, check_abort=None) -> np.ndarray | None:
+    def get_state(self, *, deadline_ns=None, check_abort=None) -> np.ndarray | None:
         if deadline_ns is None:
             deadline_ns = time.monotonic_ns() + round(self.cfg.feedback_max_age_s * 1e9)
-        sequence = self._rpc("read", deadline_ns, check_abort=check_abort, retry_crc=retry_crc)
+        sequence = self._rpc("read", deadline_ns, check_abort=check_abort)
         return self.latest_feedback(minimum_sequence=sequence) if sequence is not None else None
 
     def submit(self, target: np.ndarray, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort, writes) -> int:
@@ -190,10 +190,6 @@ class XHandProcess:
         self._rpc("submit" if check_abort is not None else "hold", stamp + int(age * 1e9),
                   check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target, tor_max=tor_max)
         return True
-
-    def reset_tactile_sensors(self, *, cancel_requested=lambda: False):
-        return self._rpc("reset", time.monotonic_ns() + round(self.cfg.tactile_calibration_timeout_s * 1e9),
-                         check_abort=_check_cancel(cancel_requested))
 
     def calibrate_tactile(self, *, no_contact, cancel_requested=lambda: False):
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
@@ -289,7 +285,7 @@ class XHandProcess:
                 self._fault.__cause__ = exc
             raise
         finally:
-            if submitted and not received and op in ("calibrate", "reset"):
+            if submitted and not received and op == "calibrate":
                 self.tactile_reset_metadata = {"issue": "XHand tactile reset outcome unknown"}
                 self.tactile_calibration_metadata = {
                     **self.tactile_calibration_metadata, "calibrated": False, "bias_applied": None,

@@ -34,7 +34,7 @@ def depth_scales_match(a: float, b: float) -> bool:
 
 
 def validate_distortion_model(model: str) -> None:
-    if model not in {"distortion.none", "none", "distortion.brown_conrady", "brown_conrady"}:
+    if model not in {"distortion.none", "distortion.brown_conrady"}:
         raise ValueError(f"unsupported camera distortion model {model!r}")
 
 
@@ -65,7 +65,7 @@ class CameraIntrinsics:
     @property
     def has_distortion(self) -> bool:
         validate_distortion_model(self.distortion_model)
-        return self.distortion_model.removeprefix("distortion.") != "none" and any(self.distortion_coeffs)
+        return self.distortion_model == "distortion.brown_conrady" and any(self.distortion_coeffs)
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "distortion_coeffs": list(self.distortion_coeffs)}

@@ -38,11 +38,13 @@ flowchart TD
 | [deployment](dexmani_real/deployment/) | 管理策略会话、模型推理、动作调度和 DAgger 控制交接。 |
 | [data](dexmani_real/data/) · [replay](dexmani_real/replay/) | 管理 Raw 录制、训练数据导出和真机回放。 |
 
+运动授权与跨进程停止信号由 [MotionAuthority](dexmani_real/robot/authority.py) 持有。设备观测的读取和时效检查在 [runtime/observation.py](dexmani_real/runtime/observation.py)，策略输入的特征投影和历史堆叠在 [deployment/policy_inputs.py](dexmani_real/deployment/policy_inputs.py)。
+
 实验入口位于 [scripts](scripts/)，机器人模型、点云模板和提示音存放在 [assets](assets/)。
 
 ## 安装与配置
 
-使用 Linux 和 Python 3.10 或以上版本，从仓库根目录安装并检查默认配置。
+使用 Linux 和 Python 3.10 或以上版本，从仓库根目录可编辑安装并检查默认配置。实验脚本、URDF、网格与点云模板按源码仓库的目录布局读取。
 
 ```bash
 python -m pip install -e '.[control,geometry,interactive,visualization]'
@@ -62,3 +64,5 @@ python scripts/run_policy.py --print-config
 4. **检查与回放。** 用 `scripts/visualize_episode.py` 检查录制。需要在真机复现动作时，用 `scripts/replay_episode.py` 回放符合起点和目标要求的连续段。[实验数据与回放](docs/data.md)
 
 键盘点动可单独运行 `python scripts/keyboard_jog.py`。**R** 回位，**Q** 退出，**Esc** 急停。
+
+启用 XHand 时，HOME 先确认手部停稳，再用该姿态检查机械臂的回位路径。规划或执行期间，手部反馈失效或关节偏离该姿态超过 0.02 rad 时，本次回位会中止并确认停机。

@@ -13,8 +13,7 @@ from dexmani_real.config.validation import (
     validate_xhand_target_rate,
 )
 from dexmani_real.data.raw_reader import RawReader
-from dexmani_real.robot.commands import validate_arm_target, validate_hand_target
-from dexmani_real.robot.model import ARM_DOF
+from dexmani_real.robot.model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 
 if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
@@ -32,7 +31,7 @@ class Trajectory:
 
 
 def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: int | None = None) -> Trajectory:
-    """按 Raw 顺序读取目标，逐行校验臂手操作限位。"""
+    """读取整段已提交目标，在连接设备前核对操作限位。"""
     validate_robot_config(runtime)
     if not runtime.hand.enabled:
         raise ValueError("replay requires XHand")
@@ -53,17 +52,16 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
         start, end = int(starts[segment]), int(ends[segment])
         hz = reader.control_hz
         validate_xhand_target_rate(hz)
-        # RawReader 检查绝对目标语义、关节顺序、单位及行形状。
         targets = reader.read_action_targets(timing, start=start, stop=end)
-        arm, hand = targets[:, :ARM_DOF], targets[:, ARM_DOF:]
-        for name, targets, validate, lower, upper in (
-            ("arm", arm, validate_arm_target, runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
-            ("hand", hand, validate_hand_target, runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad),
-        ):
-            limits = np.asarray(lower), np.asarray(upper)
-            for row, target in enumerate(targets, start=start):
-                try:
-                    validate(target, *limits)
-                except ValueError as exc:
-                    raise ValueError(f"action_{name}_joint_target at row {row}: {exc}") from exc
-    return Trajectory(hz, arm, hand, start)
+    missing = np.flatnonzero(timing["action_arm_publish_ns"][start:end] == 0)
+    if missing.size:
+        raise ValueError(f"replay requires a submitted target at row {start + missing[0]}")
+    lower = np.r_[runtime.arm.joint_limit_lower, runtime.hand.qpos_min_rad]
+    upper = np.r_[runtime.arm.joint_limit_upper, runtime.hand.qpos_max_rad]
+    outside = (targets < lower) | (targets > upper)
+    if outside.any():
+        row, joint = np.unravel_index(outside.argmax(), outside.shape)
+        name = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)[joint]
+        raise ValueError(f"replay target at row {start + row}: {name}={targets[row, joint]} outside "
+                         f"[{lower[joint]}, {upper[joint]}] rad")
+    return Trajectory(hz, targets[:, :ARM_DOF], targets[:, ARM_DOF:], start)

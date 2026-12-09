@@ -18,13 +18,13 @@ from dexmani_real.control.ik import (
     prepare_reference,
 )
 from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose, quat_multiply
+from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
 from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
 from dexmani_real.runtime.operator_actions import operator_home
-from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns
@@ -44,10 +44,7 @@ class KeyboardJog:
         validate_robot_config(self.runtime)
         config = self.runtime.jog
         self.period_ns = config.validate()
-        solver = IKSolver(
-            self.runtime.arm, self.runtime.environment,
-            target_speed=np.deg2rad(self.runtime.motion.ik_target_speed_deg_s),
-        )
+        solver = IKSolver(self.runtime)
         workspace = solver.workspace
         margin = config.workspace_command_margin_m
         lower, upper = workspace[:, 0] + margin, workspace[:, 1] - margin

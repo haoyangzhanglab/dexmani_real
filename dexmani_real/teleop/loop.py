@@ -6,7 +6,6 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
 
-from dexmani_real.control.actions import StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import robot_recording_parameters
 from dexmani_real.data.recorder import (
@@ -33,13 +32,18 @@ from dexmani_real.runtime.observation import (
     read_observation,
 )
 from dexmani_real.runtime.operator_actions import calibrate_tactile, operator_home
-from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
+from dexmani_real.runtime.state import RunEndReason
 from dexmani_real.teleop.tracking import (
     VR_RECOVERY_SAMPLES,
+    StartPoseRejected,
     VRPoseRepeatMonitor,
     vr_motion,
 )
-from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
+from dexmani_real.utils.timing import (
+    INITIAL_STATE_TIMEOUT_S,
+    next_tick_ns,
+    record_optional_timing,
+)
 
 if TYPE_CHECKING:
     from dexmani_real.geometry.camera import CameraSnapshot
@@ -81,7 +85,6 @@ class TeleopLoop:
 
         self.episode_cancel_epoch: int | None = None  # None 表示当前无活动段；Recorder 仍可能在收尾。
         self.episode_vr_epoch: int | None = None
-        self.next_tick_ns: int | None = None
         self.control_dt_ns = control_dt_ns
         self.previous_vr: dict | None = None
         self.wrist_control_ns: int
@@ -169,7 +172,7 @@ class TeleopLoop:
         return self.poll_terminal_keys() or not self.runtime_state.motion.accepts_operations
 
     def poll_terminal_keys(self) -> bool:
-        return self._handle_terminal_command(self.keyboard.poll(timeout=0)[0])
+        return self.handle_terminal_keys(self.keyboard.poll(timeout=0)[0])
 
     def check_vr_connection(self) -> bool:
         if self.sensors.channels.vr_connection_epoch.value == self.episode_vr_epoch:
@@ -215,10 +218,9 @@ class TeleopLoop:
     def start_episode(self, expected_cancel_epoch) -> bool:
         if self.recording.recorder is not None:
             raise RuntimeError("previous capture still owns resources")
-        recording = TrialRecording(self.runtime_state)
         if not self.runtime_state.begin_trial(expected_cancel_epoch):
             return False
-        self.recording = recording
+        self.recording = TrialRecording(self.runtime_state)
         self.episode_cancel_epoch = expected_cancel_epoch
         self.episode_vr_epoch = self.sensors.channels.vr_connection_epoch.value
         logger.info("Teleop preparing")
@@ -271,7 +273,7 @@ class TeleopLoop:
             self.episode_deadline_ns = (
                 started_ns + int(self.max_duration_s * 1e9) if self.recording_dir is not None else None
             )
-            self.next_tick_ns = None
+            self.next_tick_ns: int | None = None
             logger.info("Teleop active")
             return True
         except FeedbackUnavailable as exc:
@@ -299,89 +301,62 @@ class TeleopLoop:
         logger.info("准备退出遥操作，再按一次 Q 保存并退出。")
         return False
 
-    def handle_operator_command(self, cmd: str):
-        expected_cancel_epoch = None
-        if cmd in {"b", "h", "t"}:
-            expected_cancel_epoch = self.keyboard.accept_operation()
-            if expected_cancel_epoch is None:
-                return False
-        if cmd == "esc":
-            self.runtime_state.motion.request_emergency_stop()
-            self.audio.play_emergency()
-            if self.episode_cancel_epoch is not None:
-                self.request_episode_end("estop", run_end_reason=RunEndReason.ESTOP)
-            return True
-        if self.runtime_state.motion.estop_request:
-            return True
-
-        if cmd == "q":
-            if self.episode_cancel_epoch is not None:
-                self.request_episode_end("quit", run_end_reason=RunEndReason.QUIT)
-            return True
-        if self.runtime_state.motion.quit_requested:
-            return True
-        if cmd in ("s", "c", "d"):
-            if self.episode_cancel_epoch is not None:
-                self.request_episode_end(
-                    "discard" if cmd == "d" else "stop", run_end_reason=RunEndReason.OPERATOR,
-                )
-        elif cmd == "t":
-            return self._calibrate_tactile(expected_cancel_epoch)
-        elif cmd == "h":
-            return self._run_home(expected_cancel_epoch)
-        elif cmd == "b":
-            if (self.episode_cancel_epoch is None
-                    and self.runtime_state.motion.operation_current(expected_cancel_epoch)):
-                self.run_episode(expected_cancel_epoch)
+    def handle_terminal_keys(self, commands: Sequence[str]) -> bool:
+        motion = self.runtime_state.motion
+        for key in TERMINAL_KEY_PRIORITY:
+            if key not in commands:
+                continue
+            if key == "esc":
+                motion.request_emergency_stop()
+                self.audio.play_emergency()
+                reason, detail = RunEndReason.ESTOP, "estop"
+            elif motion.estop_request:
                 return True
-            return False
-        return False
-
-    def _calibrate_tactile(self, expected_cancel_epoch):
-        if not self.robot.hand_config.enabled:
-            logger.info("T ignored: hand is disabled")
-            return False
-        if (self.episode_cancel_epoch is not None or self.recording.recorder is not None
-                or not self.runtime_state.motion.operation_current(expected_cancel_epoch)):
-            logger.warning("T ignored: tactile calibration requires idle, no capture or preparation")
-            return False
-        logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
-        calibrate_tactile(self.robot, expected_cancel_epoch, poll_operator=self.poll_terminal_keys)
-        return True
-
-    def _run_home(self, expected_cancel_epoch):
-        with self.runtime_state.motion.lock:
-            if self.episode_cancel_epoch is not None or self.recording.recorder is not None:
-                logger.warning("H ignored: 请先按 S 结束本段，再回初始位。")
+            elif key == "q":
+                reason, detail = RunEndReason.QUIT, "quit"
+            elif motion.quit_requested:
                 return True
-            if not self.runtime_state.motion.operation_current(expected_cancel_epoch):
-                logger.info("忽略已被停止指令撤销的 HOME。")
-                return False
-            self.runtime_state.motion.stop_signal.set()
-        if not self.poll_blocking_commands():
-            logger.info("正在回初始位…")
-            self.audio.play("home")
-            if operator_home(self.robot, self.runtime.environment, expected_cancel_epoch,
-                             poll_operator=self.poll_terminal_keys):
-                logger.info("已回初始位。")
-                self.audio.play("home_done")
-        self.poll_blocking_commands()
-        return True
-
-    def _handle_terminal_command(self, commands: Sequence[str]) -> bool:
-        # 回调已登记丢弃并请求停止，这里只选择结束原因。
-        for terminal in TERMINAL_KEY_PRIORITY:
-            if terminal in commands:
-                self.handle_operator_command(terminal)
-                return True
+            else:
+                reason, detail = RunEndReason.OPERATOR, "discard" if key == "d" else "stop"
+            if self.episode_cancel_epoch is not None:
+                self.request_episode_end(detail, run_end_reason=reason)
+            return True
         return False
 
     def handle_commands(self, commands: Sequence[str]):
-        if self._handle_terminal_command(commands):
+        if self.handle_terminal_keys(commands):
             return
-        for event in commands:
-            if self.handle_operator_command(event):
-                break
+        for key in commands:
+            if key not in {"b", "h", "t"}:
+                continue
+            epoch = self.keyboard.accept_operation()
+            if epoch is None:
+                return
+            if self.episode_cancel_epoch is not None or self.recording.recorder is not None:
+                logger.warning("%s 仅限空闲时使用，请先结束当前段。", key.upper())
+                return
+            motion = self.runtime_state.motion
+            if key == "b":
+                self.run_episode(epoch)
+            elif key == "t":
+                if self.robot.hand_config.enabled:
+                    logger.info("正在校准触觉，请保持五指无接触；S 或 Esc 可中断，按两次 Q 退出。")
+                    calibrate_tactile(self.robot, epoch, poll_operator=self.poll_terminal_keys)
+                else:
+                    logger.info("T ignored: hand is disabled")
+            else:
+                with motion.lock:
+                    if not motion.operation_current(epoch):
+                        return
+                    motion.stop_signal.set()
+                if not self.poll_blocking_commands():
+                    logger.info("正在回初始位…")
+                    self.audio.play("home")
+                    if operator_home(self.robot, self.runtime.environment, epoch, poll_operator=self.poll_terminal_keys):
+                        logger.info("已回初始位。")
+                        self.audio.play("home_done")
+                self.poll_blocking_commands()
+            return
 
     def execute_control_step(self, control_ns: int, row: Observation | None = None, *, begin_hold=False):
         """按本拍来源时间限制租期；仅跟踪动作携带用于映射和录制的观测。"""
@@ -442,7 +417,6 @@ class TeleopLoop:
                     if may_submit():
                         send_hold()
                     return
-                first_target = self.target_deadline_ns is None
                 initializing_anchor = self.controller.wrist is None
                 if initializing_anchor:
                     hand_target = self.last_command.hand_qpos if self.last_command is not None else None
@@ -458,13 +432,12 @@ class TeleopLoop:
                     return
                 if not may_submit():
                     return
-                result = target.action
-                rejected = result.arm_qpos is None
-                reason = result.rejection_reason
+                command = target.command
+                reason = target.reason
                 if reason != self.hold_reason:
-                    logger.info("Teleop %s", f"保持/等待：{reason}" if rejected else "恢复有效目标")
+                    logger.info("Teleop %s", f"保持/等待：{reason}" if command is None else "恢复有效目标")
                     self.hold_reason = reason
-                if rejected:
+                if command is None:
                     # 等待重新锚定时，旧机械臂目标已失效。
                     command = self.last_command if self.vr_recovery_samples is None else None
                     if command is None:
@@ -475,10 +448,10 @@ class TeleopLoop:
                         return
                     expires_ns = cast(int, self.target_deadline_ns)
                 else:
-                    command = RobotCommand(result.arm_qpos, result.hand_qpos)
                     expires_ns = candidate_deadline_ns
                 submission = self.robot.send_action(command, expires_ns=expires_ns, on_failure=record_failure)
                 self.controller.commit(submission, target)
+                first_target = self.target_deadline_ns is None
                 self.last_command = command
                 self.target_deadline_ns = expires_ns
                 if self.vr_recovery_samples is not None:
@@ -569,9 +542,7 @@ class TeleopLoop:
 
     def run_control_tick(self):
         recorder = self.recording.recorder
-        if self.pending_termination_reason is not None:
-            return
-        if not self.check_vr_connection():
+        if self.pending_termination_reason is not None or not self.check_vr_connection():
             return
         now_ns = time.monotonic_ns()
         if self.record_duration_expired(now_ns) or self.runtime_state.motion.stop_signal.is_set():
@@ -648,7 +619,8 @@ class TeleopLoop:
             if timing is not None:
                 timing.add("control_skip", timestamp_ns=now_ns, scheduled_ns=planned_ns, reason="vr_no_new_observation")
 
-    def service_episode(self, timeout):
+    def service_episode(self):
+        timeout = 0.005
         if not self.runtime_state.motion.estop_request and not self.check_vr_connection():
             return False
         try:
@@ -687,7 +659,7 @@ class TeleopLoop:
         try:
             if not self.start_episode(expected_cancel_epoch):
                 return
-            while self.service_episode(0.005):
+            while self.service_episode():
                 self.run_control_tick()
         except BaseException as exc:
             primary_failure = exc

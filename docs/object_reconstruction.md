@@ -10,8 +10,8 @@
 
 ```bash
 task_dir=/path/to/task-assets
-python scripts/cordvip/prepare_task.py --task-dir "$task_dir"
-python scripts/cordvip/sample_template.py --task-dir "$task_dir"
+python scripts/hoi/prepare_task.py --task-dir "$task_dir"
+python scripts/hoi/sample_template.py --task-dir "$task_dir"
 ```
 
 准备脚本输出各物体的 `mesh_tracking.obj`，采样脚本生成 `hoi/template.npz`。任务中的所有物体合计 1024 点。采样脚本默认复用已有模板，`--overwrite` 可显式重新采样。训练和部署应使用同一份模板，保留物体顺序及点序。
@@ -21,7 +21,7 @@ python scripts/cordvip/sample_template.py --task-dir "$task_dir"
 将任务目录和含 RGB-D 与相机外参的 Raw 传给标注脚本。结果写入各录制目录的 `hoi.h5`，与原始观测行对齐。
 
 ```bash
-python scripts/cordvip/annotate_episodes.py episodes/my_task --task-dir "$task_dir"
+python scripts/hoi/annotate_episodes.py episodes/my_task --task-dir "$task_dir"
 ```
 
 `--repair-gaps` 可尝试修补同一连续段中两侧都有有效观测的短缺口。已有标注可用 `--overwrite` 显式重算。导出 `object_pointcloud` 时使用这些标注。仅使用 `hand_pointcloud` 时，实测关节和手部模板即可生成特征。[导出训练数据](data.md#导出训练数据)

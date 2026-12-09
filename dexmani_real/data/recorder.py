@@ -234,30 +234,27 @@ class EpisodeRecorder:
             self._record_error("recording_start_wait", TimeoutError("recording START timed out"))
         self.check_error()
 
-    def append(
-        self, row: Observation, submission: CommandSubmission | None = None, *, quality_issue: str | None = None,
-    ) -> str | None:
-        """接纳观测和已完整提交的目标。质量拒绝或队列满时返回终段原因。"""
+    def append(self, row: Observation, submission: CommandSubmission | None = None) -> str | None:
+        """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         self.check_error()
-        if quality_issue is None:
-            if submission is None:
-                if self.pending_segment_start:
-                    return None
-                command, timing = None, (0, 0)
-            else:
-                if submission.stage != "complete":
-                    raise ValueError("Raw action requires a completed submission")
-                command, timing = submission.command, submission.action_timing
-            # 数组已脱离共享缓冲，入队后生产者不再修改。
-            try:
-                self.queue.put_nowait((row, command, self.pending_segment_start, timing))
-            except Full:
-                quality_issue = "recording_queue_full"
-            else:
-                self.pending_segment_start = False
+        if submission is None:
+            if self.pending_segment_start:
                 return None
-        self.recording_truncated_reason = quality_issue
-        return quality_issue
+            command, timing = None, (0, 0)
+        else:
+            command, timing = submission.command, submission.action_timing
+            if submission.stage != "complete" or command.arm_qpos is None or command.hand_qpos is None:
+                raise ValueError("Raw action requires a complete arm and hand submission")
+            publish_ns, reply_ns = timing
+            if publish_ns <= 0 or not row.observation_timestamp_ns <= publish_ns <= reply_ns:
+                raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
+        try:
+            self.queue.put_nowait((row, command, self.pending_segment_start, timing))
+        except Full:
+            self.recording_truncated_reason = "recording_queue_full"
+            return self.recording_truncated_reason
+        self.pending_segment_start = False
+        return None
 
     def _persist_submission_failures(self):
         if not self.submission_failures or self.submission_failure_path or self.submission_persistence_error:

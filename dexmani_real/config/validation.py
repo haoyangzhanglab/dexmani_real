@@ -1,7 +1,11 @@
 """实验连接前的设备配置和命令频率检查。"""
 
 from dexmani_real.config.real import RealConfig
-from dexmani_real.config.xhand import FEEDBACK_HZ, FEEDBACK_PERIOD_NS
+from dexmani_real.robot.model import (
+    XHAND_RATED_QPOS_MAX_RAD,
+    XHAND_RATED_QPOS_MIN_RAD,
+    validate_hand_target,
+)
 
 
 def validate_robot_config(cfg: RealConfig) -> None:
@@ -9,8 +13,12 @@ def validate_robot_config(cfg: RealConfig) -> None:
     cfg.arm.validate()
     if cfg.hand.enabled:
         cfg.hand.validate()
-        if FEEDBACK_PERIOD_NS >= int(cfg.hand.feedback_max_age_s * 1e9):
-            raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
+        cfg.hand.validate_home()
+    else:
+        # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
+        validate_hand_target(cfg.hand.home_qpos_rad, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
+    for box in cfg.environment.static_boxes:
+        box.validate()
 
 
 def validate_xhand_target_rate(control_hz: float) -> None:

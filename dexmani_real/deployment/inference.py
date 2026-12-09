@@ -7,9 +7,8 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
-import numpy as np
-
 if TYPE_CHECKING:
+    import numpy as np
     from dexmani_policy.deployment import PolicyRuntime
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
@@ -18,9 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 class PolicyWorker:
-    def __init__(self, factory, *, build_observation):
-        self.factory = factory
-        self.build_observation = build_observation
+    def __init__(self):
         self.warmed_up = False
         self.model = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
@@ -32,8 +29,10 @@ class PolicyWorker:
             raise RuntimeError("Policy worker already has an unreclaimed task or is closing")
         self.future = self.executor.submit(function, *args, **kwargs)
 
-    def _load(self):
-        self.model = self.factory()
+    def _load(self, policy, **kwargs):
+        from dexmani_policy.deployment import load_policy
+
+        self.model = load_policy(policy, **kwargs)
         info = self.model.info
         for field, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
             if field in info.observation_fields:
@@ -46,39 +45,32 @@ class PolicyWorker:
                 raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
         return info
 
-    def load(self):
-        self._submit(self._load)
+    def load(self, policy, **kwargs):
+        self._submit(self._load, policy, **kwargs)
 
-    def _warmup(self, rows, **kwargs):
-        observation = self.build_observation(rows)
-        cast("PolicyRuntime", self.model).warmup(observation, **kwargs)
-        self.warmed_up = True
+    def warmup(self, inputs, rows, **kwargs):
+        def warmup_model():
+            cast("PolicyRuntime", self.model).warmup(inputs.build(rows), **kwargs)
+            self.warmed_up = True
 
-    def warmup(self, rows, **kwargs):
-        self._submit(self._warmup, rows, **kwargs)
+        self._submit(warmup_model)
 
-    def _predict(self, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> tuple["np.ndarray", int]:
+    def _predict(self, inputs, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> tuple["np.ndarray", int]:
         started_ns = time.monotonic_ns()
         try:
-            observation = self.build_observation(rows)
+            observation = inputs.build(rows)
             model = cast("PolicyRuntime", self.model)
             if reset_episode:
                 model.reset_episode()
-            actions = np.asarray(model.predict(observation, **kwargs))
-            expected = (model.info.future_steps, model.info.control_action_dim)
-            if actions.shape != expected:
-                raise ValueError(f"Policy action shape: expected {expected}, got {actions.shape}")
-            if actions.dtype.kind not in "fiu":
-                raise ValueError(f"Policy actions require a real numeric dtype, got {actions.dtype}")
-            if not np.isfinite(actions).all():
-                raise ValueError("Nonfinite policy actions")
+            # PolicyRuntime.predict 已验证完整窗口并返回有限的 float32 物理动作。
+            actions = model.predict(observation, **kwargs)
         finally:
             finished_ns = time.monotonic_ns()
             durations_ns.append(finished_ns - started_ns)
         return actions, finished_ns
 
-    def predict(self, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> None:
-        self._submit(self._predict, rows, reset_episode=reset_episode, durations_ns=durations_ns, **kwargs)
+    def predict(self, inputs, rows, **kwargs) -> None:
+        self._submit(self._predict, inputs, rows, **kwargs)
 
     def poll(self) -> Future | None:
         if self.future is None or not self.future.done():

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 from dexmani_real.replay.trajectory import load_trajectory
+from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import (
     COMMAND_LEASE_NS,
     OperationCancelled,
@@ -22,7 +23,6 @@ from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
-from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.utils.timing import record_optional_timing
 

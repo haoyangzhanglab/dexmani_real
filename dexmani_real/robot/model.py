@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from math import pi
 
+import numpy as np
+
 from dexmani_real import ASSET_DIR
 
 ARM_DOF = 7
@@ -95,3 +97,71 @@ XHAND_RATED_QPOS_MAX_RAD: tuple[float, ...] = (
     1.919,
     1.919,
 )
+
+
+# 当前关节范围内 float32 反馈的位置舍入容差（rad），不适用于外部目标。
+FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6
+
+
+class HandTargetRejected(ValueError):
+    """XHand 目标在发送前被拒绝。"""
+
+
+class PositionLimitError(ValueError):
+    """机械臂目标或参考轨迹越过操作位置限位。"""
+
+
+def validate_arm_target(qpos, lower, upper) -> np.ndarray:
+    target = np.asarray(qpos, dtype=np.float64)
+    if target.shape != ARM_JOINT_SHAPE:
+        raise ValueError("arm target must have shape (7,)")
+    if not np.all(np.isfinite(target)):
+        raise ValueError("arm target must be finite")
+    if np.any(target < lower) or np.any(target > upper):
+        raise PositionLimitError("arm target violates joint limits")
+    return target
+
+
+def arm_reference_from_feedback(qpos, lower, upper) -> np.ndarray:
+    """由实测反馈生成规划起点；仅归一边界附近的 float32 微小越界。"""
+    lower, upper = np.asarray(lower), np.asarray(upper)
+    feedback = validate_arm_target(
+        qpos, lower - FEEDBACK_POSITION_ROUNDOFF_RAD, upper + FEEDBACK_POSITION_ROUNDOFF_RAD,
+    )
+    return np.clip(feedback, lower, upper)
+
+
+def hand_reference_from_feedback(qpos, lower, upper) -> np.ndarray:
+    """仅归一实测手部参考的舍入越界，原反馈保持不变。"""
+    lower, upper = np.asarray(lower), np.asarray(upper)
+    feedback = validate_hand_target(
+        qpos, lower - FEEDBACK_POSITION_ROUNDOFF_RAD, upper + FEEDBACK_POSITION_ROUNDOFF_RAD,
+    )
+    return np.clip(feedback, lower, upper)
+
+
+def validate_hand_qpos(qpos) -> np.ndarray:
+    target = np.asarray(qpos, dtype=np.float64)
+    if target.shape != HAND_JOINT_SHAPE:
+        raise ValueError(f"XHand qpos requires shape {HAND_JOINT_SHAPE} in SDK order (got {target.shape})")
+    finite = np.isfinite(target)
+    if not finite.all():
+        joints = ", ".join(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]:g}" for i in np.flatnonzero(~finite))
+        raise ValueError(f"XHand qpos has non-finite joints: {joints}")
+    return target
+
+
+def validate_hand_target(qpos, lower, upper) -> np.ndarray:
+    try:
+        target = validate_hand_qpos(qpos)
+    except (TypeError, ValueError) as exc:
+        raise HandTargetRejected(str(exc)) from exc
+    lower, upper = np.asarray(lower), np.asarray(upper)
+    outside = (target < lower) | (target > upper)
+    if outside.any():
+        joints = ", ".join(
+            f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]:.12g} not in [{lower[i]:.12g}, {upper[i]:.12g}] rad"
+            for i in np.flatnonzero(outside)
+        )
+        raise HandTargetRejected(f"XHand target violates position limits: {joints}")
+    return target

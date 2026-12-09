@@ -14,12 +14,12 @@ from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HomeTimeout,
     OperationCancelled,
-    PositionLimitError,
     RobotError,
-    arm_reference_from_feedback,
-    validate_hand_target,
 )
-from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_MIN_RAD
+from dexmani_real.robot.model import (
+    PositionLimitError,
+    arm_reference_from_feedback,
+)
 from dexmani_real.robot.xarm7.protocol import (
     HOME_POSITION_TOLERANCE_RAD,
     STANDSTILL_DWELL_S,
@@ -110,7 +110,7 @@ def home_hand(robot, check) -> np.ndarray:
     """执行 XHand 回位，返回确认稳定的关节姿态。"""
     cfg = robot.hand_config
     deadline = time.monotonic_ns() + int(HAND_HOME_TIMEOUT_S * 1e9)
-    target = cfg.home_qpos_rad
+    target = robot.hand_home_qpos
     tolerance = np.deg2rad(cfg.home_tolerance_deg)
     dwell_ns = round(STANDSTILL_DWELL_S * 1e9)
     anchor = None
@@ -123,11 +123,9 @@ def home_hand(robot, check) -> np.ndarray:
         check()
         if time.monotonic_ns() >= deadline:
             raise HomeTimeout("hand HOME position and standstill not confirmed")
-        robot.service_feedback()
-        check()
+        sample = _hand_sample(robot)
         if time.monotonic_ns() >= deadline:
             raise HomeTimeout("hand HOME feedback exceeded deadline")
-        sample = _hand_sample(robot)
         stamp = int(sample["timestamp_ns"])
         if robot.hand_feedback_pending:
             anchor = None
@@ -158,7 +156,7 @@ def home_hand(robot, check) -> np.ndarray:
                 consecutive = 0
             if consecutive < HOME_CONSECUTIVE_SAMPLES and not abort_before_send:
                 write_warning = robot.send_hand_home(
-                    target, feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check,
+                    feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check,
                 )
                 submitted = not write_warning
             warned = read_warning or write_warning
@@ -198,19 +196,6 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
         raise RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
     try:
         check()
-        try:
-            cfg.validate_home()
-            if hand_enabled:
-                hand_cfg.validate_home()
-            else:
-                # 禁用 XHand 通信时，手部 HOME 姿态仅用于组合碰撞模型。
-                hand_anchor = validate_hand_target(
-                    hand_cfg.home_qpos_rad, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD,
-                )
-            for box in environment.static_boxes:
-                box.validate()
-        except (ValueError, TypeError) as exc:
-            raise HomeConfigurationError(str(exc)) from exc
         if robot.home_collision_model is None:
             path = environment.table_plane_path
             try:
@@ -224,20 +209,27 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
             )
         model = robot.home_collision_model
 
-        if hand_enabled:
-            hand_anchor = home_hand(robot, check)
+        hand_anchor = home_hand(robot, check) if hand_enabled else robot.hand_home_qpos
         deadline = time.monotonic_ns() + int(ARM_HOME_TIMEOUT_S * 1e9)
+        published_hand_stamp = 0
 
-        def check_arm():
+        def check_path():
+            nonlocal published_hand_stamp
             check()
             if time.monotonic_ns() >= deadline:
                 raise HomeTimeout("arm HOME budget exhausted")
-            robot.service_feedback()
-            check()
-            if time.monotonic_ns() >= deadline:
-                raise HomeTimeout("arm HOME feedback exceeded deadline")
+            if hand_enabled:
+                sample = _hand_sample(robot)
+                if robot.hand_feedback_pending:
+                    raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
+                if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
+                    raise FeedbackUnavailable("hand moved from the pose used for HOME collision checks")
+                stamp = int(sample["timestamp_ns"])
+                if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
+                    robot.arm.publish_home_hand_stamp(stamp)
+                    published_hand_stamp = stamp
 
-        check_arm()
+        check_path()
         row = robot.arm.snapshot()[0]
         q = arm_reference_from_feedback(
             row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper
@@ -249,19 +241,6 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
         if np.max(np.abs(row["qvel"])) > cfg.standstill_velocity_tolerance_rad_s:
             raise OperationCancelled("arm moved after standstill")
 
-        published_hand_stamp = 0
-
-        def check_path():
-            nonlocal published_hand_stamp
-            check_arm()
-            if not hand_enabled:
-                return
-            stamp = int(_hand_sample(robot)["timestamp_ns"])
-            if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
-                robot.arm.publish_home_hand_stamp(stamp)
-                published_hand_stamp = stamp
-
-        check_path()
         home = np.asarray(cfg.home_qpos)
         if np.max(np.abs(q - home)) <= HOME_POSITION_TOLERANCE_RAD:
             reason = model.rejection(q, hand_anchor)

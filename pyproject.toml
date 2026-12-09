@@ -8,7 +8,7 @@ version = "0.0.1"
 description = "VR teleoperation, data collection, and policy deployment for dexterous manipulation research"
 requires-python = ">=3.10"
 dependencies = [
-    "numpy>=1.23,<2",
+    "numpy>=1.24,<2",
     "scipy>=1.10",
     "PyYAML>=6",
     "h5py>=3.8",
@@ -27,6 +27,9 @@ visualization = [
     "rerun-sdk==0.22.1",
     "pyarrow==19.0.1",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.setuptools]
 include-package-data = true

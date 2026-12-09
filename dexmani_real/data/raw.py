@@ -104,12 +104,9 @@ def validate_task_label(task_label) -> None:
 def encode_raw_row(row, submitted_command):
     arm, hand = row.arm[0], row.hand[0]
     if submitted_command is None:
-        arm_target = np.full(ARM_JOINT_SHAPE, np.nan)
-        hand_target = np.full(HAND_JOINT_SHAPE, np.nan)
+        arm_target = hand_target = np.nan  # 批缓冲的两列分别广播到各自关节维度。
     else:
         arm_target, hand_target = submitted_command.arm_qpos, submitted_command.hand_qpos
-        if arm_target is None or hand_target is None:
-            raise ValueError("Raw action requires a complete arm and hand target")
     return {
         "arm_qpos": arm["qpos"],
         "hand_qpos": hand["qpos"],

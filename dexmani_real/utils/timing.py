@@ -9,6 +9,9 @@ from contextlib import contextmanager
 
 import numpy as np
 
+# 首次设备反馈和控制观测的等待预算。
+INITIAL_STATE_TIMEOUT_S = 1.0
+
 
 def percentiles_ms(durations_ns: Sequence[int]) -> dict[str, float | None]:
     if not durations_ns:

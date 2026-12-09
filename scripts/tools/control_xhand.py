@@ -18,11 +18,11 @@ from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HandWrite,
     OperationCancelled,
-    validate_hand_target,
 )
 from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_TACTILE_SENSOR_FINGER_IDS,
+    validate_hand_target,
 )
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.log import configure_logging

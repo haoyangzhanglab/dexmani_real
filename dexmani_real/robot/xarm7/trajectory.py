@@ -13,8 +13,11 @@ from ruckig import (
 )
 
 from dexmani_real.config.xarm7 import ArmConfig
-from dexmani_real.robot.commands import PositionLimitError, arm_reference_from_feedback
-from dexmani_real.robot.model import ARM_DOF
+from dexmani_real.robot.model import (
+    ARM_DOF,
+    PositionLimitError,
+    arm_reference_from_feedback,
+)
 
 # 仅容纳轨迹计算的浮点舍入误差（rad），不是运动或到位容差。
 _POSITION_ROUNDOFF_RAD = 1e-12

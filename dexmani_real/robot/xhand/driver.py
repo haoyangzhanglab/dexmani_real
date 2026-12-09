@@ -19,8 +19,6 @@ from dexmani_real.robot.commands import (
     HandCommandUnconfirmed,
     OperationCancelled,
     RobotError,
-    validate_hand_qpos,
-    validate_hand_target,
 )
 from dexmani_real.robot.model import (
     HAND_DOF,
@@ -33,6 +31,8 @@ from dexmani_real.robot.model import (
     XHAND_RATED_QPOS_MIN_RAD,
     XHAND_SDK_JOINT_NAMES,
     XHAND_TACTILE_SENSOR_FINGER_IDS,
+    validate_hand_qpos,
+    validate_hand_target,
 )
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS, XHandState
 from dexmani_real.utils.timing import sample_is_fresh
@@ -132,14 +132,12 @@ def _within_tactile_limits(channels, limits):
 
 
 class XHandError(RobotError):
-    def __init__(self, operation: str, code: int, message: str) -> None:
-        self.operation = str(operation)
-        self.code = int(code)
-        self.message = str(message)
-        super().__init__(f"XHand {self.operation} failed: code={self.code} msg={self.message}")
+    def __init__(self, operation: str, code: int, message: str):
+        super().__init__(operation, int(code), str(message))
 
-    def __reduce__(self):
-        return type(self), (self.operation, self.code, self.message)
+    def __str__(self) -> str:
+        operation, code, message = self.args
+        return f"XHand {operation} failed: code={code} msg={message}"
 
 
 class SDKWrite(ctypes.Structure):
@@ -160,17 +158,17 @@ class XHandCRC(ctypes.Structure):
 
 class XHand:
     def __init__(
-        self, config: HandConfig, *, tactile_channels: tuple[str, ...] = TACTILE_CHANNELS, crc=None, write_slots=None,
+        self, config: HandConfig, *, tactile_channels: tuple[str, ...], crc: XHandCRC, write_slots,
     ):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.crc = XHandCRC() if crc is None else crc
+        self.crc = crc
         self.consecutive_write_crc = 0
         self.next_warning_ns: dict[str, int] = {}
         self._overcurrent_warned = False
         self.control: Any = None
         self.command: Any = None
-        self.write_slots = write_slots if write_slots is not None else (SDKWrite * (config.crc_retries + 1))()
+        self.write_slots = write_slots
         self.tactile_reset_metadata: dict[str, object] = {}
         self._tactile_bias: tuple[np.ndarray, np.ndarray] | None = None
         self._tactile_bias_time_ns: int | None = None
@@ -191,14 +189,6 @@ class XHand:
         try:
             if cancel_requested():
                 raise OperationCancelled("XHand connection cancelled")
-            self.crc.consecutive_read_crc = 0
-            self.consecutive_write_crc = 0
-            self.next_warning_ns.clear()
-            self._overcurrent_warned = False
-            self.tactile_reset_metadata = {}
-            self._tactile_bias = self._tactile_bias_time_ns = None
-            self._tactile_bias_applied = False
-            self._tactile_calibration_issue = "not calibrated"
             self.control = xhand_control.XHandControl()
             device_name = self.open_device()
             deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
@@ -280,10 +270,8 @@ class XHand:
             self.control.close_device()
             self.control = None
 
-    def reset_tactile_sensors(self, *, cancel_requested=lambda: False) -> dict[int, int]:
+    def _reset_tactile_sensors(self, cancel_requested) -> dict[int, int]:
         """一次五指请求；返回码不证明物理零点效果，操作者可显式重试。"""
-        if not self.is_connected:
-            raise RobotError("XHand is not connected")
         results: dict[int, int] = {}
         for sensor_id in TACTILE_SENSOR_IDS:
             if cancel_requested():
@@ -329,8 +317,6 @@ class XHand:
         while time.monotonic_ns() < deadline_ns:
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
-            if not self.is_connected:
-                raise RobotError("XHand is not connected")
             state = self._read_state(deadline_ns=deadline_ns, tactile_channels=TACTILE_CHANNELS)
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
@@ -359,6 +345,8 @@ class XHand:
         min_timeout_ns = sample_count * TACTILE_CALIBRATION_INTERVAL_NS
         if timeout_ns <= min_timeout_ns:
             return fail(f"post-reset sampling requires a timeout greater than {min_timeout_ns / 1e6:g} ms")
+        if not self.is_connected:
+            raise RobotError("XHand is not connected")
         baseline = self._calibration_sample(time.monotonic_ns() + timeout_ns, cancel_requested)
         if baseline is None:
             return fail("missing fresh pre-reset tactile feedback")
@@ -368,7 +356,7 @@ class XHand:
         if not _within_tactile_limits(baseline, self.cfg.tactile_contact_limits):
             return fail("pre-reset contact limit exceeded")
 
-        results = self.reset_tactile_sensors(cancel_requested=cancel_requested)
+        results = self._reset_tactile_sensors(cancel_requested)
         if any(results.values()):
             return fail("one or more sensor resets unconfirmed")
 

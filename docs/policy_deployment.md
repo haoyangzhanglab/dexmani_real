@@ -20,6 +20,8 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 
 每轮按控制周期读取模型所需的观测，预测一段动作，再按执行模式提交目标。关节策略直接生成关节目标，末端策略通过逆运动学生成机械臂目标。两种模式的 XHand 目标都使用 SDK 顺序的 12 个关节角，单位为弧度。
 
+准备期间若机械臂实测关节超出配置的操作限位及反馈舍入容差，本轮记为 `preparation_failed`。停稳后可调整起始姿态，重新开始一轮。录制期间若 Raw 相机来源失效，本轮结束，已发布文件的 `recording_truncated_reason` 记录原因。
+
 | `execution.mode` | 动作交接 |
 | --- | --- |
 | `sync`（默认） | 当前动作段提交完毕后发起下一次预测。 |

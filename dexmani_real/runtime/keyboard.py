@@ -9,8 +9,8 @@ import threading
 from collections import deque
 from typing import Any
 
+from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import RobotError
-from dexmani_real.runtime.state import MotionAuthority
 
 logger = logging.getLogger(__name__)
 

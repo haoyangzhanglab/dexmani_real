@@ -20,7 +20,8 @@ if TYPE_CHECKING:
     from dexmani_real.config.sensor import CameraConfig, VRConfig
     from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
     from dexmani_real.geometry.camera import CameraSnapshot
-    from dexmani_real.runtime.state import MotionAuthority, SessionState
+    from dexmani_real.robot.authority import MotionAuthority
+    from dexmani_real.runtime.state import SessionState
 
 logger = logging.getLogger(__name__)
 

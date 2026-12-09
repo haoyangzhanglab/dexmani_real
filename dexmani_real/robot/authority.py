@@ -1,0 +1,57 @@
+"""父进程的操作授权及设备进程共享的停止信号。"""
+
+import multiprocessing as mp
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+
+class MotionAuthority:
+    def __init__(self):
+        self.quit_requested = False
+        # 取消计数和流程锁仅供父进程线程使用。
+        self.lock = threading.RLock()
+        self.cancel_epoch = 1
+        ctx = mp.get_context("spawn")
+        self.stop_signal = ctx.Event()
+        self.emergency_signal = ctx.Event()
+
+    @property
+    def estop_request(self) -> bool:
+        return self.emergency_signal.is_set()
+
+    @property
+    def accepts_operations(self) -> bool:
+        """退出或急停后禁止接纳新操作；普通停止期间仍可准备新操作。"""
+        return not self.estop_request and not self.quit_requested
+
+    def operation_current(self, epoch: int | None) -> bool:
+        """操作未被取消或退出；准备阶段允许 stop 置位，提交时仍须单独检查。"""
+        return self.cancel_epoch == epoch and self.accepts_operations
+
+    def request_emergency_stop(self) -> None:
+        self.emergency_signal.set()
+        self.stop_signal.set()
+        # 准备边界可能正在锁内清 stop；急停先锁存，再确保停止信号保留。
+        with self.lock:
+            self.stop_signal.set()
+
+    def request_stop(self) -> None:
+        with self.lock:
+            self.cancel_epoch += 1
+            self.stop_signal.set()
+
+    def request_quit(self) -> None:
+        with self.lock:
+            self.quit_requested = True
+            self.request_stop()
+
+    @contextmanager
+    def cleanup_stage(self, errors: list[tuple[str, BaseException]], stage: str) -> Iterator[None]:
+        """收尾中断立即锁存急停；留存原始异常以便继续释放其他资源。"""
+        try:
+            yield
+        except BaseException as exc:  # noqa: BLE001 — 调用方完成资源释放后报告这些错误。
+            errors.append((stage, exc))
+            if isinstance(exc, KeyboardInterrupt):
+                self.request_emergency_stop()

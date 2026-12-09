@@ -161,7 +161,6 @@ def iter_canonical_blocks(
     hand_cloud,
     camera,
     timing: np.ndarray,
-    include_actions: bool,
 ):
     frames = len(timing)
     fields = specs.keys()
@@ -170,6 +169,7 @@ def iter_canonical_blocks(
         fk_joint_fields.append("hand_qpos")
     row_bytes = sum(int(np.prod(shape)) * dtype.itemsize for shape, dtype in specs.values())
     previous_target = None
+    include_actions = bool(inputs.intersection(ACTION_TARGET_FIELDS))
     if include_actions:
         row_bytes += (ARM_DOF + HAND_DOF) * np.dtype(np.float64).itemsize
     # 这些 Raw 列已经具有模型尺度，只需按所选字段转交。
@@ -376,7 +376,6 @@ def export_zarr(
                     blocks = iter_canonical_blocks(
                         reader, processing, specs=specs, inputs=inputs, arm_fk=arm_fk, hand_fk=hand_fk,
                         hand_cloud=hand_cloud, camera=camera, timing=timing,
-                        include_actions=include_actions,
                     )
                     append_rows(arrays, offset, blocks, reader.num_frames)
                 # 整条输入与关闭成功后才提交来源及段边界。

@@ -21,7 +21,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
 
     def cancelled():
         return (io.cancel.value or io.closing.value
-                or (op in ("connect", "submit", "send_position", "calibrate", "reset")
+                or (op in ("connect", "submit", "send_position", "calibrate")
                     and io.emergency is not None and io.emergency.is_set()))
 
     def check_abort():
@@ -70,7 +70,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     if time.monotonic_ns() >= deadline_ns:
                         raise CommandExpired(f"XHand {op} expired before SDK entry")
                     check_abort()
-                    if op in ("calibrate", "reset"):
+                    if op == "calibrate":
                         cache.clear_tactile()
                         publish()
                     if op == "connect":
@@ -81,18 +81,16 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     elif op in ("submit", "send_position", "hold"):
                         result = hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
                     elif op == "read":
-                        result = read(**args, deadline_ns=deadline_ns)
+                        result = read(retry_crc=True, deadline_ns=deadline_ns)
                     elif op == "device_info":
                         result = hand.device_info()
-                    elif op == "reset":
-                        result = hand.reset_tactile_sensors(cancel_requested=lifecycle_cancelled)
                     elif op == "calibrate":
                         result = hand.calibrate_tactile(**args, cancel_requested=lifecycle_cancelled)
                     else:
                         raise ValueError(f"unknown XHand operation {op!r}")
                 except Exception as exc:  # noqa: BLE001 -- Return the original SDK exception to its caller.
                     error = exc
-                if op in ("calibrate", "reset", "connect"):
+                if op in ("calibrate", "connect"):
                     metadata = hand.tactile_reset_metadata, hand.tactile_calibration_metadata
                 pipe.send((request_id, result, error, metadata))
                 if op == "connect" and error is not None:

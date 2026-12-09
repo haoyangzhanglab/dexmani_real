@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 VR_RECOVERY_SAMPLES = 3
 
 
+class StartPoseRejected(ValueError):
+    """实测起点无法建立 VR 映射。"""
+
+
 class VRPoseRepeatMonitor:
     """只在新组合观测上计时，同一静止区间告警一次。"""
 

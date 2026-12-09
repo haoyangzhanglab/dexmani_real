@@ -8,12 +8,12 @@ from scipy.optimize import least_squares
 
 from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose
-from dexmani_real.robot.commands import (
+from dexmani_real.robot.model import (
+    ARM_DOF,
     PositionLimitError,
     arm_reference_from_feedback,
     validate_arm_target,
 )
-from dexmani_real.robot.model import ARM_DOF
 
 JOINT_SCALE = np.sqrt([4.0, 1.8, 1.2, 0.6, 0.6, 0.9, 0.35])
 POSITION_SCALE_M = 0.3
@@ -83,10 +83,12 @@ def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
 
 
 class IKSolver:
-    def __init__(self, arm, environment, *, target_speed):
+    def __init__(self, config):
+        arm, environment = config.arm, config.environment
+        target_speed = np.deg2rad(config.motion.ik_target_speed_deg_s)
         device_speed = arm.max_joint_velocity_rad_per_s
-        if not all(np.isfinite(v) and v > 0 for v in (target_speed, device_speed)):
-            raise ValueError("IK speeds must be finite and positive")
+        if not isfinite(target_speed) or target_speed <= 0:
+            raise ValueError("ik_target_speed_deg_s must be finite and positive")
         self.speed = min(target_speed, device_speed)
         self.limits = np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper))
         self.workspace = environment.workspace.as_array()
@@ -101,13 +103,8 @@ class IKSolver:
         model_limits = np.column_stack(
             (model.lowerPositionLimit, model.upperPositionLimit)
         )
-        for limits in (self.limits, model_limits):
-            if (
-                limits.shape != (ARM_DOF, 2)
-                or not np.isfinite(limits).all()
-                or np.any(limits[:, 0] >= limits[:, 1])
-            ):
-                raise ValueError("IK requires finite ordered joint limits")
+        if not np.isfinite(model_limits).all() or np.any(model_limits[:, 0] >= model_limits[:, 1]):
+            raise ValueError("arm model requires finite ordered joint limits")
         if np.any(self.limits[:, 0] < model.lowerPositionLimit - 1e-5) or np.any(
             self.limits[:, 1] > model.upperPositionLimit + 1e-5
         ):

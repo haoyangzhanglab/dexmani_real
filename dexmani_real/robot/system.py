@@ -17,12 +17,11 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
     RobotError,
-    validate_arm_target,
-    validate_hand_target,
 )
+from dexmani_real.robot.model import validate_arm_target, validate_hand_target
 from dexmani_real.robot.xhand.process import XHandProcess
-from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S
 from dexmani_real.utils.timing import (
+    INITIAL_STATE_TIMEOUT_S,
     optional_diagnostic,
     record_optional_timing,
     sample_is_fresh,
@@ -33,8 +32,8 @@ logger = logging.getLogger(__name__)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 if TYPE_CHECKING:
+    from dexmani_real.robot.authority import MotionAuthority
     from dexmani_real.robot.xarm7.process import ArmProcess
-    from dexmani_real.runtime.state import MotionAuthority
 
 
 @dataclass(frozen=True)
@@ -60,6 +59,8 @@ class Robot:
         self.arm_upper = np.asarray(arm_config.joint_limit_upper, dtype=np.float64)
         self.hand_lower = np.array(hand_config.qpos_min_rad, dtype=np.float64, copy=True)
         self.hand_upper = np.array(hand_config.qpos_max_rad, dtype=np.float64, copy=True)
+        self.hand_home_qpos = hand_config.home_qpos_rad
+        self.hand_home_qpos.setflags(write=False)
         self.motion = motion
         self.check_services = check_services
         self.timing = timing
@@ -196,18 +197,14 @@ class Robot:
             state = self.read_state()
             check_wait()
             now_ns = time.monotonic_ns()
-            arm_stamp = int(state.arm["timestamp_ns"][0])
-            arm_ready = sample_is_fresh(arm_stamp, self.arm_config.feedback_max_age_s, now_ns)
-            hand_ready = self.hand is None
-            if self.hand is not None and state.hand is not None:
-                hand_ready = sample_is_fresh(
-                    int(state.hand["timestamp_ns"][0]), self.hand_config.feedback_max_age_s, now_ns,
+            if sample_is_fresh(state.arm["timestamp_ns"][0], self.arm_config.feedback_max_age_s, now_ns) and (
+                state.hand is None or (
+                    not self.hand_feedback_pending
+                    and sample_is_fresh(state.hand["timestamp_ns"][0], self.hand_config.feedback_max_age_s, now_ns)
                 )
-            if arm_ready and hand_ready:
+            ):
                 return
             time.sleep(0.005)
-            check_wait()
-            self.service_feedback()
 
     def prepare_streaming(self, cancel_epoch, *, poll_operator=None):
         def service():
@@ -254,47 +251,6 @@ class Robot:
         return attempt
 
     def _submit_command(self, attempt: CommandSubmission) -> None:
-        command, expires_ns = attempt.command, attempt.expires_ns
-        hand_target = command.hand_qpos
-        timing = self.timing
-        self._validate_command(attempt)
-        try:
-            attempt.stage = "runtime_precheck"
-            self.check_motion_allowed()
-            if command.arm_qpos is not None or command.arm_hold:
-                attempt.stage = "arm_publication"
-                attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
-                    command, expires_ns=attempt.arm_expires_ns,
-                    publish_by_ns=attempt.hand_deadline_ns if attempt.hand_deadline_ns is not None else expires_ns,
-                )
-            if hand_target is not None:
-                # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
-                attempt.stage = "hand_submission"
-                hand = cast("XHandProcess", self.hand)
-                try:
-                    with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
-                        hand.submit(
-                            hand_target, feedback_timestamp_ns=cast(int, attempt.hand_feedback_timestamp_ns),
-                            deadline_ns=cast(int, attempt.hand_deadline_ns),
-                            check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
-                        )
-                        attempt.hand_confirmed = True
-                finally:
-                    if timing is not None:
-                        record_optional_timing(
-                            timing, "hand_send", timestamp_ns=hand.send_started_ns if attempt.hand_writes else None,
-                            finished_ns=attempt.hand_writes[-1].reply_ns if attempt.hand_writes else None,
-                            arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
-                            on_secondary_interrupt=self.motion.request_emergency_stop if not attempt.hand_confirmed else None,
-                        )
-            attempt.stage = "runtime_postcheck"
-            self.check_motion_allowed()
-        except BaseException:
-            self.motion.stop_signal.set()
-            raise
-
-    def _validate_command(self, attempt: CommandSubmission) -> None:
-        """组合命令格式、设备可用性和待刷新反馈先于任一设备副作用。"""
         command = attempt.command
         if command.arm_qpos is not None or command.arm_hold:
             if not self.connected or self.arm is None or not self.arm.is_connected:
@@ -321,6 +277,41 @@ class Robot:
                 self.motion.stop_signal.set()
                 raise
 
+        try:
+            attempt.stage = "runtime_precheck"
+            self.check_motion_allowed()
+            if command.arm_qpos is not None or command.arm_hold:
+                attempt.stage = "arm_publication"
+                attempt.arm_published_ns = cast("ArmProcess", self.arm).submit(
+                    command, expires_ns=attempt.arm_expires_ns,
+                    publish_by_ns=attempt.hand_deadline_ns if attempt.hand_deadline_ns is not None else attempt.expires_ns,
+                )
+            if command.hand_qpos is not None:
+                # Arm 发布后，Hand Owner 在同一反馈期限内确认 SDK 回执。
+                attempt.stage = "hand_submission"
+                hand = cast("XHandProcess", self.hand)
+                try:
+                    with self._hand_submission(self.hand_config.tor_max, attempt.hand_writes):
+                        hand.submit(
+                            command.hand_qpos, feedback_timestamp_ns=cast(int, attempt.hand_feedback_timestamp_ns),
+                            deadline_ns=cast(int, attempt.hand_deadline_ns),
+                            check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
+                        )
+                        attempt.hand_confirmed = True
+                finally:
+                    if self.timing is not None:
+                        record_optional_timing(
+                            self.timing, "hand_send", timestamp_ns=hand.send_started_ns if attempt.hand_writes else None,
+                            finished_ns=attempt.hand_writes[-1].reply_ns if attempt.hand_writes else None,
+                            arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
+                            on_secondary_interrupt=self.motion.request_emergency_stop if not attempt.hand_confirmed else None,
+                        )
+            attempt.stage = "runtime_postcheck"
+            self.check_motion_allowed()
+        except BaseException:
+            self.motion.stop_signal.set()
+            raise
+
     @contextmanager
     def _hand_submission(
         self, tor_max: tuple[int, ...], writes: list[HandWrite] | None = None,
@@ -328,22 +319,20 @@ class Robot:
         """实际进入写入边界才更新保持上限；未确认的写入还需要新反馈。"""
         if writes is None:
             writes = []
-        confirmed = False
         try:
             yield writes
-            confirmed = True
+        except BaseException:
+            if writes:
+                self._unconfirmed_hand_write_ns = time.monotonic_ns()
+            raise
         finally:
             if writes:
                 self._hand_hold_tor_max = tor_max
-                if not confirmed:
-                    self._unconfirmed_hand_write_ns = time.monotonic_ns()
 
-    def send_hand_home(self, qpos, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
-        """提交最终 HOME 目标，返回是否收到过流告警。"""
+    def send_hand_home(self, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
+        """提交入口已验证的固定 HOME 目标，返回是否收到过流告警。"""
         if not self.connected or self.hand is None or not self.hand.is_connected:
             raise RobotError("hand device unavailable")
-        # 操作范围已由连接前配置校验限制在额定范围内。
-        target = validate_hand_target(qpos, self.hand_lower, self.hand_upper)
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
         check_abort()
         if self._hand_feedback_pending(self.hand, feedback_timestamp_ns):
@@ -356,7 +345,7 @@ class Robot:
         tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in self.hand_config.tor_max)
         with self._hand_submission(tor_max) as writes:
             code = self.hand.send_position(
-                target, tor_max=tor_max, feedback_timestamp_ns=feedback_timestamp_ns,
+                self.hand_home_qpos, tor_max=tor_max, feedback_timestamp_ns=feedback_timestamp_ns,
                 deadline_ns=min(deadline_ns, feedback_deadline_ns),
                 check_abort=check_abort, writes=writes,
             )

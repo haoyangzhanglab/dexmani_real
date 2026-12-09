@@ -7,7 +7,12 @@ from math import isfinite, pi, radians
 
 import numpy as np
 
-from dexmani_real.robot.model import ARM_DOF, XARM7_HARD_LOWER, XARM7_HARD_UPPER
+from dexmani_real.robot.model import (
+    ARM_DOF,
+    XARM7_HARD_LOWER,
+    XARM7_HARD_UPPER,
+    validate_arm_target,
+)
 
 
 @dataclass(frozen=True)
@@ -106,9 +111,6 @@ class ArmConfig:
         cog = np.asarray(self.tcp_load_cog_mm, dtype=np.float64)
         if cog.shape != (3,) or not np.isfinite(cog).all():
             raise ValueError("tcp_load_cog_mm must be a finite (3,) vector")
-
-    def validate_home(self) -> None:
-        from dexmani_real.robot.commands import validate_arm_target
 
         speed = radians(self.homing.max_speed_deg_s)
         if not isfinite(speed) or speed < 0.0001:

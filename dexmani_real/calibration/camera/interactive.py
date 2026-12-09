@@ -22,12 +22,7 @@ from dexmani_real.calibration.camera.aruco import (
 from dexmani_real.calibration.camera.extrinsics import save_camera_calibration
 from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, solve_hand_eye
 from dexmani_real.control.collision import CollisionModel
-from dexmani_real.robot.commands import (
-    FeedbackUnavailable,
-    OperationCancelled,
-    validate_hand_target,
-)
-from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_MIN_RAD
+from dexmani_real.robot.commands import FeedbackUnavailable, OperationCancelled
 from dexmani_real.runtime.keyboard import JOG_MOTION_KEYS
 from dexmani_real.sensor.realsense import RealSenseCamera
 from dexmani_real.teleop.jog import KeyboardJog
@@ -82,14 +77,8 @@ class CameraCalibrator(KeyboardJog):
         return exit_code
 
     def start(self) -> None:
-        hand_qpos = validate_hand_target(
-            self.runtime.hand.home_qpos_rad, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD,
-        )
-        static_boxes = self.runtime.environment.static_boxes
-        for box in static_boxes:
-            box.validate()
-        # 标定点动的碰撞检查使用固定在 HOME 的手部模型。
-        collision = CollisionModel(static_boxes=static_boxes, margin_m=0.0)
+        hand_qpos = self.runtime.hand.home_qpos_rad
+        collision = CollisionModel(static_boxes=self.runtime.environment.static_boxes, margin_m=0.0)
         self.jog.target_rejection = lambda qpos: collision.rejection(qpos, hand_qpos)
         print(f"ArUco {ARUCO_DICT_NAME}, ID={MARKER_ID}, 边长 {MARKER_SIZE_M * 1000:.1f} mm")
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")

@@ -116,13 +116,6 @@ class RawWriter:
         if "vr_landmarks" in self.datasets:
             values.update({name: row.vr[name.removeprefix("vr_")] for name in VR_DATASET_SPECS})
         rgb, depth = row.camera["rgb"], row.camera["depth"]
-        if submitted_command is None:
-            if action_timing != (0, 0):
-                raise ValueError("Raw observation without a command has submission timing")
-        else:
-            publish, reply = action_timing
-            if publish <= 0 or not row.observation_timestamp_ns <= publish <= reply:
-                raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
         values["timing/rows"] = encode_timing_row(row, action_timing)
         values["depth"] = depth
         for name, array in self.arrays.items():

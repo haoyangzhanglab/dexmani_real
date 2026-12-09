@@ -4,6 +4,7 @@ from itertools import combinations
 
 import numpy as np
 
+from dexmani_real.geometry.kinematics import validate_xhand_urdf
 from dexmani_real.robot.model import (
     XARM7_JOINT_NAMES,
     XARM7_XHAND_RIGHT_URDF_PATH,
@@ -20,6 +21,7 @@ class CollisionModel:
 
         self.pin = pin
         urdf = str(XARM7_XHAND_RIGHT_URDF_PATH)
+        validate_xhand_urdf()
         self.model = pin.buildModelFromUrdf(urdf)
         active = set(self.model.names[1:])
         sdk_names = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)
