@@ -170,10 +170,14 @@ class XHandDiagnostic(XHandProcess):
             return
         # 取消后仍查询反馈，用实测位置完成保持收尾。
         frame = self.get_state()
-        if frame is None or not self.hold(frame[0], tor_max=self.cfg.tor_max):
+        code = self.hold(frame[0], tor_max=self.cfg.tor_max) if frame is not None else None
+        if code is None:
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
         self.hold_required = False
-        print("  Position hold accepted by SDK")
+        if code:
+            logger.warning("XHand diagnostic hold acknowledged with overcurrent warning (SDK code=%d)", code)
+        else:
+            print("  Position hold acknowledged by SDK")
 
 
 def print_initial_state(state: np.void, finger_id: int) -> None:

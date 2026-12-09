@@ -1,12 +1,16 @@
+import errno
 from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import zarr
+from av.error import EOFError as VideoEOFError
+from av.error import InvalidDataError
 
 from dexmani_real.config.real import RealConfig
-from dexmani_real.data.export import ExportConfig, export_zarr
+from dexmani_real.data.export import ExportConfig, export_zarr, raw_input
+from dexmani_real.data.raw import RawDataError
 from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.policy_inputs import ObservationBuilder
@@ -142,23 +146,83 @@ def test_replay_reports_operational_limit_with_raw_row_and_joint(recording):
         load_trajectory(episode, RealConfig(), segment=1)
 
 
-def test_export_rejects_corrupt_episode_without_leaking_rows(tmp_path, recording):
+@pytest.mark.parametrize("error", [
+    KeyError("hand_qpos"), ValueError("invalid camera metadata"), FileNotFoundError("data.h5"),
+    InvalidDataError(1, "invalid video"), VideoEOFError(1, "truncated video"),
+    OSError("file signature not found"), OSError("Can't read data: inflate() failed"),
+])
+def test_raw_input_classifies_bad_input(error):
+    with pytest.raises(RawDataError) as caught, raw_input():
+        raise error
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.parametrize("error", [
+    RawDataError("invalid row"), PermissionError(errno.EACCES, "file signature not found"),
+    OSError(errno.ENOSPC, "disk full"), OSError("unrecognized I/O error"), RuntimeError("unexpected"),
+])
+def test_raw_input_preserves_original_exception(error):
+    with pytest.raises(type(error)) as caught, raw_input():
+        raise error
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("bad_input", ["hdf5", "mp4", "distortion"])
+def test_export_rejects_corrupt_episode_without_leaking_rows(tmp_path, recording, monkeypatch, bad_input):
     import shutil
 
     import h5py
 
-    episode, _, _ = recording
+    episode, rows, _ = recording
+    invalid = tmp_path / "episode_000"
+    shutil.copytree(episode, invalid)
+    if bad_input == "distortion":
+        with h5py.File(invalid / "data.h5", "r+") as data:
+            data["meta"].attrs["camera_color_distortion_model"] = "unsupported"
+    else:
+        with (invalid / ("data.h5" if bad_input == "hdf5" else "rgb.mp4")).open("r+b") as file:
+            file.truncate(64)
     damaged = tmp_path / "episode_002"
     shutil.copytree(episode, damaged)
     with h5py.File(damaged / "data.h5", "r+") as data:
+        data["arm_qpos"][:] = 0.5
         data["action_hand_joint_target"][2, 0] = np.nan
+    # Two blocks from the last episode have already been written when its final target fails validation.
+    monkeypatch.setattr("dexmani_real.data.export.MAX_BATCH_FRAMES", 1)
     output = tmp_path / "selected.zarr"
-    results = export_zarr(tmp_path, output, fields=("joint_state", "action"), processing=ExportConfig())
+    results = export_zarr(tmp_path, output, fields=("joint_state", "action", "rgb"), processing=ExportConfig())
     assert results["total_frames"] == 3
-    assert [r["episode"] for r in results["rejected_episodes"]] == [damaged.name]
+    assert [r["episode"] for r in results["rejected_episodes"]] == [invalid.name, damaged.name]
     group = zarr.open_group(str(output), mode="r")
     np.testing.assert_array_equal(group["meta/episode_ends"][:], [2, 3])
     assert all(len(array) == 3 for _, array in group["data"].arrays())
+    assert group.attrs["source_episodes"] == [episode.name, episode.name]
+    np.testing.assert_allclose(group["data/joint_state"][:, :7], [row.arm["qpos"][0] for row in rows])
+
+
+@pytest.mark.parametrize("operation,fields", [
+    ("zarr.Array.__setitem__", ("joint_state",)),
+    ("dexmani_real.data.export.PointCloudProcessor.process", ("point_cloud",)),
+    ("dexmani_real.data.export.camera_features", ("camera_extrinsic",)),
+    ("dexmani_real.geometry.camera.CameraIntrinsics.matrix", ("rgb", "camera_intrinsic")),
+    ("dexmani_real.data.export.init_undistort_maps", ("rgb",)),
+])
+def test_export_propagates_computation_and_write_errors_and_cleans_staging(
+    tmp_path, recording, monkeypatch, operation, fields,
+):
+    episode, _, _ = recording
+    error = ValueError(f"failure in {operation}")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(operation, fail)
+    output = tmp_path / "failed.zarr"
+    processing = ExportConfig(pointcloud=replace(RealConfig().pointcloud, remove_table=False))
+    with pytest.raises(ValueError) as caught:
+        export_zarr(episode, output, fields=fields, processing=processing)
+    assert caught.value is error
+    assert not output.exists() and not list(tmp_path.glob(".failed.zarr.tmp-*"))
 
 
 def test_policy_preserves_recorded_prefix_when_raw_camera_is_lost(tmp_path):

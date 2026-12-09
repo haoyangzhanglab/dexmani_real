@@ -176,20 +176,20 @@ class XHandProcess:
         return self._rpc("send_position", deadline_ns, check_abort=check_abort, writes=writes,
                          feedback_timestamp_ns=feedback_timestamp_ns, target=target, tor_max=tor_max)
 
-    def hold(self, sample: np.void, *, tor_max: tuple[int, ...], check_abort=None, writes=None) -> bool:
-        """从同一实测帧取得保持位置和写入期限。"""
+    def hold(self, sample: np.void, *, tor_max: tuple[int, ...], check_abort=None, writes=None) -> int | None:
+        """返回位置保持的 SDK 回执码。反馈不可用时跳过写入并返回 None。"""
         stamp = int(sample["timestamp_ns"])
         age = self.hold_feedback_max_age_s
         if not sample_is_fresh(stamp, age, time.monotonic_ns()):
-            return False
+            return None
         measured = sample["qpos"]
         if not np.isfinite(measured).all():  # clip 会把无穷值变成有效的限位目标。
-            return False
+            return None
         target = np.clip(measured, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
         # A streaming hold observes the arm stop signal. Cleanup holds run after stop.
-        self._rpc("submit" if check_abort is not None else "hold", stamp + int(age * 1e9),
-                  check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target, tor_max=tor_max)
-        return True
+        return self._rpc("submit" if check_abort is not None else "hold", stamp + int(age * 1e9),
+                         check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target,
+                         tor_max=tor_max)
 
     def calibrate_tactile(self, *, no_contact, cancel_requested=lambda: False):
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.

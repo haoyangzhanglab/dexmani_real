@@ -18,6 +18,9 @@ from dexmani_real.robot.model import (
     validate_arm_target,
 )
 from dexmani_real.robot.xarm7.protocol import ArmChannels
+from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE, XHandError
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
+from dexmani_real.robot.xhand.standstill import HandStandstillTracker
 from dexmani_real.runtime.state import SessionState
 
 
@@ -50,6 +53,65 @@ def test_feedback_roundoff_is_not_a_command_allowance():
     with pytest.raises(PositionLimitError):
         validate_arm_target(feedback, cfg.joint_limit_lower, upper)
     np.testing.assert_array_equal(arm_reference_from_feedback(feedback, cfg.joint_limit_lower, upper), upper)
+
+
+def test_hand_standstill_requires_distinct_queries_full_dwell_and_fixed_anchor():
+    tracker = HandStandstillTracker(replace(RealConfig().hand, feedback_max_age_s=0.5))
+    frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
+
+    def observe(ms, q, *, now_ms=None):
+        frame["timestamp_ns"] = ms * 1_000_000
+        frame["qpos"][0, -1] = q
+        return tracker.observe(frame[0], after_ns=0, observed_ns=(now_ms or ms) * 1_000_000)
+
+    assert not observe(1000, 0)
+    assert not observe(1300, 0.01)  # Full dwell but only two source samples.
+    assert not observe(1300, 0.01, now_ms=1350)
+    assert observe(1351, 0.02)
+    assert not observe(1400, 0.025)  # Only 0.005 from the previous frame.
+    assert not observe(1500, 0.025)
+    assert not observe(1600, 0.025)
+    assert not observe(1600, 0.025, now_ms=1710)
+    assert observe(1700, 0.025, now_ms=1711)
+
+
+@pytest.mark.parametrize("interruption", [
+    "gap", "stale", "zero_stamp", "future_stamp", "regressed_stamp", "overcurrent", "joint_warning", "nonfinite",
+    "recovered_crc",
+])
+def test_hand_standstill_requires_new_window_after_interruption(interruption):
+    tracker = HandStandstillTracker(RealConfig().hand)
+    frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    after_ns = 0
+
+    def observe(ms, *, now_ms=None):
+        frame["timestamp_ns"] = ms * 1_000_000
+        return tracker.observe(frame[0], after_ns=after_ns, observed_ns=(now_ms or ms) * 1_000_000)
+
+    assert not observe(1000)
+    assert not observe(1150)
+    assert observe(1300)
+    resume = 1400
+    if interruption == "gap":
+        resume = 1501
+    elif interruption == "stale":
+        assert not observe(1300, now_ms=1500)
+        resume = 1501
+    elif interruption == "recovered_crc":
+        after_ns = 1_350_000_000  # CRC and recovery both happened between controller polls.
+    else:
+        stamp = {"zero_stamp": 0, "future_stamp": 1401, "regressed_stamp": 1299}.get(interruption, 1350)
+        frame["overcurrent"] = interruption == "overcurrent"
+        frame["overcurrent_joint_mask"][0, -1] = interruption == "joint_warning"
+        if interruption == "nonfinite":
+            frame["qpos"][0, -1] = np.nan
+        assert not observe(stamp, now_ms=1350)
+        frame["overcurrent"] = frame["overcurrent_joint_mask"] = False
+        frame["qpos"] = 0
+    assert not observe(resume)
+    assert not observe(resume + 150)
+    assert not observe(resume + 299)
+    assert observe(resume + 300)
 
 
 @pytest.mark.parametrize("hand_enabled", [True, False])
@@ -115,6 +177,104 @@ def test_fixed_home_configuration_checked_before_connection():
     box = StaticCollisionBox(size_xyz_m=(0.1, 0.0, 0.1))
     with pytest.raises(ValueError, match="size"):
         validate_robot_config(replace(cfg, environment=replace(cfg.environment, static_boxes=(box,))))
+
+
+@pytest.mark.parametrize("interruption,settled_tick", [
+    ("clean", 6), ("crc", 9), ("write_warning", 9), ("read_warning", 9),
+])
+def test_hand_home_requires_new_window_and_excludes_first_query_latency(monkeypatch, interruption, settled_tick):
+    from dexmani_real.robot.home import home_hand
+
+    cfg = RealConfig().hand
+    frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    frame["qpos"] = cfg.home_qpos_rad
+    now = 1_000_000_000
+    tick = -1
+    writes = []
+
+    def read():
+        nonlocal now, tick
+        tick += 1
+        assert tick <= settled_tick
+        stamp = 1_000_000_000 + tick * 75_000_000
+        frame["timestamp_ns"] = stamp
+        frame["overcurrent"] = interruption == "read_warning" and tick == 3
+        now = stamp + 20_000_000  # 20 ms from query start to receipt.
+        if interruption == "crc" and tick == 4:
+            robot.hand_feedback_after_ns = stamp - 1
+        return frame
+
+    def submit(**kwargs):
+        writes.append(tick)
+        return interruption == "write_warning" and tick == 2
+
+    monkeypatch.setattr("time.monotonic_ns", lambda: now)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    robot = SimpleNamespace(hand_config=cfg, hand_home_qpos=cfg.home_qpos_rad, hand_feedback_after_ns=0,
+                            read_hand=read, send_hand_home=submit)
+    np.testing.assert_array_equal(home_hand(robot, lambda: None), cfg.home_qpos_rad)
+    assert tick == settled_tick and len(writes) == len(set(writes))
+
+
+@pytest.mark.parametrize("read_warning,expected_writes", [(True, 2), (False, 3)])
+def test_hand_home_aborts_on_three_distinct_overcurrent_cycles(monkeypatch, read_warning, expected_writes):
+    from dexmani_real.robot.home import home_hand
+
+    cfg = RealConfig().hand
+    frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    frame["qpos"] = cfg.home_qpos_rad
+    frame["overcurrent"] = read_warning
+    now = 1_000_000_000
+    writes = []
+
+    def read():
+        nonlocal now
+        now += 50_000_000
+        frame["timestamp_ns"] = now
+        return frame
+
+    def submit(**kwargs):
+        writes.append(now)
+        return True  # 同一周期的读、写告警只计一次。
+
+    monkeypatch.setattr("time.monotonic_ns", lambda: now)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    robot = SimpleNamespace(hand_config=cfg, hand_home_qpos=cfg.home_qpos_rad, hand_feedback_after_ns=0,
+                            read_hand=read, send_hand_home=submit)
+    with pytest.raises(XHandError, match="consecutive=3"):
+        home_hand(robot, lambda: None)
+    assert now == 1_150_000_000 and len(writes) == expected_writes
+
+
+@pytest.mark.parametrize("code", [0, OVERCURRENT_WARNING_CODE, None])
+def test_xhand_diagnostic_hold_reports_sdk_reply_and_rejects_stale_feedback(monkeypatch, caplog, code):
+    from dexmani_real.robot.commands import FeedbackUnavailable
+    from scripts.tools.control_xhand import XHandDiagnostic
+
+    owner = XHandDiagnostic(RealConfig().hand)
+    sample = np.zeros(1, dtype=HAND_STATE_DTYPE)
+    sample["timestamp_ns"] = 0 if code is None else 1_000_000_000
+    monkeypatch.setattr("time.monotonic_ns", lambda: 1_000_000_000)
+    monkeypatch.setattr(owner, "get_state", lambda: sample)
+
+    def rpc(*args, **kwargs):
+        assert code is not None
+        return code
+
+    monkeypatch.setattr(owner, "_rpc", rpc)
+    owner.hold_required = True
+    try:
+        if code is None:
+            with pytest.raises(FeedbackUnavailable):
+                owner.stop_action()
+            assert owner.hold_required
+        else:
+            owner.stop_action()
+            assert not owner.hold_required
+            if code:
+                assert "overcurrent warning" in caplog.text
+    finally:
+        owner.disconnect()
 
 
 def test_home_rejects_collision_between_clear_endpoints():

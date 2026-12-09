@@ -101,33 +101,31 @@ def resolve_fields(fields, episodes):
     return tuple(name for name in FIELD_INPUTS if name in selected)
 
 
-def export_camera(reader, fields):
-    """读取所选字段需要的相机参数，并为图像输出初始化映射。"""
+def prepare_camera(reader, fields):
+    """先校验 Raw 相机参数，再构造所选图像映射与特征。"""
     names = set(fields)
     matrix = transform = None
     snapshot = None
-    image_maps = None
-    if names & {"rgb", "depth", "point_cloud"}:
-        snapshot = reader.read_camera(
-            include_depth=bool(names & {"depth", "point_cloud"}),
-            include_extrinsics=bool(names & {"camera_extrinsic", "point_cloud"}),
-        )
-        if names & {"point_cloud", "camera_extrinsic"} and snapshot.T_xarm_base_from_color is None:
-            raise ValueError("point_cloud/camera_extrinsic require camera extrinsics")
-        if names & {"rgb", "depth"}:
-            image_maps = init_undistort_maps(snapshot.color)
-        else:
-            # 在 Raw 输入边界拒绝不支持的畸变，点云算子故障仍直接传播。
+    with raw_input():
+        if names & {"rgb", "depth", "point_cloud"}:
+            needs_extrinsics = bool(names & {"camera_extrinsic", "point_cloud"})
+            snapshot = reader.read_camera(
+                include_depth=bool(names & {"depth", "point_cloud"}), include_extrinsics=needs_extrinsics,
+            )
+            if needs_extrinsics and snapshot.T_xarm_base_from_color is None:
+                raise ValueError("point_cloud/camera_extrinsic require camera extrinsics")
             validate_distortion_model(snapshot.color.distortion_model)
-    if "camera_intrinsic" in names:
-        if snapshot is not None:
-            matrix = snapshot.color.matrix()
-        else:
+        if "camera_intrinsic" in names and snapshot is None:
             matrix = parse_camera_matrix(reader.meta["camera_color_intrinsics"])
-    if "camera_extrinsic" in names:
-        transform = snapshot.T_xarm_base_from_color if snapshot is not None else decode_camera_extrinsic(reader.meta)
-    parameters = camera_features(intrinsic=matrix, base_from_color=transform)
-    return {"snapshot": snapshot, "image_maps": image_maps, "parameters": parameters}
+        if "camera_extrinsic" in names:
+            transform = snapshot.T_xarm_base_from_color if snapshot is not None else decode_camera_extrinsic(reader.meta)
+    if "camera_intrinsic" in names and snapshot is not None:
+        matrix = snapshot.color.matrix()
+    return {
+        "snapshot": snapshot,
+        "image_maps": init_undistort_maps(snapshot.color) if names & {"rgb", "depth"} else None,
+        "parameters": camera_features(intrinsic=matrix, base_from_color=transform),
+    }
 
 
 def canonical_array_specs(fields, processing, camera):
@@ -289,7 +287,8 @@ def raw_input():
 def prepare_raw(reader, fields, clocks, *, include_actions):
     """按导出字段校验来源时钟、动作段首和相机参数。"""
     with raw_input():
-        validate_task_label(reader.meta["task_label"])
+        task_label = reader.meta["task_label"]
+        validate_task_label(task_label)
         if reader.num_frames <= 0:
             raise RawDataError("episode contains no rows")
         boundaries = np.r_[reader.segment_starts, reader.num_frames]
@@ -299,7 +298,8 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
             missing = starts[timing["action_arm_publish_ns"][starts] == 0]
             if missing.size:
                 raise RawDataError(f"Raw actions require a complete joint target at segment start row {missing[0]}")
-        return export_camera(reader, fields), timing, boundaries, reader.control_hz
+        hz = reader.control_hz
+    return prepare_camera(reader, fields), timing, boundaries, hz, task_label
 
 
 def export_zarr(
@@ -352,7 +352,7 @@ def export_zarr(
                             invalid = np.flatnonzero(~annotations["object_valid"][:].all(axis=1))
                             if invalid.size:
                                 raise RawDataError(f"HOI contains invalid rows: first at {invalid[0]}")
-                    camera, timing, boundaries, hz = prepare_raw(
+                    camera, timing, boundaries, hz, task_label = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
                     specs = canonical_array_specs(fields, processing, camera)
@@ -360,10 +360,10 @@ def export_zarr(
                     if not ends:
                         root, arrays = create_store(
                             zarr.DirectoryStore(str(staging)), camera,
-                            specs=specs, control_hz=hz, task_name=reader.meta["task_label"],
+                            specs=specs, control_hz=hz, task_name=task_label,
                         )
                     else:
-                        if reader.meta["task_label"] != root.attrs["task_name"] or not np.isclose(
+                        if task_label != root.attrs["task_name"] or not np.isclose(
                             1 / hz, root.attrs["dt"], rtol=1e-6, atol=0,
                         ):
                             raise RawDataError("task_label or dt mismatch")

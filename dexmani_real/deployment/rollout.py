@@ -115,6 +115,7 @@ class Rollout:
         self.ik_reference: IKReference | None = None
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
         self.next_hold_ns = 0
+        self.hand_hold_ns = 0  # 最近一次保持调用成功返回后的主机时间，包括恢复策略期间的刷新。
         self.hand_hold_pending = False
         self.retired_deadline_ns: int | None = None  # 已失效但尚未回收的预测的原始截止时间。
         self.prediction_durations_ns: list[int] = []
@@ -562,7 +563,9 @@ class Rollout:
             self.hand_hold_pending = True
         elif self.hand_hold_pending:
             self.hand_hold_pending = not self.robot.hold_hand(check_abort=self.check_motion)
-            if self.hand_hold_pending and not self.robot.hand_feedback_pending:
+            if not self.hand_hold_pending:
+                self.hand_hold_ns = time.monotonic_ns()
+            elif not self.robot.hand_feedback_pending:
                 raise FeedbackUnavailable("XHand position hold not confirmed")
 
     def step(self):

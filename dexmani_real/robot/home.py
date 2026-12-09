@@ -20,10 +20,7 @@ from dexmani_real.robot.model import (
     PositionLimitError,
     arm_reference_from_feedback,
 )
-from dexmani_real.robot.xarm7.protocol import (
-    HOME_POSITION_TOLERANCE_RAD,
-    STANDSTILL_DWELL_S,
-)
+from dexmani_real.robot.xarm7.protocol import HOME_POSITION_TOLERANCE_RAD
 from dexmani_real.robot.xarm7.trajectory import (
     calculate_home_trajectory,
     validate_extrema,
@@ -33,13 +30,16 @@ from dexmani_real.robot.xhand.driver import (
     OVERCURRENT_WARNING_CODE,
     XHandError,
 )
+from dexmani_real.robot.xhand.standstill import (
+    HAND_HOLD_TOLERANCE_RAD,
+    HAND_STABLE_SAMPLES,
+    HandStandstillTracker,
+)
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
 ARM_HOME_TIMEOUT_S = 60.0
 HAND_HOME_TIMEOUT_S = 10.0
-HAND_HOLD_TOLERANCE_RAD = 0.02
-HOME_CONSECUTIVE_SAMPLES = 3
 HOME_OVERCURRENT_CONSECUTIVE_CYCLES = 3
 
 
@@ -112,24 +112,22 @@ def home_hand(robot, check) -> np.ndarray:
     deadline = time.monotonic_ns() + int(HAND_HOME_TIMEOUT_S * 1e9)
     target = robot.hand_home_qpos
     tolerance = np.deg2rad(cfg.home_tolerance_deg)
-    dwell_ns = round(STANDSTILL_DWELL_S * 1e9)
-    anchor = None
-    stable_since_ns = 0
+    tracker = HandStandstillTracker(cfg)
     last = 0
-    consecutive = 0
     overcurrent_consecutive = 0
-    submitted = False
+    first_home_ns: int | None = None
     while True:
         check()
         if time.monotonic_ns() >= deadline:
             raise HomeTimeout("hand HOME position and standstill not confirmed")
         sample = _hand_sample(robot)
-        if time.monotonic_ns() >= deadline:
+        observed_ns = time.monotonic_ns()
+        if observed_ns >= deadline:
             raise HomeTimeout("hand HOME feedback exceeded deadline")
         stamp = int(sample["timestamp_ns"])
-        if robot.hand_feedback_pending:
-            anchor = None
-            consecutive = 0
+        after_ns = robot.hand_feedback_after_ns
+        if stamp <= after_ns or stamp < last:
+            tracker.reset()
         elif stamp > last:
             read_warning = bool(sample["overcurrent"])
             write_warning = False
@@ -138,32 +136,24 @@ def home_hand(robot, check) -> np.ndarray:
                 read_warning
                 and overcurrent_consecutive + 1 >= HOME_OVERCURRENT_CONSECUTIVE_CYCLES
             )
-            q = sample["qpos"]
-            if submitted and not read_warning and np.max(np.abs(q - target)) <= tolerance:
-                if (
-                    anchor is None
-                    or not sample_is_fresh(last, cfg.feedback_max_age_s, stamp)
-                    or np.max(np.abs(q - anchor)) > HAND_HOLD_TOLERANCE_RAD
-                ):
-                    anchor = q.copy()
-                    stable_since_ns = time.monotonic_ns()
-                    consecutive = 0
-                consecutive += 1
-                if consecutive >= HOME_CONSECUTIVE_SAMPLES and stamp - stable_since_ns >= dwell_ns:
-                    return anchor
+            if first_home_ns is not None and np.max(np.abs(sample["qpos"] - target)) <= tolerance:
+                if tracker.observe(sample, after_ns=max(after_ns, first_home_ns),
+                                   observed_ns=observed_ns, dwell_from_receipt=True):
+                    assert tracker.anchor is not None
+                    return tracker.anchor
             else:
-                anchor = None
-                consecutive = 0
-            if consecutive < HOME_CONSECUTIVE_SAMPLES and not abort_before_send:
+                tracker.reset()
+            if tracker.samples < HAND_STABLE_SAMPLES and not abort_before_send:
                 write_warning = robot.send_hand_home(
                     feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check,
                 )
-                submitted = not write_warning
+                if write_warning:
+                    tracker.reset()
+                    first_home_ns = None
+                elif first_home_ns is None:
+                    first_home_ns = time.monotonic_ns()
             warned = read_warning or write_warning
             overcurrent_consecutive = overcurrent_consecutive + 1 if warned else 0
-            if warned:
-                anchor = None
-                consecutive = 0
             if overcurrent_consecutive >= HOME_OVERCURRENT_CONSECUTIVE_CYCLES:
                 source = "read" if read_warning else "send"
                 joints = np.flatnonzero(sample["overcurrent_joint_mask"]).tolist()

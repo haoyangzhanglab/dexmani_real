@@ -148,8 +148,8 @@ def test_joint_policy_rejects_out_of_bounds_start_before_motion():
     assert session.motion.stop_signal.is_set() and session.motion.accepts_operations
 
 
-@pytest.mark.parametrize("interruption", ["recorder", "hoi"])
-def test_dagger_return_keeps_hold_until_new_standstill_feedback(tmp_path, monkeypatch, interruption):
+@pytest.fixture
+def dagger_trial(tmp_path, monkeypatch):
     from dataclasses import replace
     from multiprocessing import get_context
 
@@ -157,62 +157,101 @@ def test_dagger_return_keeps_hold_until_new_standstill_feedback(tmp_path, monkey
     from dexmani_real.deployment.dagger import DaggerRollout
     from dexmani_real.deployment.policy_inputs import ObservationBuilder
     from dexmani_real.ipc.sensors import SensorChannels
+    from dexmani_real.robot.commands import HandWrite, RobotCommand
+    from dexmani_real.robot.system import Robot
     from dexmani_real.runtime.state import SessionState
 
-    now_ns = 1_000_000_000
-    monkeypatch.setattr("time.monotonic_ns", lambda: now_ns)
+    clock = SimpleNamespace(ns=1_000_000_000)
+    monkeypatch.setattr("time.monotonic_ns", lambda: clock.ns)
     execution = ExecutionConfig(control_dt_s=0.05, action_steps=2, prefetch_steps=1, hoi_max_age_s=0.04)
     runtime = replace(RealConfig(), execution=execution)
     session = SessionState()
     info = SimpleNamespace(n_obs_steps=2, future_steps=5, observation_fields=("joint_state", "object_pointcloud"))
-    channels = SensorChannels(get_context("spawn"), camera=replace(runtime.camera, width=16, height=16), hoi=True)
-    channels.hoi_request.write(episode_id=1, after_ns=now_ns, after_sequence=0)
+    channels = SensorChannels(get_context("spawn"), camera=replace(runtime.camera, width=16, height=16), hoi=True, vr=True)
+    channels.hoi_request.write(episode_id=1, after_ns=clock.ns, after_sequence=0)
     arm = np.zeros(1, dtype=ARM_STATE_DTYPE)
     hand = np.zeros(1, dtype=HAND_STATE_DTYPE)
-    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns - 1
-    state = SimpleNamespace(arm=arm, hand=hand)
+    arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns - 1
     holds = []
 
-    def submit(command, **kwargs):
-        assert command.arm_hold
-        holds.append("arm")
-        return SimpleNamespace(arm_published_ns=now_ns)
+    def submit_arm(command, **kwargs):
+        if command.arm_hold:
+            holds.append("arm")
+        return clock.ns
 
-    def hold_hand(**kwargs):
+    def hold_hand(sample, *, writes, **kwargs):
         holds.append("hand")
-        return True
+        writes.append(HandWrite(clock.ns, robot.hand.hold_code))
+        return robot.hand.hold_code
 
     def publish_vision():
-        seq = channels.camera_ring.write(timestamp_ns=now_ns, rgb=0, depth=0)
-        channels.hoi_ring.write(episode_id=1, timestamp_ns=now_ns, source_camera_sequence=seq, object_pointcloud=0)
+        seq = channels.camera_ring.write(timestamp_ns=clock.ns, rgb=0, depth=0)
+        channels.hoi_ring.write(episode_id=1, timestamp_ns=clock.ns, source_camera_sequence=seq, object_pointcloud=0)
+        channels.vr_ring.write(
+            wrist_pos=0, wrist_quat_wxyz=[1, 0, 0, 0], landmarks=0, recv_ts_ns=clock.ns,
+            wrist_recv_ts_ns=clock.ns, landmarks_recv_ts_ns=clock.ns, wrist_sequence_id=seq,
+            landmarks_sequence_id=seq, connection_epoch=channels.vr_connection_epoch.value,
+        )
 
-    robot = SimpleNamespace(read_state=lambda: state, send_action=submit, hold_hand=hold_hand,
-                            hand_feedback_pending=False, hand_config=runtime.hand)
+    robot = Robot(runtime.arm, runtime.hand, motion=session.motion)
+    robot.connected = True
+    robot.arm = SimpleNamespace(is_connected=True, check_error=lambda: None, snapshot=lambda: arm, submit=submit_arm)
+
+    def read_hand():
+        robot.hand.feedback_timestamp_ns = int(hand["timestamp_ns"][0])
+        return hand.copy()
+
+    robot.hand = SimpleNamespace(
+        latest_feedback=read_hand, hold=hold_hand, hold_code=0, last_read_crc_ns=0,
+        feedback_timestamp_ns=clock.ns - 1, hold_feedback_max_age_s=0.1, is_connected=True, check_error=lambda: None,
+        submit=lambda q, *, writes, **kwargs: writes.append(HandWrite(clock.ns, 0)),
+    )
+    target = RobotCommand(runtime.arm.home_qpos, runtime.hand.home_qpos_rad)
+    controller = SimpleNamespace(
+        config=runtime.teleop, clear=lambda: None, reset=lambda *args, **kwargs: None, commit=lambda *args: None,
+        hand_retargeter=SimpleNamespace(anchor_step=lambda *args, **kwargs: np.zeros(12)),
+        compute_target=lambda *args, **kwargs: SimpleNamespace(command=target),
+    )
     rollout = DaggerRollout(session, runtime, info, episode_cancel_epoch=session.motion.cancel_epoch,
                             robot=robot, observations=ObservationBuilder(info, runtime),
                             sensors=SimpleNamespace(channels=channels), solver=None,
                             model=SimpleNamespace(future=None, poll=lambda: None), max_duration_s=None, index=1,
                             output_dir=tmp_path, record_raw=True, effective_parameters={},
-                            controller=SimpleNamespace(config=runtime.teleop, clear=lambda: None))
+                            controller=controller)
     recorder = EpisodeRecorder(tmp_path, control_hz=20, hand=None)
     recorder.pending_segment_start = False
     rollout.recording.recorder = recorder
-    rollout.scheduler.started_ns = now_ns
+    rollout.scheduler.started_ns = clock.ns
+    return rollout, clock, arm, hand, holds, publish_vision
+
+
+@pytest.mark.parametrize("interruption", ["recorder", "hoi"])
+def test_dagger_return_keeps_hold_until_new_standstill_feedback(dagger_trial, interruption):
+    rollout, clock, arm, hand, holds, publish_vision = dagger_trial
+    recorder = rollout.recording.recorder
     rollout.phase = "EXPERT"
-    rollout.expert_deadline_ns = now_ns + 1_000_000_000
+    rollout.expert_deadline_ns = clock.ns + 1_000_000_000
     rollout.toggle()
     assert holds == ["arm", "hand"] and recorder.pending_segment_start
     rollout.step()
     assert rollout.phase == "RETURN_PENDING"
-    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
+    arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
     rollout.step()
     rollout.step()  # 重读同一帧也不能确认物理停稳。
     assert rollout.phase == "RETURN_PENDING" and holds == ["arm", "hand"]
 
+    # Acknowledged hold and a settled arm, with one finger still moving.
+    for _ in range(8):
+        clock.ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
+        hand["qpos"][0, 1] += 0.03
+        rollout.step()
+        assert rollout.phase == "RETURN_PENDING"
+
     rollout.model.future = object()
     for _ in range(8):
-        now_ns += rollout.scheduler.dt_ns
-        arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
+        clock.ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
         rollout.step()
     assert rollout.phase == "RETURN_PENDING"
     rollout.model.future = None
@@ -228,12 +267,82 @@ def test_dagger_return_keeps_hold_until_new_standstill_feedback(tmp_path, monkey
         return
 
     # 首条策略动作提交前 HOI 过期。视觉恢复后仍需重新保持并确认停稳。
-    now_ns += rollout.scheduler.dt_ns
-    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
+    clock.ns += rollout.scheduler.dt_ns
+    arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
     rollout.step()
     assert (rollout.phase, rollout.state) == ("RETURN_PENDING", "HOI_HOLD")
     publish_vision()
     rollout.step()
     rollout.step()
     assert (rollout.phase, rollout.state) == ("RETURN_PENDING", "RESUMING")
-    assert rollout.hold_ns == now_ns
+    assert rollout.hold_ns == clock.ns
+
+
+@pytest.mark.parametrize("warned_hold", [False, True])
+def test_dagger_takeover_requires_stability_after_latest_confirmed_hand_hold(dagger_trial, warned_hold):
+    from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
+
+    rollout, clock, arm, hand, holds, publish_vision = dagger_trial
+    start = clock.ns
+    if warned_hold:
+        rollout.robot.hand.hold_code = OVERCURRENT_WARNING_CODE
+    rollout.toggle()
+    assert holds == ["arm", "hand"]
+    # After a warning, even a stationary hand waits for a clean hold at the scheduled refresh.
+    # Otherwise the hand moves until 0.70 s, then becomes quiet just before that refresh.
+    rollout.robot.hand.hold_code = 0
+    for tick in range(1, 28):
+        clock.ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
+        if not warned_hold and tick <= 14:
+            hand["qpos"][0, 1] += 0.03
+        publish_vision()
+        rollout.step()
+        if tick < 27:
+            assert rollout.phase == "TAKEOVER_PENDING"
+            assert rollout.hold_ns == start
+        if tick == 20:
+            assert holds == ["arm", "hand"] * 2 and rollout.hand_hold_ns == clock.ns
+    # The first post-refresh query is at 1.05 s. It has a full dwell at 1.35 s.
+    assert rollout.phase == "EXPERT" and rollout.recording.recorder.queue.qsize() == 1
+
+
+def test_dagger_takeover_restarts_dwell_after_crc_between_polls(dagger_trial):
+    rollout, clock, arm, hand, holds, publish_vision = dagger_trial
+    rollout.toggle()
+    for tick in range(1, 12):
+        clock.ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
+        if tick == 5:
+            rollout.robot.hand.last_read_crc_ns = clock.ns - 1
+        rollout.robot.service_feedback()
+        publish_vision()
+        rollout.step()
+        if tick < 11:
+            assert rollout.phase == "TAKEOVER_PENDING"
+    assert rollout.phase == "EXPERT" and holds == ["arm", "hand"]
+
+
+def test_dagger_return_refresh_retires_prediction_without_submitting_hold_twice(dagger_trial):
+    rollout, clock, arm, hand, holds, publish_vision = dagger_trial
+    rollout.phase = "EXPERT"
+    rollout.expert_deadline_ns = clock.ns + 1_000_000_000
+    rollout.toggle()
+    first_hold = rollout.hold_ns
+    rollout.model.future = object()
+
+    def predict(*args, **kwargs):
+        rollout.model.future = object()
+
+    rollout.model.predict = predict
+    for tick in range(1, 21):
+        clock.ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = clock.ns
+        publish_vision()
+        if tick == 18:
+            rollout.model.future = None
+        rollout.step()
+        if tick == 19:
+            assert rollout.phase == "POLICY" and rollout.scheduler.query is not None
+    assert rollout.phase == "RETURN_PENDING" and rollout.retired_deadline_ns is not None
+    assert rollout.hold_ns == first_hold and holds == ["arm", "hand"] * 2

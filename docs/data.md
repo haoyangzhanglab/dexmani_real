@@ -12,7 +12,7 @@ Raw 保存一次录制中的观测和已提交目标。Zarr 将 Raw 转成训练
 | 策略评估（`policy_rollout`） | 从每段第一次完整提交起记录观测。段内没有新提交的行，动作字段记为 NaN。 |
 | DAgger（`dagger_intervention`） | 人工接管期间完整提交的臂手目标、对应观测和原始 VR 输入。 |
 
-实测关节状态与动作目标分别保存。xArm 的动作时间是目标发布时间，XHand 的动作时间是 SDK 成功写入的回执时间。实际到达位置由反馈记录。各设备保留各自的来源时间，Raw 相机帧与策略使用的派生视觉特征可能来自不同帧。
+实测关节状态与动作目标分别保存。xArm 的动作时间是目标发布时间，XHand 的动作时间是主机收到 SDK 写入回执的时间，包含已确认但带过流告警的写入。实际到达位置由反馈记录。各设备保留各自的来源时间，Raw 相机帧与策略使用的派生视觉特征可能来自不同帧。
 
 Raw 保留 RealSense SDK 的畸变模型名称。图像矫正、点云反投影和相机标定支持 `distortion.none` 和 `distortion.brown_conrady`。
 
@@ -27,7 +27,8 @@ python scripts/export_zarr.py episodes/my_task \
 
 - `joint_state` 使用实测关节状态。`action` 和 `action_ee` 来自已提交的臂手目标。每段首行须有完整目标，后续无新提交的行沿用本段最近目标。
 - `object_pointcloud` 依赖 `hoi.h5`，`hand_pointcloud` 由实测臂手关节生成。省略 `--fields` 时默认选取全部字段，任一输入缺少 `hoi.h5` 时自动排除 `object_pointcloud`。
-- 所选字段校验失败时，导出会拒绝整条源 Raw，原因记录在 `rejected_episodes`。用 Zarr 的 `meta/episode_ends` 划分训练轨迹。
+- 所选字段的输入损坏或校验失败时，导出会回滚这条 Raw 的所有行，在 `rejected_episodes` 记录原因，并继续处理后续 Raw。特征计算异常、系统 I/O 错误或 Zarr 写入失败会中止整次导出。仅成功完成的导出会发布到目标路径。
+- 用 Zarr 的 `meta/episode_ends` 划分训练轨迹。
 - 导出物体点云时，每条 Raw 的标注必须与首条成功导出的 Raw 使用同一份模板。导出会核对物体名称、分段和点序。
 
 ## 检查与真机回放

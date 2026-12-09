@@ -19,6 +19,7 @@ from dexmani_real.robot.commands import (
     RobotError,
 )
 from dexmani_real.robot.model import validate_arm_target, validate_hand_target
+from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.timing import (
     INITIAL_STATE_TIMEOUT_S,
@@ -71,6 +72,7 @@ class Robot:
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
         self._unconfirmed_hand_write_ns = 0
+        self.hand_hold_overcurrent = False
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
 
     def check_health(self) -> None:
@@ -154,10 +156,12 @@ class Robot:
     def hand_feedback_pending(self) -> bool:
         """读 CRC 尚未恢复，或写入结果未明确后尚无有效关节反馈。"""
         hand = self.hand
-        return hand is not None and self._hand_feedback_pending(hand, hand.feedback_timestamp_ns)
+        return hand is not None and hand.feedback_timestamp_ns <= self.hand_feedback_after_ns
 
-    def _hand_feedback_pending(self, hand: XHandProcess, stamp: int) -> bool:
-        return stamp <= max(hand.last_read_crc_ns, self._unconfirmed_hand_write_ns)
+    @property
+    def hand_feedback_after_ns(self) -> int:
+        """Valid position queries must start after the last CRC or unconfirmed write."""
+        return max(self.hand.last_read_crc_ns if self.hand is not None else 0, self._unconfirmed_hand_write_ns)
 
     def read_state(self) -> RobotState:
         """消费来源时间不变的反馈缓存，不执行硬件查询。"""
@@ -268,7 +272,7 @@ class Robot:
             validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
             attempt.stage = "hand_feedback"
             stamp = self.hand.feedback_timestamp_ns
-            if self._hand_feedback_pending(self.hand, stamp):
+            if stamp <= self.hand_feedback_after_ns:
                 raise FeedbackUnavailable("fresh XHand feedback pending after CRC or unconfirmed submission")
             attempt.hand_feedback_timestamp_ns = stamp
             try:
@@ -335,13 +339,11 @@ class Robot:
             raise RobotError("hand device unavailable")
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
         check_abort()
-        if self._hand_feedback_pending(self.hand, feedback_timestamp_ns):
+        if feedback_timestamp_ns <= self.hand_feedback_after_ns:
             raise FeedbackUnavailable("HOME requires fresh XHand feedback after CRC or unconfirmed submission")
         feedback_deadline_ns = self._hand_feedback_deadline_ns(feedback_timestamp_ns)
         if time.monotonic_ns() >= deadline_ns:
             raise HomeTimeout("hand HOME budget exhausted before submission")
-        from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
-
         tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in self.hand_config.tor_max)
         with self._hand_submission(tor_max) as writes:
             code = self.hand.send_position(
@@ -352,7 +354,7 @@ class Robot:
         return code == OVERCURRENT_WARNING_CODE
 
     def hold_hand(self, *, check_abort=None) -> bool:
-        """使用最近可信的反馈保持位置，必要时刷新一次。"""
+        """返回 SDK 是否确认保持。仅无告警的回执可开始停稳观测。"""
         if self.hand is None:
             return False
         tor_max = self._hand_hold_tor_max or self.hand_config.tor_max
@@ -360,16 +362,18 @@ class Robot:
         sample = self.hand.latest_feedback()[0]
         stamp = int(sample["timestamp_ns"])
         age = self.hand.hold_feedback_max_age_s
-        if self._hand_feedback_pending(self.hand, stamp) or not sample_is_fresh(stamp, age, time.monotonic_ns()):
+        if stamp <= self.hand_feedback_after_ns or not sample_is_fresh(stamp, age, time.monotonic_ns()):
             frame = self.hand.get_state(deadline_ns=time.monotonic_ns() + int(age * 1e9), check_abort=check_abort)
-            if frame is None or self._hand_feedback_pending(self.hand, int(frame["timestamp_ns"][0])):
+            if frame is None or int(frame["timestamp_ns"][0]) <= self.hand_feedback_after_ns:
                 return False
             sample = frame[0]
         with self._hand_submission(tor_max) as writes:
-            confirmed = self.hand.hold(sample, tor_max=tor_max, check_abort=check_abort, writes=writes)
-        if confirmed:
-            self._hand_hold_tor_max = None
-        return confirmed
+            code = self.hand.hold(sample, tor_max=tor_max, check_abort=check_abort, writes=writes)
+        if code is None:
+            return False
+        self._hand_hold_tor_max = None
+        self.hand_hold_overcurrent = code == OVERCURRENT_WARNING_CODE
+        return True
 
     @staticmethod
     def _raise_stop_errors(errors: list[tuple[str, BaseException]]) -> None:
