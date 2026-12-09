@@ -6,7 +6,6 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -14,14 +13,16 @@ from typing import TYPE_CHECKING, Literal
 
 from dexmani_real.data.raw import camera_metadata
 from dexmani_real.data.raw_writer import RawWriter
-from dexmani_real.robot.commands import CommandSubmission, RobotCommand
-from dexmani_real.runtime.observation import Observation
 from dexmani_real.utils.io import publish, write_json
 from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     from dexmani_real.geometry.camera import CameraSnapshot
+    from dexmani_real.robot.commands import CommandSubmission, RobotCommand
     from dexmani_real.robot.xhand.process import XHandProcess
+    from dexmani_real.runtime.observation import Observation
 
 CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 
@@ -223,7 +224,7 @@ class EpisodeRecorder:
             try:
                 self.thread.start()
             except Exception:
-                # start 被 Ctrl+C 打断时，后台线程可能已经启动，须等清理完成。
+                # 普通启动错误没有 writer。KeyboardInterrupt 可能发生在线程启动后，保留句柄。
                 self.thread = None
                 raise
         except BaseException as exc:

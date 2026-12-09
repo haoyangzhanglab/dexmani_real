@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from fractions import Fraction
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.robot.model import (
     ARM_JOINT_SHAPE,
@@ -19,7 +17,10 @@ from dexmani_real.robot.model import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from dexmani_real.config.real import RealConfig
+    from dexmani_real.geometry.camera import CameraSnapshot
 
 
 class RawDataError(ValueError):

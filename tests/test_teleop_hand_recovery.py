@@ -30,11 +30,17 @@ from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES
 from dexmani_real.teleop.vr import VRController, VRTarget
 
 
-def test_landmark_filter_uses_only_committed_packets_and_restarts_after_a_gap():
+@pytest.fixture
+def hand_landmarks():
     points = np.zeros((21, 3))
-    for finger, chain in enumerate(FINGER_CHAINS):
-        points[chain, 0] = (finger - 2) * 0.020
-        points[chain, 1] = 0.05 + np.arange(4) * 0.024
+    points[FINGER_CHAINS, 0] = 0.02 * np.arange(-2, 3)[:, None]
+    points[FINGER_CHAINS, 1] = 0.05 + 0.024 * np.arange(4)
+    points[FINGER_CHAINS[0], 0] -= 0.01 * np.arange(4)
+    return points
+
+
+def test_landmark_filter_uses_only_committed_packets_and_restarts_after_a_gap(hand_landmarks):
+    points = hand_landmarks
     lengths = hand_lengths(points)
     calibration = HandCalibration(lengths[:15].reshape(5, 3), lengths[15])
     config = HandRetargetingConfig()
@@ -63,6 +69,35 @@ def test_landmark_filter_uses_only_committed_packets_and_restarts_after_a_gap():
     assert not np.allclose(at_limit.landmarks, fresh.landmarks)
     restarted = tracker.propose(changed, calibration, timestamp_ns=candidate.timestamp_ns + 500_000_001, sequence_id=3)
     np.testing.assert_array_equal(restarted.landmarks, fresh.landmarks)
+
+
+@pytest.mark.parametrize("tau_s", [0.02 / np.log(4.0), 0.0], ids=["smoothed", "unsmoothed"])
+def test_hand_retargeter_smoothing_at_joint_limits(tau_s, hand_landmarks):
+    from dexmani_real.teleop.retargeting.solver import HandRetargeter
+
+    hand = RealConfig().hand
+    config = HandRetargetingConfig(smoothing_tau_s=tau_s)
+    retargeter = HandRetargeter(config, hand)
+    retargeter.calibrate(np.tile(hand_lengths(hand_landmarks), (config.calibration_samples, 1)))
+
+    lower, upper = np.array(hand.qpos_min_rad), np.array(hand.qpos_max_rad)
+    at_lower = np.arange(len(lower)) % 2 == 0
+    previous = np.where(at_lower, lower + 0.01, upper - 0.01)
+    solution = np.where(at_lower, lower, upper)
+    retargeter.reset(previous, timestamp_ns=1)
+    retargeter.optimizer = Mock()
+    retargeter.optimizer.optimize.return_value = solution
+    retargeter.optimizer.last_optimum_value.return_value = 0.0
+
+    result, error, _ = retargeter.propose_target(
+        hand_landmarks, timestamp_ns=20_000_001, filter_timestamp_ns=20_000_001, sequence_id=1,
+    )
+    assert error is None
+    assert np.all((lower <= result) & (result <= upper))
+    if tau_s == 0:
+        np.testing.assert_array_equal(result, solution)
+    else:
+        np.testing.assert_allclose(result, 0.25 * previous + 0.75 * solution, rtol=0, atol=1e-15)
 
 
 def test_vr_commit_uses_the_device_timestamps():
@@ -114,6 +149,7 @@ def teleop(monkeypatch):
             "recv_ts_ns": now, "connection_epoch": 1, "sequence_id": now,
             "wrist_recv_ts_ns": now, "wrist_sequence_id": now, "wrist_quat_wxyz": quat,
             "wrist_pos": np.zeros(3), "landmarks": np.full((21, 3), now),
+            "landmarks_recv_ts_ns": now, "landmarks_sequence_id": now,
         }
         arm = {"timestamp_ns": [now], "qpos": [np.zeros(7)], "qvel": [arm_vel]}
         hand = {"timestamp_ns": [now], "qpos": [np.full(12, now / 1e10)]}

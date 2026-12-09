@@ -6,20 +6,21 @@ import json
 import logging
 import signal
 import time
-from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
-from dexmani_real.runtime.state import MotionAuthority, SessionState
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+    from pathlib import Path
+
     import numpy as np
 
     from dexmani_real.config.sensor import CameraConfig, VRConfig
     from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
     from dexmani_real.geometry.camera import CameraSnapshot
+    from dexmani_real.runtime.state import MotionAuthority, SessionState
 
 logger = logging.getLogger(__name__)
 
@@ -196,10 +197,11 @@ class SensorWorkers:
 
     def shutdown(self, motion: MotionAuthority) -> None:
         """短时退出，必要时终止 sensor；仅保留实际未回收的句柄。"""
-        if self.channels is not None:
-            self.channels.is_running.value = False
-        deadline = time.monotonic() + SENSOR_SHUTDOWN_TIMEOUT_S
         errors: list[tuple[str, BaseException]] = []
+        if self.channels is not None:
+            with motion.cleanup_stage(errors, "sensor_stop"):
+                self.channels.is_running.value = False
+        deadline = time.monotonic() + SENSOR_SHUTDOWN_TIMEOUT_S
 
         def join_worker(process, timeout):
             try:

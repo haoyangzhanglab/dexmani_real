@@ -6,7 +6,6 @@ import logging
 import math
 import multiprocessing as mp
 import time
-from collections.abc import Sequence
 from concurrent.futures import wait
 from dataclasses import asdict
 from pathlib import Path
@@ -67,6 +66,8 @@ from dexmani_real.utils.log import configure_logging, error_detail
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from cordvip_geometry import TrackingConfig
     from dexmani_policy.deployment import PolicyInfo
 
@@ -386,9 +387,7 @@ class PolicySession:
         pending_model_close = None
 
         try:
-            device_errors: list[tuple[str, BaseException]] = []
-            with motion.cleanup_stage(device_errors, "runtime_cleanup"):
-                device_errors.extend(close_runtime(motion, self.robot, sensors=self.sensors, keyboard=self.keyboard))
+            device_errors = close_runtime(motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
             errors.extend(device_errors)
         finally:
             try:

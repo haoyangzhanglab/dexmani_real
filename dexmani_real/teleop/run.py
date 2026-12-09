@@ -221,9 +221,7 @@ def run_teleop(
     finally:
         recording_finishing = loop is not None and loop.recording.recorder is not None
         try:
-            device_errors: list[tuple[str, BaseException]] = []
-            with motion.cleanup_stage(device_errors, "runtime_cleanup"):
-                device_errors.extend(close_runtime(motion, robot, sensors=sensors, keyboard=keyboard))
+            device_errors = close_runtime(motion, robot, sensors=sensors, keyboard=keyboard)
             errors.extend(device_errors)
         finally:
             try:

@@ -1,27 +1,34 @@
 """VR 锚点映射、手部重定向与提交后的位姿平滑。"""
 
+from __future__ import annotations
+
 import time
-from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from importlib.metadata import version
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.teleop import TeleopConfig
 from dexmani_real.control.actions import ActionResult, StartPoseRejected
-from dexmani_real.control.ik import IKReference, IKSolver, prepare_reference
+from dexmani_real.control.ik import IKReference, prepare_reference
 from dexmani_real.geometry.hand import prepare_landmarks
 from dexmani_real.geometry.pose import (
     WXYZ_TO_XYZW,
     XYZW_TO_WXYZ,
     Pose,
 )
-from dexmani_real.robot.commands import CommandSubmission, hand_reference_from_feedback
-from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
+from dexmani_real.robot.commands import hand_reference_from_feedback
 from dexmani_real.utils.timing import optional_diagnostic
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from dexmani_real.config.teleop import TeleopConfig
+    from dexmani_real.control.ik import IKSolver
+    from dexmani_real.robot.commands import CommandSubmission
+    from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
 
 
 @dataclass(frozen=True)

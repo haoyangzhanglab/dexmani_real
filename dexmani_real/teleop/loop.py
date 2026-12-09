@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Sequence
 from dataclasses import asdict
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from dexmani_real.control.actions import StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
@@ -13,7 +13,6 @@ from dexmani_real.data.recorder import (
     EpisodeRecorder,
     format_recording_result,
 )
-from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
@@ -41,6 +40,9 @@ from dexmani_real.teleop.tracking import (
     vr_motion,
 )
 from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
+
+if TYPE_CHECKING:
+    from dexmani_real.geometry.camera import CameraSnapshot
 
 logger = logging.getLogger(__name__)
 

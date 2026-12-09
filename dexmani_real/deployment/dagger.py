@@ -6,7 +6,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import asdict, replace
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
@@ -15,7 +15,6 @@ from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.control.actions import ActionMapper, StartPoseRejected
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.data.raw import robot_recording_parameters
-from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.deployment.session import PolicySession
 from dexmani_real.robot.commands import (
@@ -39,6 +38,9 @@ from dexmani_real.teleop.tracking import (
     vr_motion,
 )
 from dexmani_real.teleop.vr import VRController
+
+if TYPE_CHECKING:
+    from dexmani_real.data.recorder import EpisodeRecorder
 
 logger = logging.getLogger(__name__)
 ANCHOR_STABILITY_RAD = 0.001
@@ -119,7 +121,7 @@ class DaggerRollout(Rollout):
     @property
     def _recorder(self) -> EpisodeRecorder:
         # prepare() 启动 recorder 后才会接纳控制，直至本段结束一直由 TrialRecording 持有。
-        return cast(EpisodeRecorder, self.recording.recorder)
+        return cast("EpisodeRecorder", self.recording.recorder)
 
     def toggle(self):
         if (

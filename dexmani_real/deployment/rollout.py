@@ -7,14 +7,14 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
-from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
+from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.deployment.inference import wait_for_model
-from dexmani_real.deployment.scheduler import ActionScheduler, SelectedAction, WindowEnd
+from dexmani_real.deployment.scheduler import ActionScheduler
 from dexmani_real.geometry.pose import (
     EEF_POSE_DIM,
     DegenerateRotationError,
@@ -24,7 +24,6 @@ from dexmani_real.geometry.pose import (
 from dexmani_real.ipc.sensors import read_camera_frame
 from dexmani_real.robot.commands import (
     COMMAND_LEASE_NS,
-    CommandSubmission,
     FeedbackUnavailable,
     HandCommandUnconfirmed,
     HandTargetRejected,
@@ -37,7 +36,6 @@ from dexmani_real.robot.xhand.feedback import expire_tactile
 from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
-    Observation,
     arm_feedback_fresh,
     check_device_feedback,
     check_hoi_status,
@@ -49,6 +47,12 @@ from dexmani_real.runtime.observation import (
 from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, RunEndReason
 from dexmani_real.utils.log import error_detail
 from dexmani_real.utils.timing import percentiles_ms
+
+if TYPE_CHECKING:
+    from dexmani_real.data.recorder import CollectionSource
+    from dexmani_real.deployment.scheduler import SelectedAction, WindowEnd
+    from dexmani_real.robot.commands import CommandSubmission
+    from dexmani_real.runtime.observation import Observation
 
 logger = logging.getLogger(__name__)
 
@@ -154,7 +158,7 @@ class Rollout:
             self.result.discard_requested = self.recording.discard_requested
         self.result.raw = self.recording.raw_result()
         self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
-        durations = self.prediction_durations_ns.copy()
+        durations = self.prediction_durations_ns
         self.result.inference_ms = {"count": len(durations), **percentiles_ms(durations)}
         return self.result
 

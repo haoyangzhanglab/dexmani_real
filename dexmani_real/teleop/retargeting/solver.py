@@ -254,8 +254,9 @@ class HandRetargeter:
             if self.config.use_geometry_seed:
                 geometry_seed = np.clip(requested_q, lower, upper)
                 no_gradient = np.empty(0)
-                previous_cost = objective(q_prev, no_gradient)
-                if objective(geometry_seed, no_gradient) < previous_cost:
+                if not np.array_equal(q_prev, geometry_seed) and (
+                    objective(q_prev, no_gradient) > objective(geometry_seed, no_gradient)
+                ):
                     initial_q = geometry_seed
             self.optimizer.set_lower_bounds(lower)
             self.optimizer.set_upper_bounds(upper)
@@ -265,7 +266,7 @@ class HandRetargeter:
                 raise ValueError("hand solver objective is non-finite")
             solution = validate_hand_target(solution, lower, upper)
             if alpha != 1.0:
-                solution = np.clip(q_prev + alpha * (solution - q_prev), *self.limits.T)
+                solution = q_prev + alpha * (solution - q_prev)
             return solution, None, state
         except (nlopt.RoundoffLimited, HandGeometryRejected, HandTargetRejected) as exc:
             return None, exc, None
