@@ -1,6 +1,7 @@
 import json
 import signal
-from unittest.mock import Mock, PropertyMock
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from dexmani_real.config.real import RealConfig
 from dexmani_real.deployment.session import PolicySession
@@ -9,9 +10,19 @@ from dexmani_real.deployment.session import PolicySession
 def test_interrupted_sensor_stop_reaps_worker_and_saves_session(tmp_path):
     session = PolicySession(RealConfig(), "unused")
     session.output_dir = tmp_path
-    session.sensors.channels = Mock()
     interrupt = KeyboardInterrupt("sensor stop interrupted")
-    type(session.sensors.channels.is_running).value = PropertyMock(side_effect=interrupt)
+
+    class RunningFlag:
+        @property
+        def value(self):
+            return True
+
+        @value.setter
+        def value(self, running):
+            assert running is False
+            raise interrupt
+
+    session.sensors.channels = SimpleNamespace(is_running=RunningFlag())
     worker = Mock(pid=123, exitcode=None)
     worker.is_alive.side_effect = lambda: worker.exitcode is None
     worker.terminate.side_effect = lambda: setattr(worker, "exitcode", -signal.SIGTERM)

@@ -75,6 +75,12 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.model.future)
         self.model.future = Future()
 
+    def moving_hand_observation(self, *args, **kwargs):
+        row = self.observation()
+        row.vr["connection_epoch"] = self.rollout.sensors.channels.vr_connection_epoch.value
+        row.vr["landmarks"][0, 0] = self.now * 1e-12
+        return row
+
     def tick(self, slots=1):
         self.now += slots * self.rollout.scheduler.dt_ns
         self.rollout.step()
@@ -165,12 +171,7 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertEqual(roll.hold_ns, self.now)
         self.assertEqual(roll.phase, "TAKEOVER_PENDING")
 
-        def new_vr_frame(*args, **kwargs):
-            row = self.observation()
-            row.vr["landmarks"][0, 0] = self.now * 1e-12
-            return row
-
-        with patch("dexmani_real.deployment.dagger.read_observation", side_effect=new_vr_frame):
+        with patch("dexmani_real.deployment.dagger.read_observation", side_effect=self.moving_hand_observation):
             for _ in range(12):
                 self.tick()
                 if roll.phase == "EXPERT":
@@ -381,6 +382,44 @@ class DaggerRecoveryTests(unittest.TestCase):
         self.assertEqual(timing, (self.now, self.now + 3))
         self.assertIs(command, roll.robot.send_action.call_args.args[0])
         self.assertTrue(segment_start)
+
+    def test_disconnect_during_final_standstill_read_rejects_first_expert_target(self):
+        roll = self.rollout
+        epoch = roll.sensors.channels.vr_connection_epoch
+
+        def read_state():
+            if roll.controller.compute_target.called:
+                epoch.value = 2
+            return self.observation()
+
+        roll.robot.read_state.side_effect = read_state
+        roll.toggle()
+        for _ in range(12):
+            self.tick()
+            if epoch.value == 2:
+                break
+
+        roll.controller.compute_target.assert_called_once()
+        self.assertEqual(roll.phase, "TAKEOVER_PENDING")
+        self.assertEqual(roll.vr_epoch, epoch.value)
+        self.assertIsNone(roll.previous_vr)
+        self.assertTrue(all(call.args[0].arm_hold for call in roll.robot.send_action.call_args_list))
+        roll.controller.commit.assert_not_called()
+        self.assertTrue(roll.recording.recorder.queue.empty())
+
+        self.tick()  # The ring still returns an epoch-1 frame.
+        self.assertFalse(roll.recovery_wrist_times)
+        roll.controller.compute_target.assert_called_once()
+        with patch("dexmani_real.deployment.dagger.read_observation", side_effect=self.moving_hand_observation):
+            for _ in range(12):
+                self.tick()
+                if roll.phase == "EXPERT":
+                    break
+        self.assertEqual(roll.phase, "EXPERT")
+        row, command, start, _ = roll.recording.recorder.queue.get_nowait()
+        self.assertTrue(start)
+        self.assertFalse(command.arm_hold)
+        self.assertEqual(row.vr["connection_epoch"], epoch.value)
 
     def test_unconfirmed_expert_target_never_enters_raw_recorder(self):
         roll = self.rollout

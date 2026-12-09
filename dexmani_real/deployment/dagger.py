@@ -366,6 +366,13 @@ class DaggerRollout(Rollout):
         )
         self.check_motion()
         self._recorder.check_error()
+        result = target.action
+        settled = True
+        if self.phase == "TAKEOVER_PENDING" and result.arm_qpos is not None:
+            state = self.robot.read_state()
+            self._require_device_feedback(state)
+            settled = self._settled_after_hold(state)
+        # 首条专家目标需要额外读取停稳反馈；读取完成后再复核租期和 VR 连接。
         if self.duration_expired():
             return
         expires = row.control_timestamp_ns + int(config.target_max_age_s * 1e9)
@@ -374,17 +381,13 @@ class DaggerRollout(Rollout):
             return
         if self._expert_lease_expired() or not self._valid_sources(row):
             return
-        result = target.action
         if result.arm_qpos is None:
             logger.warning("VR 目标被拒绝，重新锚定：%s", result.rejection_reason)
             self._begin_takeover(recovering=True)
             return
-        if self.phase == "TAKEOVER_PENDING":
-            state = self.robot.read_state()
-            self._require_device_feedback(state)
-            if not self._settled_after_hold(state):
-                self._begin_takeover(recovering=self.recovery_wrist_times is not None)
-                return
+        if not settled:
+            self._begin_takeover(recovering=self.recovery_wrist_times is not None)
+            return
         command = RobotCommand(result.arm_qpos, result.hand_qpos)
         submission = self._submit_action(command, expires_ns=expires)
         issue = self._recorder.append(row, submission)

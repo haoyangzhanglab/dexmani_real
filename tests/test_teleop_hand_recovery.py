@@ -1,3 +1,4 @@
+import multiprocessing as mp
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -5,7 +6,7 @@ import numpy as np
 import pytest
 
 from dexmani_real.config.real import RealConfig
-from dexmani_real.config.teleop import HandRetargetingConfig
+from dexmani_real.config.teleop import HandRetargetingConfig, TeleopConfig
 from dexmani_real.control.actions import ActionResult
 from dexmani_real.data.recorder import EpisodeRecorder
 from dexmani_real.geometry.hand import (
@@ -14,6 +15,7 @@ from dexmani_real.geometry.hand import (
     hand_lengths,
     prepare_landmarks,
 )
+from dexmani_real.ipc.sensors import SensorChannels
 from dexmani_real.robot.commands import (
     CommandSubmission,
     FeedbackUnavailable,
@@ -21,8 +23,10 @@ from dexmani_real.robot.commands import (
     HandWrite,
     RobotCommand,
 )
-from dexmani_real.runtime.observation import Observation
-from dexmani_real.runtime.state import SessionState
+from dexmani_real.robot.system import RobotState
+from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE
+from dexmani_real.runtime.state import INITIAL_STATE_TIMEOUT_S, SessionState
 from dexmani_real.teleop.loop import TeleopLoop
 from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilter
 from dexmani_real.teleop.retargeting.landmarks import HandCalibration
@@ -118,51 +122,192 @@ def test_vr_commit_uses_the_device_timestamps():
 def teleop(monkeypatch):
     clock = Mock(return_value=1_000_000_000)
     monkeypatch.setattr("time.monotonic_ns", clock)
-    cfg = RealConfig()
-    robot = Mock(hand_feedback_pending=False)
+    cfg = RealConfig(teleop=TeleopConfig(control_hz=20))
+    channels = SensorChannels(mp.get_context("spawn"), vr=True)
+    robot = Mock(hand_config=cfg.hand, hand_feedback_pending=False)
     mapper, retargeter = Mock(), Mock()
     quat = np.array([1., 0., 0., 0.])
     mapper.solver.workspace = np.tile([-1, 1], (3, 1))
     mapper.solver.compute_eef_pose_base.return_value = SimpleNamespace(p=np.zeros(3), q=quat)
     controller = VRController(mapper, retargeter, cfg.teleop, np.eye(3))
-    action = SimpleNamespace(arm_qpos=np.zeros(7), hand_qpos=np.ones(12), rejection_reason=None)
+    action = ActionResult(np.zeros(7), np.ones(12))
     controller.compute_target = Mock(return_value=SimpleNamespace(action=action))
     controller.commit = Mock()
-    loop = TeleopLoop(SessionState(), cfg, robot, control_dt_ns=50_000_000, task_label="test",
-                      sensors=Mock(), controller=controller, recording_dir=None, max_duration_s=None,
-                      keyboard=Mock(), audio=Mock())
+    loop = TeleopLoop(
+        SessionState(), cfg, robot, control_dt_ns=cfg.teleop.validate(), task_label="test",
+        sensors=SimpleNamespace(channels=channels), controller=controller, recording_dir=None,
+        max_duration_s=None, keyboard=Mock(), audio=Mock(),
+    )
     loop.episode_cancel_epoch = loop.runtime_state.motion.cancel_epoch
-    loop.episode_vr_epoch = loop.sensors.channels.vr_connection_epoch.value = 1
+    loop.episode_vr_epoch = channels.vr_connection_epoch.value
     loop.last_command = loop.target_deadline_ns = loop.hold_reason = None
-    recorder = loop.recording.recorder = EpisodeRecorder(".", control_hz=20, hand=None)
+    recorder = loop.recording.recorder = EpisodeRecorder(".", control_hz=cfg.teleop.control_hz, hand=None)
     recorder.mark_gap = Mock(wraps=recorder.mark_gap)
 
-    def submit(command, **kwargs):
-        return Mock(stage="complete", command=command, arm_published_ns=clock(), action_timing=(clock(), clock()))
+    def submit(command, *, expires_ns, on_failure):
+        now = clock()
+        writes = [] if command.hand_qpos is None else [HandWrite(reply_ns=now + 2, return_code=0)]
+        return CommandSubmission(
+            now, expires_ns, command, expires_ns, stage="complete", arm_published_ns=now + 1,
+            hand_confirmed=bool(writes), hand_writes=writes,
+        )
 
     robot.send_action.side_effect = submit
     arm_vel = np.zeros(7)
 
-    def read(*args, **kwargs):
+    def read_state():
         now = clock()
-        vr = {
-            "recv_ts_ns": now, "connection_epoch": 1, "sequence_id": now,
-            "wrist_recv_ts_ns": now, "wrist_sequence_id": now, "wrist_quat_wxyz": quat,
-            "wrist_pos": np.zeros(3), "landmarks": np.full((21, 3), now),
-            "landmarks_recv_ts_ns": now, "landmarks_sequence_id": now,
-        }
-        arm = {"timestamp_ns": [now], "qpos": [np.zeros(7)], "qvel": [arm_vel]}
-        hand = {"timestamp_ns": [now], "qpos": [np.full(12, now / 1e10)]}
-        return Observation(arm, hand, None, vr, None, now, now)
+        arm, hand = np.zeros(1, ARM_STATE_DTYPE), np.zeros(1, HAND_STATE_DTYPE)
+        arm["timestamp_ns"] = hand["timestamp_ns"] = now
+        arm["qvel"] = arm_vel
+        hand["qpos"] = now / 1e10
+        return RobotState(arm, hand)
 
-    monkeypatch.setattr("dexmani_real.teleop.loop.read_observation", read)
+    robot.read_state.side_effect = read_state
+
+    def publish_vr():
+        now = clock()
+        channels.vr_ring.write(
+            connection_epoch=channels.vr_connection_epoch.value, recv_ts_ns=now,
+            wrist_recv_ts_ns=now, wrist_sequence_id=now, wrist_quat_wxyz=quat, wrist_pos=np.zeros(3),
+            landmarks_recv_ts_ns=now, landmarks_sequence_id=now, landmarks=np.full((21, 3), now),
+        )
 
     def tick():
         clock.return_value += loop.control_dt_ns
+        publish_vr()
         loop.run_control_tick()
 
     return SimpleNamespace(loop=loop, robot=robot, tick=tick, clock=clock, recorder=recorder,
-                           controller=controller, retargeter=retargeter, arm_vel=arm_vel)
+                           controller=controller, retargeter=retargeter, arm_vel=arm_vel,
+                           channels=channels, publish_vr=publish_vr)
+
+
+def assert_cancelled_without_submission(s, reason):
+    assert s.loop.runtime_state.motion.stop_signal.is_set()
+    assert s.loop.pending_termination_reason == "cancelled"
+    assert s.loop.termination_details == [{"stage": "termination", "reason": reason}]
+    s.robot.send_action.assert_not_called()
+    s.controller.commit.assert_not_called()
+    assert s.recorder.queue.empty()
+
+
+def test_disconnect_after_observation_cannot_complete_recovery(teleop, monkeypatch):
+    s = teleop
+    s.robot.hand_feedback_pending = True
+    s.tick()
+    s.robot.hand_feedback_pending = False
+    s.tick()  # Confirm the hand hold.
+    s.robot.hold_hand.assert_called_once_with(check_abort=s.robot.check_motion_allowed)
+    s.tick()  # Establish the first wrist sample after the hold.
+    for _ in range(VR_RECOVERY_SAMPLES - 1):
+        s.tick()
+    assert s.loop.vr_recovery_samples == VR_RECOVERY_SAMPLES - 1
+    previous = s.loop.previous_vr
+
+    read = s.channels.vr_ring.read
+
+    def read_then_disconnect():
+        frame = read()
+        s.channels.vr_connection_epoch.value += 1
+        return frame
+
+    monkeypatch.setattr(s.channels.vr_ring, "read", read_then_disconnect)
+    s.tick()
+
+    assert s.loop.vr_recovery_samples == VR_RECOVERY_SAMPLES - 1
+    assert s.loop.previous_vr is previous
+    assert s.controller.wrist is None
+    s.controller.compute_target.assert_not_called()
+    assert_cancelled_without_submission(s, "vr_disconnected")
+
+
+@pytest.mark.parametrize("reason", ["vr_disconnected", "control_sources: arm_feedback_stale"])
+def test_source_invalidated_during_target_computation_blocks_submission(teleop, reason):
+    s = teleop
+    s.tick()
+
+    def compute_target(*args, **kwargs):
+        if reason == "vr_disconnected":
+            s.channels.vr_connection_epoch.value += 1
+        else:
+            s.clock.return_value += int(s.loop.runtime.arm.feedback_max_age_s * 1e9) + 1
+        return s.controller.compute_target.return_value
+
+    s.controller.compute_target.side_effect = compute_target
+    s.tick()
+
+    s.controller.compute_target.assert_called_once()
+    assert_cancelled_without_submission(s, reason)
+
+
+def test_old_epoch_observation_cannot_seed_a_new_episode(teleop):
+    s = teleop
+    s.publish_vr()
+    s.channels.vr_connection_epoch.value += 1
+    s.loop.episode_vr_epoch = s.channels.vr_connection_epoch.value
+    s.loop.run_control_tick()
+
+    assert s.loop.previous_vr is None
+    assert s.controller.wrist is None
+    s.controller.compute_target.assert_not_called()
+    assert_cancelled_without_submission(s, "control_sources: vr_waiting_for_current_connection")
+
+
+def test_disconnect_during_start_observation_reports_disconnect_at_timeout(teleop):
+    s = teleop
+    s.publish_vr()
+    s.loop.keyboard.poll.return_value = ([], False)
+
+    def disconnect():
+        s.channels.vr_connection_epoch.value += 1
+        s.clock.return_value += int(INITIAL_STATE_TIMEOUT_S * 1e9)
+
+    s.robot.service_feedback.side_effect = disconnect
+    assert not s.loop.wait_for_start_observation()
+    assert_cancelled_without_submission(s, "vr_disconnected")
+
+
+def test_new_episode_waits_for_a_frame_from_the_reconnected_vr(teleop, monkeypatch):
+    s = teleop
+    s.publish_vr()
+    s.channels.vr_connection_epoch.value += 1
+    s.loop.recording.recorder = None
+    s.loop.keyboard.poll.return_value = ([], False)
+
+    def publish_current_frame(delay):
+        s.robot.prepare_streaming.assert_not_called()
+        s.clock.return_value += int(delay * 1e9)
+        s.publish_vr()
+
+    monkeypatch.setattr("time.sleep", publish_current_frame)
+    motion = s.loop.runtime_state.motion
+    s.robot.prepare_streaming.side_effect = lambda *args, **kwargs: motion.stop_signal.clear()
+    assert s.loop.start_episode(motion.cancel_epoch)
+    s.robot.prepare_streaming.assert_called_once()
+    s.loop.run_control_tick()
+    assert s.loop.previous_vr["connection_epoch"] == s.channels.vr_connection_epoch.value
+    s.robot.send_action.assert_not_called()
+    s.tick()
+    s.robot.send_action.assert_called_once()
+    s.controller.commit.assert_called_once()
+
+
+def test_teleop_records_fresh_times_for_resubmitted_target(teleop):
+    s = teleop
+    s.tick()
+    s.tick()
+    first_row, first, start, stamps = s.recorder.queue.get_nowait()
+    assert start and first is s.robot.send_action.call_args.args[0]
+    assert stamps == (first_row.control_timestamp_ns + 1, first_row.control_timestamp_ns + 2)
+
+    s.controller.compute_target.return_value.action = ActionResult(None, None, "rejected")
+    s.tick()
+    row, repeated, start, stamps = s.recorder.queue.get_nowait()
+    assert not start and repeated is first and repeated is s.robot.send_action.call_args.args[0]
+    assert row is s.controller.compute_target.call_args.args[0]
+    assert row.control_timestamp_ns > first_row.control_timestamp_ns
+    assert stamps == (row.control_timestamp_ns + 1, row.control_timestamp_ns + 2)
 
 
 def test_feedback_gap_brakes_before_next_slot_and_reanchors_from_measurements(teleop):

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
 class TeleopLoop:
     def __init__(
         self,
@@ -186,16 +187,16 @@ class TeleopLoop:
 
     def wait_for_start_observation(self, *, after_ns: int | None = None) -> bool:
         deadline_ns = time.monotonic_ns() + int(INITIAL_STATE_TIMEOUT_S * 1e9)
-        while True:
-            if self.preparation_interrupted():
-                return False
+        while not self.preparation_interrupted():
             self.robot.service_feedback()
             row = read_observation(
                 self.sensors.channels, self.robot, needs=self.capture_needs, include_visual_payloads=False,
             )
-            issues = self.admit_observation(row)
+            issues = self.observation_issues(row)
             joints_ready = joints_sampled_since(row, after_ns, hand_enabled=self.runtime.hand.enabled)
             ready = not issues and joints_ready and not self.robot.hand_feedback_pending
+            if self.preparation_interrupted():
+                return False
             if time.monotonic_ns() >= deadline_ns:
                 if issues:
                     reason = "initial_observation_unavailable: " + "; ".join(issues)
@@ -209,6 +210,7 @@ class TeleopLoop:
             if ready:
                 return True
             time.sleep(0.005)
+        return False
 
     def start_episode(self, expected_cancel_epoch) -> bool:
         if self.recording.recorder is not None:
@@ -228,10 +230,8 @@ class TeleopLoop:
                 return False
 
             self.robot.stop()
-            if self.preparation_interrupted():
-                return False
             # 各来源先于 writer 就绪；等待与资源初始化期间设备保持停止。
-            if not self.wait_for_start_observation() or self.preparation_interrupted():
+            if not self.wait_for_start_observation():
                 return False
             if self.recording_dir is not None:
                 runtime = self.runtime
@@ -252,8 +252,6 @@ class TeleopLoop:
                 # writer 可能阻塞超过反馈 TTL，准备运动前重新等候新反馈。
                 if not self.wait_for_start_observation(after_ns=time.monotonic_ns()):
                     return False
-            if self.preparation_interrupted():
-                return False
 
             def poll_prepare():
                 if not self.poll_blocking_commands():
@@ -261,8 +259,6 @@ class TeleopLoop:
 
             self.robot.prepare_streaming(self.episode_cancel_epoch, poll_operator=poll_prepare)
             if not self.wait_for_start_observation():
-                return False
-            if self.preparation_interrupted():
                 return False
             started_ns = self.runtime_state.admit_control(self.episode_cancel_epoch)
             if started_ns is None:
@@ -456,7 +452,7 @@ class TeleopLoop:
                 )
                 if recorder is not None:
                     recorder.check_error()
-                issues = self.admit_observation(row)
+                issues = self.observation_issues(row)
                 if issues:
                     self.request_episode_end("control_sources: " + "; ".join(issues))
                     return
@@ -504,12 +500,12 @@ class TeleopLoop:
                 if self.pending_termination_reason is None and not interrupted:
                     self.handle_executor_stop(f"control_interrupted: {exc}")
 
-    def admit_observation(self, row):
+    def observation_issues(self, row: Observation) -> list[str]:
         now = time.monotonic_ns()
         issues = check_device_feedback(row, self.runtime, now_ns=now) + check_observation(
             row, self.runtime, self.capture_needs, now_ns=now,
         )
-        if row.vr is not None and int(row.vr["connection_epoch"]) != self.episode_vr_epoch:
+        if row.vr is not None and row.vr["connection_epoch"] != self.episode_vr_epoch:
             issues.append("vr_waiting_for_current_connection")
         return issues
 
@@ -589,10 +585,10 @@ class TeleopLoop:
             self.next_tick_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
         timing = self.timing
         missed_slots = max(0, (now_ns - planned_ns) // self.control_dt_ns)
-        if self.vr_recovery_samples is not None and missed_slots > 0:
-            self.vr_recovery_samples = 0
         if missed_slots > 0:
-            if recorder is not None and not hand_pending and self.vr_recovery_samples is None:
+            if self.vr_recovery_samples is not None:
+                self.vr_recovery_samples = 0
+            elif recorder is not None and not hand_pending:
                 recorder.mark_gap()
             if timing is not None:
                 timing.add("control_miss", timestamp_ns=now_ns, scheduled_ns=planned_ns, slots=missed_slots)
@@ -616,7 +612,7 @@ class TeleopLoop:
                 self.execute_control_step(now_ns)
             return
         row = read_observation(self.sensors.channels, self.robot, needs=self.capture_needs)
-        issues = self.admit_observation(row)
+        issues = self.observation_issues(row)
         if timing is not None:
             vr = row.vr
             timing.add(
@@ -633,6 +629,9 @@ class TeleopLoop:
                 wrist_quat_wxyz=vr["wrist_quat_wxyz"] if vr is not None else None,
                 rejection_reason=", ".join(issues) if issues else None,
             )
+        # 读取快照期间可能已断线，更新腕部基准和恢复计数前复核连接。
+        if not self.check_vr_connection():
+            return
         paused = self.vr_recovery_samples is not None
         if paused and issues in (["vr_stale"], ["vr_unavailable"]):
             self.vr_recovery_samples = 0
@@ -643,7 +642,7 @@ class TeleopLoop:
             self.execute_control_step(row.control_timestamp_ns, row)
         elif self.vr_recovery_samples is not None:
             self.execute_control_step(row.control_timestamp_ns, begin_hold=not paused)
-        elif self.target_deadline_ns is not None and self.pending_termination_reason is None:
+        elif self.target_deadline_ns is not None:
             if recorder is not None:
                 recorder.mark_gap()
             if timing is not None:
