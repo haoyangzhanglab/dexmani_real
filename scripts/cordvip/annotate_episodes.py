@@ -9,7 +9,7 @@ from pathlib import Path
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.perception import HOITrackingConfig
 from dexmani_real.config.real import load_config
-from dexmani_real.data.hoi_annotations import open_hoi_file, write_hoi
+from dexmani_real.data.hoi_annotations import write_hoi
 from dexmani_real.data.raw import (
     CAMERA_TIMING_DTYPE,
     CAMERA_TIMING_FIELDS,
@@ -45,8 +45,8 @@ def annotate_episodes(
         with RawReader(episode) as reader:
             output = reader.path / "hoi.h5"
             if output.exists() and not overwrite:
-                with open_hoi_file(reader, expected_template=template):
-                    print(f"跳过已有 HOI：{reader.path}")
+                reader.read_hoi(expected_template=template)
+                print(f"跳过已有 HOI：{reader.path}")
                 continue
             if reader.num_frames == 0:
                 raise RawDataError("空 Episode")

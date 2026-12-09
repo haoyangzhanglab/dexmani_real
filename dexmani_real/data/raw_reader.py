@@ -86,7 +86,7 @@ class RawReader:
         self.rgb_path = self.path / "rgb.mp4"
         self._video: InputContainer | None = None
         self.dataset_cache: dict[str, h5py.Dataset] = {}
-        self._hoi_file = None
+        self._hoi: tuple[h5py.File, dict[str, np.ndarray]] | None = None
         with ExitStack() as files:
             self.data_file = files.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = self.data_file["meta"].attrs
@@ -169,7 +169,8 @@ class RawReader:
 
     def __getitem__(self, name):
         if name == "object_pointcloud":
-            return self.hoi_file[name]
+            annotations, _ = self.read_hoi()
+            return annotations[name]
         if name not in self.dataset_cache:
             if name in {"hand_contact", "hand_tactile_force"}:
                 self.validate_tactile_metadata()
@@ -201,15 +202,18 @@ class RawReader:
             self.dataset_cache[name] = array
         return self.dataset_cache[name]
 
-    @property
-    def hoi_file(self):
-        if self._hoi_file is None:
-            self._hoi_file = self._files.enter_context(open_hoi_file(self))
-        return self._hoi_file
-
-    def read_hoi_validity(self, stop: int | None = None) -> np.ndarray:
-        """由逐物体掩码计算所选前缀的整帧有效性。"""
-        return self.hoi_file["object_valid"][:stop].all(axis=1)
+    def read_hoi(
+        self, *, expected_template: dict[str, np.ndarray] | None = None,
+    ) -> tuple[h5py.File, dict[str, np.ndarray]]:
+        """复用已校验的标注，可按名称、分段和点序核对模板。"""
+        if self._hoi is None:
+            self._hoi = self._files.enter_context(open_hoi_file(self))
+        annotations, template = self._hoi
+        if expected_template is not None:
+            for name, values in template.items():
+                if not np.array_equal(values, expected_template[name]):
+                    raise RawDataError(f"{self.path / 'hoi.h5'}: HOI template/{name} does not match the expected template")
+        return annotations, template
 
     def read_camera(self, *, include_depth: bool = True, include_extrinsics: bool = True) -> CameraSnapshot:
         meta = self.meta

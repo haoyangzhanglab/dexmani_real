@@ -26,7 +26,6 @@ if TYPE_CHECKING:
     from dexmani_real.data.raw_reader import RawReader
 
 
-
 def write_hoi(
     path,
     template,
@@ -105,8 +104,8 @@ def write_hoi(
 
 
 @contextmanager
-def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray] | None = None):
-    """打开已与 Raw 对齐的标注，可同时核对任务模板。在上下文退出时关闭文件。"""
+def open_hoi_file(reader: RawReader):
+    """打开并校验与 Raw 对齐的标注，返回文件和已解码的模板。"""
     import h5py
 
     path = reader.path / "hoi.h5"
@@ -134,10 +133,6 @@ def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray]
             validate_task_template(template)
         except ValueError as exc:
             raise RawDataError(f"{path}: {exc}") from exc
-        if expected_template is not None:
-            for key, saved in template.items():
-                if not np.array_equal(saved, expected_template[key]):
-                    raise RawDataError(f"{path}: template/{key} 与指定任务不一致，请核对 --task-dir")
         frames, objects = len(raw_timing), len(template["object_names"])
         for name, shape, dtype in (
             ("object_pose_camera", (frames, objects, 4, 4), np.float32),
@@ -158,4 +153,4 @@ def open_hoi_file(reader: RawReader, *, expected_template: dict[str, np.ndarray]
             raise RawDataError(f"{path}: missing or invalid HOI camera_timing; re-annotate with --overwrite")
         if not np.array_equal(timing[:], raw_timing.fields(CAMERA_TIMING_FIELDS)[:]):
             raise RawDataError(f"{path}: HOI camera_timing differs from Raw; re-annotate with --overwrite")
-        yield annotations
+        yield annotations, template

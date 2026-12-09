@@ -62,7 +62,8 @@ def print_episode_info(episode_path: str, *, hoi: bool = True) -> None:
         reader.data_file.visititems(describe)
         if hoi and (reader.path / "hoi.h5").is_file():
             print("HOI: hoi.h5")
-            reader.hoi_file.visititems(describe)
+            annotations, _ = reader.read_hoi()
+            annotations.visititems(describe)
 
 
 class EpisodeVisualizer:
@@ -88,8 +89,9 @@ class EpisodeVisualizer:
 
         self.object_cloud = None
         if hoi and (reader.path / "hoi.h5").is_file():
-            self.object_cloud = self.reader["object_pointcloud"]
-            self.hoi_valid = self.reader.read_hoi_validity(stop=self.frame_count)
+            annotations, _ = reader.read_hoi()
+            self.object_cloud = annotations["object_pointcloud"]
+            self.hoi_valid = annotations["object_valid"][:self.frame_count].all(axis=1)
 
         if not self.reader.rgb_path.is_file():
             raise FileNotFoundError(self.reader.rgb_path)

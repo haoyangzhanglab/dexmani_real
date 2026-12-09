@@ -293,10 +293,6 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
         if reader.num_frames <= 0:
             raise RawDataError("episode contains no rows")
         boundaries = np.r_[reader.segment_starts, reader.num_frames]
-        if "object_pointcloud" in fields:
-            valid = reader.read_hoi_validity()
-            if not valid.all():
-                raise RawDataError(f"HOI contains invalid rows: first at {int(np.flatnonzero(~valid)[0])}")
         timing = reader.read_timing(source_clocks=clocks)
         if include_actions:
             starts = boundaries[:-1]
@@ -326,6 +322,7 @@ def export_zarr(
     }
     clocks = {source_clocks[name] for name in inputs if name in source_clocks}
     include_actions = bool(inputs.intersection(ACTION_TARGET_FIELDS))
+    include_objects = "object_pointcloud" in fields
     if include_actions:
         clocks.update(("arm_ns", "hand_ns"))
     if "point_cloud" in fields:
@@ -339,6 +336,7 @@ def export_zarr(
     sources: list[str] = []
     ranges: list[list[int]] = []
     rejected: list[dict[str, str]] = []
+    hoi_template: dict[str, np.ndarray] | None = None
     try:
         for index, episode in enumerate(selected, start=1):
             logger.info("Exporting %d/%d: %s", index, len(selected), episode.name)
@@ -347,6 +345,13 @@ def export_zarr(
                 with raw_input():
                     reader = RawReader(episode)
                 with reader:
+                    episode_template = None
+                    if include_objects:
+                        with raw_input():
+                            annotations, episode_template = reader.read_hoi(expected_template=hoi_template)
+                            invalid = np.flatnonzero(~annotations["object_valid"][:].all(axis=1))
+                            if invalid.size:
+                                raise RawDataError(f"HOI contains invalid rows: first at {invalid[0]}")
                     camera, timing, boundaries, hz = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
@@ -375,6 +380,8 @@ def export_zarr(
                     )
                     append_rows(arrays, offset, blocks, reader.num_frames)
                 # 整条输入与关闭成功后才提交来源及段边界。
+                if not ends:
+                    hoi_template = episode_template
                 ends.extend((offset + boundaries[1:]).tolist())
                 sources.extend([episode.name] * (len(boundaries) - 1))
                 ranges.extend([[int(a), int(b)] for a, b in pairwise(boundaries)])
@@ -397,7 +404,7 @@ def export_zarr(
         if not ends:
             raise ValueError(f"all Raw episodes rejected: {rejected}")
         metadata = pointcloud_metadata(fields, processing.pointcloud, processing.hand_pointcloud, processing.table_plane_abcd)
-        if "object_pointcloud" in fields and {"arm_qpos", "hand_qpos"}.intersection(inputs):
+        if include_objects and {"arm_qpos", "hand_qpos"}.intersection(inputs):
             metadata["object_pointcloud"]["joint_state_source"] = "raw_observation_row"
         selection = {"rejected_episodes": rejected, "excluded_episodes": sorted(excluded)}
         root.attrs.update(**selection, source_episodes=sources, source_row_ranges=ranges, data_processing=metadata)
