@@ -91,6 +91,10 @@ class HandConfig:
             object.__setattr__(self, name, tuple(map(native_int, getattr(self, name))))
 
     def validate(self) -> None:
+        if not self.enabled:
+            # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
+            validate_hand_target(self.home_qpos_rad, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
+            return
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
         if self.device_name is not None:
@@ -115,8 +119,8 @@ class HandConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")
-        bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad), dtype=np.float64)
-        if bounds.shape != (2, HAND_DOF) or not np.isfinite(bounds).all():
+        bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad))
+        if bounds.shape != (2, HAND_DOF) or bounds.dtype.kind not in "iuf" or not np.isfinite(bounds).all():
             raise ValueError("hand command limits must each contain 12 finite values")
         lower, upper = bounds
         if np.any(lower >= upper):
@@ -153,11 +157,10 @@ class HandConfig:
             if len(limits) != 2 or any(not isfinite(limit) or limit <= 0 for limit in limits):
                 raise ValueError(f"hand {name} must contain two finite positive limits")
 
+        validate_hand_target(self.home_qpos_rad, lower, upper)
+        if not isfinite(self.home_tolerance_deg) or self.home_tolerance_deg <= 0:
+            raise ValueError("hand.home_tolerance_deg must be finite and positive")
+
     @property
     def home_qpos_rad(self) -> np.ndarray:
         return np.deg2rad(self.home_qpos_deg)
-
-    def validate_home(self) -> None:
-        validate_hand_target(self.home_qpos_rad, self.qpos_min_rad, self.qpos_max_rad)
-        if not isfinite(self.home_tolerance_deg) or self.home_tolerance_deg <= 0:
-            raise ValueError("hand.home_tolerance_deg must be finite and positive")

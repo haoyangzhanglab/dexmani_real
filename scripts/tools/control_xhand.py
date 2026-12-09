@@ -47,8 +47,12 @@ PRESET_QPOS_DEG = {
 }
 
 
-def action_sequence(config: HandConfig) -> list[tuple[str, np.ndarray]]:
-    config.validate_home()
+def action_sequence(config: HandConfig, *, read_only: bool = False) -> list[tuple[str, np.ndarray]]:
+    if not config.enabled:
+        raise ValueError("hand.enabled=False; enable the hand in CONFIG.hand first")
+    config.validate()
+    if read_only:
+        return []
     home = config.home_qpos_rad
     targets = {}
     for name, degrees in PRESET_QPOS_DEG.items():
@@ -193,11 +197,7 @@ def print_initial_state(state: np.void, finger_id: int) -> None:
 
 def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool) -> int:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    config.validate()
-    if not config.enabled:
-        raise ValueError("hand.enabled=False; enable the hand in CONFIG.hand first")
-    # 连接前验证全部姿态，避免执行到中途才发现实验范围不允许后续目标。
-    actions = [] if read_only else action_sequence(config)
+    actions = action_sequence(config, read_only=read_only)
     configure_logging()
     interrupted_signal = None
     cleaning_up = False

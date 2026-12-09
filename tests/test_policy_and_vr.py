@@ -148,51 +148,92 @@ def test_joint_policy_rejects_out_of_bounds_start_before_motion():
     assert session.motion.stop_signal.is_set() and session.motion.accepts_operations
 
 
-def test_dagger_return_keeps_hold_until_new_standstill_feedback(tmp_path):
+@pytest.mark.parametrize("interruption", ["recorder", "hoi"])
+def test_dagger_return_keeps_hold_until_new_standstill_feedback(tmp_path, monkeypatch, interruption):
     from dataclasses import replace
-    from time import monotonic_ns
+    from multiprocessing import get_context
 
     from dexmani_real.data.recorder import EpisodeRecorder
     from dexmani_real.deployment.dagger import DaggerRollout
     from dexmani_real.deployment.policy_inputs import ObservationBuilder
+    from dexmani_real.ipc.sensors import SensorChannels
     from dexmani_real.runtime.state import SessionState
 
-    runtime = replace(RealConfig(), execution=ExecutionConfig(control_dt_s=0.05, action_steps=2, prefetch_steps=1))
+    now_ns = 1_000_000_000
+    monkeypatch.setattr("time.monotonic_ns", lambda: now_ns)
+    execution = ExecutionConfig(control_dt_s=0.05, action_steps=2, prefetch_steps=1, hoi_max_age_s=0.04)
+    runtime = replace(RealConfig(), execution=execution)
     session = SessionState()
-    info = SimpleNamespace(n_obs_steps=2, future_steps=5, observation_fields=("joint_state",))
+    info = SimpleNamespace(n_obs_steps=2, future_steps=5, observation_fields=("joint_state", "object_pointcloud"))
+    channels = SensorChannels(get_context("spawn"), camera=replace(runtime.camera, width=16, height=16), hoi=True)
+    channels.hoi_request.write(episode_id=1, after_ns=now_ns, after_sequence=0)
     arm = np.zeros(1, dtype=ARM_STATE_DTYPE)
     hand = np.zeros(1, dtype=HAND_STATE_DTYPE)
-    arm["timestamp_ns"] = hand["timestamp_ns"] = monotonic_ns()
+    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns - 1
     state = SimpleNamespace(arm=arm, hand=hand)
     holds = []
 
     def submit(command, **kwargs):
         assert command.arm_hold
         holds.append("arm")
-        return SimpleNamespace(arm_published_ns=monotonic_ns())
+        return SimpleNamespace(arm_published_ns=now_ns)
 
     def hold_hand(**kwargs):
         holds.append("hand")
         return True
 
+    def publish_vision():
+        seq = channels.camera_ring.write(timestamp_ns=now_ns, rgb=0, depth=0)
+        channels.hoi_ring.write(episode_id=1, timestamp_ns=now_ns, source_camera_sequence=seq, object_pointcloud=0)
+
     robot = SimpleNamespace(read_state=lambda: state, send_action=submit, hold_hand=hold_hand,
-                            hand_feedback_pending=False)
+                            hand_feedback_pending=False, hand_config=runtime.hand)
     rollout = DaggerRollout(session, runtime, info, episode_cancel_epoch=session.motion.cancel_epoch,
-                            robot=robot, observations=ObservationBuilder(info, runtime), sensors=None, solver=None,
+                            robot=robot, observations=ObservationBuilder(info, runtime),
+                            sensors=SimpleNamespace(channels=channels), solver=None,
                             model=SimpleNamespace(future=None, poll=lambda: None), max_duration_s=None, index=1,
                             output_dir=tmp_path, record_raw=True, effective_parameters={},
                             controller=SimpleNamespace(config=runtime.teleop, clear=lambda: None))
     recorder = EpisodeRecorder(tmp_path, control_hz=20, hand=None)
     recorder.pending_segment_start = False
     rollout.recording.recorder = recorder
-    rollout.scheduler.started_ns = monotonic_ns()
+    rollout.scheduler.started_ns = now_ns
     rollout.phase = "EXPERT"
-    rollout.expert_deadline_ns = monotonic_ns() + 1_000_000_000
+    rollout.expert_deadline_ns = now_ns + 1_000_000_000
     rollout.toggle()
     assert holds == ["arm", "hand"] and recorder.pending_segment_start
     rollout.step()
     assert rollout.phase == "RETURN_PENDING"
-    arm["timestamp_ns"] = hand["timestamp_ns"] = monotonic_ns()
+    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
     rollout.step()
     rollout.step()  # 重读同一帧也不能确认物理停稳。
     assert rollout.phase == "RETURN_PENDING" and holds == ["arm", "hand"]
+
+    rollout.model.future = object()
+    for _ in range(8):
+        now_ns += rollout.scheduler.dt_ns
+        arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
+        rollout.step()
+    assert rollout.phase == "RETURN_PENDING"
+    rollout.model.future = None
+    publish_vision()
+    rollout.step()
+    assert (rollout.phase, rollout.state) == ("POLICY", "RESUMING")
+    assert rollout.hold_ns is not None and holds == ["arm", "hand"]
+
+    if interruption == "recorder":
+        recorder._record_error("writer", OSError("writer failed"))
+        with pytest.raises(OSError, match="writer failed"):
+            rollout.step()
+        return
+
+    # 首条策略动作提交前 HOI 过期。视觉恢复后仍需重新保持并确认停稳。
+    now_ns += rollout.scheduler.dt_ns
+    arm["timestamp_ns"] = hand["timestamp_ns"] = now_ns
+    rollout.step()
+    assert (rollout.phase, rollout.state) == ("RETURN_PENDING", "HOI_HOLD")
+    publish_vision()
+    rollout.step()
+    rollout.step()
+    assert (rollout.phase, rollout.state) == ("RETURN_PENDING", "RESUMING")
+    assert rollout.hold_ns == now_ns

@@ -204,10 +204,6 @@ class DaggerRollout(Rollout):
                 self.phase = "POLICY"
                 self.state = "RESUMING"
             if self.phase == "POLICY":
-                self.check_motion()
-                self._recorder.check_error()
-                if self.duration_expired():
-                    return
                 super().step_active()
                 if self.state == "RUNNING":
                     self.hold_ns = None

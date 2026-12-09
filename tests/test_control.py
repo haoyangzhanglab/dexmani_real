@@ -53,15 +53,62 @@ def test_feedback_roundoff_is_not_a_command_allowance():
 
 
 @pytest.mark.parametrize("hand_enabled", [True, False])
-def test_invalid_hand_home_rejected_including_fixed_collision_pose(hand_enabled):
+@pytest.mark.parametrize("home, error", [
+    ((200.0,) * 12, "position limits"),
+    ((0.0,) * 11, "shape"),
+    ((np.nan,) * 12, "non-finite"),
+    ((np.inf,) * 12, "non-finite"),
+])
+def test_invalid_hand_home_rejected_including_fixed_collision_pose(hand_enabled, home, error):
     cfg = RealConfig()
-    hand = replace(cfg.hand, enabled=hand_enabled, home_qpos_deg=(200.0,) * 12)
-    with pytest.raises(ValueError, match="position limits"):
+    hand = replace(cfg.hand, enabled=hand_enabled, home_qpos_deg=home)
+    with pytest.raises(ValueError, match=error):
+        hand.validate()
+    with pytest.raises(ValueError, match=error):
         validate_robot_config(replace(cfg, hand=hand))
+
+
+@pytest.mark.parametrize("settings, error", [
+    ({"home_qpos_deg": (0.0,) * 12}, "position limits"),  # 在额定范围内，但低于操作下限。
+    ({"home_tolerance_deg": 0.0}, "home_tolerance_deg"),
+    ({"home_tolerance_deg": np.inf}, "home_tolerance_deg"),
+    ({"comm_type": "invalid"}, "comm_type"),
+    ({"qpos_min_rad": ("0",) * 12}, "hand command limits"),
+    ({"qpos_max_rad": (4.0,) * 12, "home_qpos_deg": (0.0,) * 12}, "rated device envelope"),
+])
+def test_hand_settings_checked_only_when_enabled(settings, error):
+    cfg = RealConfig()
+    hand = replace(cfg.hand, **settings)
+    with pytest.raises(ValueError, match=error):
+        hand.validate()
+    with pytest.raises(ValueError, match=error):
+        validate_robot_config(replace(cfg, hand=hand))
+
+    hand = replace(hand, enabled=False)
+    hand.validate()
+    validate_robot_config(replace(cfg, hand=hand))
+
+
+def test_xhand_diagnostic_checks_only_the_actions_it_will_run():
+    from scripts.tools.control_xhand import action_sequence
+
+    hand = RealConfig().hand
+    for read_only in (True, False):
+        with pytest.raises(ValueError, match="hand.enabled=False"):
+            action_sequence(replace(hand, enabled=False), read_only=read_only)
+        with pytest.raises(ValueError, match="home_tolerance_deg"):
+            action_sequence(replace(hand, home_tolerance_deg=0), read_only=read_only)
+
+    # HOME 仍在限位内，但 V 姿态的拇指目标超限。
+    hand = replace(hand, qpos_max_rad=(np.deg2rad(31), *hand.qpos_max_rad[1:]))
+    assert action_sequence(hand, read_only=True) == []
+    with pytest.raises(ValueError, match="V: .*position limits"):
+        action_sequence(hand)
 
 
 def test_fixed_home_configuration_checked_before_connection():
     cfg = RealConfig()
+    cfg.hand.validate()
     validate_robot_config(cfg)
     with pytest.raises(PositionLimitError):
         validate_robot_config(replace(cfg, arm=replace(cfg.arm, home_qpos=(8,) * 7)))

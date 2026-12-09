@@ -56,6 +56,8 @@ python scripts/run_policy.py --print-config
 
 用 `--config` 指定可信的实验配置文件，文件应提供 `CONFIG: RealConfig`。XHand 串口模式下，`hand.device_name` 填设备路径。EtherCAT 模式下，将 `hand.comm_type` 设为 `"ethercat"`，`hand.device_name` 填 Linux 网口名。两种模式都用 `hand.device_id` 选择设备。连接诊断可在手部连接空闲时运行 `python scripts/tools/control_xhand.py --config /path/to/experiment.py --read-only`。
 
+`hand.home_qpos_deg` 按 SDK 顺序填写 12 个有限关节角，单位为度。启用 XHand 时，HOME 必须位于配置的操作限位（弧度）内，`hand.home_tolerance_deg` 必须为有限正数。禁用 XHand 时，碰撞模型使用配置的固定 HOME，仍要求它位于硬件额定关节范围内。
+
 ## 实验流程
 
 1. **标定与示教。** 用 `scripts/calibrate_vr_heading.py` 标定 VR 朝向。实验需要基座坐标系下的视觉特征时，用 `scripts/calibrate_camera.py` 标定相机外参。用 `scripts/collect_teleop.py` 采集 Raw。[VR 遥操作](docs/hand_retargeting.md)
