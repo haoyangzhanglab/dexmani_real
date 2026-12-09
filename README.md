@@ -62,7 +62,16 @@ Raw 将观测与本拍的提交回执对齐。臂目标发布后可能被下一�
 | [data](dexmani_real/data/) | Raw 录制与读取、HOI 标注读写、按段导出 Zarr。 |
 | [replay](dexmani_real/replay/) | 校验选定的历史关节动作段，通过 Robot 顺序回放。 |
 | [visualization](dexmani_real/visualization/) | 图像和点云预览、Rerun 展示。 |
+| [utils](dexmani_real/utils/) | JSON、YAML 写入与文件原子发布，日志配置，以及控制周期和样本时效计算。 |
 | [scripts](scripts/) | 实验、标定、数据处理、模板生成与硬件诊断 CLI。 |
+
+### 仓库资源
+
+[assets/](assets/) 保存随代码分发的机器人模型和静态资源。
+
+- [robots/](assets/robots/) 包含 xArm7 与 XHand 的 URDF、SRDF 和网格，供运动学、碰撞检测和手部点云模板采样使用。
+- [pointcloud_template/](assets/pointcloud_template/) 中，`hand/` 保存 XHand 连杆表面点，感知模块用正向运动学生成基座系下的手部点云。`object/` 附带 HOI 示例任务。新实验在各自的任务目录准备物体网格和模板，通过 `--task-dir` 指定。
+- [audio/](assets/audio/) 保存遥操作启停、示教保存和 VR 朝向标定等操作的提示音。
 
 ## XHand 连接配置
 
