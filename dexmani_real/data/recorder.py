@@ -268,7 +268,7 @@ class EpisodeRecorder:
             self.submission_failure_path = write_json(
                 {"episode": episode, "collection_source": self.collection_source,
                  "events": self.submission_failures},
-                path,
+                path, overwrite=False,
             )
         except Exception as exc:
             self.submission_persistence_error = error_detail("submission_failure_write", exc)

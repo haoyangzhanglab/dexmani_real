@@ -3,7 +3,7 @@
 import logging
 import time
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from typing import cast
 
 from dexmani_real.control.actions import StartPoseRejected
@@ -24,9 +24,9 @@ from dexmani_real.robot.commands import (
 from dexmani_real.runtime.keyboard import TERMINAL_KEY_PRIORITY
 from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
-    RAW_RECORDING_NEEDS,
+    VR_NEEDS,
+    VR_RECORDING_NEEDS,
     Observation,
-    ObservationNeeds,
     arm_at_standstill,
     check_device_feedback,
     check_observation,
@@ -65,10 +65,7 @@ class TeleopLoop:
         self.runtime = runtime
         self.robot = robot
         self.sensors = sensors
-        self.capture_needs = (
-            replace(RAW_RECORDING_NEEDS, vr=True)
-            if recording_dir is not None else ObservationNeeds(vr=True)
-        )
+        self.capture_needs = VR_RECORDING_NEEDS if recording_dir is not None else VR_NEEDS
         self.controller = controller
         self.recording_dir = recording_dir
         self.max_duration_s = max_duration_s

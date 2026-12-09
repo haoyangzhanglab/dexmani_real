@@ -32,7 +32,6 @@ class ObservationBuilder:
                 ("finger_tactile_force", "aggregate"), ("taxel_tactile_force", "dense"),
             ) if name in fields),
         )
-        self.camera_static = bool({"camera_intrinsic", "camera_extrinsic"}.intersection(fields))
         self.camera_parameters = {}
         self.arm_fk, self.hand_fk, self.hand_cloud = create_geometry(fields, runtime.hand_pointcloud.num_points)
 

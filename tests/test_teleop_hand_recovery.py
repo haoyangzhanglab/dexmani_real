@@ -5,8 +5,15 @@ import numpy as np
 import pytest
 
 from dexmani_real.config.real import RealConfig
+from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.control.actions import ActionResult
 from dexmani_real.data.recorder import EpisodeRecorder
+from dexmani_real.geometry.hand import (
+    FINGER_CHAINS,
+    HandGeometryRejected,
+    hand_lengths,
+    prepare_landmarks,
+)
 from dexmani_real.robot.commands import (
     CommandSubmission,
     FeedbackUnavailable,
@@ -17,8 +24,45 @@ from dexmani_real.robot.commands import (
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.runtime.state import SessionState
 from dexmani_real.teleop.loop import TeleopLoop
+from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilter
+from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES
 from dexmani_real.teleop.vr import VRController, VRTarget
+
+
+def test_landmark_filter_uses_only_committed_packets_and_restarts_after_a_gap():
+    points = np.zeros((21, 3))
+    for finger, chain in enumerate(FINGER_CHAINS):
+        points[chain, 0] = (finger - 2) * 0.020
+        points[chain, 1] = 0.05 + np.arange(4) * 0.024
+    lengths = hand_lengths(points)
+    calibration = HandCalibration(lengths[:15].reshape(5, 3), lengths[15])
+    config = HandRetargetingConfig()
+    tracker = HandLandmarkFilter(config)
+    start = 1_000_000_000
+    first = tracker.propose(prepare_landmarks(points), calibration, timestamp_ns=start, sequence_id=1)
+    tracker.commit(first)
+
+    points[FINGER_CHAINS[1], 1] += 0.006
+    points[8, 2] += 0.01
+    changed = prepare_landmarks(points)
+    fresh = HandLandmarkFilter(config).propose(changed, calibration, timestamp_ns=start, sequence_id=1)
+    candidate = tracker.propose(changed, calibration, timestamp_ns=start + 20_000_000, sequence_id=2)
+    # The index MCP moves away from the wrist and the distal phalanx tilts.
+    for a, b in ((0, 5), (7, 8)):
+        filtered = candidate.landmarks[b] - candidate.landmarks[a]
+        assert not np.allclose(filtered, first.landmarks[b] - first.landmarks[a])
+        assert not np.allclose(filtered, fresh.landmarks[b] - fresh.landmarks[a])
+    duplicate = tracker.propose(changed, calibration, timestamp_ns=start, sequence_id=1)
+    np.testing.assert_array_equal(duplicate.landmarks, first.landmarks)
+
+    tracker.commit(candidate)
+    with pytest.raises(HandGeometryRejected, match="different receive timestamp"):
+        tracker.propose(changed, calibration, timestamp_ns=start + 20_000_001, sequence_id=2)
+    at_limit = tracker.propose(changed, calibration, timestamp_ns=candidate.timestamp_ns + 500_000_000, sequence_id=3)
+    assert not np.allclose(at_limit.landmarks, fresh.landmarks)
+    restarted = tracker.propose(changed, calibration, timestamp_ns=candidate.timestamp_ns + 500_000_001, sequence_id=3)
+    np.testing.assert_array_equal(restarted.landmarks, fresh.landmarks)
 
 
 def test_vr_commit_uses_the_device_timestamps():

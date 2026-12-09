@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.geometry.hand import (
     BONE_PARENTS,
     FINGER_CHAINS,
@@ -12,10 +13,12 @@ from dexmani_real.geometry.hand import (
 )
 from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 
+# Longer gaps between Quest packets start a new filter history.
+MAX_SAMPLE_GAP_NS = 500_000_000
+
 
 @dataclass(frozen=True)
 class OneEuroState:
-    timestamp_ns: int
     raw: np.ndarray
     filtered: np.ndarray
     derivative: np.ndarray
@@ -24,77 +27,31 @@ class OneEuroState:
 @dataclass(frozen=True)
 class HandLandmarkFilterState:
     sequence_id: int
+    timestamp_ns: int
     direction_state: OneEuroState
     base_length_state: OneEuroState
     landmarks: np.ndarray
 
-    @property
-    def timestamp_ns(self) -> int:
-        return self.direction_state.timestamp_ns
+
+def _alpha(cutoff_hz: np.ndarray | float, dt_s: float):
+    tau = 1.0 / (2.0 * np.pi * cutoff_hz)
+    return 1.0 / (1.0 + tau / dt_s)
 
 
-# A fresh landmark packet after a tracking-sized gap starts a new signal.
-MAX_SAMPLE_GAP_NS = 500_000_000
-
-
-@dataclass(frozen=True)
-class OneEuroFilter:
-    """Vectorized causal One Euro filter with externally committed state."""
-
-    min_cutoff_hz: float = 1.0
-    beta: float = 0.05
-    derivative_cutoff_hz: float = 1.0
-
-    def __post_init__(self):
-        if not np.isfinite((self.min_cutoff_hz, self.beta, self.derivative_cutoff_hz)).all():
-            raise ValueError("One Euro parameters must be finite")
-        if self.min_cutoff_hz <= 0 or self.derivative_cutoff_hz <= 0 or self.beta < 0:
-            raise ValueError("One Euro cutoffs must be positive and beta non-negative")
-
-    @staticmethod
-    def _alpha(cutoff_hz: np.ndarray | float, dt_s: float):
-        tau = 1.0 / (2.0 * np.pi * cutoff_hz)
-        return 1.0 / (1.0 + tau / dt_s)
-
-    def propose(
-        self,
-        value: np.ndarray,
-        *,
-        timestamp_ns: int,
-        previous: OneEuroState | None,
-    ) -> OneEuroState:
-        """Compute a filtered value without mutating the committed filter state."""
-        current = np.asarray(value, dtype=np.float64)
-        if current.size == 0 or not np.isfinite(current).all():
-            raise HandGeometryRejected("One Euro input must be non-empty and finite")
-        if type(timestamp_ns) is not int or timestamp_ns <= 0:
-            raise HandGeometryRejected("One Euro timestamp must be a positive host monotonic timestamp")
-
-        if previous is not None and current.shape != previous.raw.shape:
-            raise HandGeometryRejected("One Euro input shape changed without a filter reset")
-        if previous is None or timestamp_ns - previous.timestamp_ns > MAX_SAMPLE_GAP_NS:
-            sample = current.copy()
-            return OneEuroState(timestamp_ns, sample, sample, np.zeros_like(current))
-
-        if timestamp_ns <= previous.timestamp_ns:
-            raise HandGeometryRejected("hand landmark filter timestamp did not advance")
-
-        dt_s = (timestamp_ns - previous.timestamp_ns) * 1e-9
-        derivative = (current - previous.raw) / dt_s
-        derivative_alpha = self._alpha(self.derivative_cutoff_hz, dt_s)
-        filtered_derivative = (
-            derivative_alpha * derivative
-            + (1.0 - derivative_alpha) * previous.derivative
-        )
-        cutoff = self.min_cutoff_hz + self.beta * np.abs(filtered_derivative)
-        value_alpha = self._alpha(cutoff, dt_s)
-        filtered = (
-            value_alpha * current
-            + (1.0 - value_alpha) * previous.filtered
-        )
-        if not np.isfinite(filtered).all() or not np.isfinite(filtered_derivative).all():
-            raise HandGeometryRejected("One Euro filter produced non-finite output")
-        return OneEuroState(timestamp_ns, current.copy(), filtered, filtered_derivative)
+def _one_euro(
+    current: np.ndarray, previous: OneEuroState | None, dt_s: float, config: HandRetargetingConfig,
+) -> OneEuroState:
+    if previous is None:
+        return OneEuroState(current, current, np.zeros_like(current))
+    derivative = (current - previous.raw) / dt_s
+    derivative_alpha = _alpha(config.landmark_filter_derivative_cutoff_hz, dt_s)
+    filtered_derivative = derivative_alpha * derivative + (1.0 - derivative_alpha) * previous.derivative
+    cutoff = config.landmark_filter_min_cutoff_hz + config.landmark_filter_beta * np.abs(filtered_derivative)
+    value_alpha = _alpha(cutoff, dt_s)
+    filtered = value_alpha * current + (1.0 - value_alpha) * previous.filtered
+    if not np.isfinite(filtered).all() or not np.isfinite(filtered_derivative).all():
+        raise HandGeometryRejected("One Euro filter produced non-finite output")
+    return OneEuroState(current, filtered, filtered_derivative)
 
 
 class HandLandmarkFilter:
@@ -105,9 +62,8 @@ class HandLandmarkFilter:
     existing calibration intentionally does not store those five lengths.
     """
 
-    def __init__(self, signal: OneEuroFilter, *, directions: OneEuroFilter | None = None):
-        self.base_length_filter = signal
-        self.direction_filter = directions if directions is not None else signal
+    def __init__(self, config: HandRetargetingConfig):
+        self.config = config
         self.state: HandLandmarkFilterState | None = None
 
     def reset(self) -> None:
@@ -129,6 +85,7 @@ class HandLandmarkFilter:
         if type(sequence_id) is not int or sequence_id <= 0:
             raise HandGeometryRejected("landmark packet sequence must be a positive integer")
         previous = self.state
+        dt_s = 0.0
         if previous is not None:
             if sequence_id == previous.sequence_id:
                 if timestamp_ns != previous.timestamp_ns:
@@ -136,22 +93,21 @@ class HandLandmarkFilter:
                 return previous
             if sequence_id < previous.sequence_id:
                 raise HandGeometryRejected("hand landmark sequence moved backwards without reset")
+            elapsed_ns = timestamp_ns - previous.timestamp_ns
+            if elapsed_ns <= 0:
+                raise HandGeometryRejected("hand landmark filter timestamp did not advance")
+            if elapsed_ns > MAX_SAMPLE_GAP_NS:
+                previous = None
+            else:
+                dt_s = elapsed_ns * 1e-9
         vectors = points[FINGER_CHAINS] - points[BONE_PARENTS.reshape(5, 4)]
         lengths = np.linalg.norm(vectors, axis=2)
         if not np.isfinite(lengths).all() or np.any(lengths < 0.002) or np.any(lengths > 0.18):
             raise HandGeometryRejected("hand filter received degenerate or implausible bone lengths")
         directions = vectors / lengths[:, :, None]
 
-        direction_state = self.direction_filter.propose(
-            directions,
-            timestamp_ns=timestamp_ns,
-            previous=None if previous is None else previous.direction_state,
-        )
-        base_length_state = self.base_length_filter.propose(
-            lengths[:, 0],
-            timestamp_ns=timestamp_ns,
-            previous=None if previous is None else previous.base_length_state,
-        )
+        direction_state = _one_euro(directions, previous.direction_state if previous else None, dt_s, self.config)
+        base_length_state = _one_euro(lengths[:, 0], previous.base_length_state if previous else None, dt_s, self.config)
 
         filtered_directions = direction_state.filtered
         direction_norms = np.linalg.norm(filtered_directions, axis=2, keepdims=True)
@@ -164,7 +120,7 @@ class HandLandmarkFilter:
         # Independent direction updates can tilt the index-to-pinky axis. Restore
         # the same anatomical frame used by the solver, preserving all distances.
         return HandLandmarkFilterState(
-            sequence_id, direction_state, base_length_state, prepare_landmarks(reconstructed)
+            sequence_id, timestamp_ns, direction_state, base_length_state, prepare_landmarks(reconstructed)
         )
 
     def commit(self, state: HandLandmarkFilterState) -> None:

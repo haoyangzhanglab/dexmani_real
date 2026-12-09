@@ -161,7 +161,7 @@ def iter_canonical_blocks(
     hand_cloud,
     camera,
     timing: np.ndarray,
-    action_targets: np.ndarray | None,
+    include_actions: bool,
 ):
     frames = len(timing)
     fields = specs.keys()
@@ -169,6 +169,9 @@ def iter_canonical_blocks(
     if hand_fk is not None:
         fk_joint_fields.append("hand_qpos")
     row_bytes = sum(int(np.prod(shape)) * dtype.itemsize for shape, dtype in specs.values())
+    previous_target = None
+    if include_actions:
+        row_bytes += (ARM_DOF + HAND_DOF) * np.dtype(np.float64).itemsize
     # 这些 Raw 列已经具有模型尺度，只需按所选字段转交。
     direct_inputs = {
         name: FIELD_INPUTS[name][0]
@@ -196,6 +199,7 @@ def iter_canonical_blocks(
         count = end - start
         with raw_input():
             raw = {name: source[start:end] for name, source in sources.items()}
+            targets = reader.read_action_targets(timing, start=start, stop=end) if include_actions else None
         # 只在 FK 前检查它的输入，纯关节状态在写入时检查。
         for name in fk_joint_fields:
             invalid = ~np.isfinite(raw[name]).all(axis=1)
@@ -223,8 +227,12 @@ def iter_canonical_blocks(
                     block["point_cloud"][offset] = last_cloud
                 del raw_rgb
         block.update(measured_features(fields, raw, arm_fk=arm_fk, hand_fk=hand_fk, hand_cloud=hand_cloud))
-        if action_targets is not None:
-            targets = action_targets[start:end]
+        if targets is not None:
+            # 段首已确认有提交。仅当块从段中间开始时，才会沿用上一块的目标。
+            missing = timing["action_arm_publish_ns"][start:end] == 0
+            for index in np.flatnonzero(missing):
+                targets[index] = previous_target if index == 0 else targets[index - 1]
+            previous_target = targets[-1].copy()
             if "action" in fields:
                 block["action"] = targets.astype(np.float32)
             if "action_ee" in fields:
@@ -232,6 +240,7 @@ def iter_canonical_blocks(
                 block["action_ee"] = np.concatenate(
                     (encode_eef_pose(poses), targets[:, ARM_DOF:]), axis=1, dtype=np.float32,
                 )
+            del targets
         for name, values in camera["parameters"].items():
             block[name] = np.broadcast_to(values, (count, values.size))
         if "depth" in fields:
@@ -277,23 +286,8 @@ def raw_input():
         raise
 
 
-def held_joint_targets(reader, boundaries, timing):
-    """使用最近一次完整提交的目标，保留 float64 以供动作 FK。"""
-    targets = reader.read_action_targets(timing)
-    missing = timing["action_arm_publish_ns"] == 0
-    for start, end in pairwise(boundaries):
-        absent = missing[start:end]
-        if absent[0]:
-            raise RawDataError(f"Raw actions require a complete joint target at segment start row {start}")
-        if absent.any():
-            segment = targets[start:end]
-            latest = np.maximum.accumulate(np.where(absent, 0, np.arange(len(segment))))
-            segment[absent] = segment[latest[absent]]
-    return targets
-
-
 def prepare_raw(reader, fields, clocks, *, include_actions):
-    """按导出字段校验 Raw，准备相机输入和逐段保持的动作。"""
+    """按导出字段校验来源时钟、动作段首和相机参数。"""
     with raw_input():
         validate_task_label(reader.meta["task_label"])
         if reader.num_frames <= 0:
@@ -304,8 +298,12 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
             if not valid.all():
                 raise RawDataError(f"HOI contains invalid rows: first at {int(np.flatnonzero(~valid)[0])}")
         timing = reader.read_timing(source_clocks=clocks)
-        action_targets = held_joint_targets(reader, boundaries, timing) if include_actions else None
-        return action_targets, export_camera(reader, fields), timing, boundaries, reader.control_hz
+        if include_actions:
+            starts = boundaries[:-1]
+            missing = starts[timing["action_arm_publish_ns"][starts] == 0]
+            if missing.size:
+                raise RawDataError(f"Raw actions require a complete joint target at segment start row {missing[0]}")
+        return export_camera(reader, fields), timing, boundaries, reader.control_hz
 
 
 def export_zarr(
@@ -349,7 +347,7 @@ def export_zarr(
                 with raw_input():
                     reader = RawReader(episode)
                 with reader:
-                    action_targets, camera, timing, boundaries, hz = prepare_raw(
+                    camera, timing, boundaries, hz = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
                     specs = canonical_array_specs(fields, processing, camera)
@@ -373,7 +371,7 @@ def export_zarr(
                     blocks = iter_canonical_blocks(
                         reader, processing, specs=specs, inputs=inputs, arm_fk=arm_fk, hand_fk=hand_fk,
                         hand_cloud=hand_cloud, camera=camera, timing=timing,
-                        action_targets=action_targets,
+                        include_actions=include_actions,
                     )
                     append_rows(arrays, offset, blocks, reader.num_frames)
                 # 整条输入与关闭成功后才提交来源及段边界。

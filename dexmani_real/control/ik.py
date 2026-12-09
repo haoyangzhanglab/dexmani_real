@@ -13,6 +13,7 @@ from dexmani_real.robot.commands import (
     arm_reference_from_feedback,
     validate_arm_target,
 )
+from dexmani_real.robot.model import ARM_DOF
 
 JOINT_SCALE = np.sqrt([4.0, 1.8, 1.2, 0.6, 0.6, 0.9, 0.35])
 POSITION_SCALE_M = 0.3
@@ -68,7 +69,7 @@ class IKReference:
 def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
     """返回 6D 任务雅可比的最小奇异值与条件数。"""
     matrix = np.asarray(jacobian, dtype=np.float64)
-    if matrix.shape != (6, 7):
+    if matrix.shape != (6, ARM_DOF):
         raise ValueError("task Jacobian must have shape (6, 7)")
     if not np.isfinite(matrix).all():
         raise ValueError("task Jacobian must contain only finite values")
@@ -102,7 +103,7 @@ class IKSolver:
         )
         for limits in (self.limits, model_limits):
             if (
-                limits.shape != (7, 2)
+                limits.shape != (ARM_DOF, 2)
                 or not np.isfinite(limits).all()
                 or np.any(limits[:, 0] >= limits[:, 1])
             ):
@@ -143,10 +144,10 @@ class IKSolver:
         transform = pin.updateFramePlacement(model, data, frame)
         local = pin.getFrameJacobian(model, data, frame, pin.ReferenceFrame.LOCAL)
         error = transform.actInv(goal)
-        residual = np.empty(13)
+        residual = np.empty(6 + ARM_DOF)
         residual[:6] = TASK_SCALE * pin.log6(error).vector
         residual[6:] = JOINT_WEIGHTS * (q - reference)
-        jacobian = np.empty((13, 7))
+        jacobian = np.empty((6 + ARM_DOF, ARM_DOF))
         jacobian[:6] = -TASK_SCALE[:, None] * (pin.Jlog6(error.inverse()) @ local)
         jacobian[6:] = JOINT_JACOBIAN
         if not np.isfinite(residual).all() or not np.isfinite(jacobian).all():

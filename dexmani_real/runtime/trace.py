@@ -8,7 +8,6 @@ import time
 from collections import deque
 from math import ceil, radians
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import cast
 
 import numpy as np
@@ -16,7 +15,7 @@ import numpy as np
 from dexmani_real.config.xhand import FEEDBACK_PERIOD_NS
 from dexmani_real.ipc.ring import SharedRing
 from dexmani_real.robot.model import ARM_JOINT_SHAPE
-from dexmani_real.utils.io import publish, write_json
+from dexmani_real.utils.io import write_json
 
 TRACE_WINDOW_S = 120
 
@@ -114,7 +113,4 @@ class TeleopTiming:
             "feedback": copy_samples(self.arm.feedback),
             "hand_feedback": copy_samples(self.hand_feedback),
         }
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=self.path.parent, prefix=".teleop-timing-") as directory:
-            temporary = write_json(payload, Path(directory) / "timing.json")
-            return publish(temporary, self.path)
+        return write_json(payload, self.path, overwrite=False)

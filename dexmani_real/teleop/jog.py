@@ -17,13 +17,13 @@ from dexmani_real.control.ik import (
     IKSolver,
     prepare_reference,
 )
-from dexmani_real.geometry.pose import Pose, quat_multiply
+from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose, quat_multiply
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
-from dexmani_real.robot.home import HomeConfigurationError, HomePathRejected, home_robot
 from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
+from dexmani_real.runtime.operator_actions import operator_home
 from dexmani_real.runtime.state import MotionAuthority
 from dexmani_real.runtime.trace import TeleopTiming
 from dexmani_real.utils.log import configure_logging
@@ -85,7 +85,7 @@ class KeyboardJog:
                 self.robot.check_health()
             except OperationCancelled as exc:
                 self.robot.check_health()
-                logger.info("Keyboard teleop cancelled: %s", exc)
+                logger.info("Keyboard jog cancelled: %s", exc)
                 clean = bool(self.motion.quit_requested)
         except KeyboardInterrupt:
             self.motion.request_emergency_stop()
@@ -191,12 +191,7 @@ class KeyboardJog:
             self.motion.stop_signal.set()
         logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
 
-        try:
-            home_robot(self.robot, environment=self.runtime.environment, cancel_epoch=cancel_epoch)
-        except (HomeConfigurationError, HomePathRejected) as exc:
-            self.robot.check_health()
-            logger.warning("本次 HOME 未完成：%s", exc)
-        else:
+        if operator_home(self.robot, self.runtime.environment, cancel_epoch):
             logger.info("HOME completed")
         if not self.motion.operation_current(cancel_epoch):
             return
@@ -340,7 +335,7 @@ def jog_pose(
     rotating = bool(np.any(drpy != 0.0))
     quaternion = command_pose.q
     if rotating:
-        delta_quaternion = Rotation.from_euler("xyz", drpy).as_quat()[[3, 0, 1, 2]]
+        delta_quaternion = Rotation.from_euler("xyz", drpy).as_quat()[XYZW_TO_WXYZ]
         quaternion = quat_multiply(delta_quaternion, quaternion)
     return Pose(p=position, q=quaternion)
 

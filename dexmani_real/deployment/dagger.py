@@ -26,7 +26,8 @@ from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
 from dexmani_real.runtime.keyboard import TERMINAL_KEYS
 from dexmani_real.runtime.observation import (
     RAW_RECORDING_NEEDS,
-    ObservationNeeds,
+    VR_NEEDS,
+    VR_RECORDING_NEEDS,
     check_observation,
     joints_sampled_since,
     read_observation,
@@ -40,22 +41,18 @@ from dexmani_real.teleop.tracking import (
 from dexmani_real.teleop.vr import VRController
 
 logger = logging.getLogger(__name__)
-EXPERT_NEEDS = replace(RAW_RECORDING_NEEDS, vr=True)
-VR_NEEDS = ObservationNeeds(vr=True)
 ANCHOR_STABILITY_RAD = 0.001
 ANCHOR_STABLE_SAMPLES = 3
 
 
 class DaggerPolicySession(PolicySession):
+    uses_vr = True
     episode: DaggerRollout | None
 
     def __init__(self, runtime, policy, *, vr_transform_path=VR_TRANSFORM_PATH, **kwargs):
         kwargs["record_raw"] = True
         super().__init__(runtime, policy, **kwargs)
         self.vr_transform_path = vr_transform_path
-
-    def _create_sensor_channels(self, ctx, **kwargs):
-        return super()._create_sensor_channels(ctx, vr=True, **kwargs)
 
     def _create_rollout(self, *args, **kwargs):
         return DaggerRollout(*args, controller=self.controller, **kwargs)
@@ -237,7 +234,7 @@ class DaggerRollout(Rollout):
                 self._recorder.mark_gap()
             else:
                 self._reset_settling()
-        row = read_observation(self.sensors.channels, self.robot, needs=EXPERT_NEEDS)
+        row = read_observation(self.sensors.channels, self.robot, needs=VR_RECORDING_NEEDS)
         if self._valid_sources(row) and self._accept_sample(row):
             try:
                 self._expert_target(row)

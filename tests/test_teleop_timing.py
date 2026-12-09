@@ -1,6 +1,10 @@
 import unittest
 
+import pytest
+
+from dexmani_real.config.real import RealConfig
 from dexmani_real.runtime.timing_analysis import summarize_control
+from dexmani_real.runtime.trace import TeleopTiming
 
 
 class HandTimingTests(unittest.TestCase):
@@ -72,3 +76,23 @@ def test_summary_joins_servo_calls_to_partial_publications_and_excludes_idle_per
     assert dispatch["control_period_ms"]["max"] == 20
     assert dispatch["command_submit_ms"]["max"] == 5
     assert dispatch["publish_to_first_servo_ms"]["max"] == 2
+
+
+def test_timing_output_preserves_a_file_created_after_recording_started(tmp_path):
+    config = RealConfig()
+    path = tmp_path / "timing.json"
+    timing = TeleopTiming(path, mode="jog", control_hz=30, arm=config.arm, motion=config.motion)
+    path.write_text("other recording", encoding="utf-8")
+    with pytest.raises(FileExistsError):
+        timing.write()
+    assert path.read_text(encoding="utf-8") == "other recording"
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_timing_serialization_failure_leaves_no_partial_output(tmp_path):
+    config = RealConfig()
+    timing = TeleopTiming(tmp_path / "timing.json", mode="replay", control_hz=20, arm=config.arm, motion=config.motion)
+    timing.add("sample", qpos=[float("nan")])
+    with pytest.raises(ValueError, match="JSON"):
+        timing.write()
+    assert not list(tmp_path.iterdir())

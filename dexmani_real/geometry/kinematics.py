@@ -8,6 +8,7 @@ import numpy as np
 
 from dexmani_real.robot.commands import validate_hand_qpos
 from dexmani_real.robot.model import (
+    ARM_DOF,
     HAND_DOF,
     XARM7_JOINT_NAMES,
     XARM7_XHAND_RIGHT_URDF_PATH,
@@ -124,7 +125,7 @@ class ArmFK:
         self.pin = pin
         self.model = pin.buildModelFromXML(kinematic_urdf("link_base", stop_link="right_hand_link"))
         active = tuple(self.model.names[1:])
-        if self.model.nq != 7 or active != XARM7_JOINT_NAMES:
+        if self.model.nq != ARM_DOF or active != XARM7_JOINT_NAMES:
             raise ValueError("arm FK active q order must match xArm7 URDF joints")
         self.data = self.model.createData()
         self.eef_frame_id = self.model.getFrameId("custom_eef_link")

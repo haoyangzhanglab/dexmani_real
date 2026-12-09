@@ -6,10 +6,9 @@ from math import pi
 
 from dexmani_real import ASSET_DIR
 
-XARM7_JOINT_NAMES = tuple(f"joint{i}" for i in range(1, 8))
-
 ARM_DOF = 7
 HAND_DOF = 12
+XARM7_JOINT_NAMES = tuple(f"joint{i}" for i in range(1, ARM_DOF + 1))
 HAND_FINGER_COUNT = 5
 XHAND_TACTILE_SCALE_DIVISOR = 255.0
 XHAND_TACTILE_SENSOR_FINGER_IDS: tuple[int, ...] = (2, 5, 7, 9, 11)

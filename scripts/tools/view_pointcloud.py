@@ -87,8 +87,8 @@ def calibrate_table_plane(
     )
 
     print(
-        "  WARNING: publishing updates the shared plane used by point-cloud "
-        "table removal."
+        "  Publishing updates the table plane used by point-cloud filtering "
+        "and HOME collision checks."
     )
     confirmed = input(f"Publish to {plane_path}? [y/N] ").strip().lower() in {
         "y",
@@ -102,7 +102,8 @@ def calibrate_table_plane(
     return fit.plane_abcd
 
 
-def run_pointcloud_diagnostic(args):
+def main(argv=None):
+    args = parse_args(argv)
     from dexmani_real.calibration.camera.extrinsics import load_camera_extrinsics
     from dexmani_real.calibration.table_plane import (
         load_table_plane,
@@ -180,10 +181,6 @@ def run_pointcloud_diagnostic(args):
     finally:
         viewer.close()
     return 0
-
-
-def main(argv=None):
-    return run_pointcloud_diagnostic(parse_args(argv))
 
 
 if __name__ == "__main__":

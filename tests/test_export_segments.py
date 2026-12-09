@@ -20,6 +20,8 @@ from dexmani_real.data.raw import (
 from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.data.raw_writer import RawWriter
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+from dexmani_real.geometry.kinematics import ArmFK
+from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.replay.trajectory import load_trajectory
 from dexmani_real.robot.commands import RobotCommand
 from dexmani_real.robot.xarm7.protocol import ARM_STATE_DTYPE
@@ -167,6 +169,39 @@ class ExportSegmentTests(unittest.TestCase):
         expected = np.broadcast_to(np.asarray([1, 1, 2, 2])[:, None], (4, 19))
         np.testing.assert_array_equal(group["data/action"][:], expected)
 
+    @patch("dexmani_real.data.export.MAX_BATCH_FRAMES", 3)
+    def test_joint_and_eef_actions_hold_through_a_block_without_submissions(self):
+        episode = self.root / "episode_hold"
+        targets = [0.1, None, 0.2, None, None, None, None, 0.3, None]
+        self.write_episode(episode, targets, range(1, len(targets) + 1))
+        dest = self.root / "actions.zarr"
+        export_zarr(episode, dest, fields=["action", "action_ee"], processing=self.processing)
+        group = zarr.open_group(str(dest), mode="r")
+        held = np.asarray([0.1, 0.1, 0.2, 0.2, 0.2, 0.2, 0.2, 0.3, 0.3])
+        expected = np.broadcast_to(held[:, None], (len(held), 19))
+        np.testing.assert_array_equal(group["data/action"][:], expected.astype(np.float32))
+        fk = ArmFK()
+        poses = encode_eef_pose(np.stack([fk.forward(q[:7]) for q in expected]))
+        expected_ee = np.concatenate((poses, expected[:, 7:]), axis=1).astype(np.float32)
+        np.testing.assert_array_equal(group["data/action_ee"][:], expected_ee)
+        np.testing.assert_array_equal(group["meta/episode_ends"][:], [2, 9])
+
+    @patch("dexmani_real.data.export.MAX_BATCH_FRAMES", 2)
+    def test_late_invalid_action_rejects_the_whole_raw(self):
+        bad = shutil.copytree(self.episode, self.root / "episode_1")
+        with h5py.File(bad / "data.h5", "r+") as f:
+            f["action_hand_joint_target"][3] = 0  # No submission at this row.
+        dest = self.root / "actions.zarr"
+        result = export_zarr(self.root, dest, fields=["action", "joint_state"], processing=self.processing)
+        rejected, = result["rejected_episodes"]
+        self.assertEqual(rejected["episode"], bad.name)
+        self.assertIn("row 3", rejected["reason"])
+        group = zarr.open_group(str(dest), mode="r")
+        self.assertEqual(group.attrs["source_episodes"], [self.episode.name] * 2)
+        self.assertEqual(group["data/joint_state"].shape[0], 4)
+        np.testing.assert_array_equal(group["data/action"][:, 0], [1, 1, 2, 2])
+        np.testing.assert_array_equal(group["meta/episode_ends"][:], [2, 4])
+
     def test_replay_reads_only_the_selected_segment_and_requires_a_target_per_row(self):
         cfg = RealConfig()
         arm = np.asarray(cfg.arm.home_qpos)
@@ -267,6 +302,38 @@ class ExportSegmentTests(unittest.TestCase):
             np.testing.assert_array_equal(times, [offset, 100_000_000 + offset])
             np.testing.assert_array_equal(call.args[1][:, 0], [1, 2])
         np.testing.assert_array_equal(series["state/arm_qpos"].kwargs["indexes"][1], [0, 50_000_000, 100_000_000])
+
+    def test_visualizer_updates_scene_cloud_only_on_new_camera_frames(self):
+        from scripts.visualize_episode import EpisodeVisualizer
+
+        episode = self.root / "repeated_frames"
+        self.write_episode(episode, [1, None, 2, None, 3], [10, 10, 10, 11, 11])
+        clouds = [np.ones((1, 6), np.float32), np.empty((0, 6), np.float32)]
+        with RawReader(episode) as reader:
+            viewer = EpisodeVisualizer(reader, table_plane_path=None, pointcloud_config=self.processing.pointcloud)
+            with patch("scripts.visualize_episode.log_rgbd") as images, patch("scripts.visualize_episode.log_points") as points, \
+                    patch.object(viewer.pointcloud_processor, "process", side_effect=clouds) as process:
+                for row, rgb in enumerate(reader.iter_rgb_frames(viewer.timing)):
+                    viewer.log_camera(row, rgb)
+        self.assertEqual(images.call_count, 5)
+        self.assertEqual([call.args[0][0, 0] for call in process.call_args_list], [510, 511])
+        self.assertEqual([call.args[0] for call in points.call_args_list], ["pcd", "pcd"])
+        for call, cloud in zip(points.call_args_list, clouds, strict=True):
+            np.testing.assert_array_equal(call.args[1], cloud)
+
+    def test_visualizer_validates_camera_identity_within_requested_rows(self):
+        from scripts.visualize_episode import EpisodeVisualizer
+
+        with h5py.File(self.episode / "data.h5", "r+") as f:
+            timing = f["timing/rows"]
+            row = timing[2]
+            row["camera_sequence"] = 0
+            timing[2] = row
+        with RawReader(self.episode) as reader:
+            viewer = EpisodeVisualizer(reader, table_plane_path=None, max_frames=2)
+            self.assertEqual(viewer.frame_count, 2)
+            with self.assertRaisesRegex(ValueError, "invalid camera sequence or timestamp at row 2"):
+                EpisodeVisualizer(reader, table_plane_path=None)
 
     def test_reader_rejects_invalid_action_timing(self):
         for arm, hand, error in [(0, 5, "incomplete_action_timing"), (1, 2, "before_observation"),

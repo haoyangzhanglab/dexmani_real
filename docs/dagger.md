@@ -11,7 +11,7 @@ python scripts/run_policy_with_dagger.py /path/to/checkpoints/latest.pt \
   --output rollouts/my_task
 ```
 
-启动后按提示保持右手可见，完成骨长标定。轮数、时限和离线配置查看方式与[常规策略评估](policy_deployment.md)相同。
+启动后按提示保持右手可见，完成骨长标定。DAgger 自动启用 Raw 录制，即使策略只用关节状态，也会采集 RGB-D 并读取两路触觉。Raw 将缺失或过期指尖的触觉值记为 NaN。若策略使用某路触觉，该通道的五指反馈都必须有效。轮数、时限和离线配置查看方式见[常规策略评估](policy_deployment.md)。
 
 ## 操作一轮
 

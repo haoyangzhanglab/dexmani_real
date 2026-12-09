@@ -12,18 +12,20 @@
 
 策略模型与 Raw 共享该次关节采样。模型使用派生点云或 HOI 时，Raw 独立读取相机的最新 RGB-D，两条路径可能使用不同来源帧。Raw 的来源时间和序号可用于分析记录帧的时效，不能逐字节复现每次模型输入。
 
-**动作时间与语义。** `timing/rows` 的两个动作时间均使用主机单调时钟，单位为 ns。
+**观测与动作时间。** `timing/rows` 使用主机单调时钟，单位为 ns。`control_ns` 记录本拍开始读取观测的时刻，`observation_ns` 记录快照读取完成的时刻。各设备的来源时间单独保存。两个动作时间分别记录臂和手的提交边界。
 
 | 时间字段 | 对应元数据 | 记录事件 |
 | --- | --- | --- |
-| `action_arm_publish_ns` | `arm_action_semantics=q_goal_mailbox_published` | xArm 目标成功发布到邮箱。新目标可覆盖尚未被伺服线程消费的目标。 |
+| `action_arm_publish_ns` | `arm_action_semantics=q_goal_mailbox_published` | xArm 目标成功发布到邮箱。新目标可覆盖设备进程的伺服循环尚未读取的目标。 |
 | `action_hand_sdk_reply_ns` | `hand_action_semantics=q_goal_sdk_write_acknowledged` | XHand 最后一次成功 SDK 写入的回执。实际关节位置见反馈字段。 |
 
 完整提交行满足 `observation_ns <= action_arm_publish_ns <= action_hand_sdk_reply_ns`。段内无新提交时，两个动作时间均为零，两组目标均为 NaN。重发目标使用本次提交时间。导出 `action` 或 `action_ee` 时，Zarr 根属性保留两个设备的动作语义，并以 `action_semantics=held_accepted_joint_target` 标记段内保持规则。
 
 启用 Raw 录制时，`episode_*.submission-failures.json` 保存本次录制的提交异常。`attempt_ns` 标识本次尝试，`outcome` 描述两个设备上已知的提交结果，`failure_stage` 记录抛出异常的阶段。若臂目标已发布且手部 SDK 已确认，随后停止检查仍可中止本拍。这种情形会留下完整提交的故障记录，Raw 不接纳该动作行。
 
-使用 `scripts/visualize_episode.py` 查看 Raw 时，动作曲线分别按邮箱发布时间和 SDK 回执时间绘制，时间零点取首行观测时刻。横轴切换到 `step` 可查看动作对应的原始行号。段内无提交的行只显示观测。
+若写入故障记录时已有同名文件，原文件保留。录制结果的 `submission_persistence_error` 给出写入失败原因，`submission_failures` 保留本次事件。
+
+使用 `scripts/visualize_episode.py` 查看 Raw 时，动作曲线分别按邮箱发布时间和 SDK 回执时间绘制，时间零点取首行观测时刻。横轴切换到 `step` 可查看动作对应的原始行号。段内无提交的行只显示观测。RGB-D 按控制行显示，场景点云按相机帧序号更新，重复帧沿用上次点云。
 
 **VR 时间与序号。** `vr_sequence_id` 标识主机发布的一条组合观测。`vr_wrist_sequence_id` 和 `vr_landmarks_sequence_id` 分别标识其中的右腕包和关键点包。两路独立更新，复用一个包时沿用其序号和接收时刻。接收时间来自主机单调时钟，`vr_recv_ts_ns` 取两路中的较早值。头显的光学采样时刻未知。
 
@@ -48,7 +50,7 @@ Zarr 根属性 `data_processing` 记录所选点云的处理参数。场景点�
 
 ## 真机回放
 
-`scripts/replay_episode.py` 按标称频率重发所选 Raw 段的关节目标。多段录制必须用 `--segment` 指定段号（从 0 开始），且段内每一行都须有完整、有限的臂手目标。回放时按 **S** 或 **Q** 停止退出，按 **Esc** 急停。
+`scripts/replay_episode.py` 按标称频率重发所选 Raw 段的关节目标。多段录制必须用 `--segment` 指定段号（从 0 开始），且段内每一行都须有完整、有限的臂手目标。开始前，任一臂或手关节的实测位置与首行目标相差超过 10° 都会拒绝回放。末行提交后等待 500 ms，再确认停止。此时可按 **H** 回位后退出。回放期间或结束后均可按 **S** 或 **Q** 停止退出，按 **Esc** 急停。
 
 ## 时序分析
 

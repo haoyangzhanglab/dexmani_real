@@ -17,24 +17,52 @@ python scripts/run_policy.py --print-config
 
 ## 整体架构
 
+传感器进程发布 RGB-D 和 VR 帧，设备进程发布实测关节与触觉反馈。控制进程按当前任务读取观测，保留各来源的主机单调时间。VR 遥操作和末端策略通过 IK 生成关节目标，关节策略直接映射到关节目标。键盘 Jog 用按键增量和实测臂姿点动，Replay 从 Raw 读取绝对关节目标。各入口共用设备层的命令校验、反馈时效和停止机制。
+
 ```mermaid
 flowchart TD
-    vr["VR 腕部与手部输入"] --> teleop["遥操作"]
-    camera["相机 RGB-D"] --> obs["观测采集"]
-    robot["xArm7 与 XHand"] -->|实测反馈| obs
-    obs --> teleop
-    obs --> deploy["策略部署"]
-    teleop --> control["运动约束与设备提交"]
-    deploy --> control
-    control --> robot
-    obs --> raw["Raw 实验记录"]
-    control -->|已提交目标| raw
-    raw --> zarr["Zarr 训练数据"]
-    zarr --> train["dexmani_policy 训练"]
-    train -->|Checkpoint| deploy
-    raw --> replay["轨迹回放"]
-    replay --> control
+    sensors["RGB-D 相机 / VR"] --> obs["按需读取观测"]
+    robot["Robot 提交目标 · xArm7 / XHand 设备进程"] -->|实测反馈| obs
+    obs --> vr["VR 示教 / DAgger 人工接管"]
+    obs --> policy["策略部署 / DAgger 策略控制"]
+    robot -->|实测反馈| jog["键盘 Jog"]
+    vr --> map["动作映射 · 末端 IK / 关节约束"]
+    jog --> map
+    policy --> map
+    map --> robot
+    robot --> receipts["臂目标邮箱发布时间 / 手部 SDK 写入回执"]
+    obs --> raw["启用录制时写 Raw"]
+    receipts --> raw
+    raw --> replay["Replay 选段并校验关节目标与起点"]
+    replay --> robot
+    raw --> hoi["离线 HOI 标注"]
+    raw --> export["Zarr 导出"]
+    hoi -->|选用物体点云时| export
+    export --> train["dexmani_policy 训练"]
+    train -->|检查点| policy
 ```
+
+Raw 将观测与本拍的提交回执对齐。臂目标发布后可能被下一目标覆盖，手部 SDK 回执确认写入返回，实际到达的位置由关节反馈记录。训练样本按 Raw 连续段导出，DAgger 只录制人工纠正段。[实验数据](docs/data.md)
+
+### 核心模块
+
+| 模块 | 职责 |
+| --- | --- |
+| [config](dexmani_real/config/) | 组合实验配置、设备参数、运行预算和输入校验。 |
+| [calibration](dexmani_real/calibration/) | 相机外参、桌面平面和 VR 朝向标定。 |
+| [sensor](dexmani_real/sensor/) | 采集 RealSense 与 VR 数据，记录帧身份及接收时间。 |
+| [ipc](dexmani_real/ipc/) | 共享内存环和传感通道，支持跨进程发布和读取快照。 |
+| [runtime](dexmani_real/runtime/) | 组装与检查观测，管理键盘、操作授权、停止、资源收尾和时序诊断。 |
+| [geometry](dexmani_real/geometry/) | 坐标变换、运动学、平面拟合与几何采样。 |
+| [perception](dexmani_real/perception/) | 场景点云、手部几何、在线物体跟踪与离线 HOI 计算。 |
+| [control](dexmani_real/control/) | 关节和末端动作映射、有界 IK，以及 HOME 和标定点动使用的碰撞模型。 |
+| [robot](dexmani_real/robot/) | 管理 xArm7 和 XHand 设备进程，提交命令、读取反馈、执行 HOME 和确认停止。 |
+| [teleop](dexmani_real/teleop/) | VR 腕部映射、手形重定向、示教控制循环和键盘 Jog。 |
+| [deployment](dexmani_real/deployment/) | 编排多轮策略会话、模型推理、动作调度及 DAgger 交接。 |
+| [data](dexmani_real/data/) | Raw 录制与读取、HOI 标注读写、按段导出 Zarr。 |
+| [replay](dexmani_real/replay/) | 校验选定的历史关节动作段，通过 Robot 顺序回放。 |
+| [visualization](dexmani_real/visualization/) | 图像和点云预览、Rerun 展示。 |
+| [scripts](scripts/) | 实验、标定、数据处理、模板生成与硬件诊断 CLI。 |
 
 ## XHand 连接配置
 
@@ -53,7 +81,7 @@ XHand SDK 由独立的子进程序列化访问。它以 30 Hz 主动读取反馈
 3. **训练与部署。** 用 Zarr 训练策略，加载训练所得 Checkpoint，根据真机反馈闭环执行。可通过独立 DAgger 入口在同轮中接管并采集人工纠正。[部署与人工干预](docs/policy_deployment.md)
 4. **检查与回放。** 可视化检查录制，或选择关节目标完整的连续段进行真机回放。
 
-可用 `python scripts/keyboard_jog.py` 单独进行键盘笛卡尔点动，步长和控制周期由 `RealConfig.jog` 配置。
+可用 `python scripts/keyboard_jog.py` 单独进行笛卡尔点动，步长和周期由 `RealConfig.jog` 配置。按 **R** 回位，启用 XHand 时先手后臂。HOME 成功，或因配置、路径、反馈或超时未完成时，只有确认停稳、设备健康且本次授权仍有效，才会重新进入点动待命。**Q** 退出，**Esc** 急停。
 
 以 `pour` 为例，先采集示教，再按训练配置选择导出字段。下例导出关节状态和动作。部署时使用对应训练得到的检查点，回放时将示例路径替换为实际录制目录。
 
@@ -65,22 +93,10 @@ python scripts/run_policy_with_dagger.py /path/to/checkpoint.pt --output interve
 python scripts/replay_episode.py episodes/pour/episode_20261209_150000 --segment 0
 ```
 
-## 核心模块
-
-| 模块 | 职责 |
-| --- | --- |
-| [配置](dexmani_real/config/)与[标定](dexmani_real/calibration/) | 设备与实验参数、连接前校验、相机与 VR 坐标标定。 |
-| [几何](dexmani_real/geometry/)与[共享内存](dexmani_real/ipc/) | 坐标变换、运动学、采样和跨进程传感器帧传递。 |
-| [采集](dexmani_real/sensor/)与[感知](dexmani_real/perception/) | 采集相机和 VR 数据，根据实验需求构建几何与点云特征。 |
-| [控制](dexmani_real/control/)与[设备](dexmani_real/robot/) | 将动作转换为受约束的关节目标，管理设备提交、实测反馈和停止。 |
-| [遥操作](dexmani_real/teleop/) | 将操作者的腕部与手部运动映射为机械臂和灵巧手目标。 |
-| [数据](dexmani_real/data/) | 记录实验观测和已提交目标，关联离线标注并导出训练数据。 |
-| [部署](dexmani_real/deployment/)与[回放](dexmani_real/replay/) | 分别执行策略预测的动作和录制中的关节目标，共用设备控制。 |
-| [运行时](dexmani_real/runtime/)与[可视化](dexmani_real/visualization/) | 键盘事件、会话停止、观测时效和时序记录，以及图像、点云和 Rerun 展示。 |
-
 ## 专题文档
 
 - [实验数据](docs/data.md)
 - [手部重定向](docs/hand_retargeting.md)
 - [物体重建与 HOI](docs/object_reconstruction.md)
 - [策略部署](docs/policy_deployment.md)
+- [DAgger 人工干预采集](docs/dagger.md)

@@ -8,7 +8,7 @@
 2. **标注示教。** 选择已记录 RGB-D 和相机外参的 Raw。标注按原始行对齐，结果写入每条录制的 `hoi.h5`，供导出物体点云时使用。[实验数据](data.md)
 3. **在线部署。** 需要物体点云的策略通过 `--task-dir` 使用与标注时相同的任务资产，保持点序和坐标系一致。[策略部署](policy_deployment.md)
 
-更新米制网格后，运行 `python scripts/cordvip/prepare_task.py --task-dir TASK` 重新生成跟踪网格，再用 `python scripts/cordvip/sample_template.py --task-dir TASK --overwrite` 为新实验采样模板。修改模板可能改变点序，已有训练和部署应使用原任务资产。运行跟踪时读取准备好的网格、模板和任务清单。
+任务目录中的 `task.json` 列出物体。更新某个物体的 `<物体名>/mesh/mesh_m.obj` 后，运行 `python scripts/cordvip/prepare_task.py --task-dir TASK` 生成同目录的 `mesh_tracking.obj`。再用 `python scripts/cordvip/sample_template.py --task-dir TASK --overwrite` 为新实验采样 `hoi/template.npz`。一个任务的所有物体合计 1024 点。重采样可能改变点序，已有训练和部署应继续使用原任务模板。只导出手部点云时，使用实测臂手关节与手部模板即可。
 
 苹果和香蕉任务的模板准备好后，可用以下命令标注该任务的示教。
 

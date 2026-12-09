@@ -16,6 +16,7 @@ from dexmani_real.robot.commands import (
     HomeTimeout,
     OperationCancelled,
 )
+from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.robot.xarm7.protocol import (
     ARM_STATE_DTYPE,
     EXECUTOR_TIMEOUT_S,
@@ -167,7 +168,7 @@ class ArmController:
 
         guarded()
         samples = message.samples
-        if samples.ndim != 2 or samples.shape[1] != 7 or len(samples) < 2:
+        if samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2:
             raise ValueError("invalid HOME reference array")
         if not np.all(np.isfinite(samples)):
             raise ValueError("HOME references must be finite")

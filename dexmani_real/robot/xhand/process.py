@@ -11,7 +11,7 @@ from select import PIPE_BUF
 
 import numpy as np
 
-from dexmani_real.config.xhand import HandConfig
+from dexmani_real.config.xhand import FEEDBACK_HZ, HandConfig
 from dexmani_real.ipc.ring import SharedRing
 from dexmani_real.robot.commands import (
     CommandExpired,
@@ -37,7 +37,7 @@ from dexmani_real.utils.timing import sample_is_fresh
 logger = logging.getLogger(__name__)
 STARTUP_TIMEOUT_S = CONNECT_TIMEOUT_S + 3.0  # Spawn/import and open precede driver discovery.
 SHUTDOWN_TIMEOUT_S = 1.0
-HOLD_FEEDBACK_MAX_AGE_S = 4 / 30
+HOLD_FEEDBACK_MAX_AGE_S = 4 / FEEDBACK_HZ
 
 
 class _HandIO:

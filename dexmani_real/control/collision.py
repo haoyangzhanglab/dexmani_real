@@ -23,7 +23,7 @@ class CollisionModel:
         self.model = pin.buildModelFromUrdf(urdf)
         active = set(self.model.names[1:])
         sdk_names = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)
-        if self.model.nq != 19 or active != set(sdk_names):
+        if self.model.nq != len(sdk_names) or active != set(sdk_names):
             raise ValueError("collision model must contain the xArm7 and XHand SDK joints")
         self.sdk_q_indices = np.array([
             self.model.joints[self.model.getJointId(name)].idx_q for name in sdk_names

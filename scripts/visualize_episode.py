@@ -80,17 +80,14 @@ class EpisodeVisualizer:
             raise ValueError("max_frames must be positive")
 
         self.reader = reader
-        self.frame_count = self.reader.num_frames
-        if self.frame_count <= 0:
+        if reader.num_frames == 0:
             raise ValueError("episode must contain at least one row")
-        if max_frames is not None:
-            self.frame_count = min(self.frame_count, max_frames)
-        show_hoi = hoi and (self.reader.path / "hoi.h5").is_file()
-        timing = self.timing = reader.read_timing(stop=self.frame_count)
-        self.time_ns = timing["observation_ns"] - timing["observation_ns"][0]
+        self.timing = reader.read_timing(stop=max_frames, source_clocks=("camera_ns",))
+        self.frame_count = len(self.timing)
+        self.time_ns = self.timing["observation_ns"] - self.timing["observation_ns"][0]
 
         self.object_cloud = None
-        if show_hoi:
+        if hoi and (reader.path / "hoi.h5").is_file():
             self.object_cloud = self.reader["object_pointcloud"]
             self.hoi_valid = self.reader.read_hoi_validity(stop=self.frame_count)
 
@@ -100,16 +97,16 @@ class EpisodeVisualizer:
 
         self.camera_model = self.reader.read_camera()
         self.image_maps = init_undistort_maps(self.camera_model.color)
-        self.T_xarm_base_from_color = self.camera_model.T_xarm_base_from_color
-        if pointcloud_config is not None and self.T_xarm_base_from_color is None:
+        base_from_color = self.camera_model.T_xarm_base_from_color
+        if pointcloud_config is not None and base_from_color is None:
             logger.warning("No camera extrinsics: camera point cloud disabled")
         self.pointcloud_processor = None
-        if pointcloud_config is not None and self.T_xarm_base_from_color is not None:
+        if pointcloud_config is not None and base_from_color is not None:
             table_plane = load_table_plane(table_plane_path) if pointcloud_config.remove_table else None
             self.pointcloud_processor = PointCloudProcessor(
                 depth_scale_m=self.camera_model.depth_scale_m,
                 intrinsics=self.camera_model.color,
-                T_xarm_base_from_color=self.T_xarm_base_from_color,
+                T_xarm_base_from_color=base_from_color,
                 table_plane_abcd=table_plane,
                 config=pointcloud_config,
             )
@@ -124,7 +121,7 @@ class EpisodeVisualizer:
         self.arm_fk = ArmFK()
         self.hand_fk = HandFK()
         self.hand_cloud = HandPointCloud(self.hand_fk, hand_pointcloud_config.num_points)
-        self.state = self.preload_state(timing)
+        self.state = self.preload_state()
 
     def show(self):
         import rerun as rr
@@ -134,11 +131,11 @@ class EpisodeVisualizer:
         rr.init(f"DexMani - {name}", recording_id=f"{name}-{time.time_ns()}")
         try:
             rr.spawn()
-            series_groups = self.log_recording_data(self.timing)
+            series_groups = self.log_recording_data()
             rr.send_blueprint(
                 episode_blueprint(
                     series_groups.items(),
-                    camera_in_base=self.T_xarm_base_from_color is not None,
+                    camera_in_base=self.camera_model.T_xarm_base_from_color is not None,
                 ),
                 make_active=True, make_default=True,
             )
@@ -147,8 +144,8 @@ class EpisodeVisualizer:
         finally:
             rr.disconnect()
 
-    def preload_state(self, timing: np.ndarray) -> dict[str, np.ndarray]:
-        targets = self.reader.read_action_targets(timing)
+    def preload_state(self) -> dict[str, np.ndarray]:
+        targets = self.reader.read_action_targets(self.timing)
         state = {
             "arm_qpos": self.reader["arm_qpos"][:self.frame_count],
             "hand_qpos": self.reader["hand_qpos"][:self.frame_count],
@@ -163,8 +160,10 @@ class EpisodeVisualizer:
 
         return state
 
-    def log_recording_data(self, timing: np.ndarray) -> dict[str, list[str]]:
+    def log_recording_data(self) -> dict[str, list[str]]:
+        timing = self.timing
         steps = np.arange(self.frame_count)
+        submitted = steps[timing["action_arm_publish_ns"] != 0]
         groups: dict[str, list[str]] = {}
         force_labels = tuple(f"{axis} (SDK / 255)" for axis in ("Fx", "Fy", "Fz"))
         finger_labels = tuple(f"{finger} (SDK / 255)" for finger in TACTILE_FINGER_ORDER.split(","))
@@ -178,28 +177,25 @@ class EpisodeVisualizer:
             ("Contact Force", "hand_force_index", None, force_labels),
         ):
             path = f"{'action' if clock else 'state'}/{field}"
-            groups.setdefault(group, []).append(path)
             values = self.state[field]
             row_ids, times = steps, self.time_ns
             if clock:
-                stamps = timing[clock]
-                submitted = stamps != 0
-                if not submitted.any():
+                if not submitted.size:
                     continue
-                row_ids, values = steps[submitted], values[submitted]
-                times = stamps[submitted] - timing["observation_ns"][0]
+                row_ids, values = submitted, values[submitted]
+                times = timing[clock][submitted] - timing["observation_ns"][0]
+            groups.setdefault(group, []).append(path)
             log_series(path, values, labels=labels or tuple(map(str, range(values.shape[1]))), indexes=[
                 self.rr.TimeSequenceColumn("step", row_ids),
                 self.rr.TimeNanosColumn("time", times),
             ])
-        log_camera_geometry(self.camera_model.color, self.T_xarm_base_from_color)
+        log_camera_geometry(self.camera_model.color, self.camera_model.T_xarm_base_from_color)
         return groups
 
     def log_step(self, step_idx: int, rgb: np.ndarray) -> None:
         self.rr.set_time_sequence("step", step_idx)
         self.rr.set_time_nanos("time", int(self.time_ns[step_idx]))
-        depth = self.log_camera(step_idx, rgb)
-        self.log_pointcloud(rgb, depth)
+        self.log_camera(step_idx, rgb)
         self.log_hand_geometry(step_idx)
         if self.object_cloud is not None:
             points = None
@@ -234,7 +230,7 @@ class EpisodeVisualizer:
             colors=[EEF_COLOR], radii=0.020,
         )
 
-    def log_camera(self, step_idx: int, rgb: np.ndarray) -> np.ndarray:
+    def log_camera(self, step_idx: int, rgb: np.ndarray) -> None:
         depth = self.depth[step_idx]
         depth_scale_m = cast(float, self.camera_model.depth_scale_m)
         log_rgbd(
@@ -243,13 +239,10 @@ class EpisodeVisualizer:
             depth_scale_m=depth_scale_m,
             depth_range_m=(0, 10000 * depth_scale_m),
         )
-        # 后续点云仍按原始像素配对取色。
-        return depth
-
-    def log_pointcloud(self, rgb: np.ndarray, depth: np.ndarray) -> None:
-        if self.pointcloud_processor is None:
-            return
-        log_points("pcd", self.pointcloud_processor.process(depth, rgb))
+        sequences = self.timing["camera_sequence"]
+        if self.pointcloud_processor is not None and (step_idx == 0 or sequences[step_idx] != sequences[step_idx - 1]):
+            # Rerun 在下一相机帧到达前沿用该点云，包括空点云发出的清除事件。
+            log_points("pcd", self.pointcloud_processor.process(depth, rgb))
 
 
 def main(argv: list[str] | None = None) -> int:

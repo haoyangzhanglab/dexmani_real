@@ -14,6 +14,7 @@ from ruckig import (
 
 from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.robot.commands import PositionLimitError, arm_reference_from_feedback
+from dexmani_real.robot.model import ARM_DOF
 
 # 仅容纳轨迹计算的浮点舍入误差（rad），不是运动或到位容差。
 _POSITION_ROUNDOFF_RAD = 1e-12
@@ -23,13 +24,13 @@ class ArmTrajectory:
     def __init__(self, cfg: ArmConfig, q: np.ndarray, v: np.ndarray) -> None:
         self.lower = np.asarray(cfg.joint_limit_lower)
         self.upper = np.asarray(cfg.joint_limit_upper)
-        self.otg = Ruckig(7, 1 / cfg.servo_hz)
-        self.input = InputParameter(7)
-        self.output = OutputParameter(7)
-        self.input.max_velocity = [cfg.max_joint_velocity_rad_per_s] * 7
-        self.input.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * 7
-        self.input.max_jerk = [cfg.max_joint_jerk_rad_per_s3] * 7
-        self.input.target_velocity = [0.0] * 7
+        self.otg = Ruckig(ARM_DOF, 1 / cfg.servo_hz)
+        self.input = InputParameter(ARM_DOF)
+        self.output = OutputParameter(ARM_DOF)
+        self.input.max_velocity = [cfg.max_joint_velocity_rad_per_s] * ARM_DOF
+        self.input.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * ARM_DOF
+        self.input.max_jerk = [cfg.max_joint_jerk_rad_per_s3] * ARM_DOF
+        self.input.target_velocity = [0.0] * ARM_DOF
         self.input.current_position = arm_reference_from_feedback(q, self.lower, self.upper).tolist()
         if np.any(np.abs(v) > cfg.max_joint_velocity_rad_per_s + 1e-8):
             raise ValueError("initial arm velocity exceeds limit")
@@ -98,18 +99,18 @@ def validate_extrema(trajectory, start, lower, upper):
 def calculate_home_trajectory(cfg, q, v):
     """计算一段零加速度起步、零速度／加速度到达的离线轨迹。"""
     # 配置与反馈由 HOME 入口校验，初速还需满足规划器的 HOME 限速。
-    inp = InputParameter(7)
+    inp = InputParameter(ARM_DOF)
     inp.current_position = np.asarray(q).tolist()
     inp.current_velocity = np.where(np.abs(v) < 1e-12, 0., v).tolist()
-    inp.current_acceleration = [0.] * 7
+    inp.current_acceleration = [0.] * ARM_DOF
     inp.target_position = list(cfg.home_qpos)
-    inp.target_velocity = inp.target_acceleration = [0.] * 7
-    inp.max_velocity = [cfg.home_speed_rad_per_s] * 7
-    inp.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * 7
-    inp.max_jerk = [min(cfg.max_joint_jerk_rad_per_s3, np.deg2rad(3000.0))] * 7
+    inp.target_velocity = inp.target_acceleration = [0.] * ARM_DOF
+    inp.max_velocity = [cfg.home_speed_rad_per_s] * ARM_DOF
+    inp.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * ARM_DOF
+    inp.max_jerk = [min(cfg.max_joint_jerk_rad_per_s3, np.deg2rad(3000.0))] * ARM_DOF
     inp.duration_discretization = DurationDiscretization.Discrete
-    trajectory = Trajectory(7)
-    result = Ruckig(7, 1 / cfg.servo_hz).calculate(inp, trajectory)
+    trajectory = Trajectory(ARM_DOF)
+    result = Ruckig(ARM_DOF, 1 / cfg.servo_hz).calculate(inp, trajectory)
     # 当前 Ruckig 不检查位置限位，路径越限由 validate_extrema 判定。
     if result not in (Result.Working, Result.Finished):
         raise RuntimeError(f"HOME Ruckig failed: {result}")

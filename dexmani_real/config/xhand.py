@@ -14,7 +14,8 @@ from dexmani_real.robot.model import (
     XHAND_RATED_QPOS_MIN_RAD,
 )
 
-FEEDBACK_PERIOD_NS = round(1e9 / 30)
+FEEDBACK_HZ = 30
+FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
 
 
 @dataclass(frozen=True)

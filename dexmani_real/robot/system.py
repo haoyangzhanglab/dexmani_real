@@ -165,7 +165,7 @@ class Robot:
         return RobotState(self.arm.snapshot(), self.read_hand())
 
     def service_feedback(self) -> None:
-        """刷新到期反馈并检查设备故障。"""
+        """消费手部 owner 已发布的反馈；流式控制期间检查其来源时间。"""
         try:
             self.check_health()
             self.read_hand()

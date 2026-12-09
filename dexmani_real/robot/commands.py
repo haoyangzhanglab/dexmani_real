@@ -44,6 +44,8 @@ class HandWrite:
 
 @dataclass
 class CommandSubmission:
+    """记录两台设备各自的提交边界，供 Raw、故障记录和时序诊断使用。"""
+
     attempt_ns: int
     expires_ns: int
     command: RobotCommand

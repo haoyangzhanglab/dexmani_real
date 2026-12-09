@@ -29,7 +29,6 @@ from dexmani_real.robot.model import (
 from dexmani_real.teleop.retargeting.filtering import (
     HandLandmarkFilter,
     HandLandmarkFilterState,
-    OneEuroFilter,
 )
 from dexmani_real.teleop.retargeting.landmarks import (
     HandCalibration,
@@ -89,13 +88,7 @@ class HandRetargeter:
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
         self.calibration: HandCalibration | None = None
         self.reference: tuple[np.ndarray, int] | None = None
-        self.landmark_filter = (
-            HandLandmarkFilter(OneEuroFilter(
-                config.landmark_filter_min_cutoff_hz, config.landmark_filter_beta,
-                config.landmark_filter_derivative_cutoff_hz,
-            ))
-            if config.landmark_filter == "one_euro" else None
-        )
+        self.landmark_filter = HandLandmarkFilter(config) if config.landmark_filter == "one_euro" else None
         self.fk = HandFK()
         model = self.fk.model
         finger_frames = [

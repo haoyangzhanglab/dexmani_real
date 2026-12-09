@@ -88,6 +88,8 @@ def session_directory(root: Path) -> Path:
 
 
 class PolicySession:
+    uses_vr = False
+
     def __init__(
         self, runtime, policy, *, weights=None, inference_steps=None, output_root=None,
         device="cuda:0", seed=0, max_duration_s: float | None = DEFAULT_MAX_DURATION_S,
@@ -245,7 +247,9 @@ class PolicySession:
         self.processing_notes = processing_notes(self.info, self.actual_processing)
         for note in self.processing_notes:
             logger.warning("%s", note)
-        camera_required = needs.camera_worker or self.record_raw or self.observations.camera_static
+        camera_required = needs.camera_worker or self.record_raw or bool(
+            {"camera_intrinsic", "camera_extrinsic"}.intersection(self.info.observation_fields)
+        )
         if camera_required:
             self.runtime.camera.validate()
         runtime = self.runtime
@@ -298,8 +302,8 @@ class PolicySession:
 
         self.process_context = mp.get_context("spawn")
         self.sensors.channels = (
-            self._create_sensor_channels(
-                self.process_context, camera=self.runtime.camera,
+            SensorChannels(
+                self.process_context, camera=self.runtime.camera, vr=self.uses_vr,
                 depth_enabled=self.record_raw or needs.hoi or needs.point_cloud,
                 hoi=needs.hoi,
                 pointcloud_num_points=self.runtime.pointcloud.num_points if needs.point_cloud else None,
@@ -311,9 +315,6 @@ class PolicySession:
             check_services=self.check_services,
             hand_tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile,
         )
-
-    def _create_sensor_channels(self, ctx, **kwargs):
-        return SensorChannels(ctx, **kwargs)
 
     def _create_rollout(self, *args, **kwargs):
         return Rollout(*args, **kwargs)

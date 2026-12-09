@@ -52,7 +52,7 @@ def summarize_control(control, hand_feedback) -> dict:
 
 
 def summarize_arm_tracking(trace: dict) -> dict:
-    """用反馈查询开始前最近完成的成功伺服参考，估计 URDF EEF 跟踪误差。"""
+    """将反馈与查询前最后完成的伺服调用配对，仅用成功且足够近的参考估计跟踪误差。"""
     servo = trace["servo"]["samples"]
     servo_finished_ns = [sample["sdk_finished_ns"] for sample in servo]
     feedback = [sample for sample in trace["feedback"]["samples"] if sample["succeeded"]]

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -36,9 +36,9 @@ class ObservationNeeds:
         return bool(self.camera_fields) or self.point_cloud or self.hoi
 
 
-RAW_RECORDING_NEEDS = ObservationNeeds(
-    camera_fields=("rgb", "depth"),
-)
+RAW_RECORDING_NEEDS = ObservationNeeds(camera_fields=("rgb", "depth"))
+VR_NEEDS = ObservationNeeds(vr=True)
+VR_RECORDING_NEEDS = replace(RAW_RECORDING_NEEDS, vr=True)
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,7 @@ class Observation:
     vr: dict | None
     point_cloud: np.ndarray | None
     observation_timestamp_ns: int
-    control_timestamp_ns: int = -1
+    control_timestamp_ns: int
     hoi: dict | None = None
     pointcloud_valid: bool | None = None
 

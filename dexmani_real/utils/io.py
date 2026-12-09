@@ -7,8 +7,10 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import TextIO
 
 logger = logging.getLogger(__name__)
 
@@ -30,33 +32,43 @@ def publish(src: str | Path, dst: str | Path) -> Path:
     return target
 
 
-def _write_text(text: str, target: Path, *, check_abort: Callable[[], None] | None = None) -> Path:
+@contextmanager
+def _atomic_text_file(
+    target: Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None,
+) -> Iterator[TextIO]:
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
+            yield stream
         if check_abort is not None:
             check_abort()
-        os.replace(temporary, target)
+        if overwrite:
+            os.replace(temporary, target)
+        else:
+            publish(temporary, target)
     except BaseException:
         try:
             Path(temporary).unlink(missing_ok=True)
         except BaseException:
             logger.exception("Temporary file cleanup also failed: %s", temporary)
         raise
-    return target
 
 
 def write_yaml(obj: object, path: str | Path) -> Path:
     import yaml
 
-    text = yaml.safe_dump(obj, allow_unicode=True, sort_keys=False)
-    return _write_text(text, Path(path))
+    target = Path(path)
+    with _atomic_text_file(target) as stream:
+        yaml.safe_dump(obj, stream, allow_unicode=True, sort_keys=False)
+    return target
 
 
-def write_json(obj: object, path: str | Path, *, check_abort: Callable[[], None] | None = None) -> Path:
-    """完整序列化，检查外部取消后原子替换目标文件。"""
-    text = json.dumps(obj, indent=2, ensure_ascii=False, allow_nan=False)
+def write_json(
+    obj: object, path: str | Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None,
+) -> Path:
+    """流式写入同目录临时文件，关闭并检查取消后原子发布。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    return _write_text(text, target, check_abort=check_abort)
+    with _atomic_text_file(target, overwrite=overwrite, check_abort=check_abort) as stream:
+        json.dump(obj, stream, indent=2, ensure_ascii=False, allow_nan=False)
+    return target
