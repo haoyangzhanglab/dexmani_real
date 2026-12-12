@@ -26,6 +26,7 @@ class ActionChunk:
     actions: np.ndarray
     anchor_slot: int
     deadline_ns: int
+    limit: int  # 实际执行步数上限；RTC 前缀仍使用完整的剩余动作。
     cursor: int = 0
 
 
@@ -56,13 +57,16 @@ class ActionScheduler:
         self._sync_handoff_deadline_ns: int | None = None
         self.plan: ActionChunk | None = None
         self.query: Prediction | None = None
-        self.reset_pending = True
 
     def clear(self) -> None:
         """使动作和在途结果失效，保留试次时间网格。"""
         self.plan = self.query = None
         self._sync_handoff_deadline_ns = None
-        self.reset_pending = True
+
+    @property
+    def reset_pending(self) -> bool:
+        # Sync 用完一段动作时仍在交接，只有新试次或清空上下文才重置模型。
+        return self.plan is None and self.query is None and self._sync_handoff_deadline_ns is None
 
     def _slot_time(self, slot: int) -> int:
         # 控制时钟仅在准入后使用。
@@ -100,10 +104,6 @@ class ActionScheduler:
             delay_steps=min(self.prefetch_steps, len(prefix)) if prefix is not None else 0,
         )
 
-    def accept_request(self, request: Prediction) -> None:
-        self.query = request
-        self.reset_pending = False
-
     def receive(self, actions: np.ndarray, finished_ns: int) -> None:
         if self.query is not None and finished_ns < self.query.deadline_ns:
             self.query.result = actions
@@ -120,13 +120,14 @@ class ActionScheduler:
             offset = slot - query.slot
         elif self.mode == "rtc" and self.plan is not None:
             plan = self.plan
-            if now_ns < plan.deadline_ns and plan.cursor < min(self.action_steps, len(plan.actions)):
+            if now_ns < plan.deadline_ns and plan.cursor < plan.limit:
                 return False
             offset = plan.cursor - query.request_cursor
         deadline = query.deadline_ns
         if self.mode == "sync":
             deadline = self._slot_time(slot + self.future_steps)
-        self.plan = ActionChunk(query.result[offset:], slot, deadline)
+        actions = query.result[offset:]
+        self.plan = ActionChunk(actions, slot, deadline, limit=min(self.action_steps, len(actions)))
         self.query = None
         return True
 
@@ -139,10 +140,8 @@ class ActionScheduler:
         if plan is None:
             deadline = self.query.deadline_ns if self.query is not None else self._sync_handoff_deadline_ns
         elif self.mode == "async":
-            limit = min(self.action_steps, len(plan.actions))
-            if now_ns >= min(plan.deadline_ns, self._slot_time(plan.anchor_slot + limit)):
-                return "async_starved"
-            return None
+            # 接纳时已裁掉错过的前缀；limit 不超过预测窗口剩余槽数。
+            return "async_starved" if now_ns >= self._slot_time(plan.anchor_slot + plan.limit) else None
         else:
             deadline = self._submit_by_ns(plan.deadline_ns)
         return "prediction_expired" if deadline is not None and now_ns >= deadline else None
@@ -160,25 +159,22 @@ class ActionScheduler:
             return Decision(window_end=self.window_end(now_ns))
         self._adopt(slot, now_ns)
         end = self.window_end(now_ns)
-        if end is not None:
-            return Decision(window_end=end)
         plan = self.plan
-        if plan is None:
-            return Decision()
+        if end is not None or plan is None:
+            return Decision(window_end=end)
         mode = self.mode
         index = slot - plan.anchor_slot if mode == "async" else plan.cursor
-        limit = min(self.action_steps, len(plan.actions))
-        if index >= limit:
+        if index >= plan.limit:
             return Decision()  # RTC 已提交完整窗口，等待在途 prefix。
         request = None
-        if self.query is None and mode != "sync" and index >= limit - self.prefetch_steps:
+        if self.query is None and mode != "sync" and index >= plan.limit - self.prefetch_steps:
             if mode == "rtc":
                 request = self._request(prefix=plan.actions[index:].copy())
             else:
-                request = self._request(handoff=plan.anchor_slot + limit)
+                request = self._request(handoff=plan.anchor_slot + plan.limit)
         submit_by_ns = self._submit_by_ns(plan.deadline_ns)
         arm_expires_ns = plan.deadline_ns
-        if mode == "sync" and index == limit - 1:
+        if mode == "sync" and index == plan.limit - 1:
             # 下一槽请求，再下一槽起可接纳。末目标只延续至该预测的原定上限。
             arm_expires_ns = self._slot_time(slot + 2 + self.future_steps)
         return Decision(selected=SelectedAction(plan.actions[index], submit_by_ns, arm_expires_ns), request=request)
@@ -191,6 +187,6 @@ class ActionScheduler:
         plan.cursor += 1
         if self.mode == "sync":
             self._sync_handoff_deadline_ns = None
-            if plan.cursor == min(len(plan.actions), self.action_steps):
+            if plan.cursor == plan.limit:
                 self._sync_handoff_deadline_ns = arm_expires_ns
                 self.plan = None

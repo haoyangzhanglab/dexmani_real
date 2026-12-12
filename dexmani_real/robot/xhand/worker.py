@@ -70,9 +70,6 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     if time.monotonic_ns() >= deadline_ns:
                         raise CommandExpired(f"XHand {op} expired before SDK entry")
                     check_abort()
-                    if op == "calibrate":
-                        cache.clear_tactile()
-                        publish()
                     if op == "connect":
                         state = hand.connect(cancel_requested=lifecycle_cancelled)
                         cache.consume(state)
@@ -85,6 +82,8 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     elif op == "device_info":
                         result = hand.device_info()
                     elif op == "calibrate":
+                        cache.clear_tactile()
+                        publish()
                         result = hand.calibrate_tactile(**args, cancel_requested=lifecycle_cancelled)
                     else:
                         raise ValueError(f"unknown XHand operation {op!r}")

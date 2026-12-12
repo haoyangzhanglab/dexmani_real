@@ -13,7 +13,6 @@ import numpy as np
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, prepare_reference
 from dexmani_real.data.recorder import EpisodeRecorder
-from dexmani_real.deployment.inference import wait_for_model
 from dexmani_real.deployment.scheduler import ActionScheduler
 from dexmani_real.geometry.pose import (
     EEF_POSE_DIM,
@@ -43,8 +42,8 @@ from dexmani_real.runtime.observation import (
     check_device_feedback,
     check_hoi_status,
     check_observation,
+    initial_joint_issue,
     is_recoverable_hoi_failure,
-    joints_sampled_since,
     read_observation,
 )
 from dexmani_real.runtime.state import RunEndReason
@@ -86,99 +85,29 @@ class EpisodeResult:
 
 class Rollout:
     collection_source: CollectionSource = "policy_rollout"
-    record_policy_rows = True
 
-    def __init__(
-        self, runtime_state, runtime, policy_info, *, episode_cancel_epoch: int, robot,
-        observations,
-        sensors, solver, model, max_duration_s: float | None,
-        index, output_dir, record_raw, effective_parameters, camera_snapshot=None,
-    ):
-        self.runtime_state = runtime_state
-        self.runtime = runtime
-        self.policy_info = policy_info
-        self.robot, self.sensors = robot, sensors
-        self.observations = observations
-        # 派生 Ring 只提供模型图像，Raw RGB-D 由相机 Ring 提供。
-        self.read_raw_camera = record_raw and (observations.needs.hoi or observations.needs.point_cloud)
-        self.solver, self.model = solver, model
-        self.recording = TrialRecording(runtime_state)
-        self.output_dir, self.record_raw = output_dir, record_raw
+    def __init__(self, experiment, *, index: int, episode_cancel_epoch: int):
+        self.experiment = experiment
+        self.robot, self.model = experiment.robot, experiment.model
+        self.runtime, self.motion = experiment.runtime, experiment.runtime_state.motion
+        self.episode_cancel_epoch = episode_cancel_epoch
+        self.recording = TrialRecording(experiment.runtime_state)
         self.result = EpisodeResult(index)
         self.errors: list[tuple[str, BaseException]] = []
-        self.camera_snapshot = camera_snapshot
-        self.effective_parameters = effective_parameters
-        self.max_duration_ns = int(max_duration_s * 1e9) if max_duration_s is not None else None
-        self.episode_cancel_epoch = episode_cancel_epoch
-        self.history: deque[dict[str, np.ndarray]] = deque(maxlen=policy_info.n_obs_steps)
-        self.scheduler = ActionScheduler(self.runtime.execution, policy_info.future_steps)
+        info = experiment.policy_info
+        self.history: deque[dict[str, np.ndarray]] = deque(maxlen=info.n_obs_steps)
+        self.scheduler = ActionScheduler(experiment.runtime.execution, info.future_steps)
         self.ik_reference: IKReference | None = None
         self.state: Literal["RUNNING", "HOI_HOLD", "RESUMING"] = "RUNNING"
-        self.next_hold_ns = 0
-        self.hand_hold_ns = 0  # 最近一次保持调用成功返回后的主机时间，包括恢复策略期间的刷新。
-        self.hand_hold_pending = False
+        self.next_hold_ns: int  # 首次保持发布后，按实际发布时间续租。
+        # 未请求保持时无时间下限；请求后 None 表示待确认，成功后记录最近一次确认时间。
+        self.hand_hold_ns: int | None = 0
         self.retired_deadline_ns: int | None = None  # 已失效但尚未回收的预测的原始截止时间。
         self.prediction_durations_ns: list[int] = []
 
     @property
     def finished(self):
         return self.result.termination_reason is not None
-
-    def recording_sources_valid(self, row, *, now_ns=None):
-        recorder = self.recording.recorder
-        if recorder is not None:
-            issues = check_observation(row, self.runtime, RAW_RECORDING_NEEDS, now_ns=now_ns)
-            if issues:
-                recorder.recording_truncated_reason = "; ".join(issues)
-                self.stop(recorder.recording_truncated_reason)
-                return False
-        return True
-
-    def _request_hoi(self, episode_id: int) -> None:
-        channels = self.sensors.channels
-        channels.hoi_request.write(
-            episode_id=episode_id, after_ns=time.monotonic_ns(),
-            after_sequence=channels.camera_ring.latest_sequence,
-        )
-
-    def stop(self, detail, *, run_end_reason=RunEndReason.CANCELLED):
-        if self.finished:
-            return
-        ended_ns = time.monotonic_ns()
-        self.runtime_state.motion.stop_signal.set()
-        started_ns = self.scheduler.started_ns
-        self.result.duration_s = (ended_ns - started_ns) / 1e9 if started_ns is not None else 0.0
-        self.result.termination_reason = (
-            run_end_reason.value if started_ns is not None
-            else "preparation_failed" if run_end_reason is RunEndReason.FAILED
-            else "start_cancelled"
-        )
-        self.result.termination_details = detail
-        self._clear_policy_context()
-        if self.observations.needs.hoi:
-            self._request_hoi(0)
-
-    def snapshot_result(self) -> EpisodeResult:
-        """活动 Recorder 提供当前快照，释放后保留最后的完整结果。"""
-        if self.recording.discard_requested is not None:
-            self.result.discard_requested = self.recording.discard_requested
-        self.result.raw = self.recording.raw_result()
-        self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
-        durations = self.prediction_durations_ns
-        self.result.inference_ms = {"count": len(durations), **percentiles_ms(durations)}
-        return self.result
-
-    def record_error(self, stage: str, error: BaseException) -> None:
-        if isinstance(error, KeyboardInterrupt):
-            self.runtime_state.motion.request_emergency_stop()
-        if all(exc is not error for _, exc in self.errors):
-            self.errors.append((stage, error))
-
-    def fail(self, stage: str, error: BaseException) -> None:
-        self.record_error(stage, error)
-        with self.runtime_state.motion.cleanup_stage(self.errors, "episode_stop"):
-            self.stop(None, run_end_reason=RunEndReason.FAILED)
-        self.result.termination_reason = "failed" if self.scheduler.started_ns is not None else "preparation_failed"
 
     def run(self, *, poll_operator):
         """运行结束先停设备；段间及最终资源收尾由 Session 编排。"""
@@ -196,7 +125,7 @@ class Rollout:
                 self.robot.check_health()
                 poll_operator()
                 if (not isinstance(exc, FeedbackUnavailable) and self.scheduler.started_ns is None
-                        and self.runtime_state.motion.operation_current(self.episode_cancel_epoch)):
+                        and self.motion.operation_current(self.episode_cancel_epoch)):
                     raise
                 self.stop(str(exc))
         except BaseException as exc:
@@ -212,361 +141,59 @@ class Rollout:
                     raise
         return self.result
 
-    def preparation_valid(self):
-        valid = self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
-        if not valid:
-            self.robot.check_health()
-        return valid
-
-    def read_observations(
-        self, *, include_visual_payloads=True, include_raw_payloads=True,
-    ) -> tuple[Observation, Observation]:
-        """共享关节采样；模型使用派生观测时，Raw 独立读取相机。"""
-        needs = self.observations.needs
-        if self.record_raw and not self.read_raw_camera and (include_raw_payloads or not needs.camera_fields):
-            # 仅录制需要相机时，准备阶段仍读时间戳供准入检查。
-            needs = RAW_RECORDING_NEEDS
-            include_visual_payloads = include_visual_payloads and include_raw_payloads
-        row = read_observation(
-            self.sensors.channels,
-            self.robot,
-            needs=needs,
-            include_visual_payloads=include_visual_payloads,
-        )
-        raw = row
-        if self.read_raw_camera:
-            camera_fields = (
-                RAW_RECORDING_NEEDS.camera_fields if include_visual_payloads and include_raw_payloads else ()
-            )
-            camera = read_camera_frame(self.sensors.channels, fields=camera_fields)
-            observed_ns = time.monotonic_ns()
-            hand = expire_tactile(row.hand, max_age_s=self.runtime.hand.tactile_max_age_s, now_ns=observed_ns)
-            raw = replace(
-                row, hand=hand, camera=camera, point_cloud=None, pointcloud_valid=None,
-                hoi=None, observation_timestamp_ns=observed_ns,
-            )
-        return row, raw
-
-    def start_observation(self, poll_operator, *, after_ns=None, initial_hoi=False, warmup_payloads=False):
-        timeout_s = 120.0 if initial_hoi else INITIAL_STATE_TIMEOUT_S
-        until = time.monotonic_ns() + int(timeout_s * 1e9)
-        include_visual_payloads = False
-        while True:
-            poll_operator()
-            if not self.preparation_valid():
-                raise OperationCancelled("initial observation cancelled")
-            self.robot.service_feedback()
-            row, raw = self.read_observations(
-                include_visual_payloads=include_visual_payloads, include_raw_payloads=False,
-            )
-            devices = check_device_feedback(row, self.runtime)
-            model_issues = check_observation(row, self.runtime, self.observations.needs)
-            issue = ("device feedback: " + "; ".join(devices)) if devices else (
-                "model_input_" + model_issues[0] if model_issues else None
-            )
-            if self.record_raw and issue is None:
-                issues = check_observation(raw, self.runtime, RAW_RECORDING_NEEDS, now_ns=raw.observation_timestamp_ns)
-                if issues:
-                    issue = "; ".join(issues)
-            joints_ready = joints_sampled_since(row, after_ns, hand_enabled=self.runtime.hand.enabled)
-            ready = issue is None and joints_ready and not self.robot.hand_feedback_pending
-            if time.monotonic_ns() >= until:
-                detail = issue or (
-                    "initial_observation_timeout" if ready else "initial_joint_feedback_unavailable"
-                )
-                self.stop(detail, run_end_reason=RunEndReason.FAILED)
-                logger.warning("本轮未开始：%s；等待停止与收尾。", detail)
-                return None
-            if ready:
-                if warmup_payloads and not include_visual_payloads:
-                    # 预热要用模型载荷，重读后仍按本轮截止时间与来源检查准入。
-                    include_visual_payloads = True
-                    continue
-                break
-            include_visual_payloads = False
-            time.sleep(0.005)
-        try:
-            arm_reference_from_feedback(row.arm["qpos"][0], self.robot.arm_lower, self.robot.arm_upper)
-        except PositionLimitError as exc:
-            self.stop(str(exc), run_end_reason=RunEndReason.FAILED)
-            logger.warning("本轮未开始：%s；停稳后请检查起始姿态。", exc)
-            return None
-        return row
-
     def prepare(self, poll_operator):
         logger.info("Policy preparing")
         poll_operator()
-        if not self.preparation_valid():
-            raise OperationCancelled("cancelled before preparation")
+        self._check_preparation("cancelled before preparation")
         self.robot.stop()
-        if self.observations.needs.hoi:
+        experiment = self.experiment
+        inputs = experiment.observations
+        if inputs.needs.hoi:
             self._request_hoi(self.result.index)
-        # 所有策略共用首次试次的有效观测预热，之后复用会话内模型。
         warmup_needed = not self.model.warmed_up
-        row = self.start_observation(
-            poll_operator, initial_hoi=self.observations.needs.hoi, warmup_payloads=warmup_needed,
-        )
+        row = self.start_observation(poll_operator, initial_hoi=inputs.needs.hoi, warmup_payloads=warmup_needed)
         if row is None:
             return
         if warmup_needed:
             execution = self.runtime.execution
             kwargs = ({"rtc_delay": execution.prefetch_steps, "rtc_guidance_cap": execution.rtc_guidance_cap}
                       if execution.mode == "rtc" else {})
-            self.model.warmup(
-                self.observations, (self.observations.project(row),) * self.policy_info.n_obs_steps,
-                **kwargs,
-            )
 
             def service_warmup():
                 poll_operator()
                 self.robot.service_feedback()
-                if not self.preparation_valid():
-                    raise OperationCancelled("policy warmup cancelled")
+                self._check_preparation("policy warmup cancelled")
 
-            wait_for_model(self.model, stage="policy warmup", service=service_warmup)
-        if self.record_raw:
+            self.model.warmup(
+                inputs, (inputs.project(row),) * experiment.policy_info.n_obs_steps,
+                service=service_warmup, **kwargs,
+            )
+        if experiment.recording_dir is not None:
             poll_operator()
-            if not self.preparation_valid():
-                raise OperationCancelled("cancelled before recorder start")
+            self._check_preparation("cancelled before recorder start")
             self.recording.recorder = EpisodeRecorder(
-                self.output_dir, control_hz=1 / self.runtime.execution.control_dt_s, hand=self.robot.hand,
+                experiment.recording_dir, control_hz=1 / self.runtime.execution.control_dt_s, hand=self.robot.hand,
             )
             self.recording.recorder.start(
-                task_label=self.policy_info.task_name, collection_source=self.collection_source,
-                camera_snapshot=self.camera_snapshot, effective_parameters=self.effective_parameters,
+                task_label=experiment.policy_info.task_name, collection_source=self.collection_source,
+                camera_snapshot=experiment.camera_snapshot, effective_parameters=experiment.effective_parameters,
                 episode_index=self.result.index,
             )
             # writer 初始化期间设备保持停止，准备运动前重新等候新反馈。
             if self.start_observation(poll_operator, after_ns=time.monotonic_ns()) is None:
                 return
         poll_operator()
-        if not self.preparation_valid():
-            raise OperationCancelled("cancelled before streaming preparation")
+        self._check_preparation("cancelled before streaming preparation")
         self.robot.prepare_streaming(self.episode_cancel_epoch, poll_operator=poll_operator)
         if self.start_observation(poll_operator) is None:
             return
-        started_ns = self.runtime_state.admit_control(self.episode_cancel_epoch)
+        started_ns = experiment.runtime_state.admit_control(self.episode_cancel_epoch)
         if started_ns is None:
             self.robot.check_health()
             raise OperationCancelled("final admission declined")
         self.scheduler.started_ns = started_ns
         self.result.started_utc = utc_now()
         logger.info("Policy control loop started; waiting for the first prediction")
-
-    def _poll_prediction(self) -> None:
-        deadline = self.retired_deadline_ns
-        # 用同一次轮询的起点判断超时，避免把轮询后的线程抢占算作推理超时。
-        expired = deadline is not None and time.monotonic_ns() >= deadline
-        future = self.model.poll()
-        if future is None:
-            if expired:
-                self.stop("prediction_expired")
-            return
-        self.retired_deadline_ns = None
-        actions, finished_ns = future.result()
-        if deadline is None:
-            self.scheduler.receive(actions, finished_ns)
-        elif finished_ns >= deadline:
-            self.stop("prediction_expired")
-
-    def _finish_expired_window(self, end: WindowEnd) -> None:
-        polled_ns = time.monotonic_ns()
-        self._poll_prediction()
-        if self.scheduler.adopt_at_time(time.monotonic_ns()):
-            return
-        if end == "prediction_expired":
-            self.stop(end)
-            return
-        query = self.scheduler.query
-        if (
-            query is not None
-            and query.result is None
-            and (polled_ns >= query.deadline_ns or self.model.future is None)
-        ):
-            self.stop("prediction_expired")
-            return
-        self._hold_policy("RESUMING")
-
-    def _select_action(self) -> SelectedAction | None:
-        now = time.monotonic_ns()
-        decision = self.scheduler.select(now)
-        if decision.window_end is not None:
-            self._finish_expired_window(decision.window_end)
-            return None
-        request = decision.request
-        if request is not None:
-            prefix = request.prefix
-            kwargs = {} if prefix is None else {
-                "rtc_prefix": prefix, "delay_steps": request.delay_steps,
-                "rtc_guidance_cap": self.runtime.execution.rtc_guidance_cap,
-            }
-            rows = tuple(self.history)
-            self.check_motion()
-            if time.monotonic_ns() < request.deadline_ns:
-                self.model.predict(self.observations, rows, reset_episode=self.scheduler.reset_pending,
-                                   durations_ns=self.prediction_durations_ns, **kwargs)
-                self.scheduler.accept_request(request)
-            elif decision.selected is None:
-                self.stop("prediction_expired")
-        return decision.selected
-
-    def check_motion(self):
-        if (not self.runtime_state.motion.operation_current(self.episode_cancel_epoch)
-                or self.runtime_state.motion.stop_signal.is_set()):
-            self.robot.check_motion_allowed()
-            raise OperationCancelled("operation cancelled")
-
-    def sample_observation(self, *, include_visual_payloads=True) -> tuple[Observation, Observation]:
-        row, raw = self.read_observations(
-            include_visual_payloads=include_visual_payloads, include_raw_payloads=self.record_policy_rows,
-        )
-        self._require_device_feedback(row)
-        return row, raw
-
-    def _require_device_feedback(self, row):
-        issues = check_device_feedback(row, self.runtime)
-        if issues:
-            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
-
-    def update_history(self, row):
-        """收集有效控制采样，历史不足时重复段首。"""
-        issues = check_observation(row, self.runtime, self.observations.needs)
-        if issues:
-            self._observation_failure(issues, "model_input")
-            return False
-        projected = self.observations.project(row)
-        if not self.history:
-            self.history.extend([projected] * self.policy_info.n_obs_steps)
-        else:
-            self.history.append(projected)
-        return True
-
-    def duration_expired(self):
-        if (
-            self.scheduler.started_ns is not None
-            and not self.finished
-            and self.max_duration_ns is not None
-            and time.monotonic_ns() >= self.scheduler.started_ns + self.max_duration_ns
-        ):
-            self.stop("duration_timeout", run_end_reason=RunEndReason.DURATION_COMPLETE)
-            return True
-        return False
-
-    def _model_hand_target(self, hand):
-        lower, upper = self.robot.hand_lower, self.robot.hand_upper
-        rounded = np.clip(hand, lower, upper)
-        within_roundoff = (hand >= lower - MODEL_HAND_ROUNDOFF_RAD) & (hand <= upper + MODEL_HAND_ROUNDOFF_RAD)
-        return np.where(within_roundoff, rounded, hand)
-
-    def prepare_command(self, action, row) -> tuple[RobotCommand, np.ndarray | None] | None:
-        anchor = None
-        try:
-            if self.solver is None:
-                arm = np.clip(action[:ARM_DOF], self.robot.arm_lower, self.robot.arm_upper)
-                command = RobotCommand(arm, self._model_hand_target(action[ARM_DOF:]))
-            else:
-                try:
-                    rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
-                except DegenerateRotationError as exc:
-                    self.stop(f"action_rejected: {exc}")
-                    return None
-                pose = Pose(np.clip(action[:3], *self.solver.workspace.T), rotation)
-                _, previous, anchor, h = prepare_reference(
-                    self.solver, self.ik_reference, row.arm["qpos"][0],
-                    control_ns=time.monotonic_ns(),
-                    period_s=self.runtime.execution.control_dt_s,
-                )
-                result = self.solver.solve(pose, previous, anchor, h=h)
-                if result.qpos is None:
-                    self.stop(f"action_rejected: {result.reason}")
-                    return None
-                command = RobotCommand(result.qpos, self._model_hand_target(action[EEF_POSE_DIM:]))
-        except IKReferenceError as exc:
-            self.stop(str(exc))
-            return None
-        # IK 结束时旧目标可能已触发 Owner 停止，观测也可能同时过期。
-        if (self.scheduler.mode == "sync" and self.scheduler.window_end(time.monotonic_ns()) == "prediction_expired"
-                and self.runtime_state.motion.operation_current(self.episode_cancel_epoch)):
-            self.robot.check_health()
-            self.stop("prediction_expired")
-            return None
-        self.check_motion()
-        if self.duration_expired():
-            return None
-        self._require_device_feedback(row)
-        issues = check_observation(row, self.runtime, self.observations.needs)
-        if issues:
-            self._observation_failure(issues, "model_input before submission")
-            return None
-        if self.observations.needs.hoi:
-            issues = check_hoi_status(self.sensors.channels, self.runtime)
-            if issues:
-                self._enter_hoi_hold()
-                return None
-        return command, anchor
-
-    def _observation_failure(self, issues, context):
-        if is_recoverable_hoi_failure(issues):
-            self._enter_hoi_hold()
-        else:
-            self.stop(context + ": " + "; ".join(issues))
-
-    def _clear_policy_context(self):
-        """清除控制侧上下文，等在途推理回收后再重置模型。"""
-        if self.scheduler.query is not None and self.model.future is not None:
-            self.retired_deadline_ns = self.scheduler.query.deadline_ns
-        self.history.clear()
-        self.scheduler.clear()
-        self.ik_reference = None
-
-    def _enter_hoi_hold(self):
-        if self.state != "HOI_HOLD":
-            self._hold_policy("HOI_HOLD")
-
-    def _hold_policy(self, state: Literal["HOI_HOLD", "RESUMING"]):
-        # 首条恢复动作提交前的再次中断仍属于同一个采集断段。
-        if self.state == "RUNNING" and self.recording.recorder is not None:
-            self.recording.recorder.mark_gap()
-        self._clear_policy_context()
-        self.state = state
-        self.next_hold_ns = 0
-        self._refresh_hold()
-
-    def _submit_action(
-        self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
-    ) -> CommandSubmission:
-        recorder = self.recording.recorder
-        record = recorder.submission_failures.append if recorder is not None else self._record_failure
-        return self.robot.send_action(
-            command, expires_ns=expires_ns, arm_expires_ns=arm_expires_ns, on_failure=record,
-        )
-
-    def _record_failure(self, event: dict) -> None:
-        self.result.submission_failures.append(event)
-        logger.error("策略试次 %d 提交故障：%s", self.result.index, event)
-
-    def _submit_arm_hold(self) -> int:
-        self.check_motion()
-        state = self.robot.read_state()
-        now = time.monotonic_ns()
-        if not arm_feedback_fresh(state, self.runtime, now):
-            raise FeedbackUnavailable("device feedback: arm_feedback_stale")
-        submission = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
-        return cast(int, submission.arm_published_ns)
-
-    def _refresh_hold(self):
-        if time.monotonic_ns() >= self.next_hold_ns:
-            published = self._submit_arm_hold()
-            self.next_hold_ns = published + int(HOLD_REFRESH_S * 1e9)
-            self.hand_hold_pending = True
-        if self.robot.hand_feedback_pending:
-            self.hand_hold_pending = True
-        elif self.hand_hold_pending:
-            self.hand_hold_pending = not self.robot.hold_hand(check_abort=self.check_motion)
-            if not self.hand_hold_pending:
-                self.hand_hold_ns = time.monotonic_ns()
-            elif not self.robot.hand_feedback_pending:
-                raise FeedbackUnavailable("XHand position hold not confirmed")
 
     def step(self):
         """由 run 在反馈服务与健康检查成功后调用。"""
@@ -579,93 +206,71 @@ class Rollout:
             self.step_active()
 
     def step_active(self):
-        if self.observations.needs.hoi and self.state != "HOI_HOLD":
-            issues = check_hoi_status(self.sensors.channels, self.runtime)
-            if issues:
-                self._enter_hoi_hold()
+        needs = self.experiment.observations.needs
+        if needs.hoi and self.state != "HOI_HOLD" and check_hoi_status(self.experiment.channels, self.runtime):
+            self._hold_policy("HOI_HOLD")
         if self.state != "RUNNING":
             self._refresh_hold()
         elif self.robot.hand_feedback_pending:
             self._hold_policy("RESUMING")
-        if self.hand_hold_pending:
+        if self.hand_hold_ns is None:
             # 包括保持过程中再次中断的恢复预测。
             self._clear_policy_context()
             self._advance_control_slot()
             self._poll_prediction()
             return
-        if self.state == "HOI_HOLD":
-            # 即使旧推理未完成，也不能掩盖设备或其他输入故障。
-            # 暂停不构建模型历史或追加 Raw，仅读取视觉来源元数据检查时效。
-            row, raw = self.sample_observation(include_visual_payloads=False)
-            if not self.recording_sources_valid(raw, now_ns=raw.observation_timestamp_ns):
-                return
-            issues = check_observation(row, self.runtime, self.observations.needs)
-            if issues and not is_recoverable_hoi_failure(issues):
-                self.stop("model_input: " + "; ".join(issues))
-                return
-            self._poll_prediction()
-            if self.finished:
-                return
-            self._advance_control_slot()
-            if not issues and self.model.future is None:
-                self.state = "RESUMING"
+        if self.state != "HOI_HOLD":
+            self.step_control()
             return
-        self.step_control()
 
-    def _advance_control_slot(self) -> int | None:
-        skipped = self.scheduler.advance(time.monotonic_ns())
-        if skipped:
-            self.history.clear()
-            self.result.skipped_slots += skipped
-        return skipped
+        # HOI 暂停期间检查其他来源和在途推理，不构建历史或追加 Raw。
+        row, raw = self.read_observations(include_visual_payloads=False)
+        if not self.control_sources_valid(raw, now_ns=raw.observation_timestamp_ns):
+            return
+        issues = check_observation(row, self.runtime, needs)
+        if issues and not is_recoverable_hoi_failure(issues):
+            self.stop("model_input: " + "; ".join(issues))
+            return
+        idle = self._poll_prediction()
+        if self.finished:
+            return
+        self._advance_control_slot()
+        if not issues and idle:
+            self.state = "RESUMING"
 
     def step_control(self):
-        recorder = self.recording.recorder
+        recorder = self.recording.recorder if self.collection_source == "policy_rollout" else None
         skipped = self._advance_control_slot()
         if skipped is None:
             self._poll_prediction()
             return
-        if skipped and self.record_policy_rows and recorder is not None:
+        if skipped and recorder is not None:
             recorder.mark_gap()
-        if self.retired_deadline_ns is not None:
-            self._poll_prediction()
-            if self.finished or self.model.future is not None:
-                return
-        row, raw = self.sample_observation()
-        if not self.recording_sources_valid(raw, now_ns=raw.observation_timestamp_ns):
+        if self.retired_deadline_ns is not None and not self._poll_prediction():
             return
-        submission = None
+        row, raw = self.read_observations(include_raw_payloads=recorder is not None)
+        if not self.control_sources_valid(raw, now_ns=raw.observation_timestamp_ns):
+            return
+        submission: CommandSubmission | None = None
 
         def append_row():
-            if not self.record_policy_rows:
+            if recorder is None:
                 return
-            still_running = (
-                self.state == "RUNNING" and not self.finished and not self.runtime_state.motion.stop_signal.is_set()
-            )
-            if recorder is not None and (submission is not None or still_running):
-                issue = recorder.append(raw, submission)
-                if issue is not None:
-                    self.stop(issue)
+            # 等待预测时保留连续观测。已提交的动作即使触发段末也要记录。
+            if submission is None and (self.state != "RUNNING" or self.finished or self.motion.stop_signal.is_set()):
+                return
+            if issue := recorder.append(raw, submission):
+                self.stop(issue)
 
         with self.recording.control_tick(append_row, self.errors):
             try:
-                if not self.update_history(row):
-                    return
-                self.check_motion()
-                if self.duration_expired():
-                    return
-                self._poll_prediction()
-                # 本 tick 固定选中的目标，映射后重查同一预测窗口。
-                selected = self._select_action()
-                if selected is None:
-                    return
-                prepared = self.prepare_command(selected.action, row)
+                prepared = self.prepare_command(row)
                 if prepared is None:
                     return
-                command, anchor = prepared
+                selected, command, anchor = prepared
+                # IK 和交接停稳复核可能跨槽，只能提交刚才选中的窗口。
                 now = time.monotonic_ns()
-                end = self.scheduler.window_end(now)
-                if end is not None:
+                if end := self.scheduler.window_end(now):
                     self._finish_expired_window(end)
                     return
                 if self.scheduler.async_slot_elapsed(now):
@@ -683,7 +288,332 @@ class Rollout:
                         cast(np.ndarray, command.arm_qpos), anchor, cast(int, submission.arm_published_ns),
                     )
                 self.scheduler.commit(arm_expires_ns)
-                if self.state == "RESUMING":
-                    self.state = "RUNNING"
+                self.state = "RUNNING"  # 恢复以首条完整提交为准。
             except (HandTargetRejected, HandCommandUnconfirmed) as exc:
                 self.stop(str(exc))
+
+    def stop(self, detail, *, run_end_reason=RunEndReason.CANCELLED):
+        if self.finished:
+            return
+        ended_ns = time.monotonic_ns()
+        self.motion.stop_signal.set()
+        started_ns = self.scheduler.started_ns
+        self.result.duration_s = (ended_ns - started_ns) / 1e9 if started_ns is not None else 0.0
+        self.result.termination_reason = (
+            run_end_reason.value if started_ns is not None
+            else "preparation_failed" if run_end_reason is RunEndReason.FAILED
+            else "start_cancelled"
+        )
+        self.result.termination_details = detail
+        self._clear_policy_context()
+        if self.experiment.observations.needs.hoi:
+            self._request_hoi(0)
+
+    def snapshot_result(self) -> EpisodeResult:
+        """活动 Recorder 提供当前快照，释放后保留最后的完整结果。"""
+        if self.recording.discard_requested is not None:
+            self.result.discard_requested = self.recording.discard_requested
+        self.result.raw = self.recording.raw_result()
+        self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
+        durations = self.prediction_durations_ns
+        self.result.inference_ms = {"count": len(durations), **percentiles_ms(durations)}
+        return self.result
+
+    def record_error(self, stage: str, error: BaseException) -> None:
+        if isinstance(error, KeyboardInterrupt):
+            self.motion.request_emergency_stop()
+        if all(exc is not error for _, exc in self.errors):
+            self.errors.append((stage, error))
+
+    def fail(self, stage: str, error: BaseException) -> None:
+        self.record_error(stage, error)
+        with self.motion.cleanup_stage(self.errors, "episode_stop", primary=error):
+            self.stop(None, run_end_reason=RunEndReason.FAILED)
+        self.result.termination_reason = "failed" if self.scheduler.started_ns is not None else "preparation_failed"
+
+    def _check_preparation(self, reason: str) -> None:
+        if not self.motion.operation_current(self.episode_cancel_epoch):
+            self.robot.check_health()
+            raise OperationCancelled(reason)
+
+    def _request_hoi(self, episode_id: int) -> None:
+        channels = self.experiment.channels
+        channels.hoi_request.write(
+            episode_id=episode_id, after_ns=time.monotonic_ns(),
+            after_sequence=channels.camera_ring.latest_sequence,
+        )
+
+    def start_observation(self, poll_operator, *, after_ns=None, initial_hoi=False, warmup_payloads=False):
+        timeout_s = 120.0 if initial_hoi else INITIAL_STATE_TIMEOUT_S
+        until = time.monotonic_ns() + int(timeout_s * 1e9)
+        include_visual_payloads = False
+        while True:
+            poll_operator()
+            self._check_preparation("initial observation cancelled")
+            self.robot.service_feedback()
+            row, raw = self.read_observations(
+                include_visual_payloads=include_visual_payloads, include_raw_payloads=False,
+            )
+            issue: str | None
+            if issues := check_device_feedback(row, self.runtime):
+                issue = "device feedback: " + "; ".join(issues)
+            elif issues := check_observation(row, self.runtime, self.experiment.observations.needs):
+                issue = "model_input_" + issues[0]
+            elif self.experiment.recording_dir is not None and (issues := check_observation(
+                raw, self.runtime, RAW_RECORDING_NEEDS, now_ns=raw.observation_timestamp_ns,
+            )):
+                issue = "; ".join(issues)
+            else:
+                issue = initial_joint_issue(row, self.robot, after_ns)
+            if time.monotonic_ns() >= until:
+                detail = issue or "initial_observation_timeout"
+                self.stop(detail, run_end_reason=RunEndReason.FAILED)
+                logger.warning("本轮未开始：%s；等待停止与收尾。", detail)
+                return None
+            if issue is None:
+                if warmup_payloads and not include_visual_payloads:
+                    # 预热要用模型载荷，重读后仍按本轮截止时间与来源检查准入。
+                    include_visual_payloads = True
+                    continue
+                break
+            include_visual_payloads = False
+            time.sleep(0.005)
+        try:
+            arm_reference_from_feedback(row.arm["qpos"][0], self.robot.arm_lower, self.robot.arm_upper)
+        except PositionLimitError as exc:
+            self.stop(str(exc), run_end_reason=RunEndReason.FAILED)
+            logger.warning("本轮未开始：%s；停稳后请检查起始姿态。", exc)
+            return None
+        return row
+
+    def read_observations(
+        self, *, include_visual_payloads=True, include_raw_payloads=True,
+    ) -> tuple[Observation, Observation]:
+        """共享关节采样；模型使用派生观测时，Raw 独立读取相机。"""
+        needs, channels = self.experiment.observations.needs, self.experiment.channels
+        record_raw = self.experiment.recording_dir is not None
+        if record_raw and not needs.cloud_field and (include_raw_payloads or not needs.camera_fields):
+            # 仅录制需要相机时，准备阶段仍读时间戳供准入检查。
+            needs = RAW_RECORDING_NEEDS
+            include_visual_payloads = include_visual_payloads and include_raw_payloads
+        row = read_observation(channels, self.robot, needs=needs, include_visual_payloads=include_visual_payloads)
+        if not record_raw or not needs.cloud_field:
+            return row, row
+
+        fields = RAW_RECORDING_NEEDS.camera_fields if include_visual_payloads and include_raw_payloads else ()
+        camera = read_camera_frame(channels, fields=fields)
+        observed_ns = time.monotonic_ns()
+        hand = expire_tactile(row.hand, max_age_s=self.runtime.hand.tactile_max_age_s, now_ns=observed_ns)
+        raw = replace(row, hand=hand, camera=camera, point_cloud=None, pointcloud_valid=None,
+                      observation_timestamp_ns=observed_ns)
+        return row, raw
+
+    def control_sources_valid(self, row, *, now_ns=None):
+        # 模型和 Raw 共用关节样本。关节按当前时间复核，录制可按实际采集时刻检查相机。
+        self._require_device_feedback(row)
+        recorder = self.recording.recorder
+        if recorder is not None:
+            issues = check_observation(row, self.runtime, RAW_RECORDING_NEEDS, now_ns=now_ns)
+            if issues:
+                recorder.recording_truncated_reason = "; ".join(issues)
+                self.stop(recorder.recording_truncated_reason)
+                return False
+        return True
+
+    def _require_device_feedback(self, row):
+        issues = check_device_feedback(row, self.runtime)
+        if issues:
+            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
+
+    def _model_input_valid(self, row, context: str) -> bool:
+        issues = check_observation(row, self.runtime, self.experiment.observations.needs)
+        if not issues:
+            return True
+        if is_recoverable_hoi_failure(issues):
+            self._hold_policy("HOI_HOLD")
+        else:
+            self.stop(context + ": " + "; ".join(issues))
+        return False
+
+    def _advance_control_slot(self) -> int | None:
+        skipped = self.scheduler.advance(time.monotonic_ns())
+        if skipped:
+            self.history.clear()
+            self.result.skipped_slots += skipped
+        return skipped
+
+    def _poll_prediction(self) -> bool:
+        """回收推理并返回线程是否空闲。失效任务只检查原截止时间，不接纳动作。"""
+        deadline = self.retired_deadline_ns
+        if deadline is not None:
+            checked_ns = time.monotonic_ns()  # 仍在执行时按轮询起点判定，排除轮询后的抢占时间。
+        future = self.model.poll()
+        if future is not None:
+            self.retired_deadline_ns = None
+            actions, checked_ns = future.result()
+            if deadline is None:
+                self.scheduler.receive(actions, checked_ns)
+        if deadline is not None and checked_ns >= deadline:
+            self.stop("prediction_expired")
+            return False
+        return self.model.future is None
+
+    def _finish_expired_window(self, end: WindowEnd) -> None:
+        polled_ns = time.monotonic_ns()
+        idle = self._poll_prediction()
+        if self.scheduler.adopt_at_time(time.monotonic_ns()):
+            return
+        # Async 仅错过交接槽时可以保持并重新预测；推理本身超时则结束试次。
+        query = self.scheduler.query
+        missed = query is not None and query.result is None and (idle or polled_ns >= query.deadline_ns)
+        if end == "prediction_expired" or missed:
+            self.stop("prediction_expired")
+        else:
+            self._hold_policy("RESUMING")
+
+    def _select_action(self, row) -> SelectedAction | None:
+        """每槽接纳一帧，回收上次预测，再按同一段历史选动作和预取。"""
+        if not self._model_input_valid(row, "model_input"):
+            return None
+        projected = self.experiment.observations.project(row)
+        if not self.history:
+            self.history.extend([projected] * self.experiment.policy_info.n_obs_steps)
+        else:
+            self.history.append(projected)
+        self.check_motion()
+        if self.duration_expired():
+            return None
+        self._poll_prediction()
+        decision = self.scheduler.select(time.monotonic_ns())
+        if decision.window_end is not None:
+            self._finish_expired_window(decision.window_end)
+            return None
+        request = decision.request
+        if request is None:
+            return decision.selected
+        kwargs = {} if request.prefix is None else {
+            "rtc_prefix": request.prefix, "delay_steps": request.delay_steps,
+            "rtc_guidance_cap": self.runtime.execution.rtc_guidance_cap,
+        }
+        rows = tuple(self.history)
+        self.check_motion()
+        if time.monotonic_ns() < request.deadline_ns:
+            self.model.predict(self.experiment.observations, rows, reset_episode=self.scheduler.reset_pending,
+                               durations_ns=self.prediction_durations_ns, **kwargs)
+            self.scheduler.query = request
+        elif decision.selected is None:
+            self.stop("prediction_expired")
+        return decision.selected
+
+    def check_motion(self):
+        if not self.motion.operation_current(self.episode_cancel_epoch) or self.motion.stop_signal.is_set():
+            self.robot.check_motion_allowed()
+            raise OperationCancelled("operation cancelled")
+
+    def duration_expired(self):
+        start, budget = self.scheduler.started_ns, self.experiment.max_duration_ns
+        if start is not None and budget is not None and not self.finished and time.monotonic_ns() >= start + budget:
+            self.stop("duration_timeout", run_end_reason=RunEndReason.DURATION_COMPLETE)
+            return True
+        return False
+
+    def _model_hand_target(self, hand):
+        lower, upper = self.robot.hand_lower, self.robot.hand_upper
+        rounded = np.clip(hand, lower, upper)
+        within_roundoff = (hand >= lower - MODEL_HAND_ROUNDOFF_RAD) & (hand <= upper + MODEL_HAND_ROUNDOFF_RAD)
+        return np.where(within_roundoff, rounded, hand)
+
+    def prepare_command(self, row) -> tuple[SelectedAction, RobotCommand, np.ndarray | None] | None:
+        selected = self._select_action(row)
+        if selected is None:
+            return None
+        action = selected.action
+        anchor = None
+        solver = self.experiment.solver
+        if solver is None:
+            arm = np.clip(action[:ARM_DOF], self.robot.arm_lower, self.robot.arm_upper)
+            command = RobotCommand(arm, self._model_hand_target(action[ARM_DOF:]))
+        else:
+            try:
+                rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
+            except DegenerateRotationError as exc:
+                self.stop(f"action_rejected: {exc}")
+                return None
+            pose = Pose(np.clip(action[:3], *solver.workspace.T), rotation)
+            try:
+                _, previous, anchor, h = prepare_reference(
+                    solver, self.ik_reference, row.arm["qpos"][0],
+                    control_ns=time.monotonic_ns(),
+                    period_s=self.runtime.execution.control_dt_s,
+                )
+                result = solver.solve(pose, previous, anchor, h=h)
+            except IKReferenceError as exc:
+                self.stop(str(exc))
+                return None
+            if result.qpos is None:
+                self.stop(f"action_rejected: {result.reason}")
+                return None
+            command = RobotCommand(result.qpos, self._model_hand_target(action[EEF_POSE_DIM:]))
+        # IK 结束时旧目标可能已触发 Owner 停止，观测也可能同时过期。
+        if (self.scheduler.mode == "sync" and self.scheduler.window_end(time.monotonic_ns()) == "prediction_expired"
+                and self.motion.operation_current(self.episode_cancel_epoch)):
+            self.robot.check_health()
+            self.stop("prediction_expired")
+            return None
+        self.check_motion()
+        if self.duration_expired():
+            return None
+        self._require_device_feedback(row)
+        if not self._model_input_valid(row, "model_input before submission"):
+            return None
+        if self.experiment.observations.needs.hoi and check_hoi_status(self.experiment.channels, self.runtime):
+            self._hold_policy("HOI_HOLD")
+            return None
+        return selected, command, anchor
+
+    def _submit_action(
+        self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
+    ) -> CommandSubmission:
+        recorder = self.recording.recorder
+        record = recorder.submission_failures.append if recorder is not None else self._record_failure
+        return self.robot.send_action(
+            command, expires_ns=expires_ns, arm_expires_ns=arm_expires_ns, on_failure=record,
+        )
+
+    def _record_failure(self, event: dict) -> None:
+        self.result.submission_failures.append(event)
+        logger.error("策略试次 %d 提交故障：%s", self.result.index, event)
+
+    def _clear_policy_context(self):
+        """清除控制侧上下文，等在途推理回收后再重置模型。"""
+        if self.scheduler.query is not None and self.model.future is not None:
+            self.retired_deadline_ns = self.scheduler.query.deadline_ns
+        self.history.clear()
+        self.scheduler.clear()
+        self.ik_reference = None
+
+    def _hold_policy(self, state: Literal["HOI_HOLD", "RESUMING"]):
+        # 首条恢复动作提交前的再次中断仍属于同一个采集断段。
+        if self.state == "RUNNING" and self.recording.recorder is not None:
+            self.recording.recorder.mark_gap()
+        self._clear_policy_context()
+        self.state = state
+        self._refresh_hold(start=True)
+
+    def _refresh_hold(self, *, start=False):
+        if start or time.monotonic_ns() >= self.next_hold_ns:
+            self.check_motion()
+            state = self.robot.read_state()
+            now = time.monotonic_ns()
+            if not arm_feedback_fresh(state, self.runtime, now):
+                raise FeedbackUnavailable("device feedback: arm_feedback_stale")
+            submission = self._submit_action(RobotCommand(arm_hold=True), expires_ns=now + COMMAND_LEASE_NS)
+            self.next_hold_ns = cast(int, submission.arm_published_ns) + int(HOLD_REFRESH_S * 1e9)
+            self.hand_hold_ns = None
+        if self.robot.hand_feedback_pending:
+            self.hand_hold_ns = None
+        elif self.hand_hold_ns is None:
+            if self.robot.hold_hand(check_abort=self.check_motion):
+                self.hand_hold_ns = time.monotonic_ns()
+            elif not self.robot.hand_feedback_pending:
+                raise FeedbackUnavailable("XHand position hold not confirmed")

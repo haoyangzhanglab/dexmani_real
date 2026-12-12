@@ -200,22 +200,21 @@ class ArmProcess:
     def request_operation(self, request: PrepareRequest | HomeRequest, *, service, abort, cancel_epoch):
         """普通取消确认停止并消费回复后抛出；其他失败关闭 owner。"""
         deadline_ns = request.deadline_ns
-        # 生命周期仅由一个父控制流程顺序调用；局部事实只决定异常收尾。
-        submitted = False
-        reply_received = False
+        reply_pending = False
 
         def receive_reply():
-            nonlocal reply_received
+            nonlocal reply_pending
             error = self.pipe.recv()
             # recv 成功即已消费；取消回复本身也会抛出异常。
-            reply_received = True
-            if error is not None:
-                if isinstance(error, Exception):
-                    fault = self._read_owner_fault()
-                    if fault is not None:
-                        self._reported_owner_error = str(fault)
-                        raise fault from error
-                raise error
+            reply_pending = False
+            if error is None:
+                return
+            if isinstance(error, Exception):
+                fault = self._read_owner_fault()
+                if fault is not None:
+                    self._reported_owner_error = str(fault)
+                    raise fault from error
+            raise error
 
         try:
             self.resume(cancel_epoch, deadline_ns=deadline_ns)
@@ -225,7 +224,7 @@ class ArmProcess:
             if time.monotonic_ns() >= deadline_ns:
                 raise TimeoutError("arm operation deadline expired before submission")
             self.pipe.send(request)
-            submitted = True
+            reply_pending = True
             while not self.pipe.poll(0.005):
                 service()
                 if abort():
@@ -240,39 +239,40 @@ class ArmProcess:
             if isinstance(failure, KeyboardInterrupt):
                 self.motion.request_emergency_stop()
             self.io.stop.set()
-            if (isinstance(failure, OperationCancelled)
-                    and not self.io.emergency.is_set() and not self.io.closing.is_set()):
-                cleanup_deadline = time.monotonic() + EXECUTOR_TIMEOUT_S
-                try:
-                    # 停止和消费本次回复共用预算，避免旧回复进入下一次操作。
-                    while True:
-                        service()
-                        self.check_error()
-                        if not self.is_connected:
-                            raise RobotError("arm owner unavailable after cancellation")
-                        if self.io.emergency.is_set():
-                            raise OperationCancelled("arm emergency stop during cancellation")
-                        remaining = cleanup_deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise TimeoutError("arm cancellation unresolved: stop or lifecycle reply missing")
-                        if self.io.sdk_stop_handled.is_set() and (not submitted or reply_received):
-                            break
-                        if submitted and not reply_received:
-                            if self.pipe.poll(min(0.005, remaining)):
-                                try:
-                                    receive_reply()
-                                except OperationCancelled:
-                                    pass  # 本次普通取消；真实错误仍向外传播。
-                        else:
-                            self.io.sdk_stop_handled.wait(min(0.005, remaining))
-                except BaseException as cleanup:
-                    if isinstance(cleanup, KeyboardInterrupt):
-                        self.motion.request_emergency_stop()
-                    self.io.closing.set()
-                    raise
+            if (not isinstance(failure, OperationCancelled)
+                    or self.io.emergency.is_set() or self.io.closing.is_set()):
+                # 保留当前失败，最终 close 读取 owner 的晚到故障。
+                self.io.closing.set()
                 raise
-            self.io.closing.set()
-            # 保留当前失败，最终 close 读取 owner 的晚到故障。
+
+            # 停止和消费本次回复共用预算，避免旧回复进入下一次操作。
+            cleanup_deadline = time.monotonic() + EXECUTOR_TIMEOUT_S
+            try:
+                while True:
+                    service()
+                    self.check_error()
+                    if not self.is_connected:
+                        raise RobotError("arm owner unavailable after cancellation")
+                    if self.io.emergency.is_set():
+                        raise OperationCancelled("arm emergency stop during cancellation")
+                    remaining = cleanup_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("arm cancellation unresolved: stop or lifecycle reply missing")
+                    if self.io.sdk_stop_handled.is_set() and not reply_pending:
+                        break
+                    wait_s = min(0.005, remaining)
+                    if not reply_pending:
+                        self.io.sdk_stop_handled.wait(wait_s)
+                    elif self.pipe.poll(wait_s):
+                        try:
+                            receive_reply()
+                        except OperationCancelled:
+                            pass  # 本次普通取消；真实错误仍向外传播。
+            except BaseException as cleanup:
+                if isinstance(cleanup, KeyboardInterrupt):
+                    self.motion.request_emergency_stop()
+                self.io.closing.set()
+                raise
             raise
 
     def prepare(self, cancel_epoch, *, service):

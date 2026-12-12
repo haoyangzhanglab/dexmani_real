@@ -88,6 +88,19 @@ FIELD_INPUTS = {
     "object_pointcloud": ("object_pointcloud",),
 }
 
+# 提交时间由 read_timing 单独核对，动作还要求对应设备的观测时钟有效。
+SOURCE_CLOCKS = {
+    "arm_qpos": "arm_ns",
+    "hand_qpos": "hand_ns",
+    "action_arm_joint_target": "arm_ns",
+    "action_hand_joint_target": "hand_ns",
+    "hand_contact": "tactile_aggregate_ns",
+    "hand_tactile_force": "tactile_dense_ns",
+    "rgb": "camera_ns",
+    "depth": "camera_ns",
+    "object_pointcloud": "camera_ns",
+}
+
 
 def resolve_fields(fields, episodes):
     if fields is None:
@@ -104,8 +117,7 @@ def resolve_fields(fields, episodes):
 def prepare_camera(reader, fields):
     """先校验 Raw 相机参数，再构造所选图像映射与特征。"""
     names = set(fields)
-    matrix = transform = None
-    snapshot = None
+    snapshot = matrix = transform = image_maps = None
     with raw_input():
         if names & {"rgb", "depth", "point_cloud"}:
             needs_extrinsics = bool(names & {"camera_extrinsic", "point_cloud"})
@@ -115,59 +127,45 @@ def prepare_camera(reader, fields):
             if needs_extrinsics and snapshot.T_xarm_base_from_color is None:
                 raise ValueError("point_cloud/camera_extrinsic require camera extrinsics")
             validate_distortion_model(snapshot.color.distortion_model)
-        if "camera_intrinsic" in names and snapshot is None:
+        elif "camera_intrinsic" in names:
             matrix = parse_camera_matrix(reader.meta["camera_color_intrinsics"])
         if "camera_extrinsic" in names:
             transform = snapshot.T_xarm_base_from_color if snapshot is not None else decode_camera_extrinsic(reader.meta)
-    if "camera_intrinsic" in names and snapshot is not None:
-        matrix = snapshot.color.matrix()
+    if snapshot is not None:
+        if "camera_intrinsic" in names:
+            matrix = snapshot.color.matrix()
+        if names & {"rgb", "depth"}:
+            image_maps = init_undistort_maps(snapshot.color)
     return {
         "snapshot": snapshot,
-        "image_maps": init_undistort_maps(snapshot.color) if names & {"rgb", "depth"} else None,
+        "image_maps": image_maps,
         "parameters": camera_features(intrinsic=matrix, base_from_color=transform),
     }
 
 
-def canonical_array_specs(fields, processing, camera):
-    shapes = {
-        "object_pointcloud": (HOI_NUM_POINTS, 3),
-        "joint_state": (ARM_DOF + HAND_DOF,), "action": (ARM_DOF + HAND_DOF,),
-        "action_ee": (EEF_POSE_DIM + HAND_DOF,), "eef_pose": (EEF_POSE_DIM,),
-        "finger_tactile_force": HAND_TACTILE_SUM_SHAPE,
-        "taxel_tactile_force": HAND_TACTILE_FORCE_SHAPE,
-        "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
-        "camera_intrinsic": (9,), "camera_extrinsic": (12,),
-        "point_cloud": (processing.pointcloud.num_points, 6),
-        "hand_pointcloud": (processing.hand_pointcloud.num_points, 3),
-    }
-    if {"rgb", "depth"}.intersection(fields):
-        color = camera["snapshot"].color
-        shapes["rgb"] = (color.height, color.width, 3)
-        shapes["depth"] = (color.height, color.width)
-    return {name: (shapes[name], np.dtype({"rgb": np.uint8, "depth": np.uint16}.get(name, np.float32)))
-            for name in fields}
-
-
-def iter_canonical_blocks(
+def append_episode(
     reader: RawReader,
     config: ExportConfig,
     *,
-    specs,
-    inputs,
-    arm_fk,
-    hand_fk,
-    hand_cloud,
+    arrays,
+    episode_offset,
+    sources,
+    include_actions,
+    geometry,
     camera,
     timing: np.ndarray,
 ):
+    """为整条示教预留空间，按 Raw 行区间分块转换并同步写入。"""
     frames = len(timing)
-    fields = specs.keys()
+    for array in arrays.values():
+        array.resize((episode_offset + frames, *array.shape[1:]))
+    fields = arrays.keys()
+    arm_fk, hand_fk, hand_cloud = geometry
     fk_joint_fields = ["arm_qpos"] if ARM_OBSERVATION_FK_FIELDS.intersection(fields) else []
     if hand_fk is not None:
         fk_joint_fields.append("hand_qpos")
-    row_bytes = sum(int(np.prod(shape)) * dtype.itemsize for shape, dtype in specs.values())
+    row_bytes = sum(int(np.prod(array.shape[1:])) * array.dtype.itemsize for array in arrays.values())
     previous_target = None
-    include_actions = bool(inputs.intersection(ACTION_TARGET_FIELDS))
     if include_actions:
         row_bytes += (ARM_DOF + HAND_DOF) * np.dtype(np.float64).itemsize
     # 这些 Raw 列已经具有模型尺度，只需按所选字段转交。
@@ -189,9 +187,7 @@ def iter_canonical_blocks(
         )
     chunk_frames = min(MAX_BATCH_FRAMES, max(1, PROCESSING_BYTES // row_bytes))
     # 视频容器归 RawReader 所有，退出 reader 上下文时统一关闭。
-    images = reader.iter_rgb_frames(timing) if "rgb" in inputs else None
-    with raw_input():
-        sources = {name: reader[name] for name in inputs - {"rgb", *ACTION_TARGET_FIELDS}}
+    images = reader.iter_rgb_frames(timing) if "rgb" in fields or "point_cloud" in fields else None
     for start in range(0, frames, chunk_frames):
         end = min(frames, start + chunk_frames)
         count = end - start
@@ -206,10 +202,10 @@ def iter_canonical_blocks(
                 raise RawDataError(f"{name}: nonfinite values at row {row}")
         block: dict[str, np.ndarray] = {name: raw[source] for name, source in direct_inputs.items()}
         if images is not None:
-            if "rgb" in fields:
-                block["rgb"] = np.empty((count, *specs["rgb"][0]), dtype=np.uint8)
-            if "point_cloud" in fields:
-                block["point_cloud"] = np.empty((count, *specs["point_cloud"][0]), dtype=np.float32)
+            for name in ("rgb", "point_cloud"):
+                if name in fields:
+                    array = arrays[name]
+                    block[name] = np.empty((count, *array.shape[1:]), dtype=array.dtype)
             for offset, index in enumerate(range(start, end)):
                 with raw_input():
                     raw_rgb = next(images)
@@ -248,7 +244,7 @@ def iter_canonical_blocks(
                 for index in range(count):
                     raw["depth"][index] = pinhole_depth(raw["depth"][index], maps)
             block["depth"] = raw["depth"]
-        yield block
+        write_block(arrays, block, episode_offset, start, end)
         del raw, block
     if images is not None:
         with raw_input():
@@ -289,8 +285,6 @@ def prepare_raw(reader, fields, clocks, *, include_actions):
     with raw_input():
         task_label = reader.meta["task_label"]
         validate_task_label(task_label)
-        if reader.num_frames <= 0:
-            raise RawDataError("episode contains no rows")
         boundaries = np.r_[reader.segment_starts, reader.num_frames]
         timing = reader.read_timing(source_clocks=clocks)
         if include_actions:
@@ -311,29 +305,20 @@ def export_zarr(
     selected, excluded = select_episodes(input_root, exclude)
     fields = resolve_fields(fields, selected)
     inputs = {name for field in fields for name in FIELD_INPUTS[field]}
-    source_clocks = {
-        "arm_qpos": "arm_ns",
-        "hand_qpos": "hand_ns",
-        "hand_contact": "tactile_aggregate_ns",
-        "hand_tactile_force": "tactile_dense_ns",
-        "rgb": "camera_ns",
-        "depth": "camera_ns",
-        "object_pointcloud": "camera_ns",
-    }
-    clocks = {source_clocks[name] for name in inputs if name in source_clocks}
+    clocks = {SOURCE_CLOCKS[name] for name in inputs}
+    raw_columns = inputs - {"rgb", "object_pointcloud", *ACTION_TARGET_FIELDS}
     include_actions = bool(inputs.intersection(ACTION_TARGET_FIELDS))
     include_objects = "object_pointcloud" in fields
-    if include_actions:
-        clocks.update(("arm_ns", "hand_ns"))
+    image_field = next((name for name in ("rgb", "depth") if name in fields), None)
     if "point_cloud" in fields:
         processing.pointcloud.validate()
         if processing.pointcloud.remove_table:
             processing = replace(processing, table_plane_abcd=normalize_table_plane(processing.table_plane_abcd))
-    arm_fk, hand_fk, hand_cloud = create_geometry(fields, processing.hand_pointcloud.num_points)
+    geometry = create_geometry(fields, processing.hand_pointcloud.num_points)
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.tmp-", dir=target.parent))
     ends: list[int] = []
-    sources: list[str] = []
+    source_episodes: list[str] = []
     ranges: list[list[int]] = []
     rejected: list[dict[str, str]] = []
     hoi_template: dict[str, np.ndarray] | None = None
@@ -346,21 +331,21 @@ def export_zarr(
                     reader = RawReader(episode)
                 with reader:
                     episode_template = None
+                    sources = {}
                     if include_objects:
                         with raw_input():
                             annotations, episode_template = reader.read_hoi(expected_template=hoi_template)
                             invalid = np.flatnonzero(~annotations["object_valid"][:].all(axis=1))
                             if invalid.size:
                                 raise RawDataError(f"HOI contains invalid rows: first at {invalid[0]}")
+                            sources["object_pointcloud"] = annotations["object_pointcloud"]
                     camera, timing, boundaries, hz, task_label = prepare_raw(
                         reader, fields, clocks, include_actions=include_actions,
                     )
-                    specs = canonical_array_specs(fields, processing, camera)
                     # 首条示教接纳前，每次创建都覆盖可能残留的失败写入。
                     if not ends:
                         root, arrays = create_store(
-                            zarr.DirectoryStore(str(staging)), camera,
-                            specs=specs, control_hz=hz, task_name=task_label,
+                            staging, fields, processing, camera, control_hz=hz, task_name=task_label,
                         )
                     else:
                         if task_label != root.attrs["task_name"] or not np.isclose(
@@ -371,18 +356,22 @@ def export_zarr(
                             camera["snapshot"].depth_scale_m, root.attrs["depth_scale_m_per_unit"],
                         ):
                             raise RawDataError("depth_scale_m_per_unit must be uniform")
-                        if any(arrays[name].shape[1:] != shape for name, (shape, _) in specs.items()):
-                            raise RawDataError("inconsistent field shape")
-                    blocks = iter_canonical_blocks(
-                        reader, processing, specs=specs, inputs=inputs, arm_fk=arm_fk, hand_fk=hand_fk,
-                        hand_cloud=hand_cloud, camera=camera, timing=timing,
+                        # 只有图像尺寸取决于本段相机；RGB 和对齐深度共用网格。
+                        if image_field:
+                            color = camera["snapshot"].color
+                            if arrays[image_field].shape[1:3] != (color.height, color.width):
+                                raise RawDataError("inconsistent field shape")
+                    with raw_input():
+                        sources.update((name, reader[name]) for name in raw_columns)
+                    append_episode(
+                        reader, processing, arrays=arrays, episode_offset=offset, sources=sources,
+                        include_actions=include_actions, geometry=geometry, camera=camera, timing=timing,
                     )
-                    append_rows(arrays, offset, blocks, reader.num_frames)
                 # 整条输入与关闭成功后才提交来源及段边界。
                 if not ends:
                     hoi_template = episode_template
                 ends.extend((offset + boundaries[1:]).tolist())
-                sources.extend([episode.name] * (len(boundaries) - 1))
+                source_episodes.extend([episode.name] * (len(boundaries) - 1))
                 ranges.extend([[int(a), int(b)] for a, b in pairwise(boundaries)])
                 if "point_cloud" in fields and logger.isEnabledFor(logging.INFO):
                     camera_sequences = timing["camera_sequence"]
@@ -406,7 +395,7 @@ def export_zarr(
         if include_objects and {"arm_qpos", "hand_qpos"}.intersection(inputs):
             metadata["object_pointcloud"]["joint_state_source"] = "raw_observation_row"
         selection = {"rejected_episodes": rejected, "excluded_episodes": sorted(excluded)}
-        root.attrs.update(**selection, source_episodes=sources, source_row_ranges=ranges, data_processing=metadata)
+        root.attrs.update(**selection, source_episodes=source_episodes, source_row_ranges=ranges, data_processing=metadata)
         root.create_group("meta").create_dataset("episode_ends", data=np.asarray(ends, dtype=np.int64))
         publish(staging, target)
     except BaseException:
@@ -417,14 +406,13 @@ def export_zarr(
         raise
 
     return {
-        "path": str(target), "source_count": len(set(sources)), "episode_count": len(ends),
+        "path": str(target), "source_count": len(selected) - len(rejected), "episode_count": len(ends),
         "total_frames": ends[-1], **selection,
     }
 
 
-def create_store(store, camera, *, specs, control_hz, task_name):
-    fields = specs.keys()
-    root = zarr.group(store=store, overwrite=True)
+def create_store(staging, fields, processing, camera, *, control_hz, task_name):
+    root = zarr.group(store=zarr.DirectoryStore(str(staging)), overwrite=True)
     root.attrs.update(
         format=CANONICAL_FORMAT,
         dt=1.0 / control_hz,
@@ -437,13 +425,29 @@ def create_store(store, camera, *, specs, control_hz, task_name):
         root.attrs.update(action_semantics="held_accepted_joint_target", **ACTION_SEMANTICS)
     if "fingertip_xyz" in fields:
         root.attrs["fingertip_link_names"] = list(XHAND_FINGERTIP_LINK_NAMES)
+    shapes = {
+        "object_pointcloud": (HOI_NUM_POINTS, 3),
+        "joint_state": (ARM_DOF + HAND_DOF,), "action": (ARM_DOF + HAND_DOF,),
+        "action_ee": (EEF_POSE_DIM + HAND_DOF,), "eef_pose": (EEF_POSE_DIM,),
+        "finger_tactile_force": HAND_TACTILE_SUM_SHAPE,
+        "taxel_tactile_force": HAND_TACTILE_FORCE_SHAPE,
+        "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
+        "camera_intrinsic": (9,), "camera_extrinsic": (12,),
+        "point_cloud": (processing.pointcloud.num_points, 6),
+        "hand_pointcloud": (processing.hand_pointcloud.num_points, 3),
+    }
     if {"rgb", "depth"}.intersection(fields):
         root.attrs["image_geometry"] = "pinhole"
+        color = camera["snapshot"].color
+        shapes["rgb"] = (color.height, color.width, 3)
+        shapes["depth"] = (color.height, color.width)
     if "depth" in fields:
         root.attrs["depth_scale_m_per_unit"] = camera["snapshot"].depth_scale_m
     data = root.create_group("data")
     arrays = {}
-    for name, (shape, dtype) in specs.items():
+    for name in fields:
+        shape = shapes[name]
+        dtype = np.dtype({"rgb": np.uint8, "depth": np.uint16}.get(name, np.float32))
         row_bytes = int(np.prod(shape)) * dtype.itemsize
         storage_rows = max(1, min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes))
         arrays[name] = data.create_dataset(
@@ -456,28 +460,21 @@ def create_store(store, camera, *, specs, control_hz, task_name):
     return root, arrays
 
 
-def append_rows(arrays, offset, blocks, frames):
+def write_block(arrays, block, episode_offset, start, end):
     """检查导出值有限、每帧点云含有效 XYZ。写盘错误直接传播。"""
-    for array in arrays.values():
-        array.resize((offset + frames, *array.shape[1:]))
-    count = 0
-    for block in blocks:
-        rows = len(next(iter(block.values())))
-        for name, values in block.items():
-            if np.issubdtype(values.dtype, np.floating):
-                valid = np.isfinite(values).reshape(rows, -1).all(axis=1)
-                if not valid.all():
-                    row = count + int(np.flatnonzero(~valid)[0])
-                    raise RawDataError(f"canonical {name}: nonfinite values at row {row}")
-            if name in ("point_cloud", "hand_pointcloud", "object_pointcloud"):
-                empty = ~values[..., :3].any(axis=(1, 2))
-                if empty.any():
-                    row = count + int(np.flatnonzero(empty)[0])
-                    raise RawDataError(f"canonical {name}: all XYZ are zero at row {row}")
-            arrays[name][offset + count : offset + count + rows] = values
-        count += rows
-        # 同步写入完成后释放消费者引用，避免与下一块分配重叠。
-        del block, values
+    destination = slice(episode_offset + start, episode_offset + end)
+    for name, values in block.items():
+        if np.issubdtype(values.dtype, np.floating):
+            valid = np.isfinite(values).reshape(end - start, -1).all(axis=1)
+            if not valid.all():
+                row = start + int(np.flatnonzero(~valid)[0])
+                raise RawDataError(f"canonical {name}: nonfinite values at row {row}")
+        if name in ("point_cloud", "hand_pointcloud", "object_pointcloud"):
+            empty = ~values[..., :3].any(axis=(1, 2))
+            if empty.any():
+                row = start + int(np.flatnonzero(empty)[0])
+                raise RawDataError(f"canonical {name}: all XYZ are zero at row {row}")
+        arrays[name][destination] = values
 
 
 def select_episodes(source, exclude):

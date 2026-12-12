@@ -14,8 +14,7 @@ os.environ.setdefault("RUST_LOG", "error")
 import numpy as np
 
 from dexmani_real.calibration.table_plane import load_table_plane
-from dexmani_real.config.perception import HandCloudConfig, PointCloudConfig
-from dexmani_real.config.real import load_config
+from dexmani_real.config.real import RealConfig, load_config
 from dexmani_real.data.raw import TACTILE_FINGER_ORDER
 from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pinhole_rgb
@@ -45,12 +44,11 @@ FINGERTIP_COLORS: tuple[tuple[int, int, int], ...] = (
 EEF_COLOR = (255, 255, 255)
 
 
-def print_episode_info(episode_path: str, *, hoi: bool = True) -> None:
+def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
     import h5py
 
-    requested = Path(episode_path).expanduser()
-    with RawReader(requested) as reader:
-        print(f"Episode: {requested} -> {reader.path}")
+    with RawReader(episode_path) as reader:
+        print(f"Episode: {episode_path} -> {reader.path}")
         print(f"RGB file exists: {reader.rgb_path.is_file()}")
         for name, value in reader.meta.items():
             print(f"  {name}: {value}")
@@ -70,19 +68,16 @@ class EpisodeVisualizer:
     def __init__(
         self,
         reader: RawReader,
+        runtime: RealConfig,
         *,
-        table_plane_path: str | Path | None,
+        point_cloud: bool,
         max_frames: int | None = None,
         hoi: bool = True,
-        pointcloud_config: PointCloudConfig | None = None,
-        hand_pointcloud_config: HandCloudConfig = HandCloudConfig(),  # noqa: B008 — 不可变配置可共享。
     ):
         if max_frames is not None and max_frames <= 0:
             raise ValueError("max_frames must be positive")
 
         self.reader = reader
-        if reader.num_frames == 0:
-            raise ValueError("episode must contain at least one row")
         self.timing = reader.read_timing(stop=max_frames, source_clocks=("camera_ns",))
         self.frame_count = len(self.timing)
         self.time_ns = self.timing["observation_ns"] - self.timing["observation_ns"][0]
@@ -100,21 +95,22 @@ class EpisodeVisualizer:
         self.camera_model = self.reader.read_camera()
         self.image_maps = init_undistort_maps(self.camera_model.color)
         base_from_color = self.camera_model.T_xarm_base_from_color
-        if pointcloud_config is not None and base_from_color is None:
-            logger.warning("No camera extrinsics: camera point cloud disabled")
         self.pointcloud_processor = None
-        if pointcloud_config is not None and base_from_color is not None:
-            table_plane = load_table_plane(table_plane_path) if pointcloud_config.remove_table else None
+        if point_cloud and base_from_color is None:
+            logger.warning("No camera extrinsics: camera point cloud disabled")
+        elif point_cloud:
+            config = runtime.pointcloud
+            table_plane = load_table_plane(runtime.environment.table_plane_path) if config.remove_table else None
             self.pointcloud_processor = PointCloudProcessor(
                 depth_scale_m=self.camera_model.depth_scale_m,
                 intrinsics=self.camera_model.color,
                 T_xarm_base_from_color=base_from_color,
                 table_plane_abcd=table_plane,
-                config=pointcloud_config,
+                config=config,
             )
             logger.info(
                 "Canonical point cloud enabled: N=%d table=%s",
-                pointcloud_config.num_points,
+                config.num_points,
                 "enabled" if table_plane is not None else "disabled",
             )
 
@@ -122,7 +118,7 @@ class EpisodeVisualizer:
 
         self.arm_fk = ArmFK()
         self.hand_fk = HandFK()
-        self.hand_cloud = HandPointCloud(self.hand_fk, hand_pointcloud_config.num_points)
+        self.hand_cloud = HandPointCloud(self.hand_fk, runtime.hand_pointcloud.num_points)
         self.state = self.preload_state()
 
     def show(self):
@@ -253,13 +249,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "episode",
-        type=str,
+        type=Path,
         help="Path to a current Raw episode directory (data.h5/rgb.mp4).",
     )
     parser.add_argument(
         "--max-frames",
         type=int,
-        default=None,
         help="Limit number of state frames to load.",
     )
     parser.add_argument(
@@ -278,13 +273,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--no-hoi", action="store_true", help="View Raw without opening HOI annotations.")
     args = parser.parse_args(argv)
-    episode_path = Path(args.episode).expanduser()
+    episode_path = args.episode.expanduser()
     if not episode_path.is_dir():
         logger.error("Episode not found: %s", episode_path)
         return 1
 
     if args.info:
-        print_episode_info(str(episode_path), hoi=not args.no_hoi)
+        print_episode_info(episode_path, hoi=not args.no_hoi)
         return 0
 
     runtime = load_config(path=args.config)
@@ -292,13 +287,9 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_logging()
     with RawReader(episode_path) as reader:
-        viz = EpisodeVisualizer(
-            reader, table_plane_path=runtime.environment.table_plane_path,
-            max_frames=args.max_frames, hoi=not args.no_hoi,
-            pointcloud_config=runtime.pointcloud if args.point_cloud else None,
-            hand_pointcloud_config=runtime.hand_pointcloud,
-        )
-        viz.show()
+        EpisodeVisualizer(
+            reader, runtime, point_cloud=args.point_cloud, max_frames=args.max_frames, hoi=not args.no_hoi,
+        ).show()
     logger.info("数据已发送，脚本结束；可在 Rerun 中继续浏览。")
     return 0
 

@@ -52,6 +52,8 @@ python scripts/collect_teleop.py --print-config
 python scripts/run_policy.py --print-config
 ```
 
+离线验证 Raw 录制、读取与发布可运行 `python -m pip install -e '.[test]'` 和 `python -m pytest -q tests`，无需连接设备。
+
 真机实验按所用设备安装 xArm Python SDK、XHand 的 `xhand_controller`、RealSense 的 `pyrealsense2` 和 VR SDK。策略部署还需在同一环境安装 `dexmani_policy`，例如从相邻检出运行 `python -m pip install -e ../dexmani_policy`。使用物体跟踪时，另行安装感知后端及模型权重。[VR SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33) · [感知后端安装](third_party/cordvip_geometry/README.md#安装)
 
 用 `--config` 指定可信的实验配置文件，文件应提供 `CONFIG: RealConfig`。XHand 串口模式下，`hand.device_name` 填设备路径。EtherCAT 模式下，将 `hand.comm_type` 设为 `"ethercat"`，`hand.device_name` 填 Linux 网口名。两种模式都用 `hand.device_id` 选择设备。连接诊断可在手部连接空闲时运行 `python scripts/tools/control_xhand.py --config /path/to/experiment.py --read-only`。

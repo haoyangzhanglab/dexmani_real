@@ -2,7 +2,7 @@
 
 import logging
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import asdict
 from typing import cast
 
@@ -31,7 +31,8 @@ from dexmani_real.utils.timing import next_tick_ns
 
 logger = logging.getLogger(__name__)
 
-JOG_CONTROL_KEYS = JOG_MOTION_KEYS | {"q", "r", "esc"}
+JOG_OVERRIDE_KEYS = frozenset({"q", "r", "esc"})
+JOG_CONTROL_KEYS = JOG_MOTION_KEYS | JOG_OVERRIDE_KEYS
 
 
 class KeyboardJog:
@@ -73,8 +74,6 @@ class KeyboardJog:
             bindings={'q': self.motion.request_quit},
             timing=timing,
         )
-        clean = False
-        shutdown_clean = False
         try:
             try:
                 self.start()
@@ -89,21 +88,16 @@ class KeyboardJog:
             raise
         finally:
             close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
-            shutdown_clean = not close_errors
             try:
                 if timing is not None:
-                    try:
-                        timing.write()
-                    except Exception:
-                        logger.exception("jog timing output failed")
-                        shutdown_clean = False
+                    timing.write()
+            except Exception:
+                logger.exception("jog timing output failed")
+                clean = False
             finally:
                 for stage, error in close_errors:
-                    logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
-        return int(
-            not clean or not shutdown_clean
-            or self.motion.estop_request
-        )
+                    logger.error("%s failed", stage, exc_info=error)
+        return int(not clean or bool(close_errors) or self.motion.estop_request)
 
     def start(self):
         startup_epoch = self.motion.cancel_epoch
@@ -166,34 +160,28 @@ class KeyboardJog:
                 missed_slots = (self.tick_due_ns - scheduled_ns) // self.period_ns - 1
                 if missed_slots > 0:
                     timing.add("control_miss", scheduled_ns=scheduled_ns, slots=missed_slots)
-            self.jog.step(
-                self.robot, self.keys, self.runtime,
-                scheduled_ns=scheduled_ns,
-            )
+            self.jog.step(self.robot, self.keys, self.runtime, scheduled_ns=scheduled_ns)
         return bool(self.motion.quit_requested)
 
     def handle_operation(self, events) -> bool:
         if "r" not in events:
             return False
-        epoch = self.keys.accept_operation()
-        if epoch is not None:
-            self.run_home(epoch)
-        return True
-
-    def run_home(self, cancel_epoch) -> None:
+        cancel_epoch = self.keys.accept_operation()
+        if cancel_epoch is None:
+            return True
         with self.motion.lock:
             if not self.motion.operation_current(cancel_epoch):
                 logger.info("Ignored revoked HOME intent")
-                return
+                return True
             self.motion.stop_signal.set()
         logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
 
         if operator_home(self.robot, self.runtime.environment, cancel_epoch):
             logger.info("HOME completed")
-        if not self.motion.operation_current(cancel_epoch):
-            return
-        self.prepare_jog(cancel_epoch)
-        self.tick_due_ns = time.monotonic_ns() + self.period_ns
+        if self.motion.operation_current(cancel_epoch):
+            self.prepare_jog(cancel_epoch)
+            self.tick_due_ns = time.monotonic_ns() + self.period_ns
+        return True
 
 
 class CartesianJog:
@@ -208,7 +196,7 @@ class CartesianJog:
         self.timing = timing
         self.target_rejection: Callable[[np.ndarray], str | None] | None = None
 
-    def step(self, robot: Robot, keys, runtime, *, scheduled_ns=None):
+    def step(self, robot: Robot, keys, runtime, *, scheduled_ns):
         """发布点动目标或减速保持；故障由会话边界记录、撤权并收尾。"""
         timing = self.timing
         trace_control_ns = time.monotonic_ns() if timing is not None else None
@@ -229,14 +217,12 @@ class CartesianJog:
             raise OperationCancelled("jog feedback rejected: " + "; ".join(issues))
         target = None
         rejection_reason = None
-        if jog_motion_requested(pressed_keys):
+        delta = jog_delta(pressed_keys, self.config.delta_pos_m, self.config.delta_rpy_rad)
+        if delta is not None:
             compute_ns = time.monotonic_ns()
             try:
                 result, anchor = self.propose(
-                    pressed_keys,
-                    row.arm["qpos"][0],
-                    control_ns=compute_ns,
-                    trace_control_ns=trace_control_ns,
+                    row.arm["qpos"][0], *delta, control_ns=compute_ns, trace_control_ns=trace_control_ns,
                 )
             except IKReferenceError as exc:
                 if timing is not None:
@@ -272,7 +258,7 @@ class CartesianJog:
             self.ik_reference = None
 
     def propose(
-        self, pressed_keys, measured_qpos, *, control_ns, trace_control_ns=None
+        self, measured_qpos, dx, drpy, *, control_ns, trace_control_ns
     ) -> tuple[IKResult, np.ndarray]:
         measured, command, anchor, h = prepare_reference(
             self.solver,
@@ -282,16 +268,7 @@ class CartesianJog:
             period_s=1 / self.config.control_hz,
         )
         baseline_pose = self.solver.compute_eef_pose_base(command)
-        dx, drpy = jog_delta(
-            pressed_keys, self.config.delta_pos_m, self.config.delta_rpy_rad
-        )
-        pose = jog_pose(
-            baseline_pose,
-            dx,
-            drpy,
-            self.position_lower,
-            self.position_upper,
-        )
+        pose = jog_pose(baseline_pose, dx, drpy, self.position_lower, self.position_upper)
         result = self.solver.solve(pose, command, anchor, h=h)
         if result.qpos is not None and self.target_rejection is not None:
             reason = self.target_rejection(result.qpos)
@@ -308,13 +285,20 @@ class CartesianJog:
         return result, anchor
 
 
-def jog_motion_requested(active_keys: Iterable[str]) -> bool:
-    keys = frozenset(active_keys)
-    if keys.intersection({"r", "q", "esc"}):
-        return False
-    return any(
-        (positive in keys) != (negative in keys) for positive, negative in JOG_KEY_PAIRS
+def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """返回平移和旋转增量。无有效点动时返回 None，让控制循环减速保持。"""
+    if not keys or keys & JOG_OVERRIDE_KEYS:
+        return None
+    directions = np.array(
+        [int(positive in keys) - int(negative in keys) for positive, negative in JOG_KEY_PAIRS],
+        dtype=np.float64,
     )
+    if not directions.any():
+        return None
+    dx, drpy = directions[:3], directions[3:]
+    dx *= delta_pos / max(1.0, float(np.linalg.norm(dx)))
+    drpy *= delta_rpy / max(1.0, float(np.linalg.norm(drpy)))
+    return dx, drpy
 
 
 def jog_pose(
@@ -329,28 +313,8 @@ def jog_pose(
     lower = np.minimum(position_lower, p)
     upper = np.maximum(position_upper, p)
     position = np.clip(p + dx, lower, upper)
-    rotating = bool(np.any(drpy != 0.0))
     quaternion = command_pose.q
-    if rotating:
+    if drpy.any():
         delta_quaternion = Rotation.from_euler("xyz", drpy).as_quat()[XYZW_TO_WXYZ]
         quaternion = quat_multiply(delta_quaternion, quaternion)
     return Pose(p=position, q=quaternion)
-
-
-def jog_delta(
-    pressed_keys: Iterable[str],
-    delta_pos: float,
-    delta_rpy: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    keys = frozenset(pressed_keys)
-    directions = np.array(
-        [
-            int(positive in keys) - int(negative in keys)
-            for positive, negative in JOG_KEY_PAIRS
-        ],
-        dtype=np.float64,
-    )
-    dx, drpy = directions[:3], directions[3:]
-    dx *= delta_pos / max(1.0, float(np.linalg.norm(dx)))
-    drpy *= delta_rpy / max(1.0, float(np.linalg.norm(drpy)))
-    return dx, drpy

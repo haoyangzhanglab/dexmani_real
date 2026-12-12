@@ -25,9 +25,9 @@ class ObservationBuilder:
         if unknown:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
         self.needs = ObservationNeeds(
-            hoi="object_pointcloud" in fields,
+            # 部署预检已排除两种点云混用。
+            cloud_field=next((name for name in ("object_pointcloud", "point_cloud") if name in fields), None),
             camera_fields=("rgb",) if "rgb" in fields else (),
-            point_cloud="point_cloud" in fields,
             required_tactile=tuple(channel for name, channel in (
                 ("finger_tactile_force", "aggregate"), ("taxel_tactile_force", "dense"),
             ) if name in fields),
@@ -62,9 +62,7 @@ class ObservationBuilder:
                 values[name] = row.hand["tactile_aggregate"][0].copy()
             elif name == "taxel_tactile_force":
                 values[name] = row.hand["tactile_dense"][0].copy()
-            elif name == "object_pointcloud":
-                values[name] = row.hoi["object_pointcloud"]
-            elif name == "point_cloud":
+            elif name == self.needs.cloud_field:
                 values[name] = row.point_cloud
             elif name == "rgb":
                 sequence = row.camera["ring_sequence"]
@@ -74,6 +72,7 @@ class ObservationBuilder:
                 values[name] = self.last_rgb
         for value in values.values():
             value.flags.writeable = False
+        values.update(self.camera_parameters)
         return values
 
     def build(self, rows):
@@ -83,7 +82,4 @@ class ObservationBuilder:
         arrays.update(measured_features(
             fields, arrays, arm_fk=self.arm_fk, hand_fk=self.hand_fk, hand_cloud=self.hand_cloud,
         ))
-        for name, values in self.camera_parameters.items():
-            arrays[name] = np.broadcast_to(values, (len(rows), values.size)).copy()
-
         return {name: arrays[name] for name in fields}

@@ -48,8 +48,6 @@ def annotate_episodes(
                 reader.read_hoi(expected_template=template)
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
-            if reader.num_frames == 0:
-                raise RawDataError("空 Episode")
             timing = reader.read_timing(source_clocks=("camera_ns",))
             segment_starts = reader.segment_starts
             camera = reader.read_camera()
@@ -68,7 +66,7 @@ def annotate_episodes(
                 segment_starts=segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps,
             )
 
-        output = write_hoi(
+        write_hoi(
             output,
             template,
             poses,

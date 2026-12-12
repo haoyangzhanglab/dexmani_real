@@ -92,7 +92,7 @@ class XArm7:
         finally:
             self.api.set_timeout(SDK_TIMEOUT_S)
         check_sdk_return_code(code, "get_joint_states")
-        qpos, qvel = (np.asarray(value, dtype=np.float64).copy() for value in states)
+        qpos, qvel = (np.array(value, dtype=np.float64, copy=True) for value in states)
         if any(v.shape != ARM_JOINT_SHAPE or not np.all(np.isfinite(v)) for v in (qpos, qvel)):
             raise RuntimeError(
                 "get_joint_states returned invalid qpos/qvel shape or non-finite values"

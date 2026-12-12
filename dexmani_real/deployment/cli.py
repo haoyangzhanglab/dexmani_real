@@ -40,7 +40,8 @@ def duration_budget(raw: str) -> float | None:
     return seconds
 
 
-def _add_common_arguments(parser: argparse.ArgumentParser):
+def build_mode_parser(mode: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
     experiment = parser.add_argument_group("Experiment")
     experiment.add_argument(
         "policy", metavar="POLICY", nargs="?",
@@ -50,20 +51,22 @@ def _add_common_arguments(parser: argparse.ArgumentParser):
     experiment.add_argument("--config", type=Path, help="Trusted Python file executed to load CONFIG (RealConfig).")
     experiment.add_argument(
         "--num-episodes", type=positive_int, default=DEFAULT_NUM_EPISODES, metavar="N",
-        help="Exit after N episodes that reached the running state have ended (default %(default)s).",
+        help="Count episodes from control admission, including discarded runs (default %(default)s).",
     )
     experiment.add_argument(
         "--max-duration", dest="max_duration_s", type=duration_budget, default=DEFAULT_MAX_DURATION_S,
         metavar="SECONDS|none",
-        help="Seconds from episode start (default %(default)g). Use none to disable the time limit.",
+        help="Seconds from control admission, including holds (default %(default)g). Use none for no limit.",
     )
 
     data = parser.add_argument_group("Data and calibration")
     data.add_argument(
-        "--output", type=Path, metavar="DIR", help="Session output root (defaults to ./rollouts for Raw recording).",
+        "--output", dest="output_root", type=Path, metavar="DIR",
+        help="Session output root (defaults to ./rollouts for Raw recording).",
     )
     data.add_argument(
-        "--camera-calibration", type=Path, metavar="JSON", help="Camera extrinsics keyed by serial number.",
+        "--camera-calibration", dest="camera_calibration_path", type=Path, metavar="JSON",
+        help="Camera extrinsics keyed by serial number.",
     )
     data.add_argument("--task-dir", type=Path, metavar="DIR", help="Task assets required by HOI policies.")
 
@@ -80,19 +83,14 @@ def _add_common_arguments(parser: argparse.ArgumentParser):
     diagnostics = parser.add_argument_group("Diagnostics")
     diagnostics.add_argument("--print-config", action="store_true", help="Print the declared configuration and exit.")
     diagnostics.add_argument("-h", "--help", action="help", help="Show this help and exit.")
-    return data
 
-
-def build_mode_parser(mode: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
-    data = _add_common_arguments(parser)
     if mode == "eval":
         parser.description = "Evaluate a policy. Results go to the terminal unless --output or --record-raw is set."
         data.add_argument("--record-raw", action="store_true", help="Start each Raw segment at a complete arm and hand submission.")
     elif mode == "dagger":
-        parser.description = "Record expert interventions during policy deployment. Press V to switch control."
+        parser.description = "Record only expert interventions in Raw. Press V to request a handover."
         data.add_argument(
-            "--vr-transform", type=Path, default=VR_TRANSFORM_PATH, metavar="JSON",
+            "--vr-transform", dest="dagger_vr_transform", type=Path, default=VR_TRANSFORM_PATH, metavar="JSON",
             help="Override the default VR orientation calibration.",
         )
     else:
@@ -100,45 +98,27 @@ def build_mode_parser(mode: str) -> argparse.ArgumentParser:
     return parser
 
 
-def _create_session(mode, args, runtime):
-    session_kwargs = {
-        "weights": args.weights,
-        "inference_steps": args.inference_steps,
-        "device": args.device,
-        "seed": args.seed,
-        "num_episodes": args.num_episodes,
-        "max_duration_s": args.max_duration_s,
-        "output_root": args.output,
-        "camera_calibration_path": args.camera_calibration,
-        "task_dir": args.task_dir,
-    }
-    if mode == "eval":
-        from dexmani_real.deployment.session import PolicySession
-
-        return PolicySession(runtime, args.policy, record_raw=args.record_raw, **session_kwargs)
-
-    from dexmani_real.deployment.dagger import DaggerPolicySession
-
-    return DaggerPolicySession(runtime, args.policy, vr_transform_path=args.vr_transform, **session_kwargs)
-
-
 def run_mode(mode: str, argv: list[str] | None = None) -> int:
     parser = build_mode_parser(mode)
-    args = parser.parse_args(argv)
-    if args.policy is None and not args.print_config:
+    options = vars(parser.parse_args(argv))
+    print_config = options.pop("print_config")
+    if options["policy"] is None and not print_config:
         parser.error("POLICY is required unless --print-config is used")
 
     from dexmani_real.config.real import load_config
 
-    runtime = load_config(args.config)
-    if args.print_config:
+    runtime = load_config(options.pop("config"))
+    if print_config:
         sections = (
             (*POLICY_RUNTIME_SECTIONS, "teleop", "vr", "hand_retargeting")
             if mode == "dagger" else POLICY_RUNTIME_SECTIONS
         )
         pprint({name: getattr(runtime, name) for name in sections}, sort_dicts=False)
         return 0
-    return _create_session(mode, args, runtime).run()
+
+    from dexmani_real.deployment.session import PolicySession
+
+    return PolicySession(runtime, **options).run()
 
 
 def entrypoint(mode: str):

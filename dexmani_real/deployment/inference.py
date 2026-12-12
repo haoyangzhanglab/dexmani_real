@@ -4,7 +4,7 @@ import logging
 import sys
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -24,53 +24,73 @@ class PolicyWorker:
         self.future: Future | None = None
         self.close_future: Future | None = None
 
-    def _submit(self, function, *args, **kwargs):
+    def _submit(self, function):
         if self.close_future is not None or self.future is not None:
             raise RuntimeError("Policy worker already has an unreclaimed task or is closing")
-        self.future = self.executor.submit(function, *args, **kwargs)
+        self.future = self.executor.submit(function)
 
-    def _load(self, policy, **kwargs):
-        from dexmani_policy.deployment import load_policy
+    def _wait(self, stage: str, service: Callable[[], None]):
+        """启动阶段等待模型任务，同时处理设备和操作员事件。"""
+        deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
+        while True:
+            service()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            future = self.poll()
+            if future is not None:
+                result = future.result()
+                service()
+                if time.monotonic() < deadline:
+                    return result
+                break
+            time.sleep(min(0.005, remaining))
+        raise TimeoutError(f"{stage} timed out after {POLICY_STARTUP_TIMEOUT_S:g}s")
 
-        self.model = load_policy(policy, **kwargs)
-        info = self.model.info
-        for field, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
-            if field in info.observation_fields:
-                required = self.model.agent.normalization_dims[field]
-                if required > available:
-                    raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
-        if "point_cloud" in info.observation_fields:
-            cloud = (info.data_processing or {}).get("point_cloud")
-            if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
-                raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
-        return info
+    def load(self, policy, *, service, **kwargs):
+        def load_model():
+            from dexmani_policy.deployment import load_policy
 
-    def load(self, policy, **kwargs):
-        self._submit(self._load, policy, **kwargs)
+            self.model = load_policy(policy, **kwargs)
+            info = self.model.info
+            for field, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
+                if field in info.observation_fields:
+                    required = self.model.agent.normalization_dims[field]
+                    if required > available:
+                        raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
+            if "point_cloud" in info.observation_fields:
+                cloud = (info.data_processing or {}).get("point_cloud")
+                if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
+                    raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
+            return info
 
-    def warmup(self, inputs, rows, **kwargs):
+        self._submit(load_model)
+        return self._wait("policy model load", service)
+
+    def warmup(self, inputs, rows, *, service, **kwargs):
         def warmup_model():
             cast("PolicyRuntime", self.model).warmup(inputs.build(rows), **kwargs)
             self.warmed_up = True
 
         self._submit(warmup_model)
+        self._wait("policy warmup", service)
 
-    def _predict(self, inputs, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> tuple["np.ndarray", int]:
-        started_ns = time.monotonic_ns()
-        try:
-            observation = inputs.build(rows)
-            model = cast("PolicyRuntime", self.model)
-            if reset_episode:
-                model.reset_episode()
-            # PolicyRuntime.predict 已验证完整窗口并返回有限的 float32 物理动作。
-            actions = model.predict(observation, **kwargs)
-        finally:
-            finished_ns = time.monotonic_ns()
-            durations_ns.append(finished_ns - started_ns)
-        return actions, finished_ns
+    def predict(self, inputs, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> None:
+        def predict_window() -> tuple["np.ndarray", int]:
+            started_ns = time.monotonic_ns()
+            try:
+                observation = inputs.build(rows)
+                model = cast("PolicyRuntime", self.model)
+                if reset_episode:
+                    model.reset_episode()
+                # PolicyRuntime.predict 已验证完整窗口并返回有限的 float32 物理动作。
+                actions = model.predict(observation, **kwargs)
+            finally:
+                finished_ns = time.monotonic_ns()
+                durations_ns.append(finished_ns - started_ns)
+            return actions, finished_ns
 
-    def predict(self, inputs, rows, **kwargs) -> None:
-        self._submit(self._predict, inputs, rows, **kwargs)
+        self._submit(predict_window)
 
     def poll(self) -> Future | None:
         if self.future is None or not self.future.done():
@@ -79,49 +99,38 @@ class PolicyWorker:
         self.future = None
         return future
 
-    def close(self):
-        if self.close_future is not None:
-            return self.close_future
-        retired = self.future
-
-        def close_model():
+    def _close_model(self, retired: Future | None):
+        try:
+            if retired is not None:
+                retired.result()
+        finally:
+            task_error = sys.exc_info()[1]
+            self.future = None
             try:
-                if retired is not None:
-                    retired.result()
-            finally:
-                task_error = sys.exc_info()[1]
-                self.future = None
-                try:
-                    if self.model is not None:
-                        self.model.close()
-                        self.model = None
-                except BaseException as close_error:
-                    # 中断优先；其他收尾错误不能覆盖在途预测的首个失败。
-                    if task_error is None or (
-                        isinstance(task_error, Exception) and not isinstance(close_error, Exception)
-                    ):
-                        raise
-                    logger.exception("policy model close also failed")
+                if self.model is not None:
+                    self.model.close()
+                    self.model = None
+            except BaseException as close_error:
+                # 中断优先；其他收尾错误不能覆盖在途预测的首个失败。
+                if task_error is None or (
+                    isinstance(task_error, Exception) and not isinstance(close_error, Exception)
+                ):
+                    raise
+                logger.exception("policy model close also failed")
 
-        self.close_future = self.executor.submit(close_model)
-        self.executor.shutdown(wait=False, cancel_futures=False)
-        return self.close_future
-
-
-def wait_for_model(model: PolicyWorker, *, stage: str, service: Callable[[], None]):
-    """启动阶段等待模型任务，同时处理设备和操作员事件。"""
-    deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
-    while True:
-        service()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        future = model.poll()
-        if future is not None:
-            result = future.result()
-            service()
-            if time.monotonic() < deadline:
-                return result
-            break
-        time.sleep(min(0.005, remaining))
-    raise TimeoutError(f"{stage} timed out after {POLICY_STARTUP_TIMEOUT_S:g}s")
+    def close(self, *, on_interrupt: Callable[[KeyboardInterrupt], None]) -> Future | None:
+        """在模型线程排空任务并关闭。仅当等待超时时返回仍需追踪的任务。"""
+        if self.close_future is None:
+            self.close_future = self.executor.submit(self._close_model, self.future)
+            self.executor.shutdown(wait=False)
+        deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
+        while not self.close_future.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.close_future
+            try:
+                wait((self.close_future,), timeout=remaining)
+            except KeyboardInterrupt as exc:
+                on_interrupt(exc)
+        self.close_future.result()
+        return None

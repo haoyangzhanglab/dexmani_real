@@ -23,6 +23,7 @@ from dexmani_real.data.raw import (
     VR_DATASET_SPECS,
     RawDataError,
     decode_camera_extrinsic,
+    rgb_pts,
     termination_reason,
 )
 from dexmani_real.geometry.camera import (
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from av.container import InputContainer
 
 logger = logging.getLogger(__name__)
+ROW_SPECS = ROBOT_DATASET_SPECS | VR_DATASET_SPECS
 
 
 def positive_metadata_scalar(meta, key):
@@ -85,8 +87,6 @@ class RawReader:
         self.path = published_raw_path(Path(episode_path).expanduser())
         self.rgb_path = self.path / "rgb.mp4"
         self._video: InputContainer | None = None
-        self.dataset_cache: dict[str, h5py.Dataset] = {}
-        self._hoi: tuple[h5py.File, dict[str, np.ndarray]] | None = None
         with ExitStack() as files:
             self.data_file = files.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = self.data_file["meta"].attrs
@@ -97,7 +97,9 @@ class RawReader:
                     f"Raw {self.path}: timing/rows must be a one-dimensional dataset of dtype {TIMING_ROW_DTYPE}"
                 )
             self.num_frames = len(rows)
-            self.dataset_cache["timing/rows"] = rows
+            if not self.num_frames:
+                raise RawDataError("episode contains no rows")
+            self.dataset_cache: dict[str, h5py.Dataset] = {"timing/rows": rows}
             self._files = files.pop_all()
 
     @property
@@ -155,62 +157,59 @@ class RawReader:
 
     @property
     def segment_starts(self) -> np.ndarray:
-        dataset = self.data_file["timing/segment_starts"]
-        if not isinstance(dataset, h5py.Dataset):
-            raise RawDataError(f"Raw {self.path}: timing/segment_starts must be a dataset")
-        starts = np.asarray(dataset[()])
-        if (starts.ndim != 1 or starts.dtype != np.int64
-                or (self.num_frames == 0 and starts.size != 0)
-                or (self.num_frames > 0 and (starts.size == 0 or starts[0] != 0))
-                or np.any(starts[1:] <= starts[:-1])
-                or np.any(starts >= self.num_frames)):
+        starts = np.asarray(self["timing/segment_starts"][()])
+        if (starts.ndim != 1 or starts.dtype != np.int64 or not starts.size or starts[0] != 0
+                or np.any(starts[1:] <= starts[:-1]) or starts[-1] >= self.num_frames):
             raise RawDataError(f"Raw {self.path}: invalid timing/segment_starts")
         return starts.astype(np.intp, copy=False)
 
-    def __getitem__(self, name):
-        if name == "object_pointcloud":
-            annotations, _ = self.read_hoi()
-            return annotations[name]
-        if name not in self.dataset_cache:
-            if name in {"hand_contact", "hand_tactile_force"}:
-                self.validate_tactile_metadata()
-            elif name in {"arm_qpos", "action_arm_joint_target"}:
-                self.validate_joint_metadata("arm", XARM7_JOINT_NAMES)
-            elif name in {"hand_qpos", "action_hand_joint_target"}:
-                self.validate_joint_metadata("hand", XHAND_SDK_JOINT_NAMES)
-            if name in ACTION_TARGET_FIELDS:
-                key = "arm_action_semantics" if name == "action_arm_joint_target" else "hand_action_semantics"
-                expected_semantics = ACTION_SEMANTICS[key]
-                if self.meta.get(key) != expected_semantics:
-                    raise RawDataError(f"Raw {key}: expected {expected_semantics}, got {self.meta.get(key)!r}")
-            array = self.data_file[name]
-            if not isinstance(array, h5py.Dataset):
-                raise RawDataError(f"Raw {name}: expected a dataset")
-            spec: tuple[tuple[int, ...], np.dtype] | None
-            if name == "depth":
-                spec = (self.meta["camera_color_height"], self.meta["camera_color_width"]), np.dtype(np.uint16)
-            else:
-                spec = ROBOT_DATASET_SPECS.get(name, VR_DATASET_SPECS.get(name))
-            if spec is not None:
-                shape, dtype = spec
-                expected = (self.num_frames, *shape)
-                if array.shape != expected or array.dtype != dtype:
-                    raise RawDataError(
-                        f"Raw {name}: expected shape {expected} and dtype {dtype}, "
-                        f"got shape {array.shape} and dtype {array.dtype}"
-                    )
-            self.dataset_cache[name] = array
-        return self.dataset_cache[name]
+    def __getitem__(self, name: str) -> h5py.Dataset:
+        if name in self.dataset_cache:
+            return self.dataset_cache[name]
+        array = self.data_file[name]
+        if not isinstance(array, h5py.Dataset):
+            raise RawDataError(f"Raw {name}: expected a dataset")
+        if name == "timing/segment_starts":
+            return array  # 按段而非按行存储，由 segment_starts 核对边界。
+
+        # 同一只读文件中，每组列共用的元数据只在首次读取时检查。
+        cached = self.dataset_cache.keys()
+        tactile = ("hand_contact", "hand_tactile_force")
+        arm = ("arm_qpos", "action_arm_joint_target")
+        hand = ("hand_qpos", "action_hand_joint_target")
+        if name in tactile and cached.isdisjoint(tactile):
+            self.validate_tactile_metadata()
+        elif name in arm and cached.isdisjoint(arm):
+            self.validate_joint_metadata("arm", XARM7_JOINT_NAMES)
+        elif name in hand and cached.isdisjoint(hand):
+            self.validate_joint_metadata("hand", XHAND_SDK_JOINT_NAMES)
+        if name in ACTION_TARGET_FIELDS:
+            key = "arm_action_semantics" if name in arm else "hand_action_semantics"
+            expected_semantics = ACTION_SEMANTICS[key]
+            actual = self.meta.get(key)
+            if actual != expected_semantics:
+                raise RawDataError(f"Raw {key}: expected {expected_semantics}, got {actual!r}")
+        if name != "depth":
+            shape, dtype = ROW_SPECS[name]
+        else:
+            shape = (self.meta["camera_color_height"], self.meta["camera_color_width"])
+            dtype = np.dtype(np.uint16)
+        expected = (self.num_frames, *shape)
+        if array.shape != expected or array.dtype != dtype:
+            raise RawDataError(
+                f"Raw {name}: expected shape {expected} and dtype {dtype}, "
+                f"got shape {array.shape} and dtype {array.dtype}"
+            )
+        self.dataset_cache[name] = array
+        return array
 
     def read_hoi(
         self, *, expected_template: dict[str, np.ndarray] | None = None,
     ) -> tuple[h5py.File, dict[str, np.ndarray]]:
-        """复用已校验的标注，可按名称、分段和点序核对模板。"""
-        if self._hoi is None:
-            self._hoi = self._files.enter_context(open_hoi_file(
-                self.path / "hoi.h5", self["timing/rows"], decode_camera_extrinsic(self.meta),
-            ))
-        annotations, template = self._hoi
+        """打开本段标注，可按名称、分段和点序核对模板。"""
+        annotations, template = self._files.enter_context(open_hoi_file(
+            self.path / "hoi.h5", self["timing/rows"], decode_camera_extrinsic(self.meta),
+        ))
         if expected_template is not None:
             for name, values in template.items():
                 if not np.array_equal(values, expected_template[name]):
@@ -268,30 +267,35 @@ class RawReader:
     def iter_rgb_frames(self, timing: np.ndarray):
         """按已校验时间表的前缀解码；完整读取时同时核对视频帧数。"""
         import av
+        from av.video.reformatter import VideoReformatter
 
         if self._video is None:
             video = self._files.enter_context(av.open(str(self.rgb_path), "r"))
             if not video.streams.video:
                 raise RawDataError(f"Raw {self.rgb_path}: missing video stream")
             stream = video.streams.video[0]
+            if stream.time_base != RGB_TIME_BASE:
+                raise RawDataError(f"Raw {self.rgb_path}: expected RGB time base {RGB_TIME_BASE}, got {stream.time_base}")
             stream.thread_type = "AUTO"
             stream.thread_count = 4
             self._video = video
-        self._video.seek(0)
+        else:
+            self._video.seek(0)
         expected = (self.meta["camera_color_height"], self.meta["camera_color_width"], 3)
         control_ns = timing["control_ns"]
         frames = self._video.decode(video=0)
+        reformatter = VideoReformatter()
         for index, stamp in enumerate(control_ns):
             frame = next(frames, None)
             if frame is None:
                 raise RawDataError(f"Raw {self.rgb_path}: RGB missing at row {index}")
-            elapsed_ns = int(stamp - control_ns[0])
-            if frame.time_base != RGB_TIME_BASE or frame.pts != elapsed_ns:
+            expected_pts = rgb_pts(int(stamp - control_ns[0]))
+            if frame.pts != expected_pts:
                 raise RawDataError(
                     f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
-                    f"expected {elapsed_ns} ns, got PTS {frame.pts} with time base {frame.time_base}"
+                    f"expected PTS {expected_pts}, got {frame.pts} with time base {frame.time_base}"
                 )
-            image = frame.to_ndarray(format="rgb24")
+            image = reformatter.reformat(frame, format="rgb24").to_ndarray()
             if image.shape != expected:
                 raise RawDataError(
                     f"Raw {self.path}: RGB grid invalid at row {index}, expected {expected}"

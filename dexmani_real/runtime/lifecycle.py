@@ -63,20 +63,15 @@ class TrialRecording:
         try:
             yield
         except BaseException as primary:
+            motion = self.state.motion
             if isinstance(primary, KeyboardInterrupt):
-                self.state.motion.request_emergency_stop()
+                motion.request_emergency_stop()
             else:
-                self.state.motion.stop_signal.set()
-            try:
+                motion.stop_signal.set()
+            with motion.cleanup_stage(errors, "recording_append", primary=primary):
                 append_row()
-            except BaseException as exc:  # noqa: BLE001 — 保留原始控制错误并报告追加错误。
-                if exc is not primary:
-                    if isinstance(exc, KeyboardInterrupt):
-                        self.state.motion.request_emergency_stop()
-                    errors.append(("recording_append", exc))
             raise
-        else:
-            append_row()
+        append_row()
 
     def finish_while_stopped(
         self, reason: str | None, *, poll_operator: Callable[[], object], service_feedback: Callable[[], None],
@@ -95,23 +90,6 @@ class TrialRecording:
             time.sleep(0.005)
         return False
 
-    def finish_on_shutdown(
-        self, reason: str | None, *, session_errors: list[tuple[str, BaseException]],
-    ) -> list[tuple[str, BaseException]]:
-        """按原预算完成文件处置；等待中断归会话，文件错误归试次。"""
-        motion = self.state.motion
-        errors: list[tuple[str, BaseException]] = []
-
-        def interrupted(exc):
-            motion.request_emergency_stop()
-            session_errors.append(("recording_wait", exc))
-
-        with motion.cleanup_stage(errors, "recording_finalize"):
-            self.finish(reason, on_interrupt=interrupted)
-        if self.completion is not None:
-            errors.extend(self.completion.secondary_errors)
-        return errors
-
     def finish(
         self, reason: str | None, *, wait: bool = True, on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
     ) -> bool:
@@ -119,12 +97,12 @@ class TrialRecording:
             self.discard_requested = self.state.freeze_trial()
         recorder = self.recorder
         if recorder is not None:
-            completion = recorder.finish(
+            # finish 缓存最终处置。超时后即使 writer 晚退出，也只释放引用。
+            self.completion = recorder.finish(
                 save=not self.discard_requested, reason=reason, wait=wait, on_interrupt=on_interrupt,
             )
-            if completion is None:
+            if self.completion is None:
                 return False
-            self.completion = completion
             if not recorder.writer_pending:
                 self.recorder = None
         if self.completion is not None and self.completion.error is not None:
@@ -263,3 +241,28 @@ def close_runtime(
         with motion.cleanup_stage(errors, "sensor_shutdown"):
             sensors.shutdown(motion)
     return errors
+
+
+def close_session(
+    motion: MotionAuthority, robot, *, sensors, keyboard, recording: TrialRecording | None,
+    reason: str | None, errors: list[tuple[str, BaseException]],
+) -> tuple[bool, list[tuple[str, BaseException]]]:
+    """先停设备，再处置录制。按顺序登记全部错误，返回录制错误供试次归因。"""
+    recording_errors: list[tuple[str, BaseException]] = []
+
+    def interrupted(exc):
+        motion.request_emergency_stop()
+        errors.append(("recording_wait", exc))
+
+    try:
+        device_errors = close_runtime(motion, robot, sensors=sensors, keyboard=keyboard)
+        errors.extend(device_errors)
+    finally:
+        if recording is not None:
+            with motion.cleanup_stage(recording_errors, "recording_finalize"):
+                recording.finish(reason, on_interrupt=interrupted)
+            if recording.completion is not None:
+                recording_errors.extend(recording.completion.secondary_errors)
+            # 即使设备关闭被中断，外层收尾仍能获知录制失败。
+            errors.extend(recording_errors)
+    return not device_errors, recording_errors

@@ -2,9 +2,7 @@
 
 import argparse
 import gc
-import os
 import shutil
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +12,7 @@ from dexmani_real.perception.hoi import (
     TRACKING_MESH_NAME,
     task_objects,
 )
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import atomic_file
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -29,23 +27,18 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
         size = scaling["size_meters"]
         if not np.isclose(mesh.extents["xyz".index(axis)], size, rtol=1e-4, atol=1e-6):
             raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size} m 不一致")
-    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            if len(mesh.faces) <= MAX_MESH_FACES:
-                # 原样复制，保留 OBJ 的顶点顺序和同目录材质引用。
-                with mesh_path.open("rb") as source:
-                    shutil.copyfileobj(source, stream)
-            else:
-                reduced = simplify_mesh(mesh)
-                # OBJ 的 17 位有效数字可往返 float64，同时保留简化后的顶点颜色与面序。
-                rgb = reduced.visual.vertex_colors[:, :3] / 255.0
-                vertices_rgb = np.column_stack((reduced.vertices, rgb))
-                np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
-                np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
-        os.replace(temporary, target)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    with atomic_file(target, "wb", overwrite=True) as stream:
+        if len(mesh.faces) <= MAX_MESH_FACES:
+            # 原样复制，保留 OBJ 的顶点顺序和同目录材质引用。
+            with mesh_path.open("rb") as source:
+                shutil.copyfileobj(source, stream)
+        else:
+            reduced = simplify_mesh(mesh)
+            # OBJ 的 17 位有效数字可往返 float64，同时保留简化后的顶点颜色与面序。
+            rgb = reduced.visual.vertex_colors[:, :3] / 255.0
+            vertices_rgb = np.column_stack((reduced.vertices, rgb))
+            np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
+            np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
     print(f"已准备跟踪网格：{target}")
 
 
@@ -129,13 +122,8 @@ def prepare_task(task):
         mesh.export(output / "mesh_unscaled.obj")
         metric_mesh = scale_mesh(mesh, **scaling)
         mesh_path.parent.mkdir(exist_ok=True)
-        fd, temporary = tempfile.mkstemp(prefix=f".{mesh_path.name}.", dir=mesh_path.parent)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                metric_mesh.export(stream, file_type="obj")
-            publish(temporary, mesh_path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        with atomic_file(mesh_path, "wb", overwrite=False) as stream:
+            metric_mesh.export(stream, file_type="obj")
         prepare_tracking_mesh(mesh_path, scaling)
         print(f"已保存米制 Mesh：{mesh_path}")
 

@@ -27,7 +27,8 @@ class RawDataError(ValueError):
     """输入 Raw 不满足完整示教的数据契约。"""
 
 
-RGB_TIME_BASE = Fraction(1, 1_000_000_000)
+# 视频使用微秒时间基，HDF5 保留原始纳秒。
+RGB_TIME_BASE = Fraction(1, 1_000_000)
 ACTION_SEMANTICS = {
     "arm_action_semantics": "q_goal_mailbox_published",
     "hand_action_semantics": "q_goal_sdk_write_acknowledged",
@@ -101,35 +102,9 @@ def validate_task_label(task_label) -> None:
         raise ValueError("task_label must be a non-empty string without NUL")
 
 
-def encode_raw_row(row, submitted_command):
-    arm, hand = row.arm[0], row.hand[0]
-    if submitted_command is None:
-        arm_target = hand_target = np.nan  # 批缓冲的两列分别广播到各自关节维度。
-    else:
-        arm_target, hand_target = submitted_command.arm_qpos, submitted_command.hand_qpos
-    return {
-        "arm_qpos": arm["qpos"],
-        "hand_qpos": hand["qpos"],
-        "hand_contact": hand["tactile_aggregate"],
-        "hand_tactile_force": hand["tactile_dense"],
-        "action_arm_joint_target": arm_target,
-        "action_hand_joint_target": hand_target,
-    }
-
-
-def encode_timing_row(row, action_timing):
-    hand = row.hand
-    return (
-        int(row.observation_timestamp_ns),
-        int(row.control_timestamp_ns),
-        int(row.arm["timestamp_ns"][0]),
-        int(hand["timestamp_ns"][0]),
-        int(hand["tactile_aggregate_timestamp_ns"][0].min()),
-        int(hand["tactile_dense_timestamp_ns"][0].min()),
-        int(row.camera["timestamp_ns"]),
-        int(row.camera["ring_sequence"]),
-        *action_timing,
-    )
+def rgb_pts(elapsed_ns: int) -> int:
+    """相对首帧的时间就近取整到微秒，避免逐帧舍入累积误差。"""
+    return (elapsed_ns + 500) // 1000
 
 
 def camera_metadata(camera: CameraSnapshot) -> dict[str, object]:

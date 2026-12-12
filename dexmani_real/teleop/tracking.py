@@ -24,98 +24,92 @@ class StartPoseRejected(ValueError):
     """实测起点无法建立 VR 映射。"""
 
 
-class VRPoseRepeatMonitor:
-    """只在新组合观测上计时，同一静止区间告警一次。"""
+class VRMotionTracker:
+    """仅比较连续的 VR 观测。腕包和关键点独立更新，腕部限速沿用上次新腕包的控制时刻。"""
 
-    def __init__(self, threshold_s: float, timing=None):
-        self.threshold_ns = threshold_s * 1e9
-        self.timing = timing
-        self.since_ns: int | None = None
+    def __init__(self, config, *, hand_enabled: bool, timing=None):
+        self.config, self.hand_enabled, self.timing = config, hand_enabled, timing
+        self.reset()
 
-    def reset(self, control_ns: int | None = None) -> None:
-        self.since_ns = control_ns
+    def reset(self):
+        self.previous: dict | None = None
+        self.repeat_since_ns: int | None = None
 
-    def observe(self, same_hand: bool, control_ns: int, sequence: int) -> None:
+    def update(self, row, control_dt_ns: int) -> tuple[bool, bool, bool] | None:
+        """首帧和重复帧不产生运动。新帧返回腕包是否更新、手姿是否相同、腕姿是否跳变。"""
+        previous = self.previous
+        vr = self.previous = row.vr
+        control_ns = row.control_timestamp_ns
+        if previous is None:
+            self.wrist_control_ns = self.repeat_since_ns = control_ns
+            return None
+        if vr["sequence_id"] == previous["sequence_id"]:
+            return None
+
+        new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
+        q, prev_q = vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"]
+        same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
+            np.array_equal(q, prev_q) or np.array_equal(q, -prev_q)
+        )
+        jumped = new_wrist and not same_wrist and self._wrist_pose_jumped(previous, row, control_dt_ns)
+        if new_wrist:
+            self.wrist_control_ns = control_ns
+        same_hand = same_wrist and (not self.hand_enabled or np.array_equal(vr["landmarks"], previous["landmarks"]))
+        return new_wrist, same_hand, jumped
+
+    def check_repeat(self, row, same_hand: bool) -> None:
+        """新观测持续静止时只告警一次，手姿变化后重新计时。"""
+        control_ns = row.control_timestamp_ns
         if not same_hand:
-            self.reset(control_ns)
-        elif self.since_ns is not None:
-            duration_ns = control_ns - self.since_ns
-            if duration_ns >= self.threshold_ns:
-                self.since_ns = None
-                logger.warning(
-                    "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d",
-                    duration_ns / 1e9, sequence,
-                )
-                if self.timing is not None:
-                    self.timing.add(
-                        "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence,
-                        duration_ns=duration_ns,
-                    )
+            self.repeat_since_ns = control_ns
+            return
+        if self.repeat_since_ns is None:
+            return
+        duration_ns = control_ns - self.repeat_since_ns
+        if duration_ns < self.config.vr_stale_threshold_s * 1e9:
+            return
+        self.repeat_since_ns = None
+        sequence = row.vr["sequence_id"]
+        logger.warning("VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d", duration_ns / 1e9, sequence)
+        if self.timing is not None:
+            self.timing.add("vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence, duration_ns=duration_ns)
 
-
-def _wrist_pose_jumped(
-    previous, vr, control_ns, *, wrist_control_ns, control_dt_ns, config, timing=None
-) -> bool:
-    control_interval_ns = control_ns - wrist_control_ns
-    wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
-    # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
-    budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * control_dt_ns) / 1e9
-    displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
-    dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
-    rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
-    if (
-        displacement_m <= config.vr_max_wrist_speed_m_s * budget_s
-        and rotation_deg <= config.vr_max_wrist_angular_speed_deg_s * budget_s
-    ):
-        return False
-    logger.warning(
-        "VR 腕姿突变，暂停跟随，序号 %d，位移 %.1f mm，转角 %.1f°，"
-        "新腕包控制间隔 %.1f ms，接收间隔 %.1f ms（限值使用 %.1f ms）",
-        vr["sequence_id"],
-        displacement_m * 1e3,
-        rotation_deg,
-        control_interval_ns / 1e6,
-        wrist_interval_ns / 1e6,
-        budget_s * 1e3,
-    )
-    if timing is not None:
-        timing.add(
-            "vr_pose_jump",
-            timestamp_ns=control_ns,
-            vr_sequence_id=vr["sequence_id"],
-            displacement_m=displacement_m,
-            rotation_deg=rotation_deg,
-            budget_s=budget_s,
-            control_interval_ns=control_interval_ns,
-            wrist_recv_interval_ns=wrist_interval_ns,
+    def _wrist_pose_jumped(self, previous, row, control_dt_ns: int) -> bool:
+        vr = row.vr
+        control_interval_ns = row.control_timestamp_ns - self.wrist_control_ns
+        wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
+        # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
+        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * control_dt_ns) / 1e9
+        displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
+        dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
+        rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
+        if (
+            displacement_m <= self.config.vr_max_wrist_speed_m_s * budget_s
+            and rotation_deg <= self.config.vr_max_wrist_angular_speed_deg_s * budget_s
+        ):
+            return False
+        logger.warning(
+            "VR 腕姿突变，暂停跟随，序号 %d，位移 %.1f mm，转角 %.1f°，"
+            "新腕包控制间隔 %.1f ms，接收间隔 %.1f ms（限值使用 %.1f ms）",
+            vr["sequence_id"],
+            displacement_m * 1e3,
+            rotation_deg,
+            control_interval_ns / 1e6,
+            wrist_interval_ns / 1e6,
+            budget_s * 1e3,
         )
-    return True
-
-
-def vr_motion(
-    previous, vr, control_ns, *, hand_enabled, wrist_control_ns, control_dt_ns, config, timing=None
-):
-    new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
-    quaternion = vr["wrist_quat_wxyz"]
-    previous_quaternion = previous["wrist_quat_wxyz"]
-    same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
-        np.array_equal(quaternion, previous_quaternion) or np.array_equal(quaternion, -previous_quaternion)
-    )
-    jumped = (
-        new_wrist
-        and not same_wrist
-        and _wrist_pose_jumped(
-            previous,
-            vr,
-            control_ns,
-            wrist_control_ns=wrist_control_ns,
-            control_dt_ns=control_dt_ns,
-            config=config,
-            timing=timing,
-        )
-    )
-    same_hand = same_wrist and (not hand_enabled or np.array_equal(vr["landmarks"], previous["landmarks"]))
-    return new_wrist, same_hand, jumped
+        if self.timing is not None:
+            self.timing.add(
+                "vr_pose_jump",
+                timestamp_ns=row.control_timestamp_ns,
+                vr_sequence_id=vr["sequence_id"],
+                displacement_m=displacement_m,
+                rotation_deg=rotation_deg,
+                budget_s=budget_s,
+                control_interval_ns=control_interval_ns,
+                wrist_recv_interval_ns=wrist_interval_ns,
+            )
+        return True
 
 
 def calibrate_hand(retargeter, channels, stale_threshold_s: float, may_continue: Callable[[], bool]) -> None:

@@ -37,7 +37,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         type=Path,
-        default=None,
         help=(
             "Alternative canonical Zarr output path for this task "
             "(default: datasets/<supplied-task-directory>.zarr, using the parent for a single episode). "
@@ -48,7 +47,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=None,
         help="Trusted Python experiment file exporting CONFIG: RealConfig.",
     )
     parser.add_argument(
@@ -96,11 +94,8 @@ def load_processing_config(path: Path | None, fields) -> ExportConfig:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    output_path = (
-        args.output if args.output is not None else default_output_path(args.input_root)
-    )
+    args = build_parser().parse_args(argv)
+    output_path = args.output or default_output_path(args.input_root)
     processing = load_processing_config(args.config, args.fields)
     from dexmani_real.utils.log import configure_logging
 

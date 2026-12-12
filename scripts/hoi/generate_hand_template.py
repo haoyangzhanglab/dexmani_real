@@ -1,8 +1,6 @@
 """离线生成手部 link 局部 XYZ 模板，运行时仅按 FK 变换组装。"""
 
 import argparse
-import os
-import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -16,7 +14,7 @@ from dexmani_real.geometry.sampling import (
 )
 from dexmani_real.perception.hand_cloud import HAND_TEMPLATE_DIR
 from dexmani_real.robot.model import XARM7_XHAND_RIGHT_URDF_PATH
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import atomic_file
 
 
 def generate_hand_template(
@@ -73,21 +71,13 @@ def generate_hand_template(
     ]
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            np.savez_compressed(
-                stream,
-                points=np.concatenate(clouds).astype(np.float32),
-                part_names=np.asarray(names),
-                part_offsets=np.r_[0, np.cumsum(counts)],
-            )
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            publish(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    with atomic_file(path, "wb", overwrite=overwrite) as stream:
+        np.savez_compressed(
+            stream,
+            points=np.concatenate(clouds),
+            part_names=np.asarray(names),
+            part_offsets=np.r_[0, np.cumsum(counts)],
+        )
     return path
 
 

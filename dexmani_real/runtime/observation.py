@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -26,14 +26,13 @@ _HOI_METADATA_FIELDS = ("episode_id", "timestamp_ns", "source_camera_sequence")
 @dataclass(frozen=True)
 class ObservationNeeds:
     camera_fields: tuple[str, ...] = ()
-    hoi: bool = False
-    point_cloud: bool = False
+    cloud_field: Literal["point_cloud", "object_pointcloud"] | None = None
     vr: bool = False
     required_tactile: tuple[str, ...] = ()
 
     @property
-    def camera_worker(self):
-        return bool(self.camera_fields) or self.point_cloud or self.hoi
+    def hoi(self) -> bool:
+        return self.cloud_field == "object_pointcloud"
 
 
 RAW_RECORDING_NEEDS = ObservationNeeds(camera_fields=("rgb", "depth"))
@@ -47,10 +46,9 @@ class Observation:
     hand: np.ndarray | None
     camera: dict | None
     vr: dict | None
-    point_cloud: np.ndarray | None
+    point_cloud: np.ndarray | None  # 场景或物体点云，由 needs.cloud_field 指定。
     observation_timestamp_ns: int
     control_timestamp_ns: int
-    hoi: dict | None = None
     pointcloud_valid: bool | None = None
 
 
@@ -62,25 +60,21 @@ def read_observation(
     control_ns = time.monotonic_ns()
     state = robot.read_state()
     camera_fields = needs.camera_fields if include_visual_payloads else ()
-    cloud = hoi = None
-    if needs.hoi:
-        hoi = _read_hoi(
-            channels, fields=("object_pointcloud", *camera_fields) if include_visual_payloads else (),
-        )
-    elif needs.point_cloud:
-        cloud_fields = ("point_cloud", *camera_fields) if include_visual_payloads else ()
-        ring = channels.pointcloud_ring
-        latest = ring.latest_sequence
-        cloud_result = ring.read(
-            fields=("valid", "timestamp_ns", "source_camera_sequence", *cloud_fields),
-        )
-        # 复制竞争时 Ring 可退回旧快照；它不能代表已发布的新处理状态。
-        if cloud_result is not None and cloud_result[1] >= latest:
-            cloud = cloud_result[0]
-    camera = None
-    if needs.point_cloud or needs.hoi:
-        source = hoi if needs.hoi else cloud
+    camera = cloud = valid = None
+    if needs.cloud_field:
+        fields = (needs.cloud_field, *camera_fields) if include_visual_payloads else ()
+        if needs.hoi:
+            source = _read_hoi(channels, fields=fields)
+        else:
+            ring = channels.pointcloud_ring
+            latest = ring.latest_sequence
+            result = ring.read(fields=("valid", "timestamp_ns", "source_camera_sequence", *fields))
+            # 复制竞争退回的旧快照不能代表已发布的新处理状态。
+            source = result[0] if result is not None and result[1] >= latest else None
         if source is not None:
+            valid = needs.hoi or bool(source["valid"])
+            if valid and include_visual_payloads:
+                cloud = source[needs.cloud_field]
             camera = {
                 "timestamp_ns": int(source["timestamp_ns"]),
                 "ring_sequence": int(source["source_camera_sequence"]),
@@ -94,11 +88,10 @@ def read_observation(
     return Observation(
         arm=state.arm,
         hand=hand,
-        hoi=hoi,
         camera=camera,
         vr=dict(vr_result[0], sequence_id=vr_result[1]) if vr_result is not None else None,
-        pointcloud_valid=bool(cloud["valid"]) if cloud is not None else None,
-        point_cloud=cloud["point_cloud"] if cloud is not None and cloud["valid"] and include_visual_payloads else None,
+        pointcloud_valid=valid,
+        point_cloud=cloud,
         observation_timestamp_ns=observed_ns,
         control_timestamp_ns=control_ns,
     )
@@ -110,6 +103,13 @@ def joints_sampled_since(row: RobotState | Observation, after_ns: int | None, *,
         int(row.arm["timestamp_ns"][0]) >= after_ns
         and (not hand_enabled or row.hand is not None and int(row.hand["timestamp_ns"][0]) >= after_ns)
     )
+
+
+def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
+    """启动录制后需要新关节样本，手部 CRC 或未确认写入也必须已恢复。"""
+    if not joints_sampled_since(row, after_ns, hand_enabled=robot.hand_config.enabled) or robot.hand_feedback_pending:
+        return "initial_joint_feedback_unavailable"
+    return None
 
 
 def arm_at_standstill(row: RobotState | Observation, runtime) -> bool:
@@ -144,8 +144,8 @@ def check_observation(row, runtime, needs, *, now_ns=None):
             issues.append(f"hand_tactile_{channel}_unavailable_or_stale: fingers={np.flatnonzero(~valid).tolist()}")
     # 派生图像与对应的点云或 HOI 观测共用来源时间。
     if needs.hoi:
-        issues.extend(_hoi_issues(row.hoi, runtime, now))
-    elif needs.point_cloud:
+        issues.extend(_hoi_issues(row.camera, runtime, now))
+    elif needs.cloud_field:
         if row.pointcloud_valid is None:
             issues.append("pointcloud_unavailable")
         elif not row.pointcloud_valid:

@@ -47,11 +47,15 @@ class MotionAuthority:
             self.request_stop()
 
     @contextmanager
-    def cleanup_stage(self, errors: list[tuple[str, BaseException]], stage: str) -> Iterator[None]:
-        """收尾中断立即锁存急停；留存原始异常以便继续释放其他资源。"""
+    def cleanup_stage(
+        self, errors: list[tuple[str, BaseException]], stage: str, *, primary: BaseException | None = None,
+    ) -> Iterator[None]:
+        """收尾中断立即锁存急停。若同一故障再次抛出，保留最初的归因。"""
         try:
             yield
         except BaseException as exc:  # noqa: BLE001 — 调用方完成资源释放后报告这些错误。
+            if exc is primary:
+                return
             errors.append((stage, exc))
             if isinstance(exc, KeyboardInterrupt):
                 self.request_emergency_stop()

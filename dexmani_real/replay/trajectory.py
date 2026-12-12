@@ -38,8 +38,6 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
     with RawReader(episode_path) as reader:
         timing = reader.read_timing()
         starts = reader.segment_starts
-        if not len(starts):
-            raise ValueError("replay requires nonempty targets")
         if segment is None and len(starts) == 1:
             segment = 0
         ends = np.r_[starts[1:], reader.num_frames]

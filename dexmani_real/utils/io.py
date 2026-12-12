@@ -10,7 +10,7 @@ import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TextIO
+from typing import IO, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +33,13 @@ def publish(src: str | Path, dst: str | Path) -> Path:
 
 
 @contextmanager
-def _atomic_text_file(
-    target: Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None,
-) -> Iterator[TextIO]:
+def atomic_file(
+    target: Path, mode: Literal["w", "wb"], *, overwrite: bool, check_abort: Callable[[], None] | None = None,
+) -> Iterator[IO]:
+    """先写同目录临时文件，正常关闭后再按覆盖策略发布。"""
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        with os.fdopen(fd, mode, encoding="utf-8" if mode == "w" else None) as stream:
             yield stream
         if check_abort is not None:
             check_abort()
@@ -58,7 +59,7 @@ def write_yaml(obj: object, path: str | Path) -> Path:
     import yaml
 
     target = Path(path)
-    with _atomic_text_file(target) as stream:
+    with atomic_file(target, "w", overwrite=True) as stream:
         yaml.safe_dump(obj, stream, allow_unicode=True, sort_keys=False)
     return target
 
@@ -69,6 +70,6 @@ def write_json(
     """流式写入同目录临时文件，关闭并检查取消后原子发布。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with _atomic_text_file(target, overwrite=overwrite, check_abort=check_abort) as stream:
+    with atomic_file(target, "w", overwrite=overwrite, check_abort=check_abort) as stream:
         json.dump(obj, stream, indent=2, ensure_ascii=False, allow_nan=False)
     return target

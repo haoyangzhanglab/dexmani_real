@@ -163,7 +163,7 @@ class XHand:
         self.cfg = config
         self.tactile_channels = tactile_channels
         self.crc = crc
-        self.consecutive_write_crc = 0
+        self._write_crc_pending = False
         self.next_warning_ns: dict[str, int] = {}
         self._overcurrent_warned = False
         self.control: Any = None
@@ -180,7 +180,7 @@ class XHand:
         """首帧初始化命令后才可读写。关闭失败时仅保留 SDK 句柄供重试。"""
         return self.command is not None
 
-    def connect(self, *, cancel_requested=lambda: False) -> XHandState:
+    def connect(self, *, cancel_requested) -> XHandState:
         """设备发现与首帧读取共用期限；命令与上层缓存使用同一份实测状态。"""
         if self.control is not None:
             raise RuntimeError("XHand still owns a device handle; disconnect the old connection before reconnecting")
@@ -330,7 +330,7 @@ class XHand:
             time.sleep(min(TACTILE_CALIBRATION_INTERVAL_NS, deadline_ns - now_ns) / 1e9)
         return None
 
-    def calibrate_tactile(self, *, no_contact: bool, cancel_requested=lambda: False) -> bool:
+    def calibrate_tactile(self, *, no_contact: bool, cancel_requested) -> bool:
         """在操作者确认无接触后复位五指，原始 SDK 样本以均值校正。"""
         def fail(issue):
             self._tactile_calibration_issue = issue
@@ -478,7 +478,7 @@ class XHand:
 
     def send_position(
         self, target: np.ndarray, *, tor_max: tuple[int, ...], feedback_timestamp_ns: int,
-        deadline_ns: int, check_abort=None,
+        deadline_ns: int, check_abort,
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if not self.is_connected:
@@ -496,8 +496,7 @@ class XHand:
         attempted = False
         for index, write in enumerate(self.write_slots):
             if index:
-                if check_abort is not None:
-                    check_abort()
+                check_abort()
                 if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
                     break
                 time.sleep(interval_s)
@@ -506,8 +505,7 @@ class XHand:
             write.reply_ns = 0
             write.started_ns = time.monotonic_ns()
             try:
-                if check_abort is not None:
-                    check_abort()
+                check_abort()
             except BaseException:
                 write.started_ns = 0
                 raise
@@ -536,13 +534,13 @@ class XHand:
         if code not in (0, OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         if code == COMMUNICATION_CRC_ERROR_CODE:
-            self.consecutive_write_crc += 1
+            self._write_crc_pending = True
             self.crc.write_errors += 1
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
         else:
-            if self.consecutive_write_crc:
+            if self._write_crc_pending:
                 self.crc.write_recoveries += 1
-                self.consecutive_write_crc = 0
+                self._write_crc_pending = False
             if code == OVERCURRENT_WARNING_CODE:
                 self.warn_overcurrent("send", error.error_message)
         return code

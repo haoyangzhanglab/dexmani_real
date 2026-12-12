@@ -1,8 +1,6 @@
 """按表面积分配配额，用 FPS 生成固定的任务级 1024 点模板。"""
 
 import argparse
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +20,7 @@ from dexmani_real.perception.hoi import (
     tracking_mesh_path,
     validate_task_template,
 )
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import atomic_file
 
 
 def sample_template(task, *, overwrite=False):
@@ -55,16 +53,8 @@ def sample_template(task, *, overwrite=False):
     }
     validate_task_template(template)
     output.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix=".template.npz.", dir=output)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            np.savez(stream, **template)
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            publish(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+    with atomic_file(path, "wb", overwrite=overwrite) as stream:
+        np.savez(stream, **template)
     return output
 
 

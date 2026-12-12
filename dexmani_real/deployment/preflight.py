@@ -33,10 +33,7 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
             raise ValueError("hoi_max_age_s requires a finite positive value")
 
     dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
-    if (
-        (type(dt) is not int and type(dt) is not float)
-        or not 1 <= dt * 1e9 < math.inf
-    ):
+    if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
         raise ValueError(f"execution.control_dt_s must be finite, positive and at least 1 ns; got {dt!r}")
     period_ns = round(dt * 1e9)
     if period_ns >= COMMAND_LEASE_NS:
@@ -67,10 +64,7 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
         )
     if execution.mode == "rtc":
         cap = execution.rtc_guidance_cap
-        if (
-            (type(cap) is not int and type(cap) is not float)
-            or not math.isfinite(cap) or cap < 0
-        ):
+        if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 0:
             raise ValueError("rtc_guidance_cap requires a finite nonnegative value")
     return replace(execution, control_dt_s=dt, action_steps=action_steps, prefetch_steps=prefetch_steps)
 

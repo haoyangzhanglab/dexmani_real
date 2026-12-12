@@ -4,7 +4,7 @@ Raw 保存一次录制中的观测和已提交目标。Zarr 将 Raw 转成训练
 
 ## Raw 录制
 
-每个 `episode_*` 目录包含 `data.h5` 和 `rgb.mp4`。需要物体点云时，离线标注会另存 `hoi.h5`，并与 Raw 的相机帧对齐。[HOI 标注](object_reconstruction.md#实验流程)
+每个已发布的 `episode_*` 目录至少包含一行数据，文件为 `data.h5` 和 `rgb.mp4`。需要物体点云时，离线标注会另存 `hoi.h5`，并与 Raw 的相机帧对齐。[HOI 标注](object_reconstruction.md#实验流程)
 
 | 录制来源 | 记录内容 |
 | --- | --- |
@@ -13,6 +13,10 @@ Raw 保存一次录制中的观测和已提交目标。Zarr 将 Raw 转成训练
 | DAgger（`dagger_intervention`） | 人工接管期间完整提交的臂手目标、对应观测和原始 VR 输入。 |
 
 实测关节状态与动作目标分别保存。xArm 的动作时间是目标发布时间，XHand 的动作时间是主机收到 SDK 写入回执的时间，包含已确认但带过流告警的写入。实际到达位置由反馈记录。各设备保留各自的来源时间，Raw 相机帧与策略使用的派生视觉特征可能来自不同帧。
+
+HDF5 保留纳秒时间。RGB 视频以首帧控制时间为零点，将各帧的相对时间四舍五入到微秒，保留段间停顿。相邻帧的时间差须在 1 至 2,147,483,646 微秒之间，约 35 分 47 秒的上限只针对单次间隔。读取 RGB 时要求视频时间基为 `1/1000000`，并逐帧核对控制时间。
+
+若发布目录后收到中断，录制结果仍显示 `status=published` 和实际路径 `path`，收尾异常另记在 `error` 中。批量导出仍会选中该目录，可用 `--exclude episode_001` 按目录名排除。
 
 Raw 保留 RealSense SDK 的畸变模型名称。图像矫正、点云反投影和相机标定支持 `distortion.none` 和 `distortion.brown_conrady`。
 
@@ -28,7 +32,7 @@ python scripts/export_zarr.py episodes/my_task \
 - `joint_state` 使用实测关节状态。`action` 和 `action_ee` 来自已提交的臂手目标。每段首行须有完整目标，后续无新提交的行沿用本段最近目标。
 - `object_pointcloud` 依赖 `hoi.h5`，`hand_pointcloud` 由实测臂手关节生成。省略 `--fields` 时默认选取全部字段，任一输入缺少 `hoi.h5` 时自动排除 `object_pointcloud`。
 - 所选字段的输入损坏或校验失败时，导出会回滚这条 Raw 的所有行，在 `rejected_episodes` 记录原因，并继续处理后续 Raw。特征计算异常、系统 I/O 错误或 Zarr 写入失败会中止整次导出。仅成功完成的导出会发布到目标路径。
-- 用 Zarr 的 `meta/episode_ends` 划分训练轨迹。
+- 用 Zarr 的 `meta/episode_ends` 划分训练轨迹。做模态对照实验时，核对各份导出的 `source_episodes` 和 `source_row_ranges`，确保训练轨迹来自同一批 Raw 和相同行区间。仅导出关节等无需视频的字段时不会检查 RGB。
 - 导出物体点云时，每条 Raw 的标注必须与首条成功导出的 Raw 使用同一份模板。导出会核对物体名称、分段和点序。
 
 ## 检查与真机回放

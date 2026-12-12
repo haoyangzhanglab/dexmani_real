@@ -2,10 +2,9 @@
 
 from collections.abc import Collection
 from dataclasses import asdict
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
-from numpy.typing import NDArray
 
 from dexmani_real.calibration.table_plane import normalize_table_plane
 from dexmani_real.config.perception import (
@@ -44,16 +43,8 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
         borderType=cv2.BORDER_CONSTANT,
         borderValue=(float("-inf"),),
     )
-    # 深度断层中，远离前后表面的中间值视为飞点。
-    local_count = cast(NDArray[np.uint8], cv2.boxFilter(
-        valid.astype(np.uint8),
-        ddepth=cv2.CV_8U,
-        ksize=(3, 3),
-        normalize=False,
-        borderType=cv2.BORDER_CONSTANT,
-    ))
-    edge = valid & (local_count >= 3) & ((local_max - local_min) > EDGE_JUMP_M)
-    # 断层判定完成后，复用局部极值数组存放到前后表面的距离。
+    # 断层中远离前后表面的中间值视为飞点。稀疏邻域由下方的支持数筛除。
+    edge = valid & ((local_max - local_min) > EDGE_JUMP_M)
     np.subtract(depth_m, local_min, out=local_min)
     np.subtract(local_max, depth_m, out=local_max)
     distance = np.minimum(local_min, local_max, out=local_min)
@@ -74,8 +65,11 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
         counts[first] += same_surface
         counts[second] += same_surface
     support_count += cardinal_count
-    required_support = np.where(edge, np.uint8(EDGE_MIN_SUPPORT), np.uint8(DEPTH_MIN_SUPPORT))
-    return trusted & (support_count >= required_support) & (~edge | (cardinal_count == 4))
+    return np.where(
+        edge,
+        (cardinal_count == 4) & (support_count >= EDGE_MIN_SUPPORT),
+        support_count >= DEPTH_MIN_SUPPORT,
+    )
 
 
 def transform_points(points: np.ndarray, transform: np.ndarray) -> np.ndarray:
@@ -108,7 +102,7 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
         output_type="ndarray",
     )
     density_keep = np.bincount(pairs.ravel(), minlength=len(points)) >= OUTLIER_MIN_NEIGHBORS
-    # 密度检查会移除邻居并留下孤立残片；只在保留下来的点之间求连通分量。
+    # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
     pairs = pairs[density_keep[pairs[:, 0]] & density_keep[pairs[:, 1]]]
     graph = coo_matrix(
         (np.ones(len(pairs), dtype=np.uint8), (pairs[:, 0], pairs[:, 1])),
@@ -116,7 +110,7 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
     )
     _, labels = connected_components(graph, directed=False, return_labels=True)
     component_sizes = np.bincount(labels)
-    return density_keep & (component_sizes[labels] >= OUTLIER_MIN_COMPONENT_POINTS)
+    return component_sizes[labels] >= OUTLIER_MIN_COMPONENT_POINTS
 
 
 def aligned_depth_points_in_base(

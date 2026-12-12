@@ -24,8 +24,8 @@ from dexmani_real.robot.model import (
     validate_hand_target,
 )
 from dexmani_real.teleop.retargeting.filtering import (
-    HandLandmarkFilter,
     HandLandmarkFilterState,
+    filter_landmarks,
 )
 from dexmani_real.teleop.retargeting.landmarks import (
     HandCalibration,
@@ -86,7 +86,7 @@ class HandRetargeter:
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
         self.calibration: HandCalibration | None = None
         self.reference: tuple[np.ndarray, int] | None = None
-        self.landmark_filter = HandLandmarkFilter(config) if config.landmark_filter == "one_euro" else None
+        self._filter_state: HandLandmarkFilterState | None = None
         self.fk = HandFK()
         model = self.fk.model
         finger_frames = [
@@ -159,8 +159,7 @@ class HandRetargeter:
 
     def reset_landmark_filter(self) -> None:
         """Clear temporal filter history whenever the VR hand anchor is discarded."""
-        if self.landmark_filter is not None:
-            self.landmark_filter.reset()
+        self._filter_state = None
 
     def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int) -> None:
         if timestamp_ns <= 0:
@@ -202,8 +201,8 @@ class HandRetargeter:
             landmarks, previous, period_s,
             filter_timestamp_ns=filter_timestamp_ns, sequence_id=sequence_id,
         )
-        if self.landmark_filter is not None and state is not None:
-            self.landmark_filter.commit(state)
+        if state is not None:
+            self._filter_state = state
         return q
 
     def _solve(
@@ -223,10 +222,9 @@ class HandRetargeter:
             raw_points = points
             tolerance = self.config.bone_length_tolerance
             directions = calibration.calibrated_directions(points, tolerance)
-            if self.landmark_filter is not None:
-                state = self.landmark_filter.propose(
-                    points,
-                    calibration,
+            if self.config.landmark_filter == "one_euro":
+                state = filter_landmarks(
+                    points, calibration, self.config, self._filter_state,
                     timestamp_ns=filter_timestamp_ns,
                     sequence_id=sequence_id,
                 )
@@ -279,8 +277,8 @@ class HandRetargeter:
         # 控制线程在发送正常返回后更新最后提交参考；拒绝的目标不推进滤波状态。
         if self.reference is None or timestamp_ns < self.reference[1]:
             raise ValueError("committed hand time moved backwards or reset is missing")
-        if self.landmark_filter is not None and filter_state is not None:
-            self.landmark_filter.commit(filter_state)
+        if filter_state is not None:
+            self._filter_state = filter_state
         self.reference = qpos.copy(), int(timestamp_ns)
 
     def _objective(

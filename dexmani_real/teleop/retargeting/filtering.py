@@ -54,74 +54,57 @@ def _one_euro(
     return OneEuroState(current, filtered, filtered_derivative)
 
 
-class HandLandmarkFilter:
-    """Filter hand-bone directions and reconstruct calibrated bone lengths.
+def filter_landmarks(
+    landmarks: np.ndarray,
+    calibration: HandCalibration,
+    config: HandRetargetingConfig,
+    previous: HandLandmarkFilterState | None,
+    *,
+    timestamp_ns: int,
+    sequence_id: int,
+) -> HandLandmarkFilterState:
+    """从掌系关键点和上次提交的状态计算候选，是否提交由重定向器决定。
 
-    The 15 MCP-to-tip segment lengths come from HandCalibration. The five
-    wrist-to-MCP lengths are filtered as scalar measurements because the
-    existing calibration intentionally does not store those five lengths.
+    五段腕到掌指关节的长度参与滤波，另外十五段指骨使用标定长度。
     """
+    if type(timestamp_ns) is not int or timestamp_ns <= 0:
+        raise HandGeometryRejected("landmarks require a positive host receive timestamp")
+    if type(sequence_id) is not int or sequence_id <= 0:
+        raise HandGeometryRejected("landmark packet sequence must be a positive integer")
+    dt_s = 0.0
+    if previous is not None:
+        if sequence_id == previous.sequence_id:
+            if timestamp_ns != previous.timestamp_ns:
+                raise HandGeometryRejected("repeated landmark sequence has a different receive timestamp")
+            return previous
+        if sequence_id < previous.sequence_id:
+            raise HandGeometryRejected("hand landmark sequence moved backwards without reset")
+        elapsed_ns = timestamp_ns - previous.timestamp_ns
+        if elapsed_ns <= 0:
+            raise HandGeometryRejected("hand landmark filter timestamp did not advance")
+        if elapsed_ns > MAX_SAMPLE_GAP_NS:
+            previous = None
+        else:
+            dt_s = elapsed_ns * 1e-9
+    vectors = landmarks[FINGER_CHAINS] - landmarks[BONE_PARENTS.reshape(5, 4)]
+    lengths = np.linalg.norm(vectors, axis=2)
+    if not np.isfinite(lengths).all() or np.any(lengths < 0.002) or np.any(lengths > 0.18):
+        raise HandGeometryRejected("hand filter received degenerate or implausible bone lengths")
+    directions = vectors / lengths[:, :, None]
 
-    def __init__(self, config: HandRetargetingConfig):
-        self.config = config
-        self.state: HandLandmarkFilterState | None = None
+    direction_state = _one_euro(directions, previous.direction_state if previous else None, dt_s, config)
+    base_length_state = _one_euro(lengths[:, 0], previous.base_length_state if previous else None, dt_s, config)
 
-    def reset(self) -> None:
-        self.state = None
-
-    def propose(
-        self,
-        landmarks: np.ndarray,
-        calibration: HandCalibration,
-        *,
-        timestamp_ns: int,
-        sequence_id: int,
-    ) -> HandLandmarkFilterState:
-        points = np.asarray(landmarks, dtype=np.float64)
-        if points.shape != (21, 3) or not np.isfinite(points).all():
-            raise HandGeometryRejected("hand filter requires finite landmarks with shape (21, 3)")
-        if type(timestamp_ns) is not int or timestamp_ns <= 0:
-            raise HandGeometryRejected("landmarks require a positive host receive timestamp")
-        if type(sequence_id) is not int or sequence_id <= 0:
-            raise HandGeometryRejected("landmark packet sequence must be a positive integer")
-        previous = self.state
-        dt_s = 0.0
-        if previous is not None:
-            if sequence_id == previous.sequence_id:
-                if timestamp_ns != previous.timestamp_ns:
-                    raise HandGeometryRejected("repeated landmark sequence has a different receive timestamp")
-                return previous
-            if sequence_id < previous.sequence_id:
-                raise HandGeometryRejected("hand landmark sequence moved backwards without reset")
-            elapsed_ns = timestamp_ns - previous.timestamp_ns
-            if elapsed_ns <= 0:
-                raise HandGeometryRejected("hand landmark filter timestamp did not advance")
-            if elapsed_ns > MAX_SAMPLE_GAP_NS:
-                previous = None
-            else:
-                dt_s = elapsed_ns * 1e-9
-        vectors = points[FINGER_CHAINS] - points[BONE_PARENTS.reshape(5, 4)]
-        lengths = np.linalg.norm(vectors, axis=2)
-        if not np.isfinite(lengths).all() or np.any(lengths < 0.002) or np.any(lengths > 0.18):
-            raise HandGeometryRejected("hand filter received degenerate or implausible bone lengths")
-        directions = vectors / lengths[:, :, None]
-
-        direction_state = _one_euro(directions, previous.direction_state if previous else None, dt_s, self.config)
-        base_length_state = _one_euro(lengths[:, 0], previous.base_length_state if previous else None, dt_s, self.config)
-
-        filtered_directions = direction_state.filtered
-        direction_norms = np.linalg.norm(filtered_directions, axis=2, keepdims=True)
-        if not np.isfinite(direction_norms).all() or np.any(direction_norms < 1e-6):
-            raise HandGeometryRejected("filtered hand-bone direction is degenerate")
-        unit_directions = filtered_directions / direction_norms
-        reconstructed = np.zeros((21, 3), dtype=np.float64)
-        segment_lengths = np.column_stack((base_length_state.filtered, calibration.bone_lengths))
-        reconstructed[FINGER_CHAINS] = np.cumsum(unit_directions * segment_lengths[..., None], axis=1)
-        # Independent direction updates can tilt the index-to-pinky axis. Restore
-        # the same anatomical frame used by the solver, preserving all distances.
-        return HandLandmarkFilterState(
-            sequence_id, timestamp_ns, direction_state, base_length_state, prepare_landmarks(reconstructed)
-        )
-
-    def commit(self, state: HandLandmarkFilterState) -> None:
-        self.state = state
+    filtered_directions = direction_state.filtered
+    direction_norms = np.linalg.norm(filtered_directions, axis=2, keepdims=True)
+    if not np.isfinite(direction_norms).all() or np.any(direction_norms < 1e-6):
+        raise HandGeometryRejected("filtered hand-bone direction is degenerate")
+    unit_directions = filtered_directions / direction_norms
+    reconstructed = np.zeros((21, 3), dtype=np.float64)
+    segment_lengths = np.column_stack((base_length_state.filtered, calibration.bone_lengths))
+    reconstructed[FINGER_CHAINS] = np.cumsum(unit_directions * segment_lengths[..., None], axis=1)
+    # Independent direction updates can tilt the index-to-pinky axis. Restore
+    # the same anatomical frame used by the solver, preserving all distances.
+    return HandLandmarkFilterState(
+        sequence_id, timestamp_ns, direction_state, base_length_state, prepare_landmarks(reconstructed)
+    )

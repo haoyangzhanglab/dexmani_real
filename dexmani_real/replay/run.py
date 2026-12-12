@@ -54,24 +54,6 @@ def run_replay(
     sent_count = 0
     started = time.monotonic()
 
-    def check_input(robot: Robot, keyboard: Keyboard, *, waiting_for_home=False) -> list[str]:
-        robot.check_health()
-        events, stopped = keyboard.poll(timeout=0.05 if waiting_for_home else 0)
-        if not motion.operation_current(epoch):
-            raise OperationCancelled("replay cancelled")
-        if stopped and not waiting_for_home:
-            raise RobotError("replay device stopped without operator input")
-        return events
-
-    def wait_until(deadline_ns: int, robot: Robot, keyboard: Keyboard) -> None:
-        while True:
-            robot.service_feedback()
-            check_input(robot, keyboard)
-            remaining_ns = deadline_ns - time.monotonic_ns()
-            if remaining_ns <= 0:
-                return
-            time.sleep(min(0.005, remaining_ns / 1e9))
-
     try:
         keyboard = Keyboard(
             motion=motion,
@@ -81,15 +63,34 @@ def run_replay(
             runtime.arm, runtime.hand, motion=motion,
             check_services=keyboard.check_health, timing=timing, defer_hand_crc=False,
         )
+
+        def check_input(*, waiting_for_home=False) -> list[str]:
+            robot.check_health()
+            events, stopped = keyboard.poll(timeout=0.05 if waiting_for_home else 0)
+            if not motion.operation_current(epoch):
+                raise OperationCancelled("replay cancelled")
+            if stopped and not waiting_for_home:
+                raise RobotError("replay device stopped without operator input")
+            return events
+
+        def wait_until(deadline_ns: int) -> None:
+            while True:
+                robot.service_feedback()
+                check_input()
+                remaining_ns = deadline_ns - time.monotonic_ns()
+                if remaining_ns <= 0:
+                    return
+                time.sleep(min(0.005, remaining_ns / 1e9))
+
         keyboard.start()
-        check_input(robot, keyboard)
+        check_input()
         robot.connect()
-        check_input(robot, keyboard)
+        check_input()
         robot.prepare_streaming(epoch)
         robot.service_feedback()
-        check_input(robot, keyboard)
+        check_input()
         current = robot.read_state()
-        check_input(robot, keyboard)
+        check_input()
         issues = check_device_feedback(current, runtime)
         if issues:
             raise RobotError("replay start feedback: " + "; ".join(issues))
@@ -113,7 +114,7 @@ def run_replay(
             if not last_row:
                 row_deadline_ns += period_ns
             robot.service_feedback()
-            check_input(robot, keyboard)
+            check_input()
             submit_now_ns = time.monotonic_ns()
             submission = None
             failure: dict = {}
@@ -136,12 +137,12 @@ def run_replay(
                         on_secondary_interrupt=motion.request_emergency_stop if submission is None else None,
                     )
             if not last_row:
-                wait_until(row_deadline_ns, robot, keyboard)
+                wait_until(row_deadline_ns)
                 continue
             dwell_deadline_ns = dwell_started_ns + 500_000_000
             dwell_complete = False
             try:
-                wait_until(dwell_deadline_ns, robot, keyboard)
+                wait_until(dwell_deadline_ns)
                 dwell_complete = True
             finally:
                 if timing is not None:
@@ -162,7 +163,7 @@ def run_replay(
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")
         while True:
             robot.service_idle()
-            events = check_input(robot, keyboard, waiting_for_home=True)
+            events = check_input(waiting_for_home=True)
             if "h" in events and keyboard.accept_operation() == epoch:
                 break
 

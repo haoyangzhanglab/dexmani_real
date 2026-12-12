@@ -16,8 +16,7 @@ from dexmani_real.data.raw import (
     TACTILE_FINGER_ORDER,
     TIMING_ROW_DTYPE,
     VR_DATASET_SPECS,
-    encode_raw_row,
-    encode_timing_row,
+    rgb_pts,
     termination_reason,
 )
 from dexmani_real.robot.model import (
@@ -33,6 +32,7 @@ class RawWriter:
         self.control_hz = control_hz
         self.files = ExitStack()
         self.first_control_ns = None
+        self.last_rgb_pts: int | None = None
         self.frame_count = 0
         self.buffered = 0
 
@@ -53,9 +53,7 @@ class RawWriter:
             hand_tactile_finger_order=TACTILE_FINGER_ORDER,
             hand_tactile_scale_divisor=XHAND_TACTILE_SCALE_DIVISOR,
         )
-        specs = ROBOT_DATASET_SPECS
-        if metadata["collection_source"] in ("teleop", "dagger_intervention"):
-            specs = specs | VR_DATASET_SPECS
+        self.vr_fields = VR_DATASET_SPECS if metadata["collection_source"] in ("teleop", "dagger_intervention") else {}
         self.datasets = {
             name: data.create_dataset(
                 name,
@@ -64,7 +62,7 @@ class RawWriter:
                 chunks=(32, *tail_shape),
                 dtype=dtype,
             )
-            for name, (tail_shape, dtype) in specs.items()
+            for name, (tail_shape, dtype) in (ROBOT_DATASET_SPECS | self.vr_fields).items()
         }
         timing = data.create_group("timing")
         self.datasets["timing/rows"] = timing.create_dataset(
@@ -112,20 +110,36 @@ class RawWriter:
     def append_frame(self, row, submitted_command, segment_start: bool, action_timing: tuple[int, int]):
         import av
 
-        values = encode_raw_row(row, submitted_command)
-        if "vr_landmarks" in self.datasets:
-            values.update({name: row.vr[name.removeprefix("vr_")] for name in VR_DATASET_SPECS})
-        rgb, depth = row.camera["rgb"], row.camera["depth"]
-        values["timing/rows"] = encode_timing_row(row, action_timing)
-        values["depth"] = depth
-        for name, array in self.arrays.items():
-            array[self.buffered] = values[name]
+        arm, hand, camera = row.arm[0], row.hand[0], row.camera
+        arrays, i = self.arrays, self.buffered
+        arrays["arm_qpos"][i] = arm["qpos"]
+        arrays["hand_qpos"][i] = hand["qpos"]
+        arrays["hand_contact"][i] = hand["tactile_aggregate"]
+        arrays["hand_tactile_force"][i] = hand["tactile_dense"]
+        if submitted_command is None:
+            arrays["action_arm_joint_target"][i] = arrays["action_hand_joint_target"][i] = np.nan
+        else:
+            arrays["action_arm_joint_target"][i] = submitted_command.arm_qpos
+            arrays["action_hand_joint_target"][i] = submitted_command.hand_qpos
+        for name in self.vr_fields:
+            arrays[name][i] = row.vr[name.removeprefix("vr_")]
+        arrays["depth"][i] = camera["depth"]
+        arrays["timing/rows"][i] = (
+            row.observation_timestamp_ns, row.control_timestamp_ns, arm["timestamp_ns"], hand["timestamp_ns"],
+            hand["tactile_aggregate_timestamp_ns"].min(), hand["tactile_dense_timestamp_ns"].min(),
+            camera["timestamp_ns"], camera["ring_sequence"], *action_timing,
+        )
         if self.first_control_ns is None:
             self.first_control_ns = row.control_timestamp_ns
-        frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv444p")
-        frame.pts = row.control_timestamp_ns - self.first_control_ns
+        pts = rgb_pts(row.control_timestamp_ns - self.first_control_ns)
+        # FFmpeg 会静默改写超出范围的帧间时长。限制相邻帧，不限制整段时长。
+        if self.last_rgb_pts is not None and not 0 < pts - self.last_rgb_pts < 2**31 - 1:
+            raise ValueError(f"MP4 cannot represent RGB frame interval: {pts - self.last_rgb_pts} us")
+        frame = av.VideoFrame.from_ndarray(camera["rgb"], format="rgb24")
+        frame.pts = pts
         frame.time_base = RGB_TIME_BASE
         self._encode(frame)
+        self.last_rgb_pts = pts
         if segment_start:
             count = len(self.segment_starts)
             self.segment_starts.resize(count + 1, axis=0)

@@ -32,8 +32,8 @@ def write_hoi(
     tracking_config,
     object_valid,
     overwrite=False,
-) -> Path:
-    """原子发布 HOI 标注并返回实际写入的路径。"""
+) -> None:
+    """原子发布与 Raw 相机帧对齐的 HOI 标注。"""
     import h5py
 
     template = {key: np.asarray(value) for key, value in template.items()}
@@ -95,7 +95,6 @@ def write_hoi(
             publish(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
-    return path
 
 
 @contextmanager

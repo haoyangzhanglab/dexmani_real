@@ -6,6 +6,7 @@ import os
 import shutil
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -43,9 +44,11 @@ def format_recording_result(raw: dict | None) -> tuple[int, str]:
         "pending": (logging.WARNING, "仍在收尾，尚无最终录制结果"),
     }[status]
     truncated = raw["recording_truncated_reason"]
-    if status == "published" and truncated is not None:
-        description = "部分数据已保存，录制发生截断"
-        level = logging.WARNING
+    if status == "published":
+        if raw["error"] is not None:
+            level, description = logging.ERROR, "Raw 已发布，收尾发生异常"
+        elif truncated is not None:
+            level, description = logging.WARNING, "部分数据已保存，录制发生截断"
     lines = [f"Raw：{status}（{description}）。",
              f"Recorded rows{' (当前)' if status == 'pending' else ''}: {raw['row_count']}"]
     if raw["path"] is not None:
@@ -91,10 +94,9 @@ class EpisodeRecorder:
     def __init__(self, data_dir, *, control_hz, hand: XHandProcess):
         self.data_dir = Path(data_dir)
         self.control_hz = float(control_hz)
-        self.thread: threading.Thread | None = None
         self.queue: Queue[tuple[Observation, RobotCommand | None, bool, tuple[int, int]]] = Queue(maxsize=16)
-        self.ready = threading.Event()
         self._writer_done = threading.Event()
+        self._writer_done.set()  # 启动前无待回收的 writer。
         self._errors: list[tuple[str, BaseException]] = []
         self._error_lock = threading.Lock()
         self.recording_truncated_reason: str | None = None
@@ -118,7 +120,7 @@ class EpisodeRecorder:
     @property
     def writer_pending(self) -> bool:
         """Writer 尚未关闭文件、登记错误并释放排队数据。"""
-        return self.thread is not None and not self._writer_done.is_set()
+        return not self._writer_done.is_set()
 
     @property
     def error(self) -> BaseException | None:
@@ -144,15 +146,17 @@ class EpisodeRecorder:
         if self.completion is not None:
             return self.completion.raw
         error = self.error
+        pending = self.writer_pending or (self.staging_path is not None and error is None)
+        return self._snapshot(error, pending=pending)
+
+    def _snapshot(self, error, *, pending=False):
+        # 超时是最终失败，即使后台 writer 仍未退出。
         if self.published_path is not None:
             status = "published"
-        elif self.writer_pending or (self.staging_path is not None and error is None):
+        elif pending:
             status = "pending"
         else:
             status = "failed" if error is not None else "not_published"
-        return self._snapshot(status, error)
-
-    def _snapshot(self, status, error):
         return {
             "status": status,
             "submission_failure_path": str(self.submission_failure_path) if self.submission_failure_path else None,
@@ -162,7 +166,7 @@ class EpisodeRecorder:
             "path": str(self.published_path) if self.published_path is not None else None,
             "staging_path": str(self.staging_path) if self.staging_path is not None else None,
             "row_count": self.written_frames,
-            "error": str(error) if error is not None else None,
+            "error": (str(error) or type(error).__name__) if error is not None else None,
             "recording_truncated_reason": self.recording_truncated_reason,
             "xhand_crc_counts": self.finish_request.xhand_crc_counts if self.finish_request else {},
         }
@@ -215,22 +219,24 @@ class EpisodeRecorder:
                     raise FileExistsError(f"explicit episode name already exists: {destination}")
                 suffix += 1
             self.staging_path = staging
-            self.thread = threading.Thread(
+            ready = threading.Event()
+            thread = threading.Thread(
                 target=self._write_episode,
-                args=(metadata,),
+                args=(metadata, ready),
                 name="episode-writer",
                 daemon=False,
             )
+            self._writer_done.clear()
             try:
-                self.thread.start()
+                thread.start()
             except Exception:
-                # 普通启动错误没有 writer。KeyboardInterrupt 可能发生在线程启动后，保留句柄。
-                self.thread = None
+                # KeyboardInterrupt 可能发生在线程启动后，仍须等 writer 自己报告完成。
+                self._writer_done.set()
                 raise
         except BaseException as exc:
             self._record_error("recording_start", exc)
             raise
-        if not self.ready.wait(RECORDER_START_TIMEOUT_S):
+        if not ready.wait(RECORDER_START_TIMEOUT_S):
             self._record_error("recording_start_wait", TimeoutError("recording START timed out"))
         self.check_error()
 
@@ -311,61 +317,63 @@ class EpisodeRecorder:
         if timed_out:
             self._record_error("recording_stop_wait", TimeoutError("recording writer did not exit before the deadline"))
         elif self.error is None and self.staging_path is not None:
+            staging = self.staging_path
+            source = None
             try:
                 if request.save and self.written_frames > 0:
-                    destination = self.staging_path.with_name(self.staging_path.name.removeprefix(".tmp_"))
-                    self.published_path = publish(self.staging_path, destination)
+                    destination = staging.with_name(staging.name.removeprefix(".tmp_"))
+                    source = staging.lstat()
+                    self.published_path = publish(staging, destination)
                 else:
-                    shutil.rmtree(self.staging_path)
+                    shutil.rmtree(staging)
                 self.staging_path = None
             except BaseException as exc:  # noqa: BLE001 — 文件处置失败由会话收尾统一报告。
                 self._record_error("recording_disposition", exc)
+                # rename 可能已经生效，但中断先于返回值赋值。只认本段目录，不能误认同名目标。
+                if source is not None:
+                    with suppress(OSError):
+                        if os.path.samestat(source, destination.lstat()):
+                            self.published_path = destination
+                if self.published_path is not None or not os.path.lexists(staging):
+                    self.staging_path = None
 
         with self._error_lock:
             errors = tuple(self._errors)
         error = errors[0][1] if errors else None
-        status = "failed" if error is not None else "published" if self.published_path is not None else "not_published"
         self.completion = RecordingCompletion(
-            request.save, request.reason, self._snapshot(status, error), error, timed_out, errors[1:],
+            request.save, request.reason, self._snapshot(error), error, timed_out, errors[1:],
         )
         return self.completion
 
-    def _write_episode(self, metadata):
-        writer = None
+    def _write_episode(self, metadata, ready: threading.Event):
         try:
-            self.writer = writer = RawWriter(self.staging_path, control_hz=self.control_hz)
-            writer.open(metadata)
-            self.ready.set()
+            self.writer = RawWriter(self.staging_path, control_hz=self.control_hz)
+            self.writer.open(metadata)
+            ready.set()
             while True:
                 finish = self.finish_request
                 if finish is not None and not finish.save:
-                    break
+                    return
                 try:
-                    item = (
-                        self.queue.get(timeout=0.05)
-                        if finish is None
-                        else self.queue.get_nowait()
-                    )
+                    item = self.queue.get(timeout=0.05) if finish is None else self.queue.get_nowait()
                 except Empty:
-                    # 仅取帧前已登记的请求能保证生产者停止；超时后到达的
-                    # 请求留到下轮处理，避免漏掉超时后刚入队的最后一帧。
+                    # 仅取帧前已登记的请求能保证生产者已停止，避免超时后漏掉末帧。
                     if finish is not None:
                         break
                     continue
-                writer.append_frame(*item)
-            if finish.save:
-                writer.finish(
-                    finish.reason,
-                    recording_truncated_reason=self.recording_truncated_reason,
-                    xhand_crc_counts=finish.xhand_crc_counts,
-                )
+                self.writer.append_frame(*item)
+            self.writer.finish(
+                finish.reason,
+                recording_truncated_reason=self.recording_truncated_reason,
+                xhand_crc_counts=finish.xhand_crc_counts,
+            )
         except BaseException as exc:  # noqa: BLE001 — 写入失败及中断由控制线程处理。
             self._record_error("writer", exc)
-            self.ready.set()  # 启动失败无需等待可能仍在阻塞的 close。
+            ready.set()  # 启动失败无需等待可能仍在阻塞的 close。
         finally:
             try:
-                if writer is not None:
-                    writer.close()
+                if self.writer is not None:
+                    self.writer.close()
             except BaseException as exc:  # noqa: BLE001 — 关闭失败也须转交控制线程。
                 self._record_error("writer_close", exc)
             finally:

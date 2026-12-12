@@ -119,7 +119,7 @@ class XHandProcess:
         finally:
             self._rpc_lock.release()
 
-    def connect(self, *, cancel_requested=lambda: False) -> np.ndarray:
+    def connect(self, *, cancel_requested) -> np.ndarray:
         if self.process is not None or self.pipe.closed:
             raise RobotError("XHand process is single-use")
         deadline = time.monotonic_ns() + round(STARTUP_TIMEOUT_S * 1e9)
@@ -171,7 +171,7 @@ class XHandProcess:
 
     def send_position(
         self, target: np.ndarray, *, tor_max: tuple[int, ...], feedback_timestamp_ns: int,
-        deadline_ns: int, check_abort=None, writes=None,
+        deadline_ns: int, check_abort, writes: list[HandWrite],
     ) -> int:
         return self._rpc("send_position", deadline_ns, check_abort=check_abort, writes=writes,
                          feedback_timestamp_ns=feedback_timestamp_ns, target=target, tor_max=tor_max)
@@ -191,7 +191,7 @@ class XHandProcess:
                          check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target,
                          tor_max=tor_max)
 
-    def calibrate_tactile(self, *, no_contact, cancel_requested=lambda: False):
+    def calibrate_tactile(self, *, no_contact: bool, cancel_requested) -> bool:
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
         deadline = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)
         return self._rpc("calibrate", deadline, check_abort=_check_cancel(cancel_requested), no_contact=no_contact)

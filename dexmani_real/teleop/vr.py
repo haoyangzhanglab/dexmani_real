@@ -131,16 +131,15 @@ class VRController:
             self.solver, self.config, self.rotation, row.arm["qpos"][0],
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
         )
-        if self.hand_retargeter is not None:
-            initial = row.hand["qpos"][0] if hand_target is None else hand_target
+        retargeter = self.hand_retargeter
+        if retargeter is not None:
             if relative_hand_reference is not None:
                 initial = relative_hand_reference
-                robot_q = hand_reference_from_feedback(row.hand["qpos"][0], *self.hand_retargeter.limits.T)
+                robot_q = hand_reference_from_feedback(row.hand["qpos"][0], *retargeter.limits.T)
                 self.relative_hand_anchor = robot_q, initial, prepare_landmarks(row.vr["landmarks"])
-            self.hand_retargeter.reset(
-                initial_qpos=initial,
-                timestamp_ns=row.observation_timestamp_ns,
-            )
+            else:
+                initial = row.hand["qpos"][0] if hand_target is None else hand_target
+            retargeter.reset(initial_qpos=initial, timestamp_ns=row.observation_timestamp_ns)
 
         self.wrist = wrist
 
