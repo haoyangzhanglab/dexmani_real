@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING, cast
 import numpy as np
 
 if TYPE_CHECKING:
-    from dexmani_real.config.perception import PointCloudConfig
     from dexmani_real.sensor.realsense import RealSenseCamera
 
 VIS_DEPTH_RANGE_M = (0.3, 2.5)
@@ -36,7 +35,7 @@ def calibrate_table_plane(
     *,
     camera: RealSenseCamera,
     T_xarm_base_from_color: np.ndarray,
-    config: PointCloudConfig,
+    bounds: np.ndarray,
     plane_path: Path,
 ) -> tuple[float, float, float, float]:
     from dexmani_real.calibration.table_plane import save_table_plane
@@ -44,7 +43,7 @@ def calibrate_table_plane(
     from dexmani_real.perception.pointcloud import aligned_depth_points_in_base
 
     depth_scale_m = cast(float, camera.depth_scale_m)
-    lower_xy, upper_xy = config.workspace_bounds()[:, :2]
+    lower_xy, upper_xy = bounds[:, :2]
     print("\n" + "=" * 60)
     print("Table Plane Calibration (multi-frame RANSAC)")
     print("=" * 60)
@@ -119,7 +118,7 @@ def main(argv=None):
     runtime = load_config(path=args.config)
     runtime.camera.validate()
     config = runtime.pointcloud
-    config.validate()
+    bounds = config.validate()
     table_plane = (
         load_table_plane(runtime.environment.table_plane_path)
         if config.remove_table and not fit_requested else None
@@ -148,11 +147,11 @@ def main(argv=None):
             preview.close()
 
         intrinsics = camera.color_intrinsics
-        base_from_color = load_camera_extrinsics(camera.active_serial, args.camera_calibration)
+        base_from_color = cast(np.ndarray, load_camera_extrinsics(camera.active_serial, args.camera_calibration))
         if fit_requested:
             fitted = calibrate_table_plane(
                 camera=camera, T_xarm_base_from_color=base_from_color,
-                config=config, plane_path=resolve_table_plane_path(runtime.environment.table_plane_path),
+                bounds=bounds, plane_path=resolve_table_plane_path(runtime.environment.table_plane_path),
             )
             table_plane = fitted if config.remove_table else None
 

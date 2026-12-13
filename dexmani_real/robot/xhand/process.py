@@ -22,16 +22,9 @@ from dexmani_real.robot.commands import (
     RobotError,
 )
 from dexmani_real.robot.model import XHAND_RATED_QPOS_MAX_RAD, XHAND_RATED_QPOS_MIN_RAD
-from dexmani_real.robot.xhand.driver import (
-    CONNECT_TIMEOUT_S,
-    SDKWrite,
-    XHandCRC,
-)
-from dexmani_real.robot.xhand.feedback import (
-    HAND_STATE_DTYPE,
-    TACTILE_CHANNELS,
-)
-from dexmani_real.robot.xhand.worker import run_hand
+from dexmani_real.robot.xhand.driver import CONNECT_TIMEOUT_S, SDKWrite, XHandCRC
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE, TACTILE_CHANNELS
+from dexmani_real.robot.xhand.worker import POSITION_COMMANDS, run_hand
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
@@ -44,7 +37,8 @@ class _HandIO:
     def __init__(self, ctx, cfg, motion):
         self.stop = motion.stop_signal if motion is not None else None
         self.emergency = motion.emergency_signal if motion is not None else None
-        self.feedback = SharedRing(ctx, HAND_STATE_DTYPE, 2)
+        # 每次都消费整帧，沿用 SharedRing 的只读副本，无需在父进程逐字段重组。
+        self.feedback = SharedRing(ctx, [("frame", HAND_STATE_DTYPE, (1,))], 2)
         self.writes = ctx.RawArray(SDKWrite, cfg.crc_retries + 1)
         self.crc = ctx.RawValue(XHandCRC)
         self.ready = ctx.RawValue("b", False)  # Parent has copied the command-initializing sample.
@@ -101,23 +95,26 @@ class XHandProcess:
     def check_error(self):
         if self._fault is not None:
             raise self._fault
+        # 连接取消时尚未启动后台采样，关闭回执由 disconnect 读取。
+        if self.io.closing.value and not self.io.ready.value:
+            return
+        # 已上报时保留 SDK 原因，尚未上报时也不能用旧反馈恢复运动。
+        if self.process is not None and self._rpc_lock.acquire(False):
+            try:
+                if self.pipe.poll():
+                    try:
+                        _, _, error, _ = self.pipe.recv()
+                    except (EOFError, ConnectionResetError):
+                        error = None
+                    self._fault = error or RobotError(f"XHand owner exited unexpectedly ({self.process.exitcode})")
+                    self.io.closing.value = True
+                    raise self._fault
+                if not self.process.is_alive():
+                    raise RobotError(f"XHand owner exited ({self.process.exitcode})")
+            finally:
+                self._rpc_lock.release()
         if self.io.closing.value:
             raise RobotError("XHand owner closed to new requests")
-        if self.process is None or not self._rpc_lock.acquire(False):
-            return
-        try:
-            if self.pipe.poll():
-                try:
-                    _, _, error, _ = self.pipe.recv()
-                except (EOFError, ConnectionResetError):
-                    error = None
-                self._fault = error or RobotError(f"XHand owner exited unexpectedly ({self.process.exitcode})")
-                self.io.closing.value = True
-                raise self._fault
-            if not self.process.is_alive():
-                raise RobotError(f"XHand owner exited ({self.process.exitcode})")
-        finally:
-            self._rpc_lock.release()
 
     def connect(self, *, cancel_requested) -> np.ndarray:
         if self.process is not None or self.pipe.closed:
@@ -147,13 +144,9 @@ class XHandProcess:
         self.check_error()
         if self.io.feedback.latest_sequence != self._sequence:
             snapshot = self.io.feedback.read()
-            if snapshot is not None and snapshot[1] != self._sequence:
+            if snapshot is not None:
                 fields, self._sequence = snapshot
-                frame = np.empty(1, dtype=HAND_STATE_DTYPE)
-                for name, value in fields.items():
-                    frame[name] = value
-                frame.flags.writeable = False
-                self._frame = frame
+                self._frame = fields["frame"]
         if self._frame is None or self._sequence < minimum_sequence:
             raise FeedbackUnavailable("requested XHand feedback unavailable")
         return self._frame
@@ -191,10 +184,10 @@ class XHandProcess:
                          check_abort=check_abort, writes=writes, feedback_timestamp_ns=stamp, target=target,
                          tor_max=tor_max)
 
-    def calibrate_tactile(self, *, no_contact: bool, cancel_requested) -> bool:
+    def calibrate_tactile(self, *, cancel_requested) -> bool:
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
         deadline = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)
-        return self._rpc("calibrate", deadline, check_abort=_check_cancel(cancel_requested), no_contact=no_contact)
+        return self._rpc("calibrate", deadline, check_abort=_check_cancel(cancel_requested))
 
     def device_info(self):
         return self._rpc("device_info", time.monotonic_ns() + round(CONNECT_TIMEOUT_S * 1e9))
@@ -203,7 +196,7 @@ class XHandProcess:
         self.check_error()
         if not self._rpc_lock.acquire(False):
             raise RobotError("XHand request already in flight")
-        motion = op in ("submit", "send_position", "hold")
+        motion = op in POSITION_COMMANDS
         submitted = received = False
         cancellation = None
         try:
@@ -234,14 +227,14 @@ class XHandProcess:
                         reply_id, result, error, metadata = self.pipe.recv()
                     except (EOFError, ConnectionResetError) as exc:
                         message = f"XHand owner exited during {op} (exitcode={self.process.exitcode})"
-                        if motion and self.io.writes[0].started_ns:
+                        if motion and self.send_started_ns:
                             raise HandCommandUnconfirmed(message) from exc
                         raise RobotError(message) from exc
                     if reply_id is None and error is not None:
                         raise error
                     if reply_id != self._request_id:
                         message = f"unexpected XHand reply {reply_id}, expected {self._request_id}"
-                        if motion and self.io.writes[0].started_ns:
+                        if motion and self.send_started_ns:
                             raise HandCommandUnconfirmed(message)
                         raise RobotError(message)
                     received = True
@@ -269,7 +262,7 @@ class XHandProcess:
                         deadline_ns = min(deadline_ns, time.monotonic_ns() + round(SHUTDOWN_TIMEOUT_S * 1e9))
 
             self.io.closing.value = True
-            if motion and self.io.writes[0].started_ns:
+            if motion and self.send_started_ns:
                 raise HandCommandUnconfirmed("XHand write attempted; acknowledgement missed deadline") from cancellation
             if cancellation is not None:
                 raise cancellation
@@ -277,7 +270,7 @@ class XHandProcess:
                 raise CommandExpired("XHand command expired before SDK submission")
             raise TimeoutError(f"XHand {op} acknowledgement timed out")
         except BaseException as exc:
-            if submitted and motion and self.io.writes[0].started_ns:
+            if submitted and motion and self.send_started_ns:
                 self._unconfirmed_writes += 1
             if submitted and (not received or self.io.closing.value):
                 self.io.closing.value = True

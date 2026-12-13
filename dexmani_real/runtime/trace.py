@@ -102,6 +102,23 @@ class TeleopTiming:
                 self.dropped += 1
             self.events.append(row)
 
+    def record_vr_tick(self, row, planned_ns: int, issues: list[str]) -> None:
+        vr = row.vr or {}
+        self.add(
+            "control_tick",
+            timestamp_ns=row.control_timestamp_ns,
+            scheduled_ns=planned_ns,
+            observation_ns=row.observation_timestamp_ns,
+            arm_feedback_ns=row.arm["timestamp_ns"][0],
+            wrist_recv_ns=vr.get("wrist_recv_ts_ns"),
+            vr_recv_ns=vr.get("recv_ts_ns"),
+            vr_sequence_id=vr.get("sequence_id"),
+            wrist_sequence_id=vr.get("wrist_sequence_id"),
+            wrist_pos_m=vr.get("wrist_pos"),
+            wrist_quat_wxyz=vr.get("wrist_quat_wxyz"),
+            rejection_reason=", ".join(issues) if issues else None,
+        )
+
     def write(self) -> Path:
         with self.lock:
             control_samples = list(self.events)

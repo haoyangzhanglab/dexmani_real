@@ -19,8 +19,6 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
 )
-from dexmani_real.runtime.keyboard import TERMINAL_KEY_PRIORITY
-from dexmani_real.runtime.lifecycle import TrialRecording
 from dexmani_real.runtime.observation import (
     VR_NEEDS,
     VR_RECORDING_NEEDS,
@@ -32,7 +30,11 @@ from dexmani_real.runtime.observation import (
     joints_sampled_since,
     read_observation,
 )
-from dexmani_real.runtime.operator_actions import calibrate_tactile, operator_home
+from dexmani_real.runtime.operator_actions import (
+    calibrate_tactile,
+    operator_home,
+    terminal_action,
+)
 from dexmani_real.runtime.state import RunEndReason
 from dexmani_real.teleop.tracking import (
     VR_RECOVERY_SAMPLES,
@@ -58,7 +60,6 @@ class TeleopLoop:
         runtime,
         robot,
         *,
-        control_dt_ns: int,
         task_label,
         sensors,
         controller,
@@ -85,13 +86,13 @@ class TeleopLoop:
 
         self.episode_cancel_epoch: int | None = None  # None 表示当前无活动段；Recorder 仍可能在收尾。
         self.episode_vr_epoch: int | None = None
-        self.control_dt_ns = control_dt_ns
-        self.tracking = VRMotionTracker(runtime.teleop, hand_enabled=runtime.hand.enabled, timing=timing)
+        self.control_dt_ns = controller.period_ns
+        self.tracking = VRMotionTracker(controller.config, hand_enabled=runtime.hand.enabled, timing=timing)
         self.vr_recovery_samples: int | None = None
         # 恢复期间，保持确认前没有可用于筛选新反馈的时间戳。
         self.vr_hold_since_ns: int | None = None
 
-        self.recording = TrialRecording(runtime_state)
+        self.recorder: EpisodeRecorder | None = None
         self.episode_index = 0
         self.pending_termination_reason: str | None = None
         self.termination_details: list[dict] = []
@@ -109,9 +110,6 @@ class TeleopLoop:
                 continue
             key = next((key for key in commands if key in {"b", "h", "t"}), None)
             if key is None or (epoch := self.keyboard.accept_operation()) is None:
-                continue
-            if self.recording.recorder is not None:
-                logger.warning("%s 仅限空闲时使用，请先结束当前段。", key.upper())
                 continue
             if key == "b":
                 self.run_episode(epoch)
@@ -139,65 +137,21 @@ class TeleopLoop:
     def run_episode(self, expected_cancel_epoch):
         """每次 B 开启一个独立试次。准备中断、控制失败与正常结束共用停止和收尾。"""
         motion = self.runtime_state.motion
-        if not self.runtime_state.begin_trial(expected_cancel_epoch):
-            return
+        with self.keyboard.condition:  # 与按键线程中的 Q 确认串行。
+            if not self.runtime_state.begin_trial(expected_cancel_epoch):
+                return
+            self.quit_presses = 0
         primary_failure = None
         try:
-            self.recording = TrialRecording(self.runtime_state)
+            self.recorder = None
             self.episode_cancel_epoch = expected_cancel_epoch
             self.episode_vr_epoch = self.sensors.channels.vr_connection_epoch.value
             logger.info("Teleop preparing")
             self.pending_termination_reason = None
             self.termination_details = []
             self.episode_index += 1
-            if not self.prepare_episode():
-                return
-
-            next_control_ns = None
-            while True:
-                # 即使上一拍已请求结束，也要先服务停止与设备故障。
-                if not motion.estop_request and not self.check_vr_connection():
-                    break
-                try:
-                    if motion.stop_signal.is_set():
-                        self.robot.service_idle()
-                    else:
-                        self.robot.service_feedback()
-                except FeedbackUnavailable as exc:
-                    self.request_episode_end(str(exc))
-                if motion.estop_request:
-                    self.request_episode_end("estop", run_end_reason=RunEndReason.ESTOP)
-                if self.pending_termination_reason is not None:
-                    break
-                if self.recording.recorder is not None:
-                    self.recording.recorder.check_error()
-
-                timeout = 0.005
-                if next_control_ns is not None:
-                    timeout = min(timeout, max(0.0, (next_control_ns - time.monotonic_ns()) / 1e9))
-                events, stopped = self.keyboard.poll(timeout=timeout)
-                self.handle_terminal_keys(events)
-                if self.pending_termination_reason is not None:
-                    break
-                if motion.cancel_epoch != expected_cancel_epoch:
-                    self.request_episode_end("operator_cancelled")
-                    break
-                if stopped:
-                    self.handle_executor_stop()
-                    break
-                if motion.quit_requested:
-                    break
-
-                if not self.check_vr_connection():
-                    continue
-                now_ns = time.monotonic_ns()
-                if self.record_duration_expired(now_ns) or motion.stop_signal.is_set():
-                    continue
-                hand_pending = self.robot.hand_feedback_pending
-                planned_ns = now_ns if next_control_ns is None else next_control_ns
-                if now_ns >= planned_ns:
-                    next_control_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
-                self.run_control_tick(now_ns, planned_ns, hand_pending)
+            if self.prepare_episode():
+                self.control_loop()
         except BaseException as exc:
             primary_failure = exc
             # 主错误由会话边界报告；阻塞停止前仍须锁存中断并标记本段失败。
@@ -229,10 +183,10 @@ class TeleopLoop:
                     "camera_config": asdict(runtime.camera),
                     "vr": asdict(runtime.vr),
                 }
-                self.recording.recorder = EpisodeRecorder(
+                self.recorder = EpisodeRecorder(
                     self.recording_dir, control_hz=runtime.teleop.control_hz, hand=self.robot.hand,
                 )
-                self.recording.recorder.start(
+                self.recorder.start(
                     task_label=self.task_label, collection_source="teleop",
                     camera_snapshot=self.camera_snapshot, effective_parameters=effective_parameters,
                 )
@@ -305,13 +259,62 @@ class TeleopLoop:
             time.sleep(0.005)
         return False
 
-    def run_control_tick(self, now_ns: int, planned_ns: int, hand_pending: bool):
+    def control_loop(self):
+        """按控制频率采样，拍间继续处理停止和手部反馈中断。"""
+        motion = self.runtime_state.motion
+        next_control_ns = None
+        while True:
+            # 即使上一拍已请求结束，也要先服务停止与设备故障。
+            if not motion.estop_request and not self.check_vr_connection():
+                return
+            try:
+                if motion.stop_signal.is_set():
+                    self.robot.service_idle()
+                else:
+                    self.robot.service_feedback()
+            except FeedbackUnavailable as exc:
+                self.request_episode_end(str(exc))
+            if motion.estop_request:
+                self.request_episode_end("estop", run_end_reason=RunEndReason.ESTOP)
+            if self.pending_termination_reason is not None:
+                return
+            if self.recorder is not None:
+                self.recorder.check_error()
+
+            timeout = 0.005
+            if next_control_ns is not None:
+                timeout = min(timeout, max(0.0, (next_control_ns - time.monotonic_ns()) / 1e9))
+            events, stopped = self.keyboard.poll(timeout=timeout)
+            self.handle_terminal_keys(events)
+            if self.pending_termination_reason is not None:
+                return
+            if motion.cancel_epoch != self.episode_cancel_epoch:
+                self.request_episode_end("operator_cancelled")
+                return
+            if stopped:
+                self.handle_executor_stop()
+                return
+            if motion.quit_requested:
+                return
+
+            if not self.check_vr_connection():
+                continue
+            now_ns = time.monotonic_ns()
+            if self.record_duration_expired(now_ns) or motion.stop_signal.is_set():
+                continue
+            planned_ns = now_ns if next_control_ns is None else next_control_ns
+            if now_ns >= planned_ns:
+                next_control_ns = next_tick_ns(planned_ns, self.control_dt_ns, now_ns)
+            self.run_control_tick(now_ns, planned_ns)
+
+    def run_control_tick(self, now_ns: int, planned_ns: int):
+        hand_pending = self.robot.hand_feedback_pending
         paused = self.vr_recovery_samples is not None
         waiting_for_hand = paused and self.vr_hold_since_ns is None
         if now_ns < planned_ns and (not hand_pending or waiting_for_hand):
             return  # 两拍之间只处理新发生的手部反馈中断。
 
-        recorder = self.recording.recorder
+        recorder = self.recorder
         timing = self.timing
         missed_slots = max(0, (now_ns - planned_ns) // self.control_dt_ns)
         if missed_slots > 0:
@@ -343,21 +346,7 @@ class TeleopLoop:
         row = read_observation(self.sensors.channels, self.robot, needs=self.capture_needs)
         issues = self.observation_issues(row)
         if timing is not None:
-            vr = row.vr
-            timing.add(
-                "control_tick",
-                timestamp_ns=row.control_timestamp_ns,
-                scheduled_ns=planned_ns,
-                observation_ns=row.observation_timestamp_ns,
-                arm_feedback_ns=row.arm["timestamp_ns"][0],
-                wrist_recv_ns=vr["wrist_recv_ts_ns"] if vr is not None else None,
-                vr_recv_ns=vr["recv_ts_ns"] if vr is not None else None,
-                vr_sequence_id=vr["sequence_id"] if vr is not None else None,
-                wrist_sequence_id=vr["wrist_sequence_id"] if vr is not None else None,
-                wrist_pos_m=vr["wrist_pos"] if vr is not None else None,
-                wrist_quat_wxyz=vr["wrist_quat_wxyz"] if vr is not None else None,
-                rejection_reason=", ".join(issues) if issues else None,
-            )
+            timing.record_vr_tick(row, planned_ns, issues)
         # 读取快照期间可能已断线，更新腕部基准和恢复计数前复核连接。
         if not self.check_vr_connection():
             return
@@ -393,26 +382,26 @@ class TeleopLoop:
             if self.vr_recovery_samples is not None:
                 self.vr_recovery_samples = 0
             return False
-        new_wrist, same_hand, jumped = motion
+        new_wrist, pose_repeated, jumped = motion
         if jumped:
             if self.vr_recovery_samples is None:
                 self.controller.clear()
-                if self.recording.recorder is not None:
-                    self.recording.recorder.mark_gap()
+                if self.recorder is not None:
+                    self.recorder.mark_gap()
             self.vr_recovery_samples = 0
             self.tracking.repeat_since_ns = control_ns
             return False
 
         if self.vr_recovery_samples is None:
             if self.runtime.hand.enabled:
-                self.tracking.check_repeat(row, same_hand)
+                self.tracking.check_repeat(row, pose_repeated)
             return self.target_deadline_ns is not None or new_wrist
 
         # 保持确认后，VR 必须更新，关节反馈允许与确认同刻。
         vr = cast(dict, row.vr)
         hold_ns = cast(int, self.vr_hold_since_ns)
         if (
-            not new_wrist or same_hand or int(vr["recv_ts_ns"]) <= hold_ns
+            not new_wrist or pose_repeated or int(vr["recv_ts_ns"]) <= hold_ns
             or not arm_at_standstill(row, self.runtime)
             or not joints_sampled_since(row, hold_ns, hand_enabled=self.runtime.hand.enabled)
         ):
@@ -430,15 +419,15 @@ class TeleopLoop:
             row, control_ns=compute_start_ns, on_secondary_interrupt=self.runtime_state.motion.request_emergency_stop,
         )
         # 求解期间写入线程可能失败，观测也可能过期。
-        if self.recording.recorder is not None:
-            self.recording.recorder.check_error()
+        if self.recorder is not None:
+            self.recorder.check_error()
         if issues := self.observation_issues(row):
             raise FeedbackUnavailable("control_sources: " + "; ".join(issues))
         return target
 
     def execute_control_step(self, control_ns: int, row: Observation | None = None, *, begin_hold=False):
         """跟踪拍先求解再复核观测，保持拍直接复核授权与期限。只有提交后的跟踪动作写入录制。"""
-        recorder = self.recording.recorder
+        recorder = self.recorder
         motion = self.runtime_state.motion
         submission = None
         compute_start_ns = time.monotonic_ns()
@@ -452,9 +441,10 @@ class TeleopLoop:
             if issue := recorder.append(row, submission):
                 self.request_episode_end(issue)
 
-        with self.recording.control_tick(append_row, self.errors):
+        with self.runtime_state.control_tick(append_row, self.errors):
             try:
-                target = self.solve_tracking_target(row, compute_start_ns) if row is not None else None
+                if row is not None:
+                    target = self.solve_tracking_target(row, compute_start_ns)
                 if not motion.operation_current(self.episode_cancel_epoch) or motion.stop_signal.is_set():
                     raise OperationCancelled("teleop cancelled before submission")
                 now_ns = time.monotonic_ns()
@@ -466,19 +456,22 @@ class TeleopLoop:
                 if not self.check_vr_connection():
                     return
 
-                command = target.command if target is not None else None
-                if target is not None and target.reason != self.hold_reason:
+                # 保持拍不求解。手部中断发生在首次发臂命令之前时，只需保持手。
+                if row is None:
+                    self.send_hold(deadline_ns if begin_hold or previous_deadline_ns is not None else None)
+                    return
+
+                command = target.command
+                if target.reason != self.hold_reason:
                     logger.info("Teleop %s", f"保持/等待：{target.reason}" if command is None else "恢复有效目标")
                     self.hold_reason = target.reason
                 # 仅正常跟踪可沿用旧目标，拒解不能延长其租期。
                 if command is None and not recovering and previous_deadline_ns is not None:
                     command, deadline_ns = self.last_command, previous_deadline_ns
-                if row is None or command is None:
-                    if row is not None:
-                        self.controller.clear()  # 首拍或恢复时拒解，下一拍重新锚定。
+                if command is None:
+                    self.controller.clear()  # 首拍或恢复时拒解，下一拍重新锚定。
                     if recovering:
-                        # 跳变立即制动；尚未给臂发过命令时，手部反馈中断只需保持手。
-                        self.send_hold(deadline_ns if begin_hold or previous_deadline_ns is not None else None)
+                        self.send_hold(deadline_ns if previous_deadline_ns is not None else None)
                     return
 
                 submission = self.robot.send_action(
@@ -524,7 +517,7 @@ class TeleopLoop:
         self.vr_hold_since_ns = time.monotonic_ns()
 
     def record_submission_failure(self, event: dict) -> None:
-        recorder = self.recording.recorder
+        recorder = self.recorder
         if recorder is not None:
             recorder.submission_failures.append(event)
         else:
@@ -556,9 +549,9 @@ class TeleopLoop:
                 return
             if self.errors:
                 raise self.errors[0][1]
-            finalized = self.recording.finish_while_stopped(
-                self.pending_termination_reason, poll_operator=self.poll_blocking_commands,
-                service_feedback=self.robot.service_feedback,
+            finalized = self.runtime_state.finish_while_stopped(
+                self.recorder, self.pending_termination_reason,
+                poll_operator=self.poll_blocking_commands, service_feedback=self.robot.service_feedback,
             )
             if finalized:
                 self.play_recording_result()
@@ -571,7 +564,7 @@ class TeleopLoop:
             self.episode_cancel_epoch = None
             self.episode_vr_epoch = None
 
-        level, text = format_recording_result(self.recording.raw_result())
+        level, text = format_recording_result(self.recorder.result() if self.recorder is not None else None)
         status = "结束" if finalized else "控制结束，资源收尾未完成"
         logger.log(level, "Teleop 本段%s\nEnd reason: %s\nDetails: %s\n%s",
                    status, self.pending_termination_reason, self.termination_details, text)
@@ -579,7 +572,7 @@ class TeleopLoop:
             logger.info("停止流程已完成；遥操作控制锚点已清空。检查上方结束原因及录制结果后按 B 开始新段。")
 
     def play_recording_result(self):
-        completion = self.recording.completion
+        completion = self.recorder.completion if self.recorder is not None else None
         if (completion is None or self.runtime_state.motion.estop_request
                 or completion.reason not in {"operator", "quit", "duration_complete"}):
             return
@@ -631,22 +624,15 @@ class TeleopLoop:
         return False
 
     def handle_terminal_keys(self, commands: Sequence[str]) -> bool:
-        key = next((key for key in TERMINAL_KEY_PRIORITY if key in commands), None)
-        if key is None:
+        action = terminal_action(commands)
+        if action is None:
             return False
+        reason, detail = action
         motion = self.runtime_state.motion
-        if key == "esc":
-            motion.request_emergency_stop()
-            self.audio.play_emergency()
-            reason, detail = RunEndReason.ESTOP, "estop"
-        elif motion.estop_request:
+        if reason is RunEndReason.ESTOP:
+            self.audio.play("emergency")
+        elif motion.estop_request or (motion.quit_requested and reason is not RunEndReason.QUIT):
             return True
-        elif key == "q":
-            reason, detail = RunEndReason.QUIT, "quit"
-        elif motion.quit_requested:
-            return True
-        else:
-            reason, detail = RunEndReason.OPERATOR, "discard" if key == "d" else "stop"
         if self.episode_cancel_epoch is not None:
             self.request_episode_end(detail, run_end_reason=reason)
         return True

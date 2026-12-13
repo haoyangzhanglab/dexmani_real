@@ -90,9 +90,6 @@ class SensorChannels:
             self.hoi_ready = ctx.RawValue("b", False)
 
         self.is_running = ctx.RawValue("b", True)
-        self.camera_depth_scale = ctx.RawValue("d", 0.0) if camera is not None and depth_enabled else None
-        self.camera_serial = ctx.RawArray("c", 32)
-        self.camera_intrinsics = ctx.RawArray("c", 2048)
 
 
 def read_camera_frame(channels: SensorChannels, *, fields: tuple[str, ...]) -> dict | None:
@@ -101,4 +98,6 @@ def read_camera_frame(channels: SensorChannels, *, fields: tuple[str, ...]) -> d
     if result is None:
         return None
     data, sequence = result
-    return dict(data, ring_sequence=sequence, timestamp_ns=int(data["timestamp_ns"]))
+    data["ring_sequence"] = sequence
+    data["timestamp_ns"] = int(data["timestamp_ns"])
+    return data

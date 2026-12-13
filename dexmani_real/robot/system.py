@@ -5,10 +5,11 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import Literal, cast
 
 import numpy as np
 
+from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import (
     CommandSubmission,
     FeedbackUnavailable,
@@ -19,6 +20,7 @@ from dexmani_real.robot.commands import (
     RobotError,
 )
 from dexmani_real.robot.model import validate_arm_target, validate_hand_target
+from dexmani_real.robot.xarm7.process import ArmProcess
 from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.timing import (
@@ -31,10 +33,6 @@ from dexmani_real.utils.timing import (
 logger = logging.getLogger(__name__)
 
 HAND_HOME_OUTPUT_LIMIT = 150
-
-if TYPE_CHECKING:
-    from dexmani_real.robot.authority import MotionAuthority
-    from dexmani_real.robot.xarm7.process import ArmProcess
 
 
 @dataclass(frozen=True)
@@ -49,7 +47,7 @@ class Robot:
         arm_config,
         hand_config,
         *,
-        motion: "MotionAuthority",
+        motion: MotionAuthority,
         check_services: Callable[[], None] | None = None,
         timing=None,
         hand_tactile_channels: tuple[str, ...] = (),
@@ -71,6 +69,7 @@ class Robot:
         self.hand: XHandProcess | None = None
         self.connected = False
         self._hand_hold_tor_max: tuple[int, ...] | None = None  # 待确认的保持输出上限。
+        self._last_hand_reply_ns = 0
         self._unconfirmed_hand_write_ns = 0
         self.hand_hold_overcurrent = False
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
@@ -107,8 +106,6 @@ class Robot:
         # 各运行入口的 finally 统一关闭设备，也覆盖部分连接失败。
         if cancelled():
             raise OperationCancelled("robot startup cancelled")
-        from dexmani_real.robot.xarm7.process import ArmProcess
-
         self.arm = ArmProcess(
             self.arm_config,
             motion=self.motion,
@@ -124,6 +121,7 @@ class Robot:
             )
             self._hand_hold_tor_max = self.hand_config.tor_max
             self.hand.connect(cancel_requested=cancelled)
+            self._last_hand_reply_ns = 0
             self._unconfirmed_hand_write_ns = 0
         self.connected = True
 
@@ -151,7 +149,7 @@ class Robot:
             time.sleep(0.005)
 
     def calibrate_tactile(
-        self, *, no_contact: bool, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None,
+        self, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None,
     ) -> bool:
         if self.hand is None:
             raise RobotError("XHand unavailable for tactile calibration")
@@ -164,7 +162,7 @@ class Robot:
         self.stop()
         if cancelled():
             raise OperationCancelled("tactile calibration cancelled after stopping")
-        return self.hand.calibrate_tactile(no_contact=no_contact, cancel_requested=cancelled)
+        return self.hand.calibrate_tactile(cancel_requested=cancelled)
 
     def read_hand(self) -> np.ndarray | None:
         """消费 owner 的最新共享帧，保留原始来源时间。"""
@@ -213,7 +211,7 @@ class Robot:
                 poll_operator()
             self.service_feedback()
         service()
-        cast("ArmProcess", self.arm).prepare(cancel_epoch, service=service)
+        cast(ArmProcess, self.arm).prepare(cancel_epoch, service=service)
         self.check_motion_allowed()
 
     def send_action(
@@ -335,6 +333,7 @@ class Robot:
         finally:
             if writes:
                 self._hand_hold_tor_max = tor_max
+                self._last_hand_reply_ns = writes[-1].reply_ns or 0
 
     def send_hand_home(self, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
         """提交入口已验证的固定 HOME 目标，返回是否收到过流告警。"""
@@ -365,9 +364,12 @@ class Robot:
         sample = self.hand.latest_feedback()[0]
         stamp = int(sample["timestamp_ns"])
         age = self.hand.hold_feedback_max_age_s
-        if stamp <= self.hand_feedback_after_ns or not sample_is_fresh(stamp, age, time.monotonic_ns()):
-            frame = self.hand.get_state(deadline_ns=time.monotonic_ns() + int(age * 1e9), check_abort=check_abort)
-            if frame is None or int(frame["timestamp_ns"][0]) <= self.hand_feedback_after_ns:
+        # 只有按实测位置保持时才要求写后反馈，正常流式提交可复用有效样本。
+        after_ns = max(self._last_hand_reply_ns, self.hand_feedback_after_ns)
+        now = time.monotonic_ns()
+        if stamp <= after_ns or not sample_is_fresh(stamp, age, now):
+            frame = self.hand.get_state(deadline_ns=now + int(age * 1e9), check_abort=check_abort)
+            if frame is None or int(frame["timestamp_ns"][0]) <= after_ns:
                 return False
             sample = frame[0]
         with self._hand_submission(tor_max) as writes:
@@ -389,26 +391,30 @@ class Robot:
                 logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))
         raise primary
 
-    def _confirm_hand_hold(self) -> None:
-        if self._hand_hold_tor_max is not None and not self.hold_hand():
-            raise FeedbackUnavailable("XHand position hold not confirmed")
-
-    def stop(self, *, hold_hand: bool = True, service=None) -> None:
-        """请求并确认机械臂停稳，可同时保持 XHand 位置。"""
+    def _stop_devices(self, mode: Literal["hold", "home", "close"]) -> list[tuple[str, BaseException]]:
+        """先通知臂停止，再保持手，最后等臂停稳。关闭时允许部分设备尚未连接。"""
         self.motion.stop_signal.set()
         errors: list[tuple[str, BaseException]] = []
-        if hold_hand:
+        if mode != "home":
             with self.motion.cleanup_stage(errors, "hand_hold"):
-                self._confirm_hand_hold()
-        if self.arm is not None:
-            def service_stop():
-                if not errors:
-                    with self.motion.cleanup_stage(errors, "stop_service"):
-                        service()
+                available = mode != "close" or (self.hand is not None and self.hand.is_connected)
+                if available and self._hand_hold_tor_max is not None and not self.hold_hand():
+                    raise FeedbackUnavailable("XHand position hold not confirmed")
 
+        def service_hand():
+            if not errors:
+                with self.motion.cleanup_stage(errors, "stop_service"):
+                    self.service_feedback()
+
+        if self.arm is not None and (mode != "close" or self.arm.needs_close_stop_confirmation):
+            # HOME 将直接发送手部回位目标，等待臂停稳期间只服务反馈。
+            service = service_hand if mode == "home" and self.hand_config.enabled else None
             with self.motion.cleanup_stage(errors, "arm_stop_confirm"):
-                self.arm.wait_physical_stop(service=service_stop if service is not None else None)
-        self._raise_stop_errors(errors)
+                self.arm.wait_physical_stop(service=service)
+        return errors
+
+    def stop(self, *, before_home: bool = False) -> None:
+        self._raise_stop_errors(self._stop_devices("home" if before_home else "hold"))
 
     def service_idle(self):
         stop_requested = self.motion.stop_signal.is_set() or self.motion.emergency_signal.is_set()
@@ -419,21 +425,12 @@ class Robot:
             self.service_feedback()
 
     def close(self) -> None:
-        """请求 Arm 停止并确认停稳，再处理 Hand 和设备关闭。"""
+        """停机失败也要继续尝试关闭两台设备。"""
         if self.arm is None and self.hand is None:
             return
-        # 先通知 Arm Owner，使停稳确认能在关闭反馈通道前完成。
-        self.motion.stop_signal.set()
-        errors: list[tuple[str, BaseException]] = []
-        if self.arm is not None and self.arm.needs_close_stop_confirmation:
-            with self.motion.cleanup_stage(errors, "arm_stop_confirm"):
-                self.arm.wait_physical_stop()
+        errors = self._stop_devices("close")
         hand = self.hand
         if hand is not None:
-            # 只允许仍能确认命令的 owner 接收保持请求。
-            if hand.is_connected:
-                with self.motion.cleanup_stage(errors, "hand_hold"):
-                    self._confirm_hand_hold()
             with self.motion.cleanup_stage(errors, "hand_disconnect"):
                 hand.disconnect()
             if hand.is_closed:

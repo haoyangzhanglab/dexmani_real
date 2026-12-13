@@ -46,10 +46,11 @@ class RealSenseViewer:
                 load_camera_extrinsics,
             )
 
+            self.pointcloud_config.validate()
             self.base_from_color = load_camera_extrinsics(
                 self.camera.active_serial, self.args.camera_calibration,
             )
-        return self.base_from_color
+        return cast(np.ndarray, self.base_from_color)
 
     def ensure_processor(self):
         if self.processor is None:
@@ -110,7 +111,6 @@ class RealSenseViewer:
                         PointCloudViewer,
                     )
 
-                    self.pointcloud_config.workspace_bounds()
                     cloud_viewer = PointCloudViewer(
                         workspace=self.pointcloud_config.workspace,
                         base_from_color=self.ensure_cloud_transform(), keys="ps",

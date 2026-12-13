@@ -60,46 +60,45 @@ class CommandSubmission:
         reply = self.hand_writes[-1].reply_ns if self.hand_confirmed and self.hand_writes else None
         return self.arm_published_ns or 0, reply or 0
 
-    @property
-    def arm_status(self) -> str | None:
-        if self.arm_publication_uncertain:
-            return None
-        if self.arm_published_ns is not None:
-            return "published_to_mailbox"
-        return "not_submitted" if self.command.arm_qpos is not None or self.command.arm_hold else "not_requested"
-
-    @property
-    def hand_status(self) -> str:
-        if self.command.hand_qpos is None:
-            return "not_requested"
-        if self.hand_confirmed:
-            return "sdk_reply_received"
-        if self.hand_writes:
-            return "write_attempted_unconfirmed"
-        if self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
-            return "rejected_before_write"
-        return "not_attempted"
-
-    @property
-    def outcome(self) -> str:
-        arm, hand = self.arm_status, self.hand_status
-        if arm is None or hand == "write_attempted_unconfirmed":
-            return "submission_unknown"
-        if arm != "not_submitted" and hand in {"sdk_reply_received", "not_requested"}:
-            return "complete_submission"
-        if self.arm_published_ns is not None or self.hand_confirmed:
-            return "partial_submission"
-        return "rejected_before_any_submission"
-
     def failure_event(self, error: BaseException) -> dict:
+        """按实际发生的邮箱发布和 SDK 写入判定提交结果。"""
+        if self.arm_publication_uncertain:
+            arm = None
+        elif self.arm_published_ns is not None:
+            arm = "published_to_mailbox"
+        elif self.command.arm_qpos is not None or self.command.arm_hold:
+            arm = "not_submitted"
+        else:
+            arm = "not_requested"
+
+        if self.command.hand_qpos is None:
+            hand = "not_requested"
+        elif self.hand_confirmed:
+            hand = "sdk_reply_received"
+        elif self.hand_writes:
+            hand = "write_attempted_unconfirmed"
+        elif self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
+            hand = "rejected_before_write"
+        else:
+            hand = "not_attempted"
+
+        if arm is None or hand == "write_attempted_unconfirmed":
+            outcome = "submission_unknown"
+        elif arm != "not_submitted" and hand in {"sdk_reply_received", "not_requested"}:
+            outcome = "complete_submission"
+        elif self.arm_published_ns is not None or self.hand_confirmed:
+            outcome = "partial_submission"
+        else:
+            outcome = "rejected_before_any_submission"
+
         def positions(target):
             if target is None:
                 return None
             # Preserve malformed shapes and non-finite inputs in strict JSON.
-            if np.isfinite(target).all():
+            invalid = ~np.isfinite(target)
+            if not invalid.any():
                 return target.tolist()
             values = target.astype(object)
-            invalid = ~np.isfinite(target)
             values[invalid] = target[invalid].astype(str)
             return values.tolist()
 
@@ -108,12 +107,12 @@ class CommandSubmission:
             "arm_joint_names": XARM7_JOINT_NAMES, "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
             "requested_arm_rad": positions(self.command.arm_qpos), "arm_hold": bool(self.command.arm_hold),
-            "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": self.arm_status,
-            "arm_published_ns": self.arm_published_ns, "hand_status": self.hand_status,
+            "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": arm,
+            "arm_published_ns": self.arm_published_ns, "hand_status": hand,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
-            "outcome": self.outcome, "failure_stage": self.stage,
+            "outcome": outcome, "failure_stage": self.stage,
             "exception_type": type(error).__name__, "message": str(error),
         }
 

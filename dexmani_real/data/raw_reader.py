@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Iterable
 from contextlib import ExitStack
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,14 +17,15 @@ from dexmani_real.data.hoi_annotations import open_hoi_file
 from dexmani_real.data.raw import (
     ACTION_SEMANTICS,
     ACTION_TARGET_FIELDS,
+    CAMERA_TIMING_FIELDS,
     RGB_TIME_BASE,
     ROBOT_DATASET_SPECS,
     TACTILE_FINGER_ORDER,
     TIMING_ROW_DTYPE,
     VR_DATASET_SPECS,
     RawDataError,
-    decode_camera_extrinsic,
     rgb_pts,
+    tactile_calibration_flags,
     termination_reason,
 )
 from dexmani_real.geometry.camera import (
@@ -31,9 +33,8 @@ from dexmani_real.geometry.camera import (
     CameraSnapshot,
     parse_camera_matrix,
 )
+from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.robot.model import (
-    ARM_DOF,
-    HAND_DOF,
     XARM7_JOINT_NAMES,
     XHAND_SDK_JOINT_NAMES,
     XHAND_TACTILE_SCALE_DIVISOR,
@@ -47,10 +48,10 @@ logger = logging.getLogger(__name__)
 ROW_SPECS = ROBOT_DATASET_SPECS | VR_DATASET_SPECS
 
 
-def positive_metadata_scalar(meta, key):
+def numeric_metadata_scalar(meta, key):
     value = np.asarray(meta[key])
-    if value.shape != () or value.dtype.kind not in "fiu" or not np.isfinite(value) or value <= 0:
-        raise RawDataError(f"Raw metadata {key}: expected finite positive numeric scalar")
+    if value.ndim or value.dtype.kind not in "fiu":
+        raise RawDataError(f"Raw metadata {key}: expected numeric scalar")
     return float(value)
 
 
@@ -104,7 +105,7 @@ class RawReader:
 
     @property
     def control_hz(self):
-        hz = positive_metadata_scalar(self.meta, "control_hz")
+        hz = numeric_metadata_scalar(self.meta, "control_hz")
         sampling_clock_ns(hz)
         return hz
 
@@ -140,20 +141,18 @@ class RawReader:
                 raise RawDataError(f"Raw {self.path}: invalid {source} at row {indices[0]}")
         return rows
 
-    def read_action_targets(self, timing: np.ndarray, *, start: int = 0, stop: int | None = None) -> np.ndarray:
-        """按已校验的时间表读取连续行，核对完整提交与全 NaN 目标。"""
+    def read_actions(
+        self, timing: np.ndarray, *, start: int = 0, stop: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """按已核对的时间表返回关节目标和逐行提交掩码。未提交的行保留全 NaN。"""
         submitted = timing["action_arm_publish_ns"][start:stop] != 0
-        targets = np.empty((len(submitted), ARM_DOF + HAND_DOF), dtype=np.float64)
-        arm, hand = (self[name] for name in ACTION_TARGET_FIELDS)
-        if len(targets):
-            rows = np.s_[start:start + len(targets)]
-            arm.read_direct(targets, source_sel=rows, dest_sel=np.s_[:, :ARM_DOF])
-            hand.read_direct(targets, source_sel=rows, dest_sel=np.s_[:, ARM_DOF:])
+        rows = slice(start, start + len(submitted))
+        targets = np.concatenate([self[name][rows] for name in ACTION_TARGET_FIELDS], axis=1)
         valid = np.where(submitted, np.isfinite(targets).all(axis=1), np.isnan(targets).all(axis=1))
         bad = np.flatnonzero(~valid)
         if bad.size:
             raise RawDataError(f"Raw joint targets disagree with submission timing at row {start + bad[0]}")
-        return targets
+        return targets, submitted
 
     @property
     def segment_starts(self) -> np.ndarray:
@@ -179,20 +178,26 @@ class RawReader:
         hand = ("hand_qpos", "action_hand_joint_target")
         if name in tactile and cached.isdisjoint(tactile):
             self.validate_tactile_metadata()
-        elif name in arm and cached.isdisjoint(arm):
-            self.validate_joint_metadata("arm", XARM7_JOINT_NAMES)
-        elif name in hand and cached.isdisjoint(hand):
-            self.validate_joint_metadata("hand", XHAND_SDK_JOINT_NAMES)
-        if name in ACTION_TARGET_FIELDS:
-            key = "arm_action_semantics" if name in arm else "hand_action_semantics"
-            expected_semantics = ACTION_SEMANTICS[key]
-            actual = self.meta.get(key)
-            if actual != expected_semantics:
-                raise RawDataError(f"Raw {key}: expected {expected_semantics}, got {actual!r}")
+        elif name in arm or name in hand:
+            if cached.isdisjoint(arm + hand) and self.meta["joint_units"] != "rad":
+                raise RawDataError("Raw joint_units: expected rad")
+            device, columns, joints = (
+                ("arm", arm, XARM7_JOINT_NAMES) if name in arm else ("hand", hand, XHAND_SDK_JOINT_NAMES)
+            )
+            if cached.isdisjoint(columns):
+                key = f"{device}_joint_names"
+                encoded = self.meta[key]
+                if not isinstance(encoded, str) or json.loads(encoded) != list(joints):
+                    raise RawDataError(f"Raw {key}: incompatible joint order")
+            if name in ACTION_TARGET_FIELDS:
+                key = f"{device}_action_semantics"
+                actual = self.meta.get(key)
+                if actual != ACTION_SEMANTICS[key]:
+                    raise RawDataError(f"Raw {key}: expected {ACTION_SEMANTICS[key]}, got {actual!r}")
         if name != "depth":
             shape, dtype = ROW_SPECS[name]
         else:
-            shape = (self.meta["camera_color_height"], self.meta["camera_color_width"])
+            shape = self.image_shape
             dtype = np.dtype(np.uint16)
         expected = (self.num_frames, *shape)
         if array.shape != expected or array.dtype != dtype:
@@ -203,12 +208,27 @@ class RawReader:
         self.dataset_cache[name] = array
         return array
 
+    @cached_property
+    def image_shape(self) -> tuple[int, int]:
+        height = np.asarray(self.meta["camera_color_height"]).item()
+        width = np.asarray(self.meta["camera_color_width"]).item()
+        return height, width
+
+    @cached_property
+    def camera_extrinsic(self) -> np.ndarray:
+        key = "camera_T_xarm_base_from_color"
+        return validate_rigid_transform(np.asarray(self.meta[key]).reshape(4, 4), label=key)
+
     def read_hoi(
-        self, *, expected_template: dict[str, np.ndarray] | None = None,
+        self, *, timing: np.ndarray | None = None, expected_template: dict[str, np.ndarray] | None = None,
     ) -> tuple[h5py.File, dict[str, np.ndarray]]:
-        """打开本段标注，可按名称、分段和点序核对模板。"""
+        """导出复用本段已校验的时间表。仅浏览标注时只读相机时间列。"""
+        camera_timing = (
+            timing[list(CAMERA_TIMING_FIELDS)] if timing is not None and len(timing) == self.num_frames
+            else self["timing/rows"].fields(CAMERA_TIMING_FIELDS)[:]
+        )
         annotations, template = self._files.enter_context(open_hoi_file(
-            self.path / "hoi.h5", self["timing/rows"], decode_camera_extrinsic(self.meta),
+            self.path / "hoi.h5", camera_timing, self.camera_extrinsic,
         ))
         if expected_template is not None:
             for name, values in template.items():
@@ -225,39 +245,37 @@ class RawReader:
         if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu":
             raise RawDataError("camera_color_distortion_coeffs must contain five numeric values")
         matrix = parse_camera_matrix(meta["camera_color_intrinsics"])
+        height, width = self.image_shape
         color = CameraIntrinsics(
-            width=np.asarray(meta["camera_color_width"]).item(),
-            height=np.asarray(meta["camera_color_height"]).item(),
+            width=width, height=height,
             fx=float(matrix[0, 0]), fy=float(matrix[1, 1]),
             ppx=float(matrix[0, 2]), ppy=float(matrix[1, 2]),
             distortion_model=model, distortion_coeffs=tuple(coeffs),
         )
         transform = None
         if include_extrinsics and "camera_T_xarm_base_from_color" in meta:
-            transform = decode_camera_extrinsic(meta)
+            transform = self.camera_extrinsic
         scale = None
         if include_depth:
             mode = meta["camera_payload_mode"]
             if not isinstance(mode, str) or mode != "depth_to_color_aligned_rgbd":
                 raise RawDataError(f"Raw camera_payload_mode must be depth_to_color_aligned_rgbd, got {mode!r}")
-            scale = positive_metadata_scalar(meta, "depth_scale")
+            scale = numeric_metadata_scalar(meta, "depth_scale")
         return CameraSnapshot(meta.get("camera_serial"), color, scale, transform)
 
-    def validate_joint_metadata(self, device, joint_names) -> None:
-        if self.meta["joint_units"] != "rad":
-            raise RawDataError("Raw joint_units: expected rad")
-        name = f"{device}_joint_names"
-        encoded = self.meta[name]
-        if not isinstance(encoded, str):
-            raise RawDataError(f"Raw {name}: expected JSON text")
-        names = json.loads(encoded)
-        if names != list(joint_names):
-            raise RawDataError(f"Raw {name}: incompatible joint order")
+    def read_tactile_calibration(self) -> dict[str, bool | None]:
+        try:
+            calibration = json.loads(self.meta["effective_parameters"])["tactile_calibration"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RawDataError("missing or invalid effective_parameters.tactile_calibration") from exc
+        if not isinstance(calibration, dict):
+            raise RawDataError("tactile_calibration must be a JSON object")
+        return tactile_calibration_flags(calibration)
 
     def validate_tactile_metadata(self) -> None:
         if self.meta.get("hand_tactile_finger_order") != TACTILE_FINGER_ORDER:
             raise RawDataError("Raw hand_tactile_finger_order: incompatible tactile semantics")
-        divisor = positive_metadata_scalar(self.meta, "hand_tactile_scale_divisor")
+        divisor = numeric_metadata_scalar(self.meta, "hand_tactile_scale_divisor")
         if divisor != XHAND_TACTILE_SCALE_DIVISOR:
             raise RawDataError(
                 f"Raw hand_tactile_scale_divisor: expected {XHAND_TACTILE_SCALE_DIVISOR}, "
@@ -281,7 +299,7 @@ class RawReader:
             self._video = video
         else:
             self._video.seek(0)
-        expected = (self.meta["camera_color_height"], self.meta["camera_color_width"], 3)
+        expected = (*self.image_shape, 3)
         control_ns = timing["control_ns"]
         frames = self._video.decode(video=0)
         reformatter = VideoReformatter()

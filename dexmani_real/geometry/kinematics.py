@@ -2,7 +2,6 @@
 
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
-from math import hypot, isclose, isfinite
 
 import numpy as np
 
@@ -16,7 +15,6 @@ from dexmani_real.robot.model import (
     XHAND_RATED_QPOS_MIN_RAD,
     XHAND_RIGHT_URDF_PATH,
     XHAND_SDK_JOINT_NAMES,
-    validate_hand_qpos,
 )
 
 
@@ -24,20 +22,18 @@ def kinematic_urdf(root_link: str, *, stop_link: str | None = None) -> str:
     """从完整组合 URDF 提取运动学子树，保留原始 joint 定义并移除网格。"""
     root = ET.parse(XARM7_XHAND_RIGHT_URDF_PATH).getroot()
     link_names = {link.attrib["name"] for link in root.findall("link")}
-    children: dict[str, list[tuple[str, str]]] = {}
-    joint_names = set()
+    children: dict[str, list[str]] = {}
+    joint_parents: dict[str, str] = {}
     for joint in root.findall("joint"):
         name = joint.get("name")
-        if not name or name in joint_names:
+        if not name or name in joint_parents:
             raise ValueError(f"robot URDF contains an empty or duplicate joint name {name!r}")
-        joint_names.add(name)
         parent, child = joint.find("parent"), joint.find("child")
         if parent is None or child is None:
             raise ValueError(f"URDF joint {name} must name its parent and child")
-        children.setdefault(parent.attrib["link"], []).append(
-            (name, child.attrib["link"]),
-        )
-    links, joints = set(), set()
+        joint_parents[name] = parent.attrib["link"]
+        children.setdefault(joint_parents[name], []).append(child.attrib["link"])
+    links = set()
     pending = [root_link]
     while pending:
         name = pending.pop()
@@ -47,11 +43,11 @@ def kinematic_urdf(root_link: str, *, stop_link: str | None = None) -> str:
             raise ValueError(f"robot URDF reaches link {name} more than once")
         links.add(name)
         if name != stop_link:
-            for joint_name, child_link in children.get(name, ()):
-                joints.add(joint_name)
-                pending.append(child_link)
+            pending.extend(children.get(name, ()))
+    # 保留遍历过的父连杆发出的全部关节，截断连杆只保留自身。
+    parents = links - {stop_link}
     for node in list(root):
-        if node.tag == "joint" and node.attrib["name"] not in joints:
+        if node.tag == "joint" and joint_parents[node.attrib["name"]] not in parents:
             root.remove(node)
         elif node.tag == "link":
             if node.attrib["name"] not in links:
@@ -62,58 +58,43 @@ def kinematic_urdf(root_link: str, *, stop_link: str | None = None) -> str:
     return ET.tostring(root, encoding="unicode")
 
 
-def validate_xhand_urdf(hand_urdf: str | None = None) -> None:
-    """核对 12 个 SDK 转动关节的轴、坐标系和额定位置限位。"""
-    names = XHAND_SDK_JOINT_NAMES
-    expected = set(names)
-    if len(names) != HAND_DOF or len(expected) != HAND_DOF or "" in expected:
-        raise ValueError(f"XHand SDK must define {HAND_DOF} unique joint names")
+def _hand_joint_frames(model):
+    """用父连杆下的零位和关节自身坐标系的运动轴消去手掌安装位姿。"""
+    import pinocchio as pin
 
-    def active_joints(root: ET.Element, source: str) -> dict[str, ET.Element]:
-        joints: dict[str, ET.Element] = {}
-        for joint in root.findall("joint"):
-            name = joint.get("name")
-            if not name or name in joints:
-                raise ValueError(f"{source} contains an empty or duplicate joint name {name!r}")
-            joints[name] = joint
-        active = {name: joint for name, joint in joints.items() if joint.get("type") != "fixed"}
-        missing, extra = expected - active.keys(), active.keys() - expected
-        if missing or extra:
-            raise ValueError(f"{source} XHand joint mismatch: missing={sorted(missing)}, extra={sorted(extra)}")
-        return active
+    data = model.createData()
+    pin.computeJointJacobians(model, data, pin.neutral(model))
+    for name in XHAND_SDK_JOINT_NAMES:
+        joint = model.getJointId(name)
+        parent = model.frames[model.frames[model.getFrameId(name)].previousFrame]
+        origin = parent.placement.inverse() * model.jointPlacements[joint]
+        axis = pin.getJointJacobian(model, data, joint, pin.LOCAL)[:, model.joints[joint].idx_v]
+        yield parent.name, origin, axis
 
-    reference = active_joints(ET.parse(XHAND_RIGHT_URDF_PATH).getroot(), "right-hand URDF")
-    if hand_urdf is None:
-        hand_urdf = kinematic_urdf("right_hand_link")
-    hand = active_joints(ET.fromstring(hand_urdf), "combined URDF")
-    for name, lower, upper in zip(names, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD, strict=True):
-        joint_frames = []
-        for joint in (reference[name], hand[name]):
-            if joint.get("type") != "revolute" or joint.find("mimic") is not None:
-                raise ValueError(f"XHand joint {name} must be an independent revolute joint in radians")
-            axis_node, parent, child, limit = (joint.find(tag) for tag in ("axis", "parent", "child", "limit"))
-            if axis_node is None or parent is None or child is None or limit is None:
-                raise ValueError(f"XHand joint {name} requires axis, parent, child and position limits")
-            origin = joint.find("origin")
-            origin_attrs = {} if origin is None else origin.attrib
-            try:
-                axis = tuple(map(float, axis_node.attrib["xyz"].split()))
-                xyz = tuple(map(float, origin_attrs.get("xyz", "0 0 0").split()))
-                rpy = tuple(map(float, origin_attrs.get("rpy", "0 0 0").split()))
-                bounds = float(limit.attrib["lower"]), float(limit.attrib["upper"])
-                frame = axis, parent.attrib["link"], child.attrib["link"], xyz, rpy
-            except (KeyError, ValueError) as exc:
-                raise ValueError(f"XHand joint {name} has invalid axis, frame or position limits") from exc
-            if len(axis) != 3 or not isclose(hypot(*axis), 1.0, rel_tol=0, abs_tol=1e-9):
-                raise ValueError(f"XHand joint {name} must have a signed unit axis")
-            for field, values in (("xyz", xyz), ("rpy", rpy)):
-                if len(values) != 3 or not all(map(isfinite, values)):
-                    raise ValueError(f"XHand joint {name} origin {field} must have three finite values")
-            if bounds != (lower, upper):
-                raise ValueError(f"XHand joint {name} URDF limits {bounds} differ from rated limits {(lower, upper)} rad")
-            joint_frames.append(frame)
-        if joint_frames[0] != joint_frames[1]:
-            raise ValueError(f"XHand joint {name} signed axis or joint frame differs from right-hand URDF")
+
+def sdk_q_indices(model, *, with_arm: bool) -> np.ndarray:
+    """实际加载的 Pinocchio 模型中，各 SDK 关节在 q 中的位置。"""
+    import pinocchio as pin
+
+    names = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES) if with_arm else XHAND_SDK_JOINT_NAMES
+    if model.nq != len(names) or model.nv != len(names) or set(model.names[1:]) != set(names):
+        raise ValueError("loaded model joints do not match the SDK joint names and dimensions")
+    indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
+    hand = indices[-HAND_DOF:]
+    if not (np.array_equal(model.lowerPositionLimit[hand], XHAND_RATED_QPOS_MIN_RAD)
+            and np.array_equal(model.upperPositionLimit[hand], XHAND_RATED_QPOS_MAX_RAD)):
+        raise ValueError("loaded XHand model limits differ from rated SDK limits")
+    # FK 和碰撞都来自组合模型，独立手模型才可发现两者共有的轴向或安装错误。
+    reference = pin.buildModelFromUrdf(str(XHAND_RIGHT_URDF_PATH))
+    if set(reference.names[1:]) != set(XHAND_SDK_JOINT_NAMES):
+        raise ValueError("standalone XHand URDF joints do not match the SDK")
+    for name, (parent, origin, axis), (ref_parent, ref_origin, ref_axis) in zip(
+        XHAND_SDK_JOINT_NAMES, _hand_joint_frames(model), _hand_joint_frames(reference), strict=True,
+    ):
+        if (parent != ref_parent or not origin.isApprox(ref_origin, 1e-9)
+                or not np.allclose(axis, ref_axis, rtol=0, atol=1e-9)):
+            raise ValueError(f"{name}: joint frame or motion axis differs from standalone XHand URDF")
+    return indices
 
 
 class ArmFK:
@@ -151,16 +132,10 @@ class HandFK:
         import pinocchio as pin
 
         self.pin = pin
-        urdf = kinematic_urdf("right_hand_link")
-        validate_xhand_urdf(urdf)
-        self.model = pin.buildModelFromXML(urdf)
+        self.model = pin.buildModelFromXML(kinematic_urdf("right_hand_link"))
+        # 输入是 SDK 顺序，按模型的 q 顺序取值。
+        self.sdk_to_urdf = np.argsort(sdk_q_indices(self.model, with_arm=False))
         self.data = self.model.createData()
-        active = tuple(self.model.names[1:])
-        if self.model.nq != HAND_DOF or self.model.nv != HAND_DOF or set(active) != set(XHAND_SDK_JOINT_NAMES):
-            raise ValueError("hand FK must contain the twelve XHand SDK joints")
-        self.sdk_to_urdf = np.array([
-            XHAND_SDK_JOINT_NAMES.index(name) for name in active
-        ], dtype=np.intp)
         self.fingertip_frame_ids = tuple(self.model.getFrameId(n) for n in XHAND_FINGERTIP_LINK_NAMES)
         if any(fid >= self.model.nframes for fid in self.fingertip_frame_ids):
             raise ValueError("fingertip frame is missing from the hand URDF")
@@ -182,12 +157,14 @@ class HandFK:
     def forward(
         self, qpos: np.ndarray, frame_ids: Sequence[int], *, out: np.ndarray | None = None,
     ) -> np.ndarray:
-        q = validate_hand_qpos(qpos)[self.sdk_to_urdf]
+        """输入已在反馈、Raw 批次或重定向求解入口检查，按 SDK 顺序排列。"""
+        q = qpos[self.sdk_to_urdf]
         self.pin.forwardKinematics(self.model, self.data, q)
-        return np.stack([
-            self.pin.updateFramePlacement(self.model, self.data, fid).homogeneous
-            for fid in frame_ids
-        ], out=out)
+        if out is None:
+            out = np.empty((len(frame_ids), 4, 4))
+        for index, fid in enumerate(frame_ids):
+            out[index] = self.pin.updateFramePlacement(self.model, self.data, fid).homogeneous
+        return out
 
 
 def eef_poses(arm_qpos: np.ndarray, *, arm_fk: ArmFK) -> np.ndarray:

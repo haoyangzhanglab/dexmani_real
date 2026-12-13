@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
 
 import cv2
 import numpy as np
@@ -66,9 +65,6 @@ class CameraIntrinsics:
     def has_distortion(self) -> bool:
         validate_distortion_model(self.distortion_model)
         return self.distortion_model == "distortion.brown_conrady" and any(self.distortion_coeffs)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "distortion_coeffs": list(self.distortion_coeffs)}
 
     def matrix(self) -> np.ndarray:
         return np.array(

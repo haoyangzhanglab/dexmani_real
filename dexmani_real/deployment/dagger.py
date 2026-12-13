@@ -5,13 +5,11 @@ from __future__ import annotations
 import logging
 import time
 from collections import deque
-from dataclasses import replace
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from dexmani_real.calibration.vr_heading import load_vr_transform
-from dexmani_real.control.ik import IKReferenceError, IKSolver
+from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.deployment.rollout import Rollout
 from dexmani_real.robot.model import HandTargetRejected
 from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
@@ -27,7 +25,6 @@ from dexmani_real.teleop.tracking import (
     StartPoseRejected,
     VRMotionTracker,
 )
-from dexmani_real.teleop.vr import VRController
 
 if TYPE_CHECKING:
     from dexmani_real.data.recorder import EpisodeRecorder
@@ -37,23 +34,9 @@ ANCHOR_STABILITY_RAD = 0.001
 ANCHOR_STABLE_SAMPLES = 3
 
 
-def prepare_dagger_controller(runtime, solver, vr_transform_path) -> VRController:
-    """人工接管与策略共用控制周期，末端策略同时复用 IK 求解器。"""
-    from dexmani_real.teleop.retargeting.solver import HandRetargeter
-
-    config = replace(runtime.teleop, control_hz=1 / runtime.execution.control_dt_s)
-    config.validate()
-    runtime.vr.validate()
-    return VRController(
-        solver if solver is not None else IKSolver(runtime),
-        HandRetargeter(runtime.hand_retargeting, runtime.hand),
-        config,
-        load_vr_transform(vr_transform_path),
-    )
-
-
 class DaggerRollout(Rollout):
     collection_source = "dagger_intervention"
+    recorder: EpisodeRecorder  # DAgger 在接纳控制前必定开启录制。
 
     def __init__(self, experiment, *, index, episode_cancel_epoch):
         super().__init__(experiment, index=index, episode_cancel_epoch=episode_cancel_epoch)
@@ -64,12 +47,6 @@ class DaggerRollout(Rollout):
         self.controller.clear()
         self.phase: Literal["POLICY", "TAKEOVER_PENDING", "EXPERT", "RETURN_PENDING"] = "POLICY"
         self.hold_ns: int | None = None  # 本次交接首次发布臂 HOLD 并确认手 HOLD 后的时间。
-        self.expert_deadline_ns: int  # EXPERT 的首条完整提交设置租约。
-
-    @property
-    def _recorder(self) -> EpisodeRecorder:
-        # prepare() 启动 recorder 后才会接纳控制，直至本段结束一直由 TrialRecording 持有。
-        return cast("EpisodeRecorder", self.recording.recorder)
 
     def toggle(self):
         if (
@@ -83,7 +60,7 @@ class DaggerRollout(Rollout):
             self._clear_policy_context()
             self._begin_takeover(recovering=False)
         elif self.phase == "EXPERT" and not self._expert_lease_expired():
-            self._recorder.mark_gap()
+            self.recorder.mark_gap()
             self.controller.clear()
             self._begin_return()
             self._handover_hold(start=True)
@@ -126,7 +103,7 @@ class DaggerRollout(Rollout):
             return
         if skipped:
             if self.phase == "EXPERT":
-                self._recorder.mark_gap()
+                self.recorder.mark_gap()
             else:
                 self._reset_settling()
         row = read_observation(self.experiment.channels, self.robot, needs=VR_RECORDING_NEEDS)
@@ -142,7 +119,7 @@ class DaggerRollout(Rollout):
         self.phase = "RETURN_PENDING"
 
     def _expert_lease_expired(self):
-        if self.phase == "EXPERT" and time.monotonic_ns() >= self.expert_deadline_ns:
+        if self.phase == "EXPERT" and self.scheduler.arm_expired(time.monotonic_ns()):
             self.stop("target_expired")
             return True
         return False
@@ -167,7 +144,7 @@ class DaggerRollout(Rollout):
         if self.phase == "EXPERT":
             if self._expert_lease_expired():
                 return
-            self._recorder.mark_gap()
+            self.recorder.mark_gap()
         self.phase = "TAKEOVER_PENDING"
         self._handover_hold(start=True)
         self.tracking.reset()
@@ -235,68 +212,73 @@ class DaggerRollout(Rollout):
             return False
         if motion is None:
             if self.phase == "EXPERT":
-                self._recorder.mark_gap()
                 # 重复帧不能续租，最迟在原目标过期前一拍开始保持。
-                if time.monotonic_ns() + self.scheduler.dt_ns >= self.expert_deadline_ns:
+                if self.scheduler.arm_expired(time.monotonic_ns() + self.scheduler.dt_ns):
                     self._begin_takeover(recovering=True)
+                else:
+                    self.recorder.mark_gap()
             elif self.recovery_wrist_times is not None:
                 self._reset_settling()
             return False
-        new_wrist, same_hand, jumped = motion
+        new_wrist, pose_repeated, jumped = motion
         if jumped:
             self._begin_takeover(recovering=True)
             return False
         if self.phase == "EXPERT":
-            self.tracking.check_repeat(row, same_hand)
+            self.tracking.check_repeat(row, pose_repeated)
             return True
         if self.recovery_wrist_times is not None:
-            if not new_wrist or same_hand:
+            if not new_wrist or pose_repeated:
                 self._reset_settling()
                 return False
             self.recovery_wrist_times.append(vr["wrist_recv_ts_ns"])
         return vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]
 
+    def _anchor_expert(self, row) -> bool:
+        """等待人手参考稳定和臂手停稳，再将当前手势映射到实测姿态。"""
+        previous = self.anchor_estimate
+        estimate = self.controller.hand_retargeter.anchor_step(
+            row.vr["landmarks"],
+            previous,
+            self.runtime.execution.control_dt_s,
+            filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
+            sequence_id=int(row.vr["landmarks_sequence_id"]),
+        )
+        if estimate is None:
+            self._reset_settling()
+            return False
+        self.anchor_estimate = estimate
+        stable = (
+            previous is not None
+            and np.max(np.abs(previous - estimate)) <= ANCHOR_STABILITY_RAD
+        )
+        self.stable_samples = self.stable_samples + 1 if stable else 0
+        # 人手估计可与机械臂减速同时进行；只在两个参考都就绪时锁定锚点。
+        if (
+            self.stable_samples < ANCHOR_STABLE_SAMPLES
+            or row.vr["recv_ts_ns"] <= self.hold_ns
+            or not self._settled_after_hold(row)
+        ):
+            return False
+        if self.recovery_wrist_times is not None and (
+            len(self.recovery_wrist_times) < VR_RECOVERY_SAMPLES
+            or not self.arm_standstill.stable_since(self.recovery_wrist_times[0])
+        ):
+            return False
+        self.controller.reset(row, relative_hand_reference=estimate)
+        return True
+
     def _expert_target(self, row):
-        config = self.controller.config
         taking_over = self.phase == "TAKEOVER_PENDING"
-        if taking_over:
-            previous = self.anchor_estimate
-            estimate = self.controller.hand_retargeter.anchor_step(
-                row.vr["landmarks"],
-                previous,
-                self.runtime.execution.control_dt_s,
-                filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
-                sequence_id=int(row.vr["landmarks_sequence_id"]),
-            )
-            if estimate is None:
-                self._reset_settling()
-                return
-            self.anchor_estimate = estimate
-            stable = (
-                previous is not None
-                and np.max(np.abs(previous - estimate)) <= ANCHOR_STABILITY_RAD
-            )
-            self.stable_samples = self.stable_samples + 1 if stable else 0
-            # 人手估计可与机械臂减速同时进行；只在两个参考都就绪时锁定锚点。
-            if (
-                self.stable_samples < ANCHOR_STABLE_SAMPLES
-                or row.vr["recv_ts_ns"] <= self.hold_ns
-                or not self._settled_after_hold(row)
-            ):
-                return
-            if self.recovery_wrist_times is not None and (
-                len(self.recovery_wrist_times) < VR_RECOVERY_SAMPLES
-                or not self.arm_standstill.stable_since(self.recovery_wrist_times[0])
-            ):
-                return
-            self.controller.reset(row, relative_hand_reference=estimate)
+        if taking_over and not self._anchor_expert(row):
+            return
         target = self.controller.compute_target(
             row,
             control_ns=time.monotonic_ns(),
             on_secondary_interrupt=self.motion.request_emergency_stop,
         )
         self.check_motion()
-        self._recorder.check_error()
+        self.recorder.check_error()
         command = target.command
         settled = True
         if taking_over and command is not None:
@@ -304,7 +286,7 @@ class DaggerRollout(Rollout):
         # 首条专家目标需要额外读取停稳反馈；读取完成后再复核租期和 VR 连接。
         if self.duration_expired():
             return
-        expires = row.control_timestamp_ns + int(config.target_max_age_s * 1e9)
+        expires = row.control_timestamp_ns + int(self.controller.config.target_max_age_s * 1e9)
         if time.monotonic_ns() >= expires:
             self.stop("target_expired")
             return
@@ -318,7 +300,7 @@ class DaggerRollout(Rollout):
             self._begin_takeover(recovering=self.recovery_wrist_times is not None)
             return
         submission = self._submit_action(command, expires_ns=expires)
-        issue = self._recorder.append(row, submission)
+        issue = self.recorder.append(row, submission)
         if issue is not None:
             self.stop(issue)
             return
@@ -328,4 +310,3 @@ class DaggerRollout(Rollout):
             self.phase = "EXPERT"
             self.tracking.repeat_since_ns = row.control_timestamp_ns
             logger.info("人工控制已接管。")
-        self.expert_deadline_ns = expires

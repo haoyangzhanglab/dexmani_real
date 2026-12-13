@@ -1,15 +1,13 @@
-"""播放 WAV 提示，后台播放只保留最新的待播提示。"""
+"""Linux WAV 提示。控制线程只更新下一条待播提示。"""
 
 import logging
-import shutil
 import subprocess
 import threading
-from pathlib import Path
-from typing import cast
 
 from dexmani_real import ASSET_DIR
 
 logger = logging.getLogger(__name__)
+AUDIO_DIR = ASSET_DIR / "audio"
 
 EVENT_FILES = {
     "begin": "遥操作启动.wav",
@@ -22,103 +20,68 @@ EVENT_FILES = {
 }
 
 
-def _find_player() -> tuple[str, ...] | None:
-    players = (("aplay", "-q"), ("paplay",))
-    return next((player for player in players if shutil.which(player[0])), None)
-
-
-def play_wav(path: Path, *, timeout_s: float) -> None:
-    """等待单条提示播完，播放故障只记警告。"""
-    player = _find_player()
-    if player is None:
-        logger.warning("No audio player; audio disabled")
-        return
+def play_wav(filename: str) -> None:
+    """标定或会话结束时同步播报。"""
     try:
-        subprocess.run([*player, str(path)], stdout=subprocess.DEVNULL, timeout=timeout_s, check=True)
+        subprocess.run(["aplay", "-q", AUDIO_DIR / filename], timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as exc:
         logger.warning("Audio playback failed: %s", exc)
 
 
-class AudioFeedback:
+class AudioFeedback(threading.Thread):
     def __init__(self):
+        super().__init__(daemon=True, name="audio-feedback")
         self.condition = threading.Condition()
-        self.pending = None
+        self.pending = ""
         self.closed = False
-        self._emergency_announced = False
-        self.paths: dict[str, Path | None] = {}
-        self.player = _find_player()
-        self.worker = None
-        if self.player is None:
-            logger.warning("No audio player; audio disabled")
-            return
-        for event, name in EVENT_FILES.items():
-            path = ASSET_DIR / "audio" / name
-            if path.is_file():
-                self.paths[event] = path
-            else:
-                logger.warning("Audio file not found: %s", path)
-                self.paths[event] = None
-        self.worker = threading.Thread(target=self.run, daemon=True, name="audio-feedback")
-        self.worker.start()
+        self.emergency_announced = False
+        self.playing: subprocess.Popen | None = None
 
-    def play(self, event):
+    def play(self, event: str) -> None:
         with self.condition:
-            if self.closed or self.player is None or self.paths[event] is None:
+            if self.closed or (event == "emergency" and self.emergency_announced):
                 return
-            self.pending = self.paths[event]
+            if event == "emergency":
+                self.emergency_announced = True
+            self.pending = EVENT_FILES[event]
             self.condition.notify()
 
-    def play_emergency(self) -> None:
-        if not self._emergency_announced:
-            self.play("emergency")
-            self._emergency_announced = True
-
-    def close(self):
+    def close(self) -> None:
         with self.condition:
             self.closed = True
-            self.pending = None
-            self.condition.notify_all()
-        if self.worker is not None:
-            self.worker.join(timeout=1.0)
-            if self.worker.is_alive():
-                raise TimeoutError("Audio worker still active after 1s; thread handle retained")
+            self.condition.notify()
+            if self.playing is not None:
+                self.playing.kill()
+        if self.ident is not None:
+            self.join(timeout=1)
+        if self.is_alive():
+            raise TimeoutError("Audio worker still active after 1s")
 
-    def run(self):
+    def run(self) -> None:
         while True:
             with self.condition:
-                self.condition.wait_for(lambda: self.pending is not None or self.closed)
+                self.condition.wait_for(lambda: self.pending or self.closed)
                 if self.closed:
                     return
-                path, self.pending = self.pending, None
+                path, self.pending = AUDIO_DIR / self.pending, ""
             try:
-                self.play_one(path)
-            except Exception:
-                logger.warning("Audio failed; disabling playback", exc_info=True)
-                with self.condition:
-                    self.player = None
-                    self.pending = None
-                return
-
-    def play_one(self, path):
-        player = cast(tuple[str, ...], self.player)  # 仅在播放器已发现的工作线程调用。
-        proc = subprocess.Popen([*player, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        try:
-            while True:
-                with self.condition:
-                    if self.closed:
-                        return
-                try:
-                    _, stderr = proc.communicate(timeout=0.1)
-                    break
-                except subprocess.TimeoutExpired:
+                if not path.is_file():
+                    logger.warning("Audio file not found: %s", path)
                     continue
-            if proc.returncode:
-                detail = " ".join(stderr.decode("utf-8", errors="replace").split())[:512]
-                raise RuntimeError(f"{player[0]} exited {proc.returncode}: {detail}")
-        finally:
-            if proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.communicate(timeout=0.5)
-                except Exception:
-                    logger.warning("Audio process cleanup failed", exc_info=True)
+                # 启动和等待播放器均在锁外，避免阻塞按键和控制循环。
+                with subprocess.Popen(["aplay", "-q", path]) as player:
+                    with self.condition:
+                        if self.closed:
+                            player.kill()
+                            return
+                        self.playing = player
+                    status = player.wait()
+                    with self.condition:
+                        self.playing = None
+                    if status and not self.closed:
+                        raise subprocess.CalledProcessError(status, player.args)
+            except (OSError, subprocess.CalledProcessError) as exc:
+                logger.warning("Audio disabled: %s", exc)
+                with self.condition:
+                    self.closed = True
+                return

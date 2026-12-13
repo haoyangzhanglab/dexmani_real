@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.control.ik import IKReference, prepare_reference
-from dexmani_real.geometry.hand import prepare_landmarks
+from dexmani_real.control.ik import IKReference, IKSolver, prepare_reference
+from dexmani_real.geometry.hand import PalmLandmarks
 from dexmani_real.geometry.pose import (
     WXYZ_TO_XYZW,
     XYZW_TO_WXYZ,
@@ -26,8 +26,8 @@ from dexmani_real.utils.timing import optional_diagnostic
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from dexmani_real.config.real import RealConfig
     from dexmani_real.config.teleop import TeleopConfig
-    from dexmani_real.control.ik import IKSolver
     from dexmani_real.robot.commands import CommandSubmission
     from dexmani_real.teleop.retargeting.filtering import HandLandmarkFilterState
 
@@ -95,11 +95,21 @@ class WristMapping:
 
 
 class VRController:
-    def __init__(self, solver: IKSolver, hand_retargeter, config, vr_to_robot_rot, *, timing=None):
-        self.solver = solver
-        self.hand_retargeter = hand_retargeter
-        self.config = config
+    def __init__(
+        self, runtime: RealConfig, vr_to_robot_rot: np.ndarray, *,
+        control_hz: float | None = None, solver: IKSolver | None = None, timing=None,
+    ):
+        # DAgger 接管沿用策略频率，末端策略还可以共用 IK 求解器。
+        self.config = runtime.teleop if control_hz is None else replace(runtime.teleop, control_hz=control_hz)
+        self.period_ns = self.config.validate()
+        runtime.vr.validate()
         self.rotation = Rotation.from_matrix(vr_to_robot_rot)
+        self.solver = solver if solver is not None else IKSolver(runtime)
+        self.hand_retargeter = None
+        if runtime.hand.enabled:
+            from dexmani_real.teleop.retargeting.solver import HandRetargeter
+
+            self.hand_retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
         self.timing = timing
         self.wrist: WristMapping | None
         self.ik_reference: IKReference | None
@@ -107,6 +117,7 @@ class VRController:
 
     def recording_parameters(self):
         retargeter = self.hand_retargeter
+        assert retargeter is not None and retargeter.calibration is not None
         calibration = retargeter.calibration
         return {
             "teleop": asdict(self.config),
@@ -136,7 +147,7 @@ class VRController:
             if relative_hand_reference is not None:
                 initial = relative_hand_reference
                 robot_q = hand_reference_from_feedback(row.hand["qpos"][0], *retargeter.limits.T)
-                self.relative_hand_anchor = robot_q, initial, prepare_landmarks(row.vr["landmarks"])
+                self.relative_hand_anchor = robot_q, initial, PalmLandmarks(row.vr["landmarks"]).points
             else:
                 initial = row.hand["qpos"][0] if hand_target is None else hand_target
             retargeter.reset(initial_qpos=initial, timestamp_ns=row.observation_timestamp_ns)
@@ -223,7 +234,7 @@ class VRController:
             # 普通遥操作拒解时可以重新提交上一条完整命令。
             q = target.retarget_qpos if accepted else command.hand_qpos
             self.hand_retargeter.commit(
-                q,
+                cast(np.ndarray, q),
                 timestamp_ns=hand_reply_ns,
                 filter_state=target.filter_state,
             )

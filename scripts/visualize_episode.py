@@ -18,8 +18,7 @@ from dexmani_real.config.real import RealConfig, load_config
 from dexmani_real.data.raw import TACTILE_FINGER_ORDER
 from dexmani_real.data.raw_reader import RawReader
 from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pinhole_rgb
-from dexmani_real.geometry.kinematics import ArmFK, HandFK
-from dexmani_real.perception.hand_cloud import HandPointCloud, hand_geometry
+from dexmani_real.perception.features import RobotFeatures
 from dexmani_real.perception.pointcloud import PointCloudProcessor
 from dexmani_real.robot.model import ARM_DOF
 from dexmani_real.visualization.rerun import (
@@ -84,7 +83,7 @@ class EpisodeVisualizer:
 
         self.object_cloud = None
         if hoi and (reader.path / "hoi.h5").is_file():
-            annotations, _ = reader.read_hoi()
+            annotations, _ = reader.read_hoi(timing=self.timing)
             self.object_cloud = annotations["object_pointcloud"]
             self.hoi_valid = annotations["object_valid"][:self.frame_count].all(axis=1)
 
@@ -100,6 +99,7 @@ class EpisodeVisualizer:
             logger.warning("No camera extrinsics: camera point cloud disabled")
         elif point_cloud:
             config = runtime.pointcloud
+            config.validate()
             table_plane = load_table_plane(runtime.environment.table_plane_path) if config.remove_table else None
             self.pointcloud_processor = PointCloudProcessor(
                 depth_scale_m=self.camera_model.depth_scale_m,
@@ -116,9 +116,7 @@ class EpisodeVisualizer:
 
         logger.info("Frames=%d", self.frame_count)
 
-        self.arm_fk = ArmFK()
-        self.hand_fk = HandFK()
-        self.hand_cloud = HandPointCloud(self.hand_fk, runtime.hand_pointcloud.num_points)
+        self.geometry = RobotFeatures(("fingertip_xyz", "hand_pointcloud"), runtime.hand_pointcloud.num_points)
         self.state = self.preload_state()
 
     def show(self):
@@ -143,8 +141,9 @@ class EpisodeVisualizer:
             rr.disconnect()
 
     def preload_state(self) -> dict[str, np.ndarray]:
-        targets = self.reader.read_action_targets(self.timing)
+        targets, submitted = self.reader.read_actions(self.timing)
         state = {
+            "submitted": submitted,
             "arm_qpos": self.reader["arm_qpos"][:self.frame_count],
             "hand_qpos": self.reader["hand_qpos"][:self.frame_count],
             "action_arm_joint_target": targets[:, :ARM_DOF],
@@ -161,7 +160,7 @@ class EpisodeVisualizer:
     def log_recording_data(self) -> dict[str, list[str]]:
         timing = self.timing
         steps = np.arange(self.frame_count)
-        submitted = steps[timing["action_arm_publish_ns"] != 0]
+        submitted = np.flatnonzero(self.state["submitted"])
         groups: dict[str, list[str]] = {}
         force_labels = tuple(f"{axis} (SDK / 255)" for axis in ("Fx", "Fy", "Fz"))
         finger_labels = tuple(f"{finger} (SDK / 255)" for finger in TACTILE_FINGER_ORDER.split(","))
@@ -208,14 +207,11 @@ class EpisodeVisualizer:
     def log_hand_geometry(self, step_idx: int) -> None:
         arm = self.state["arm_qpos"][step_idx]
         hand = self.state["hand_qpos"][step_idx]
-        pose = self.arm_fk.forward(arm) if np.isfinite(arm).all() else None
+        pose = self.geometry.arm_fk.forward(arm) if np.isfinite(arm).all() else None
         fingertips, cloud = None, None
         if pose is not None and np.isfinite(hand).all():
             # 指尖和表面点共用一次手部 FK，逐帧发送避免缓存整段稠密点云。
-            geometry = hand_geometry(
-                pose[None], hand[None],
-                arm_fk=self.arm_fk, hand_fk=self.hand_fk, hand_cloud=self.hand_cloud,
-            )
+            geometry = self.geometry.hand_geometry(pose[None], hand[None])
             fingertips = geometry["fingertip_xyz"][0]
             cloud = geometry["hand_pointcloud"][0]
         log_points("hand_pointcloud", cloud, colors=[100, 180, 255])

@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-from numpy.typing import ArrayLike
 
 EEF_POSE_DIM = 9  # XYZ 和旋转矩阵的前两列。
 WXYZ_TO_XYZW = np.array([1, 2, 3, 0], dtype=np.intp)
@@ -64,35 +63,10 @@ class Pose:
             raise ValueError("Pose position must be finite")
 
 
-def wxyz_to_xyzw(q: ArrayLike) -> np.ndarray:
-    q = np.asarray(q, dtype=np.float64).reshape(4)
-    return q[WXYZ_TO_XYZW]
-
-
-def xyzw_to_wxyz(q: ArrayLike) -> np.ndarray:
-    q = np.asarray(q, dtype=np.float64).reshape(4)
-    return q[XYZW_TO_WXYZ]
-
-
-def quat_multiply(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
-    w1, x1, y1, z1 = q1[0], q1[1], q1[2], q1[3]
-    w2, x2, y2, z2 = q2[0], q2[1], q2[2], q2[3]
-    return np.array(
-        [
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-        ],
-        dtype=np.float64,
-    )
-
-
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     from scipy.spatial.transform import Rotation
 
-    quat_xyzw = Rotation.from_matrix(rot6d_to_rotmat(r6)).as_quat()
-    return xyzw_to_wxyz(quat_xyzw)
+    return Rotation.from_matrix(rot6d_to_rotmat(r6)).as_quat()[XYZW_TO_WXYZ]
 
 
 def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
@@ -126,11 +100,3 @@ def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
         raise DegenerateRotationError("rot6d contains a near-collinear basis")
     unit_second = orthogonal_second / orthogonal_norm
     return np.stack((unit_first, unit_second, np.cross(unit_first, unit_second)), axis=-1)
-
-
-def forward_from_quat_wxyz(q_wxyz: ArrayLike) -> np.ndarray:
-    """返回旋转后的 FLU +X 朝向。"""
-    from scipy.spatial.transform import Rotation
-
-    quat_xyzw = wxyz_to_xyzw(q_wxyz)
-    return Rotation.from_quat(quat_xyzw).apply(np.array([1.0, 0.0, 0.0]))

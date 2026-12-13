@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -14,7 +14,7 @@ from dexmani_real.config.perception import HOI_NUM_POINTS, HOITrackingConfig
 from dexmani_real.geometry.sampling import validate_point_segments
 
 if TYPE_CHECKING:
-    from cordvip_geometry import RGBDFrame, SceneTracker, TrackingConfig
+    from cordvip_geometry import TrackingConfig
 
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
@@ -105,41 +105,6 @@ def transform_task_points(template, poses_camera, base_from_camera):
     if not np.isfinite(points).all():
         raise ValueError("HOI 变换产生非有限坐标")
     return points
-
-
-@dataclass(frozen=True)
-class HOIFrameResult:
-    """各对象按模板顺序排列，位姿从物体局部坐标系变换到相机系。"""
-
-    object_pose_camera: np.ndarray
-    object_valid: np.ndarray
-    quality: tuple[dict[str, float | int | None], ...]
-    failures: dict[str, str]
-
-    @property
-    def valid(self) -> bool:
-        return bool(self.object_valid.all())
-
-
-def track_hoi_frame(
-    tracker: SceneTracker,
-    frame: RGBDFrame,
-    template: Mapping[str, np.ndarray],
-    prompts: dict[str, str],
-    *,
-    initialize: bool = False,
-) -> HOIFrameResult:
-    """按模板顺序返回逐物体结果；initialize 仅用于 episode 首帧。"""
-    names = template["object_names"]
-    poses = np.full((len(names), 4, 4), np.nan, dtype=np.float32)
-    scene = tracker.initialize(frame, prompts) if initialize else tracker.track(frame)
-    valid = np.zeros(len(names), dtype=bool)
-    for index, name in enumerate(names):
-        pose = scene.poses.get(name)
-        if pose is not None:
-            poses[index] = pose
-            valid[index] = True
-    return HOIFrameResult(poses, valid, tuple(scene.quality[name] for name in names), scene.failures)
 
 
 def prepare_tracking_config(config: HOITrackingConfig, workspace: Path, prompts: dict[str, str]) -> TrackingConfig:

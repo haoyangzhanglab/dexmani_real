@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import sys
 import threading
@@ -237,15 +236,13 @@ class RealSenseCamera:
         self.context = None
 
 
-def run_camera(shared, config: CameraConfig):
+def run_camera(shared, config: CameraConfig, metadata):
     configure_logging()
     camera = RealSenseCamera(config, depth_enabled="depth" in shared.camera_ring.field_names)
     try:
-        camera.connect()
-        if camera.depth_scale_m is not None:
-            shared.camera_depth_scale.value = camera.depth_scale_m
-        shared.camera_serial.value = camera.active_serial.encode()
-        shared.camera_intrinsics.value = json.dumps(camera.color_intrinsics.to_dict()).encode()
+        with metadata:
+            camera.connect()
+            metadata.send((camera.active_serial.strip(), camera.color_intrinsics, camera.depth_scale_m))
         while shared.is_running.value:
             frame = camera.read()
             if frame is None:

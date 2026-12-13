@@ -7,7 +7,7 @@ import numpy as np
 
 from dexmani_real.config.deployment import ExecutionConfig
 
-WindowEnd = Literal["async_starved", "prediction_expired"]
+WindowEnd = Literal["handoff_missed", "prediction_expired"]
 
 
 @dataclass
@@ -54,23 +54,21 @@ class ActionScheduler:
         self.dt_ns = round(cast(float, execution.control_dt_s) * 1e9)
         self.started_ns: int | None = None
         self.last_slot = -1
-        self._sync_handoff_deadline_ns: int | None = None
-        self.plan: ActionChunk | None = None
-        self.query: Prediction | None = None
+        self._arm_expires_ns: int | None = None
+        self.clear()
 
     def clear(self) -> None:
-        """使动作和在途结果失效，保留试次时间网格。"""
-        self.plan = self.query = None
-        self._sync_handoff_deadline_ns = None
-
-    @property
-    def reset_pending(self) -> bool:
-        # Sync 用完一段动作时仍在交接，只有新试次或清空上下文才重置模型。
-        return self.plan is None and self.query is None and self._sync_handoff_deadline_ns is None
+        """清空策略上下文，保留试次时钟和已发布臂目标的期限。"""
+        self.plan: ActionChunk | None = None
+        self.query: Prediction | None = None
+        self.reset_pending = True
 
     def _slot_time(self, slot: int) -> int:
         # 控制时钟仅在准入后使用。
         return cast(int, self.started_ns) + slot * self.dt_ns
+
+    def _slot_at(self, now_ns: int) -> int:
+        return (now_ns - self._slot_time(0)) // self.dt_ns
 
     @property
     def next_step_ns(self) -> int:
@@ -81,27 +79,38 @@ class ActionScheduler:
 
     def advance(self, now_ns: int) -> int | None:
         """到槽时返回实际跳过的槽数；未到下一槽时返回 None。"""
-        next_step_ns = self.next_step_ns
-        if now_ns < next_step_ns:
+        slot = self._slot_at(now_ns)
+        if slot <= self.last_slot:
             return None
-        skipped = (now_ns - next_step_ns) // self.dt_ns
-        self.last_slot += skipped + 1
+        skipped = slot - self.last_slot - 1
+        self.last_slot = slot
         return skipped
 
-    def _submit_by_ns(self, window_deadline_ns: int) -> int:
-        if self._sync_handoff_deadline_ns is None:
+    def submit_by_ns(self, window_deadline_ns: int) -> int:
+        if self._arm_expires_ns is None:
             return window_deadline_ns
-        return min(window_deadline_ns, self._sync_handoff_deadline_ns)
+        return min(window_deadline_ns, self._arm_expires_ns)
 
-    def _request(self, *, handoff: int | None = None, prefix: np.ndarray | None = None) -> Prediction:
+    def arm_expired(self, now_ns: int) -> bool:
+        return self._arm_expires_ns is not None and now_ns >= self._arm_expires_ns
+
+    def _steps_left(self, deadline_ns: int, now_ns: int) -> int:
+        # 到期前的最后一个完整槽留给交接，租期末尾的零头不可用。
+        return self._slot_at(deadline_ns) - self._slot_at(now_ns) - 1
+
+    def _request(
+        self, *, handoff: int | None = None, prefix: np.ndarray | None = None, delay_steps: int = 0,
+    ) -> Prediction:
         slot = self.last_slot
         first = slot + int(self.mode != "async" and prefix is None)
-        # 上个 Sync 末目标已提交时，跳槽或延迟接纳都不能推迟交接期限。
-        deadline = self._submit_by_ns(self._slot_time(first + self.future_steps))
+        # 仅 Sync 段间等待时没有新提交。恢复预测时 HOLD 可以独立续期。
+        deadline = self._slot_time(first + self.future_steps)
+        if self.mode == "sync" and not self.reset_pending:
+            deadline = self.submit_by_ns(deadline)
         return Prediction(
             slot=slot, handoff_slot=first if handoff is None else handoff,
             deadline_ns=deadline, request_cursor=self.plan.cursor if self.plan else 0, prefix=prefix,
-            delay_steps=min(self.prefetch_steps, len(prefix)) if prefix is not None else 0,
+            delay_steps=delay_steps,
         )
 
     def receive(self, actions: np.ndarray, finished_ns: int) -> None:
@@ -111,7 +120,8 @@ class ActionScheduler:
     def _adopt(self, slot: int, now_ns: int) -> bool:
         query = self.query
         if (query is None or query.result is None or slot < query.handoff_slot
-                or now_ns >= query.deadline_ns):
+                or now_ns >= self.submit_by_ns(query.deadline_ns)
+                or self.plan is not None and now_ns >= self.plan.deadline_ns):
             return False
         offset = 0
         if self.mode == "async":
@@ -120,31 +130,49 @@ class ActionScheduler:
             offset = slot - query.slot
         elif self.mode == "rtc" and self.plan is not None:
             plan = self.plan
-            if now_ns < plan.deadline_ns and plan.cursor < plan.limit:
+            if plan.cursor < plan.limit and self._steps_left(plan.deadline_ns, now_ns) > 0:
                 return False
             offset = plan.cursor - query.request_cursor
         deadline = query.deadline_ns
+        # PolicyRuntime 保证完整的 future_steps，执行上限只需按剩余时间缩短。
+        limit = self.action_steps
         if self.mode == "sync":
             deadline = self._slot_time(slot + self.future_steps)
-        actions = query.result[offset:]
-        self.plan = ActionChunk(actions, slot, deadline, limit=min(self.action_steps, len(actions)))
+        else:
+            limit = min(limit, self._steps_left(deadline, now_ns))
+            if limit <= 0:
+                return False
+        self.plan = ActionChunk(query.result[offset:], slot, deadline, limit)
         self.query = None
+        self.reset_pending = False
         return True
 
     def adopt_at_time(self, now_ns: int) -> bool:
         """在当前时刻尝试接续；已做过映射的动作只能在下一槽重新选择。"""
-        return self._adopt((now_ns - self._slot_time(0)) // self.dt_ns, now_ns)
+        if self.plan is not None and self.next_step_ns + self.dt_ns > self.submit_by_ns(self.plan.deadline_ns):
+            return False  # 本槽已无法提交，必须在旧目标到期前保持。
+        return self._adopt(self._slot_at(now_ns), now_ns)
 
     def window_end(self, now_ns: int) -> WindowEnd | None:
+        if self.arm_expired(now_ns):
+            return "prediction_expired"
         plan = self.plan
+        if self.mode == "sync":
+            window = plan or self.query
+            return "prediction_expired" if window is not None and now_ns >= window.deadline_ns else None
+        if self.query is not None and self._steps_left(self.query.deadline_ns, now_ns) <= 0:
+            return "prediction_expired"
         if plan is None:
-            deadline = self.query.deadline_ns if self.query is not None else self._sync_handoff_deadline_ns
-        elif self.mode == "async":
-            # 接纳时已裁掉错过的前缀；limit 不超过预测窗口剩余槽数。
-            return "async_starved" if now_ns >= self._slot_time(plan.anchor_slot + plan.limit) else None
+            return None
+        if now_ns >= plan.deadline_ns:
+            return "prediction_expired"
+        if self.mode == "async":  # 接纳时已将 limit 对齐到最晚交接槽。
+            missed = now_ns >= self._slot_time(plan.anchor_slot + plan.limit)
         else:
-            deadline = self._submit_by_ns(plan.deadline_ns)
-        return "prediction_expired" if deadline is not None and now_ns >= deadline else None
+            # RTC 用完前缀后只能等待，末目标的实际租期可能短于预测窗。
+            deadline = self.submit_by_ns(plan.deadline_ns) if plan.cursor == plan.limit else plan.deadline_ns
+            missed = self._steps_left(deadline, now_ns) <= 0
+        return "handoff_missed" if missed else None
 
     def select(self, now_ns: int) -> Decision:
         """为 advance 已接纳的槽选择动作，同时给出预取请求。"""
@@ -167,26 +195,27 @@ class ActionScheduler:
         if index >= plan.limit:
             return Decision()  # RTC 已提交完整窗口，等待在途 prefix。
         request = None
-        if self.query is None and mode != "sync" and index >= plan.limit - self.prefetch_steps:
+        remaining = plan.limit - index
+        if mode == "rtc":  # 跳槽消耗时间，但不消耗未提交的 RTC 前缀。
+            remaining = min(remaining, self._steps_left(plan.deadline_ns, now_ns))
+        if self.query is None and mode != "sync" and remaining <= self.prefetch_steps:
             if mode == "rtc":
-                request = self._request(prefix=plan.actions[index:].copy())
+                request = self._request(prefix=plan.actions[index:].copy(), delay_steps=remaining)
             else:
                 request = self._request(handoff=plan.anchor_slot + plan.limit)
-        submit_by_ns = self._submit_by_ns(plan.deadline_ns)
+        submit_by_ns = self.submit_by_ns(plan.deadline_ns)
         arm_expires_ns = plan.deadline_ns
         if mode == "sync" and index == plan.limit - 1:
             # 下一槽请求，再下一槽起可接纳。末目标只延续至该预测的原定上限。
             arm_expires_ns = self._slot_time(slot + 2 + self.future_steps)
         return Decision(selected=SelectedAction(plan.actions[index], submit_by_ns, arm_expires_ns), request=request)
 
-    def commit(self, arm_expires_ns: int) -> None:
-        """本槽选中的动作已完整提交；接续或清空后不能再确认旧动作。"""
-        if self.mode == "async":
+    def commit(self, arm_expires_ns: int, *, policy: bool = True) -> None:
+        """完整提交后才更新臂目标期限。保持和人工动作不消耗策略前缀。"""
+        self._arm_expires_ns = arm_expires_ns
+        if not policy or self.mode == "async":
             return
         plan = cast(ActionChunk, self.plan)
         plan.cursor += 1
-        if self.mode == "sync":
-            self._sync_handoff_deadline_ns = None
-            if plan.cursor == plan.limit:
-                self._sync_handoff_deadline_ns = arm_expires_ns
-                self.plan = None
+        if self.mode == "sync" and plan.cursor == plan.limit:
+            self.plan = None

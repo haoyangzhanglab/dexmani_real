@@ -19,7 +19,8 @@ from dexmani_real.robot.commands import (
     RobotError,
 )
 from dexmani_real.robot.home import home_robot
-from dexmani_real.robot.system import Robot
+from dexmani_real.robot.model import ARM_DOF
+from dexmani_real.robot.system import Robot, RobotState
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.runtime.observation import check_device_feedback
@@ -39,7 +40,7 @@ def run_replay(
     segment: int | None = None,
     timing_output: str | Path | None = None,
 ) -> None:
-    """起点读取一次姿态；播放和留驻通过公共设备服务处理 I/O 与停止。"""
+    """按标称周期提交臂手目标，回放和末行驻留期间持续检查两台设备的反馈。"""
     trajectory = load_trajectory(episode_path, runtime, segment=segment)
     period_ns = round(1e9 / trajectory.control_hz)
     timing = (
@@ -73,13 +74,20 @@ def run_replay(
                 raise RobotError("replay device stopped without operator input")
             return events
 
-        def wait_until(deadline_ns: int) -> None:
+        def read_feedback() -> RobotState:
+            state = robot.read_state()
+            check_input()
+            if issues := check_device_feedback(state, runtime):
+                motion.stop_signal.set()
+                raise RobotError("replay feedback: " + "; ".join(issues))
+            return state
+
+        def wait_until(deadline_ns: int) -> RobotState:
             while True:
-                robot.service_feedback()
-                check_input()
+                state = read_feedback()
                 remaining_ns = deadline_ns - time.monotonic_ns()
                 if remaining_ns <= 0:
-                    return
+                    return state
                 time.sleep(min(0.005, remaining_ns / 1e9))
 
         keyboard.start()
@@ -87,42 +95,27 @@ def run_replay(
         robot.connect()
         check_input()
         robot.prepare_streaming(epoch)
-        robot.service_feedback()
-        check_input()
-        current = robot.read_state()
-        check_input()
-        issues = check_device_feedback(current, runtime)
-        if issues:
-            raise RobotError("replay start feedback: " + "; ".join(issues))
-        if any(
-            np.max(np.abs(frame["qpos"][0] - target)) > np.deg2rad(10)
-            for frame, target in (
-                (current.arm, trajectory.action_arm_joint[0]),
-                (cast(np.ndarray, current.hand), trajectory.action_hand_joint[0]),
-            )
-        ):
+        current = read_feedback()
+        initial = np.concatenate((current.arm["qpos"][0], cast(np.ndarray, current.hand)["qpos"][0]))
+        if np.any(np.abs(initial - trajectory.targets[0]) > np.deg2rad(10)):
             raise ValueError(
                 "start differs by more than 10 degrees; position the robot before replay"
             )
-        if not motion.operation_current(epoch) or motion.stop_signal.is_set():
-            raise OperationCancelled("replay admission cancelled")
-        for i, (arm, hand) in enumerate(
-            zip(trajectory.action_arm_joint, trajectory.action_hand_joint)
-        ):
-            last_row = i == len(trajectory) - 1
-            row_deadline_ns = time.monotonic_ns()
-            if not last_row:
-                row_deadline_ns += period_ns
-            robot.service_feedback()
-            check_input()
+        arm_max_age_ns = int(runtime.arm.feedback_max_age_s * 1e9)
+        for i, target in enumerate(trajectory.targets):
+            last_row = i == len(trajectory.targets) - 1
             submit_now_ns = time.monotonic_ns()
+            row_deadline_ns = submit_now_ns if last_row else submit_now_ns + period_ns
             submission = None
             failure: dict = {}
-            command = RobotCommand(arm, hand)
+            command = RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
             try:
+                # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
+                lease_end = row_deadline_ns + COMMAND_LEASE_NS
                 submission = robot.send_action(
                     command,
-                    expires_ns=max(submit_now_ns, row_deadline_ns) + COMMAND_LEASE_NS,
+                    expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
+                    arm_expires_ns=lease_end,
                     on_failure=failure.update if timing is not None else None,
                 )
                 sent_count += 1
@@ -137,7 +130,7 @@ def run_replay(
                         on_secondary_interrupt=motion.request_emergency_stop if submission is None else None,
                     )
             if not last_row:
-                wait_until(row_deadline_ns)
+                current = wait_until(row_deadline_ns)
                 continue
             dwell_deadline_ns = dwell_started_ns + 500_000_000
             dwell_complete = False
@@ -149,7 +142,7 @@ def run_replay(
                     # 从 Owner 已记录的反馈中离线读取终点，不增加 SDK 查询。
                     record_optional_timing(
                         timing, "replay_endpoint", timestamp_ns=dwell_started_ns, finished_ns=time.monotonic_ns(),
-                        deadline_ns=dwell_deadline_ns, raw_row=trajectory.raw_start_row + i, qpos=arm,
+                        deadline_ns=dwell_deadline_ns, raw_row=trajectory.raw_start_row + i, qpos=command.arm_qpos,
                         on_secondary_interrupt=None if dwell_complete else motion.request_emergency_stop,
                     )
         robot.stop()
@@ -186,7 +179,7 @@ def run_replay(
                 timing.write()
         logger.info(
             "Replay submitted %d/%d rows; session elapsed %.3f s",
-            sent_count, len(trajectory), time.monotonic() - started,
+            sent_count, len(trajectory.targets), time.monotonic() - started,
         )
         for stage, error in failures[1:] if primary is None else failures:
             logger.error("%s failed", stage, exc_info=(type(error), error, error.__traceback__))

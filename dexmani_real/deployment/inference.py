@@ -52,30 +52,31 @@ class PolicyWorker:
             from dexmani_policy.deployment import load_policy
 
             self.model = load_policy(policy, **kwargs)
-            info = self.model.info
+            widths = self.model.agent.normalization_dims
             for field, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
-                if field in info.observation_fields:
-                    required = self.model.agent.normalization_dims[field]
-                    if required > available:
-                        raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
-            if "point_cloud" in info.observation_fields:
-                cloud = (info.data_processing or {}).get("point_cloud")
-                if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
-                    raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
-            return info
+                if (required := widths.get(field, 0)) > available:
+                    raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
+            return self.model.info
 
         self._submit(load_model)
         return self._wait("policy model load", service)
 
-    def warmup(self, inputs, rows, *, service, **kwargs):
+    def warmup(self, inputs, row, *, execution, service):
         def warmup_model():
-            cast("PolicyRuntime", self.model).warmup(inputs.build(rows), **kwargs)
+            model = cast("PolicyRuntime", self.model)
+            observation = inputs.build((row,))
+            if execution.mode == "rtc":
+                model.warmup(observation, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap)
+            else:
+                model.warmup(observation)
             self.warmed_up = True
 
         self._submit(warmup_model)
         self._wait("policy warmup", service)
 
-    def predict(self, inputs, rows, *, reset_episode: bool, durations_ns: list[int], **kwargs) -> None:
+    def predict(self, inputs, rows, request, *, execution, reset_episode: bool, durations_ns: list[int]) -> None:
+        prefix, delay = request.prefix, request.delay_steps
+
         def predict_window() -> tuple["np.ndarray", int]:
             started_ns = time.monotonic_ns()
             try:
@@ -84,7 +85,11 @@ class PolicyWorker:
                 if reset_episode:
                     model.reset_episode()
                 # PolicyRuntime.predict 已验证完整窗口并返回有限的 float32 物理动作。
-                actions = model.predict(observation, **kwargs)
+                if prefix is None:
+                    actions = model.predict(observation)
+                else:
+                    actions = model.predict(observation, rtc_prefix=prefix, delay_steps=delay,
+                                            rtc_guidance_cap=execution.rtc_guidance_cap)
             finally:
                 finished_ns = time.monotonic_ns()
                 durations_ns.append(finished_ns - started_ns)

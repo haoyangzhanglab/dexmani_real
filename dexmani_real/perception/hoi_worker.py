@@ -9,11 +9,10 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import numpy as np
-
-from dexmani_real.perception.hoi import track_hoi_frame, transform_task_points
+from dexmani_real.perception.hoi import transform_task_points
 
 if TYPE_CHECKING:
+    import numpy as np
     from cordvip_geometry import TrackingConfig
 
     from dexmani_real.geometry.camera import CameraSnapshot
@@ -35,6 +34,7 @@ def run_hoi_worker(
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, terminate)
+    names = template["object_names"].tolist()
     publish_rgb = "rgb" in shared.hoi_ring.field_names
     active_request = last_sequence = 0
     initialize = True
@@ -61,18 +61,17 @@ def run_hoi_worker(
         if int(data["timestamp_ns"]) <= int(command["after_ns"]):
             continue
         frame = RGBDFrame.from_camera(camera, data, source_sequence=sequence)
-        result = track_hoi_frame(tracker, frame, template, prompts, initialize=initialize)
+        scene = tracker.initialize(frame, prompts) if initialize else tracker.track(frame)
         initialize = False
-        if not result.valid:
+        if len(scene.poses) != len(names):
             logger.debug(
                 "HOI Episode %d 当前帧无效：%s；继续处理后续帧。",
-                command["episode_id"], result.failures,
+                command["episode_id"], scene.failures,
             )
             # 保留同一请求的有效发布，由读取端按其原始时间戳判断时效。
             continue
-        points = transform_task_points(
-            template, result.object_pose_camera, camera.T_xarm_base_from_color,
-        )
+        poses = [scene.poses[name] for name in names]
+        points = transform_task_points(template, poses, camera.T_xarm_base_from_color)
         # 在途旧结果保留原请求标记，由读取端统一隔离已结束的 episode。
         shared.hoi_ring.write(
             episode_id=command["episode_id"],

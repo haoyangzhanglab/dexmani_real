@@ -11,6 +11,8 @@ from dexmani_real.utils.io import write_json
 
 MIN_HEADING_SAMPLES = 30
 MIN_FORWARD_NORM = 1e-6
+# 手移 20 cm、默认增益 0.7 时，2° 对应约 4.9 mm 横向偏差。
+MAX_HEADING_STD_DEG = 2.0
 
 
 @dataclass(frozen=True)
@@ -64,4 +66,9 @@ def load_vr_transform(path: str | Path) -> np.ndarray:
 
 
 def save_vr_transform(calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH) -> Path:
+    if not 0 <= calibration.std_deg <= MAX_HEADING_STD_DEG:
+        raise ValueError(
+            f"VR heading spread σ={calibration.std_deg:.2f}° (limit {MAX_HEADING_STD_DEG:g}°). "
+            "Calibration unchanged. Hold still and retry."
+        )
     return write_json({"theta_deg": calibration.theta_deg}, path)

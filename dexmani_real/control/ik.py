@@ -235,25 +235,15 @@ class IKSolver:
 
         # status=0 是达到 max_nfev，不是正常收敛。允许有界的部分进展，
         # 但不接受它把末端误差推向更差的方向。
-        if (
-            status == 0
-            and final_pose_error > initial_pose_error + POSE_PROGRESS_ROUNDOFF
-        ):
-            return IKResult(
-                qpos=None,
-                reason="ik_pose_error_increased",
-                diagnostics=diagnostics,
-            )
-
-        if np.any(position < self.workspace_with_tolerance[:, 0]) or np.any(
+        if status == 0 and final_pose_error > initial_pose_error + POSE_PROGRESS_ROUNDOFF:
+            reason = "ik_pose_error_increased"
+        elif np.any(position < self.workspace_with_tolerance[:, 0]) or np.any(
             position > self.workspace_with_tolerance[:, 1]
         ):
-            return IKResult(
-                qpos=None,
-                reason="final_eef_workspace",
-                diagnostics=diagnostics,
-            )
-        return IKResult(qpos=q.copy(), diagnostics=diagnostics)
+            reason = "final_eef_workspace"
+        else:
+            return IKResult(qpos=q.copy(), diagnostics=diagnostics)
+        return IKResult(qpos=None, reason=reason, diagnostics=diagnostics)
 
 
 def prepare_reference(

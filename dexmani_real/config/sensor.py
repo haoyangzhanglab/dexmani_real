@@ -41,11 +41,7 @@ class VRConfig:
     port: int = 8000
 
     def validate(self) -> None:
-        if not isinstance(self.transport, str) or self.transport not in (
-            "udp",
-            "tcp_server",
-            "tcp_client",
-        ):
+        if self.transport not in ("udp", "tcp_server", "tcp_client"):
             raise ValueError("VR transport must be udp, tcp_server, or tcp_client")
         if (
             not isinstance(self.host, str)

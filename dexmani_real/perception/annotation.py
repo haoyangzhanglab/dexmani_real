@@ -1,67 +1,21 @@
 """按 Raw 相机来源跟踪，并在同一连续段内保持或修补短缺口。"""
 
-from collections.abc import Mapping
-from itertools import pairwise
-from typing import cast
-
 import numpy as np
 
-from dexmani_real.data.raw_reader import RawReader
-from dexmani_real.geometry.camera import CameraSnapshot
-from dexmani_real.perception.hoi import track_hoi_frame
 from dexmani_real.utils.timing import sample_is_fresh
 
 GAP_WINDOW_NS = 1_000_000_000
-
-
-def track_episode(
-    reader: RawReader,
-    tracker,
-    template: Mapping[str, np.ndarray],
-    prompts: dict[str, str],
-    timing: np.ndarray,
-    *,
-    camera: CameraSnapshot,
-    depth,
-):
-    from cordvip_geometry import RGBDFrame
-
-    frames = len(timing)
-    sequences, stamps = timing["camera_sequence"], timing["camera_ns"]
-
-    objects = len(template["object_names"])
-    poses = np.empty((frames, objects, 4, 4), np.float32)
-    valid = np.empty((frames, objects), bool)
-    quality: list[tuple[dict[str, float | int | None], ...]] = []
-    for index, rgb in enumerate(reader.iter_rgb_frames(timing)):
-        if index and sequences[index] == sequences[index - 1]:
-            poses[index] = poses[index - 1]
-            quality.append(quality[-1])
-            valid[index] = valid[index - 1]
-            continue
-        frame = RGBDFrame.from_camera(
-            camera,
-            {"rgb": rgb, "depth": depth[index], "timestamp_ns": stamps[index]},
-            source_sequence=sequences[index],
-        )
-        result = track_hoi_frame(tracker, frame, template, prompts, initialize=index == 0)
-        poses[index] = result.object_pose_camera
-        valid[index] = result.object_valid
-        quality.append(result.quality)
-
-    return poses, quality, valid
 
 
 def hold_recent_scene(segment_starts, poses, timing, quality, valid, observed, source_fresh, max_age_s) -> dict[int, int]:
     """检查当前来源的时效，缺失时暂时沿用同段已观测过的完整场景。"""
     sequences, stamps = timing["camera_sequence"], timing["camera_ns"]
     observation_ns = timing["observation_ns"]
-    segment_start_rows = set(segment_starts)
     no_quality: tuple[dict[str, float | int | None], ...] = tuple({} for _ in range(valid.shape[1]))
     held_rows: dict[int, int] = {}
     source = None
     for row in range(len(poses)):
-        if row in segment_start_rows:
+        if row in segment_starts:
             source = None
         # 同一相机帧可对应多个控制行，来源时间戳始终相同。
         if not source_fresh[row]:
@@ -83,121 +37,110 @@ def hold_recent_scene(segment_starts, poses, timing, quality, valid, observed, s
     return held_rows
 
 
-def repair_short_gaps(
-    reader, tracker, names, poses, timing, quality, valid, source_fresh, *,
-    camera, depth, segment_starts: np.ndarray,
-) -> dict[str, list[int]]:
-    """只回补同一 Raw 段内、由两侧有效观测夹住的短缺口。"""
-    sequence, times = timing["camera_sequence"], timing["camera_ns"]
-    rows = np.flatnonzero(np.r_[True, sequence[1:] != sequence[:-1]])
-    segment = cast(np.ndarray, np.searchsorted(segment_starts, rows, side="right"))
-    gaps: dict[int, list[tuple[int, int, np.ndarray]]] = {}
-    needed: set[int] = set()
-    for obj in range(len(names)):
-        anchors = np.flatnonzero(valid[rows, obj] & source_fresh[rows])
-        for left, right in pairwise(anchors):
-            before, after = int(rows[left]), int(rows[right])
-            if (
-                right > left + 1 and segment[left] == segment[right]
-                and int(times[after]) - int(times[before]) <= GAP_WINDOW_NS
-            ):
-                missing = rows[left + 1 : right]
-                eligible = missing[source_fresh[missing]]
-                if not eligible.size:
-                    continue
-                gaps.setdefault(after, []).append((obj, before, missing))
-                needed.update(eligible)
-    repaired: dict[str, list[int]] = {}
-    if not gaps:
-        return repaired
-
-    from cordvip_geometry import RGBDFrame
-
-    row_end = dict(zip(rows, np.r_[rows[1:], len(poses)], strict=True))
-    cached = {}
-    last_anchor = max(gaps)
-    for after, rgb in enumerate(reader.iter_rgb_frames(timing)):
-        if after in needed:
-            cached[after] = RGBDFrame.from_camera(
-                camera, {"rgb": rgb, "depth": depth[after], "timestamp_ns": times[after]},
-                source_sequence=sequence[after],
+def repair_gap(tracker, name, obj, gap, before, after, times, poses, valid, quality):
+    """在独立相机帧上从两端回补。遇到过期帧、已补帧或失败候选就停止。"""
+    repaired = []
+    for anchor, path in ((after, range(after - 1, before, -1)), (before, range(before + 1, after))):
+        seed, seed_ns = poses[anchor, obj], int(times[anchor])
+        for index in path:
+            frame = gap[index - before - 1]
+            if frame is None or valid[index, obj]:
+                break
+            result = tracker.refine_from_pose(name, frame, seed, seed_ns)
+            if result is None:
+                break
+            candidate, metrics = result
+            # 深度可能无法区分朝向，接回相邻有效帧时拒绝超过 90° 的翻转。
+            turns = (
+                np.trace(poses[neighbor, obj, :3, :3].T @ candidate[:3, :3])
+                for neighbor in (index - 1, index + 1) if valid[neighbor, obj]
             )
-        if after not in gaps:
-            continue
-        anchor_ns = int(times[after])
-        cached = {
-            row: frame for row, frame in cached.items()
-            if anchor_ns - int(frame.timestamp_ns) <= GAP_WINDOW_NS
-        }
-        for obj, before, missing in gaps[after]:
-            name = str(names[obj])
-            steps = list(zip(
-                missing, np.r_[before, missing[:-1]], np.r_[missing[1:], after], strict=True
-            ))
-            for anchor, path in ((after, reversed(steps)), (before, steps)):
-                seed, seed_ns = poses[anchor, obj], int(times[anchor])
-                for row, left, right in path:
-                    if valid[row, obj] or not source_fresh[row]:
-                        break
-                    result = tracker.refine_from_pose(name, cached[row], seed, seed_ns)
-                    if result is None:
-                        break
-                    candidate, metrics = result
-                    # 深度可能无法区分朝向，接回相邻有效帧时拒绝超过 90° 的翻转。
-                    turns = (
-                        np.trace(poses[neighbor, obj, :3, :3].T @ candidate[:3, :3])
-                        for neighbor in (left, right) if valid[neighbor, obj] and source_fresh[neighbor]
-                    )
-                    if any(turn < 1 for turn in turns):
-                        break
-                    stop = row_end[row]
-                    span = slice(row, stop)
-                    poses[span, obj] = candidate
-                    valid[span, obj] = True
-                    row_quality = quality[row]
-                    quality[span] = [row_quality[:obj] + (metrics,) + row_quality[obj + 1 :]] * (stop - row)
-                    repaired.setdefault(name, []).append(int(sequence[row]))
-                    seed, seed_ns = candidate, int(times[row])
-        if after == last_anchor:
-            break
+            if any(turn < 1 for turn in turns):
+                break
+            poses[index, obj] = candidate
+            valid[index, obj] = True
+            quality[index][obj] = metrics
+            repaired.append(int(frame.source_sequence))
+            seed, seed_ns = candidate, int(times[index])
     return repaired
 
 
 def annotate_episode(reader, tracker, template, prompts, timing, *, camera, depth, segment_starts,
                      hoi_max_age_s, repair_gaps):
-    """计算逐行标注并记录最终保留的保持来源与修补序列。"""
-    poses, quality, valid = track_episode(
-        reader, tracker, template, prompts, timing, camera=camera, depth=depth,
-    )
-    # read_timing 已校验相机时间为正，且不晚于观测时间。
-    source_fresh = timing["observation_ns"] - timing["camera_ns"] < int(hoi_max_age_s * 1e9)
-    observed = valid.all(axis=1)
-    accepted = dict(zip(template["object_names"], valid.sum(axis=0).tolist(), strict=True))
-    print(f"{reader.path}：直接接受 {observed.sum()}/{len(valid)} 行完整场景；逐物体 {accepted}")
-    provenance: dict = {}
-    if repair_gaps:
-        repaired = repair_short_gaps(
-            reader, tracker, template["object_names"], poses, timing, quality, valid, source_fresh,
-            camera=camera, depth=depth, segment_starts=segment_starts,
+    """每个相机来源只跟踪一次，在控制行上分别核对时效与短时保持。"""
+    from cordvip_geometry import RGBDFrame
+
+    sequence = timing["camera_sequence"]
+    fresh = timing["observation_ns"] - timing["camera_ns"] < int(hoi_max_age_s * 1e9)
+    first = np.r_[True, sequence[1:] != sequence[:-1]]
+    source = np.cumsum(first) - 1
+    times = timing["camera_ns"][first]
+    names = template["object_names"].tolist()
+    poses = np.full((len(times), len(names), 4, 4), np.nan, np.float32)
+    direct = np.zeros(poses.shape[:2], bool)
+    valid = np.zeros_like(direct)
+    quality = []
+    repaired: dict[str, list[int]] = {}
+    segment_starts = set(segment_starts)
+
+    for row, rgb in enumerate(reader.iter_rgb_frames(timing)):
+        if repair_gaps and row in segment_starts:
+            # Raw 以第 0 行开段。即使段首复用上一段的相机帧，也先清空锚点。
+            anchors = [-1] * len(names)
+            gaps: list[list] = [[] for _ in names]
+        if not first[row]:
+            continue
+        index = int(source[row])
+        frame = RGBDFrame.from_camera(
+            camera, {"rgb": rgb, "depth": depth[row], "timestamp_ns": times[index]},
+            source_sequence=sequence[row],
         )
+        scene = tracker.initialize(frame, prompts) if index == 0 else tracker.track(frame)
+        quality.append([scene.quality[name] for name in names])
+        for obj, name in enumerate(names):
+            if name in scene.poses:
+                poses[index, obj] = scene.poses[name]
+                direct[index, obj] = True
+                valid[index, obj] = fresh[row]
+            if not repair_gaps:
+                continue
+            # 仅缓存同段、同物体距上个实测锚点一秒以内的缺帧。各物体共享帧引用。
+            before, gap = anchors[obj], gaps[obj]
+            if before >= 0 and times[index] - times[before] > GAP_WINDOW_NS:
+                gap.clear()
+                anchors[obj] = before = -1
+            if not valid[index, obj]:
+                if before >= 0:
+                    gap.append(frame if fresh[row] else None)
+                continue
+            if gap:
+                fixed = repair_gap(tracker, name, obj, gap, before, index, times, poses, valid, quality)
+                if fixed:
+                    repaired.setdefault(name, []).extend(fixed)
+                gap.clear()
+            anchors[obj] = index
+
+    # 回补不能成为短时保持的新锚点。保留逐行的原始接受情况。
+    observed = direct.all(axis=1)[source]
+    accepted = dict(zip(names, direct[source].sum(axis=0).tolist(), strict=True))
+    print(f"{reader.path}：直接接受 {observed.sum()}/{len(timing)} 行完整场景；逐物体 {accepted}")
+    poses, valid = poses[source], valid[source]
+    row_quality = [tuple(quality[index]) for index in source]
     held_rows = hold_recent_scene(
-        segment_starts, poses, timing, quality, valid, observed, source_fresh, hoi_max_age_s,
+        segment_starts, poses, timing, row_quality, valid, observed, fresh, hoi_max_age_s,
     )
+    provenance: dict = {"short_hold": {"max_age_s": hoi_max_age_s, "held_rows": held_rows}}
     if repair_gaps:
         if held_rows and repaired:
-            retained_rows = source_fresh.copy()
-            retained_rows[list(held_rows)] = False
-            retained_sequences = set(timing["camera_sequence"][retained_rows])
-            # 同一相机序列的重复行可能只在部分行被整场景保持覆盖。
-            for name in tuple(repaired):
-                sequences = [seq for seq in repaired[name] if seq in retained_sequences]
-                if sequences:
-                    repaired[name] = sequences
-                else:
-                    del repaired[name]
+            # 同一序列的重复行可能只在部分行被整场景保持覆盖。
+            fresh[list(held_rows)] = False
+            retained = set(sequence[fresh])
+            repaired = {
+                name: kept for name, seqs in repaired.items()
+                if (kept := [seq for seq in seqs if seq in retained])
+            }
         provenance["offline_backtrack"] = repaired
         print(f"{reader.path}：补回 {sum(map(len, repaired.values()))} 个物体位姿")
-    provenance["short_hold"] = {"max_age_s": hoi_max_age_s, "held_rows": held_rows}
     if held_rows:
         print(f"{reader.path}：短时保持 {len(held_rows)} 行物体点云")
-    return poses, quality, valid, provenance
+    return poses, row_quality, valid, provenance

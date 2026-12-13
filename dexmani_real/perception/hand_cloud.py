@@ -3,8 +3,8 @@
 import numpy as np
 
 from dexmani_real import ASSET_DIR
-from dexmani_real.config.perception import HandCloudConfig
-from dexmani_real.geometry.kinematics import ArmFK, HandFK
+from dexmani_real.config.perception import validate_num_points
+from dexmani_real.geometry.kinematics import HandFK
 from dexmani_real.geometry.sampling import validate_point_segments
 
 HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
@@ -14,7 +14,7 @@ class HandPointCloud:
     """读取 link 局部 XYZ 模板，保留分段及点序。"""
 
     def __init__(self, hand_fk: HandFK, num_points: int):
-        HandCloudConfig(num_points=num_points).validate()
+        validate_num_points(num_points)
         path = HAND_TEMPLATE_DIR / f"hand_{num_points}.npz"
         with np.load(path, allow_pickle=False) as template:
             points = template["points"]
@@ -41,44 +41,3 @@ class HandPointCloud:
             segment += transform[:, None, :3, 3]
             xyz[:, start:end] = segment
         return xyz
-
-
-def hand_geometry(
-    eef_transforms: np.ndarray,
-    hand_qpos: np.ndarray,
-    *,
-    arm_fk: ArmFK,
-    hand_fk: HandFK,
-    hand_cloud: HandPointCloud | None = None,
-    include_fingertips: bool = True,
-) -> dict[str, np.ndarray]:
-    """由 [T,4,4] EEF 与 [T,12] SDK 关节批量生成基座系几何。
-
-    按请求返回 float32 指尖 [T,5,3] 和手部表面点 [T,N,3]；允许 T=0。
-    """
-    if len(eef_transforms) != len(hand_qpos):
-        raise ValueError("eef_transforms and hand_qpos must have the same batch length")
-
-    frame_ids = list(hand_fk.fingertip_frame_ids) if include_fingertips else []
-    tip_count = len(frame_ids)
-    if hand_cloud is not None:
-        frame_ids.extend(hand_cloud.frame_ids)
-    arrays: dict[str, np.ndarray] = {}
-    if not frame_ids:
-        return arrays
-
-    base_from_hand = eef_transforms @ arm_fk.eef_from_handbase
-    placements = np.empty((len(base_from_hand), len(frame_ids), 4, 4), dtype=np.float64)
-    for index, qpos in enumerate(hand_qpos):
-        hand_fk.forward(qpos, frame_ids, out=placements[index])
-
-    if include_fingertips:
-        tip_positions = placements[:, :tip_count, :3, 3]
-        arrays["fingertip_xyz"] = (
-            np.matmul(base_from_hand[:, None, :3, :3], tip_positions[..., None])[..., 0]
-            + base_from_hand[:, None, :3, 3]
-        ).astype(np.float32, copy=False)
-    if hand_cloud is not None:
-        base_from_links = base_from_hand[:, None] @ placements[:, tip_count:]
-        arrays["hand_pointcloud"] = hand_cloud.transform_batch(base_from_links)
-    return arrays

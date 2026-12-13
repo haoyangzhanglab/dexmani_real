@@ -6,7 +6,6 @@ import logging
 import sys
 import termios
 import threading
-from collections import deque
 from typing import Any
 
 from dexmani_real.robot.authority import MotionAuthority
@@ -22,14 +21,6 @@ JOG_KEY_PAIRS = (
 )
 JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
 OPERATION_KEYS = frozenset({"b", "h", "r", "t", "space", "enter", "backspace", "x"})
-TERMINAL_KEY_PRIORITY = (
-    "esc",
-    "q",
-    "d",
-    "s",
-    "c",
-)
-TERMINAL_KEYS = frozenset(TERMINAL_KEY_PRIORITY)
 
 
 def suppress_terminal_echo():
@@ -50,7 +41,7 @@ def restore_terminal_echo(saved):
 
 class Keyboard:
     def __init__(self, motion: MotionAuthority, *, bindings=None, timing=None):
-        self.events: deque[str] = deque()
+        self.events: list[str] = []
         self.accepting_starts = False
         self.held_keys: set[str] = set()
         self.condition = threading.Condition(threading.Lock())
@@ -108,7 +99,7 @@ class Keyboard:
             ):
                 return None
             self.accepting_starts = False
-            self.events = deque(event for event in self.events if event not in OPERATION_KEYS)
+            self.events = [event for event in self.events if event not in OPERATION_KEYS]
             with self.motion.lock:
                 if not self.motion.accepts_operations:
                     return None
@@ -236,8 +227,7 @@ class Keyboard:
         with self.condition:
             if timeout > 0:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
-            events = list(self.events)
-            self.events.clear()
+            events, self.events = self.events, []
             return events, self.motion.stop_signal.is_set()
 
     def check_health(self) -> None:

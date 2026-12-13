@@ -33,6 +33,8 @@ python scripts/export_zarr.py episodes/my_task \
 - `object_pointcloud` 依赖 `hoi.h5`，`hand_pointcloud` 由实测臂手关节生成。省略 `--fields` 时默认选取全部字段，任一输入缺少 `hoi.h5` 时自动排除 `object_pointcloud`。
 - 所选字段的输入损坏或校验失败时，导出会回滚这条 Raw 的所有行，在 `rejected_episodes` 记录原因，并继续处理后续 Raw。特征计算异常、系统 I/O 错误或 Zarr 写入失败会中止整次导出。仅成功完成的导出会发布到目标路径。
 - 用 Zarr 的 `meta/episode_ends` 划分训练轨迹。做模态对照实验时，核对各份导出的 `source_episodes` 和 `source_row_ranges`，确保训练轨迹来自同一批 Raw 和相同行区间。仅导出关节等无需视频的字段时不会检查 RGB。
+- 导出触觉时，若 Raw 缺少 `effective_parameters.tactile_calibration` 对象或该记录损坏，导出会跳过这条 Raw。只需关节和动作时可用 `--fields joint_state action`，不读取触觉校准记录。
+- Zarr 根属性 `source_tactile_calibration` 按 Raw 名称记录最近校准是否成功（`calibrated`）和当前是否扣除偏置（`bias_applied`）。复校失败时旧偏置可能仍生效，单项未知值为 `null`。条件混用会提示并保留数据，做对照时可用 `--exclude` 排除不同条件的示教。触觉值仍按 SDK 读数除以 255。
 - 导出物体点云时，每条 Raw 的标注必须与首条成功导出的 Raw 使用同一份模板。导出会核对物体名称、分段和点序。
 
 ## 检查与真机回放
@@ -44,6 +46,8 @@ python scripts/replay_episode.py /path/to/episode --segment 0
 
 回放按录制的标称频率发送绝对关节目标。多段录制须用从 0 开始的 `--segment` 选段。连接设备前会核对所选段的每一行是否都有完整提交，并报告缺失提交的 Raw 行号或越限关节。开始前，任一臂手关节的实测位置与首行目标相差超过 10° 时，回放会拒绝启动。
 
-**S** 或 **Q** 停止退出，**Esc** 急停。回放完成且确认停稳后，可按 **H** 回位并退出。
+每次提交前、行间等待和末行 0.5 秒驻留期间都会检查臂手反馈。任一反馈过期即请求停止，并结束回放。XHand 后台采样遇到不可恢复错误时，手部进程立即拒绝新请求，通知机械臂停止并上报异常。此时不能再按 **H** 回位。
 
-使用 `--timing-output trace.json` 采集时序后，可运行 `python scripts/tools/analyze_timing.py trace.json` 查看控制周期、邮箱发布到首次伺服调用的延迟和跟踪误差。
+**S** 或 **Q** 停止退出，**Esc** 急停。正常结束或中断时，先请求机械臂停止，随即尝试保持手部位置，再等待臂停稳。保持只使用最近一次写回执之后的实测手姿，必要时限时补读一次。回放完成且确认停稳后，可按 **H** 回位并退出。
+
+回放时加上 `--timing-output trace.json`，可在退出时将目标提交、伺服调用和设备反馈的时序写入新的 JSON 文件。

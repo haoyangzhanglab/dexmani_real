@@ -52,11 +52,13 @@ python scripts/collect_teleop.py --print-config
 python scripts/run_policy.py --print-config
 ```
 
-离线验证 Raw 录制、读取与发布可运行 `python -m pip install -e '.[test]'` 和 `python -m pytest -q tests`，无需连接设备。
-
 真机实验按所用设备安装 xArm Python SDK、XHand 的 `xhand_controller`、RealSense 的 `pyrealsense2` 和 VR SDK。策略部署还需在同一环境安装 `dexmani_policy`，例如从相邻检出运行 `python -m pip install -e ../dexmani_policy`。使用物体跟踪时，另行安装感知后端及模型权重。[VR SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33) · [感知后端安装](third_party/cordvip_geometry/README.md#安装)
 
 用 `--config` 指定可信的实验配置文件，文件应提供 `CONFIG: RealConfig`。XHand 串口模式下，`hand.device_name` 填设备路径。EtherCAT 模式下，将 `hand.comm_type` 设为 `"ethercat"`，`hand.device_name` 填 Linux 网口名。两种模式都用 `hand.device_id` 选择设备。连接诊断可在手部连接空闲时运行 `python scripts/tools/control_xhand.py --config /path/to/experiment.py --read-only`。
+
+XHand 的设备 ID、串口波特率和增益等整数参数使用 Python `int`。`hand.kp` 和 `hand.tor_max` 按 SDK 顺序填写 12 个整数的元组，如 `(100,) * 12`。
+
+加载手部正运动学或碰撞模型时，程序会用独立的 `xhand_right.urdf` 核对组合模型中 12 个关节的父连杆、零位和运动轴。修改 URDF 或 SDK 关节表后，真机运行前仍需对照实物核对关节顺序、方向、零位和额定限位。
 
 `hand.home_qpos_deg` 按 SDK 顺序填写 12 个有限关节角，单位为度。启用 XHand 时，HOME 必须位于配置的操作限位（弧度）内，`hand.home_tolerance_deg` 必须为有限正数。禁用 XHand 时，碰撞模型使用配置的固定 HOME，仍要求它位于硬件额定关节范围内。
 
@@ -68,5 +70,7 @@ python scripts/run_policy.py --print-config
 4. **检查与回放。** 用 `scripts/visualize_episode.py` 检查录制。需要在真机复现动作时，用 `scripts/replay_episode.py` 回放符合起点和目标要求的连续段。[实验数据与回放](docs/data.md)
 
 键盘点动可单独运行 `python scripts/keyboard_jog.py`。**R** 回位，**Q** 退出，**Esc** 急停。
+
+VR 标定和遥操作的语音提示使用 Linux 的 `aplay`（`alsa-utils`）。没有播放器时会打印警告，实验仍可继续。
 
 启用 XHand 时，HOME 在回位目标的容差内确认手部停稳，再用该姿态检查机械臂的回位路径。稳定窗口至少包含 3 次不同查询，从观察到首个合格样本到末次查询起点须满 0.3 秒。CRC 中断或过流告警会打断该窗口。规划或执行期间，手部反馈失效或关节偏离该姿态超过 0.02 rad 时，本次回位会中止并确认停机。

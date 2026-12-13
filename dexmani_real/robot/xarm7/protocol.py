@@ -51,9 +51,7 @@ class HomeRequest:
 
 
 class ArmChannels:
-    def __init__(
-        self, ctx, *, stop_signal, emergency_signal
-    ):
+    def __init__(self, ctx, *, stop_signal, emergency_signal):
         self.stop, self.emergency = stop_signal, emergency_signal
         self.closing, self.sdk_stop_handled, self.ready = (ctx.Event() for _ in range(3))
         self.device_claimed = ctx.Event()  # Owner 已取得排他锁并进入 SDK 启动。
@@ -117,13 +115,14 @@ class ArmChannels:
         finally:
             self.goal_lock.release()
 
-    def read_status(self, *, timeout_s):
+    def read_status(self, *, timeout_s) -> np.ndarray:
         if not self.status_lock.acquire(timeout=timeout_s):
             raise TimeoutError("arm feedback snapshot lock unavailable")
         try:
-            return np.frombuffer(self.status, dtype=ARM_STATE_DTYPE, count=1)[0].copy()
+            snapshot = bytes(self.status)
         finally:
             self.status_lock.release()
+        return np.frombuffer(snapshot, dtype=ARM_STATE_DTYPE)
 
     def publish_status(self, status):
         # 发布竞争不能阻塞 owner 的停止或伺服。

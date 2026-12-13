@@ -27,23 +27,23 @@ from dexmani_real.robot.model import (
 
 
 class RawWriter:
-    def __init__(self, path, *, control_hz):
-        self.path = Path(path)
-        self.control_hz = control_hz
+    def __init__(self, *, control_hz):
+        self.control_hz = float(control_hz)
         self.files = ExitStack()
         self.first_control_ns = None
         self.last_rgb_pts: int | None = None
         self.frame_count = 0
         self.buffered = 0
 
-    def open(self, metadata):
+    def open(self, path: Path, metadata):
         import av
         import h5py
 
-        data = self.files.enter_context(h5py.File(self.path / "data.h5", "w"))
+        self.path = path
+        data = self.files.enter_context(h5py.File(path / "data.h5", "w"))
         self.meta = data.create_group("meta")
-        self.meta.attrs.update(metadata)
         self.meta.attrs.update(
+            metadata,
             termination_reason="recording_incomplete",
             control_hz=self.control_hz,
             **ACTION_SEMANTICS,
@@ -53,7 +53,8 @@ class RawWriter:
             hand_tactile_finger_order=TACTILE_FINGER_ORDER,
             hand_tactile_scale_divisor=XHAND_TACTILE_SCALE_DIVISOR,
         )
-        self.vr_fields = VR_DATASET_SPECS if metadata["collection_source"] in ("teleop", "dagger_intervention") else {}
+        vr = VR_DATASET_SPECS if metadata["collection_source"] in ("teleop", "dagger_intervention") else {}
+        self.vr_fields = {name: name.removeprefix("vr_") for name in vr}
         self.datasets = {
             name: data.create_dataset(
                 name,
@@ -62,7 +63,7 @@ class RawWriter:
                 chunks=(32, *tail_shape),
                 dtype=dtype,
             )
-            for name, (tail_shape, dtype) in (ROBOT_DATASET_SPECS | self.vr_fields).items()
+            for name, (tail_shape, dtype) in (ROBOT_DATASET_SPECS | vr).items()
         }
         timing = data.create_group("timing")
         self.datasets["timing/rows"] = timing.create_dataset(
@@ -91,7 +92,7 @@ class RawWriter:
             name: np.empty((batch_size, *dataset.shape[1:]), dtype=dataset.dtype)
             for name, dataset in self.datasets.items()
         }
-        self.video = self.files.enter_context(av.open(str(self.path / "rgb.mp4"), "w", format="mp4"))
+        self.video = self.files.enter_context(av.open(str(path / "rgb.mp4"), "w", format="mp4"))
         rate = Fraction(str(self.control_hz)).limit_denominator(1_000_000)
         self.stream = self.video.add_stream("libx264", rate=rate)
         self.stream.width, self.stream.height = width, height
@@ -121,8 +122,8 @@ class RawWriter:
         else:
             arrays["action_arm_joint_target"][i] = submitted_command.arm_qpos
             arrays["action_hand_joint_target"][i] = submitted_command.hand_qpos
-        for name in self.vr_fields:
-            arrays[name][i] = row.vr[name.removeprefix("vr_")]
+        for name, key in self.vr_fields.items():
+            arrays[name][i] = row.vr[key]
         arrays["depth"][i] = camera["depth"]
         arrays["timing/rows"][i] = (
             row.observation_timestamp_ns, row.control_timestamp_ns, arm["timestamp_ns"], hand["timestamp_ns"],

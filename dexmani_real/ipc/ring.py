@@ -51,20 +51,16 @@ class SharedRing:
 
     def read(self, *, fields=None) -> tuple[dict, int] | None:
         """返回独立的字段字典及来源序列号；数组只读，字段子集复用已复制的完整快照。"""
-        field_key = self.field_names if fields is None else frozenset(fields)
-        unknown = field_key - self.field_names
-        if unknown:
-            raise ValueError(f"unknown ring fields: {sorted(unknown, key=repr)}")
+        names = self.field_names if fields is None else frozenset(fields)
+        if fields is not None and not names <= self.field_names:
+            raise ValueError(f"unknown ring fields: {sorted(names - self.field_names, key=repr)}")
+        # 只把包含本次所需字段的快照作为缓存命中或复制竞争时的回退。
         snapshot = self._last_snapshot
+        if snapshot is not None and not names <= snapshot[0].keys():
+            snapshot = None
         for _ in range(2):
             sequence = self.latest_sequence
-            if sequence <= 0:
-                break
-            if (
-                snapshot is not None
-                and sequence == snapshot[1]
-                and field_key <= snapshot[0].keys()
-            ):
+            if not sequence or (snapshot is not None and sequence == snapshot[1]):
                 break
             slot = self.slots[sequence % self.capacity]
             marker = 2 * sequence
@@ -72,13 +68,20 @@ class SharedRing:
                 continue
             payload = slot["data"]
             data = {}
-            for name in field_key:
-                value = np.array(payload[name], copy=True)
-                value.flags.writeable = False
-                data[name] = value if value.ndim else value[()]
+            for name in names:
+                value = payload[name]
+                if value.ndim:
+                    value = value.copy()
+                    value.flags.writeable = False
+                elif isinstance(value, np.void):
+                    value = value.copy()  # 结构化标量也可能是共享槽的视图。
+                data[name] = value
             if marker == int(slot["sequence"]):
                 self._last_snapshot = snapshot = (data, sequence)
                 break
-        if snapshot is not None and field_key <= snapshot[0].keys():
-            return {name: snapshot[0][name] for name in field_key}, snapshot[1]
-        return None
+        if snapshot is None:
+            return None
+        data, sequence = snapshot
+        if len(names) == len(data):
+            return data.copy(), sequence
+        return {name: data[name] for name in names}, sequence

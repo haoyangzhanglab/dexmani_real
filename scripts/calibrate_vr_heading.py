@@ -14,11 +14,10 @@ from threading import TIMEOUT_MAX
 
 import numpy as np
 
-from dexmani_real import ASSET_DIR
 from dexmani_real.calibration.vr_heading import estimate_heading, save_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
-from dexmani_real.geometry.pose import forward_from_quat_wxyz
+from dexmani_real.geometry.pose import WXYZ_TO_XYZW
 from dexmani_real.sensor.vr import (
     VRReadDeadline,
     VRReceiveStatus,
@@ -79,6 +78,7 @@ def wait_for_vr_tracking(
 def collect_headings(events, duration_s: float) -> np.ndarray:
     """摆位和采集共用一条连接，按 SDK 的主机接收时刻截取采样窗口。"""
     from hand_tracking_sdk import TransportDisconnectedError
+    from scipy.spatial.transform import Rotation
 
     start_ns = time.monotonic_ns() + int(PREPARE_S * 1e9)
     deadline_ns = start_ns + int(duration_s * 1e9)
@@ -100,7 +100,7 @@ def collect_headings(events, duration_s: float) -> np.ndarray:
             ):
                 quaternion = read_heading(event)
                 if quaternion is not None:
-                    forwards.append(forward_from_quat_wxyz(quaternion))
+                    forwards.append(Rotation.from_quat(quaternion[WXYZ_TO_XYZW]).apply([1, 0, 0]))
     except VRReadDeadline:
         return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
     raise RuntimeError("VR receiver stopped during calibration")
@@ -189,8 +189,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         calibration = estimate_heading(forwards)
+        output_path = save_vr_transform(calibration, args.output or VR_TRANSFORM_PATH)
     except ValueError as exc:
-        print(f"ERROR: invalid heading sample: {exc}")
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(
         f"VR heading: {calibration.theta_deg:.2f}°, {calibration.frames} inliers, "
@@ -201,9 +202,8 @@ def main(argv: list[str] | None = None) -> int:
         f"max={calibration.max_deviation_deg:.2f}°"
     )
 
-    output_path = save_vr_transform(calibration, args.output or VR_TRANSFORM_PATH)
     print(f"\nSaved to: {output_path}", flush=True)
-    play_wav(ASSET_DIR / "audio" / "轴向已标定.wav", timeout_s=5.0)
+    play_wav("轴向已标定.wav")
 
     return 0
 

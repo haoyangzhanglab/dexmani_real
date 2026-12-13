@@ -54,16 +54,13 @@ def action_sequence(config: HandConfig, *, read_only: bool = False) -> list[tupl
     if read_only:
         return []
     home = config.home_qpos_rad
-    targets = {}
+    targets = {"HOME": home, "palm": home}
     for name, degrees in PRESET_QPOS_DEG.items():
         try:
             targets[name] = validate_hand_target(np.deg2rad(degrees), config.qpos_min_rad, config.qpos_max_rad)
         except ValueError as exc:
             raise ValueError(f"{name}: {exc}") from exc
-    return [
-        ("HOME", home), ("fist", targets["fist"]), ("palm", home.copy()),
-        ("V", targets["V"]), ("OK", targets["OK"]), ("HOME", home.copy()),
-    ]
+    return [(name, targets[name].copy()) for name in ("HOME", "fist", "palm", "V", "OK", "HOME")]
 
 
 class XHandDiagnostic(XHandProcess):
@@ -87,10 +84,7 @@ class XHandDiagnostic(XHandProcess):
         software, (code, version), (info_code, fields), hand_type = self.device_info()
         print("\nSDK versions")
         print(f"  Software SDK: {software}")
-        if code == 0:
-            print(f"  Hardware SDK: {version}")
-        else:
-            print(f"  Hardware SDK unavailable (error_code={code})")
+        print(f"  Hardware SDK: {version}" if code == 0 else f"  Hardware SDK unavailable (error_code={code})")
 
         print("\nDevice info")
         if fields is None:
@@ -101,10 +95,7 @@ class XHandDiagnostic(XHandProcess):
         print(f"  hand_id:       {hand_id}")
         print(f"  ev_hand:       {ev_hand}")
         code, value = hand_type
-        if code == 0:
-            print(f"  hand_type:     {value}")
-        else:
-            print(f"  hand_type unavailable (error_code={code})")
+        print(f"  hand_type:     {value}" if code == 0 else f"  hand_type unavailable (error_code={code})")
 
     def read_fresh_state(self, *, action_deadline_ns: int | None = None) -> np.void:
         """等待 owner 的有效周期反馈，沿用反馈和动作中较早的期限。"""
@@ -188,15 +179,12 @@ def print_initial_state(state: np.void, finger_id: int) -> None:
         return
     index = XHAND_TACTILE_SENSOR_FINGER_IDS.index(finger_id)
     aggregate = state["tactile_aggregate"][index]
-    if np.isfinite(aggregate).all():
-        print("  tactile aggregate (SDK / 255):", aggregate.tolist())
-    else:
-        print("  tactile aggregate (SDK / 255): unavailable")
+    print("  tactile aggregate (SDK / 255):", aggregate.tolist() if np.isfinite(aggregate).all() else "unavailable")
     dense = state["tactile_dense"][index]
+    summary = "unavailable"
     if np.isfinite(dense).all():
-        print(f"  tactile dense (SDK / 255): points={len(dense)} max_abs={np.abs(dense).max():.3f}")
-    else:
-        print("  tactile dense (SDK / 255): unavailable")
+        summary = f"points={len(dense)} max_abs={np.abs(dense).max():.3f}"
+    print("  tactile dense (SDK / 255):", summary)
 
 
 def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool) -> int:

@@ -6,7 +6,6 @@ from typing import Any
 
 import numpy as np
 
-from dexmani_real.calibration.table_plane import normalize_table_plane
 from dexmani_real.config.perception import (
     HOI_NUM_POINTS,
     HandCloudConfig,
@@ -149,6 +148,8 @@ def build_raw_point_cloud(
 
 
 class PointCloudProcessor:
+    """入口负责校验点云配置、归一化桌面平面。每台相机只预计算自己的投影参数。"""
+
     def __init__(
         self,
         *,
@@ -158,23 +159,21 @@ class PointCloudProcessor:
         table_plane_abcd: tuple[float, float, float, float] | None,
         config: PointCloudConfig,
     ):
-        bounds = config.validate()
         if T_xarm_base_from_color is None:
             raise ValueError("pointcloud requires camera extrinsics")
         if depth_scale_m is None:
             raise ValueError("pointcloud requires a camera depth scale")
-        if config.remove_table and table_plane_abcd is None:
-            raise ValueError("remove_table=True requires a calibrated table plane")
-
         self.config = config
         self.depth_scale = np.float32(depth_scale_m)
-        self.lower, self.upper = bounds.astype(np.float32)
+        self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
         rays = depth_rays(intrinsics)
         transform = T_xarm_base_from_color
         self.rays_base = (rays @ transform[:3, :3].T).astype(np.float32)
         self.translation = transform[:3, 3].astype(np.float32)
         if config.remove_table:
-            plane_color = transform.T @ normalize_table_plane(table_plane_abcd)
+            if table_plane_abcd is None:
+                raise ValueError("remove_table=True requires a calibrated table plane")
+            plane_color = transform.T @ table_plane_abcd
             self.table_height_per_depth = rays @ plane_color[:3]
             self.table_offset = plane_color[3]
 

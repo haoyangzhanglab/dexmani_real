@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.robot.model import (
     ARM_JOINT_SHAPE,
     HAND_JOINT_SHAPE,
@@ -107,6 +106,14 @@ def rgb_pts(elapsed_ns: int) -> int:
     return (elapsed_ns + 500) // 1000
 
 
+def tactile_calibration_flags(metadata: dict) -> dict[str, bool | None]:
+    """复校失败时仍可能沿用旧偏置，两个状态独立记录，未知保留为 None。"""
+    return {
+        key: metadata[key] if isinstance(metadata.get(key), bool) else None
+        for key in ("calibrated", "bias_applied")
+    }
+
+
 def camera_metadata(camera: CameraSnapshot) -> dict[str, object]:
     color = camera.color
     values: dict[str, object] = {
@@ -127,24 +134,15 @@ def camera_metadata(camera: CameraSnapshot) -> dict[str, object]:
 
 
 def robot_recording_parameters(runtime: RealConfig, *, action_mode: str) -> dict[str, dict[str, object]]:
-    """记录当前动作模式使用的机器人参数。"""
-    parameters = {
-        "arm": {name: getattr(runtime.arm, name) for name in (
-            "ip", "collision_sensitivity", "tcp_load_mass_kg", "tcp_load_cog_mm",
-            "joint_limit_lower", "joint_limit_upper", "max_joint_velocity_deg_per_s",
-            "max_joint_acceleration_deg_per_s2", "max_joint_jerk_deg_per_s3", "servo_hz",
-            "feedback_hz", "feedback_max_age_s", "standstill_position_tolerance_rad",
-            "standstill_velocity_tolerance_rad_s",
-        )},
-        "hand": {name: getattr(runtime.hand, name) for name in (
-            "enabled", "comm_type", "device_name", "device_id", "qpos_min_rad", "qpos_max_rad",
-            "kp", "ki", "kd", "tor_max", "feedback_max_age_s", "crc_retries", "crc_retry_interval_s",
-            "tactile_max_age_s", "tactile_calibration_samples", "tactile_calibration_timeout_s",
-            "tactile_contact_limits", "tactile_residual_limits",
-        )},
-    }
-    if runtime.hand.comm_type == "serial":
-        parameters["hand"]["baudrate"] = runtime.hand.baudrate
+    """归档设备配置和当前动作模式的控制参数，包含试次间使用的 HOME 设置。"""
+    arm, hand = asdict(runtime.arm), asdict(runtime.hand)
+    arm["home_qpos"] = np.asarray(runtime.arm.home_qpos, dtype=float).tolist()
+    arm["homing"] = {name: float(value) for name, value in arm["homing"].items()}
+    hand["home_qpos_deg"] = np.asarray(runtime.hand.home_qpos_deg, dtype=float).tolist()
+    hand["home_tolerance_deg"] = float(runtime.hand.home_tolerance_deg)
+    if runtime.hand.comm_type != "serial":
+        hand.pop("baudrate")
+    parameters = {"arm": arm, "hand": hand}
     if action_mode == "eef":
         parameters["motion"] = asdict(runtime.motion)
         parameters["environment"] = {
@@ -152,10 +150,3 @@ def robot_recording_parameters(runtime: RealConfig, *, action_mode: str) -> dict
             "eef_workspace_tolerance_m": runtime.environment.eef_workspace_tolerance_m,
         }
     return parameters
-
-
-def decode_camera_extrinsic(meta):
-    return validate_rigid_transform(
-        np.asarray(meta["camera_T_xarm_base_from_color"]).reshape(4, 4),
-        label="camera_T_xarm_base_from_color",
-    )

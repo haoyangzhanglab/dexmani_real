@@ -7,10 +7,6 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from dexmani_real.config.deployment import ExecutionConfig
-from dexmani_real.config.validation import (
-    validate_robot_config,
-    validate_xhand_target_rate,
-)
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.robot.commands import COMMAND_LEASE_NS
 from dexmani_real.robot.model import ARM_DOF, HAND_DOF
@@ -26,11 +22,6 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
         raise ValueError("execution.mode must be sync, async or rtc")
     if execution.mode == "rtc" and not info.supports_rtc:
         raise NotImplementedError("Policy does not support RTC")
-
-    if "object_pointcloud" in info.observation_fields:
-        age = execution.hoi_max_age_s
-        if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
-            raise ValueError("hoi_max_age_s requires a finite positive value")
 
     dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
     if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
@@ -50,18 +41,17 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
         )
     prefetch_steps = execution.prefetch_steps
     if prefetch_steps is None:
-        prefetch_steps = (
-            min(action_steps, prediction_steps // 2) if execution.mode == "async" else 1
-        )
-    if execution.mode != "sync" and (
-        type(prefetch_steps) is not int
-        or not 1 <= prefetch_steps <= action_steps
-        or prefetch_steps >= prediction_steps
-    ):
-        raise ValueError(
-            f"{execution.mode} execution.prefetch_steps={prefetch_steps!r} requires an integer "
-            f"in [1, action_steps={action_steps}] and < future_steps={prediction_steps}"
-        )
+        prefetch_steps = min(action_steps, prediction_steps // 2) if execution.mode == "async" else 1
+    if execution.mode != "sync":
+        if prediction_steps < 3:
+            raise ValueError(f"{execution.mode} requires future_steps >= 3 for prediction, execution and handoff")
+        if type(prefetch_steps) is not int or not 1 <= prefetch_steps <= min(action_steps, prediction_steps - 1):
+            raise ValueError(
+                f"{execution.mode} execution.prefetch_steps={prefetch_steps!r} requires an integer "
+                f"in [1, action_steps={action_steps}] and < future_steps={prediction_steps}"
+            )
+        # 预取后，下一段也要留出一步动作和一槽交接。
+        prefetch_steps = min(prefetch_steps, prediction_steps - 2)
     if execution.mode == "rtc":
         cap = execution.rtc_guidance_cap
         if type(cap) not in (int, float) or not math.isfinite(cap) or cap < 0:
@@ -78,14 +68,20 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
     execution = _resolve_execution(info, runtime.execution)
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
-    if "point_cloud" in info.observation_fields:
-        if "object_pointcloud" in info.observation_fields:
+    fields = info.observation_fields
+    if "object_pointcloud" in fields:
+        if "point_cloud" in fields:
             raise ValueError("HOI 与 point_cloud 不支持混合输入")
+        age = execution.hoi_max_age_s
+        if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
+            raise ValueError("hoi_max_age_s requires a finite positive value")
+    elif "point_cloud" in fields:
+        cloud = (info.data_processing or {}).get("point_cloud")
+        if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
+            raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
         runtime.pointcloud.validate()
-    runtime = replace(runtime, execution=execution)
-    validate_robot_config(runtime)
-    validate_xhand_target_rate(1.0 / cast(float, execution.control_dt_s))
-    return runtime
+    runtime.validate_robot(hand_target_hz=1.0 / cast(float, execution.control_dt_s))
+    return replace(runtime, execution=execution)
 
 
 def processing_notes(info: PolicyInfo, actual: dict) -> list[str]:
@@ -106,14 +102,11 @@ def processing_notes(info: PolicyInfo, actual: dict) -> list[str]:
         expected = dict(recorded)
         current = dict(used)
         if field == "point_cloud":
-            # Real 的用户参数在 config 内；模拟数据可直接声明采样点数。
-            config = current.pop("config")
-            current.update(config)
-            trained_config = expected.pop("config", {})
-            if isinstance(trained_config, dict):
-                for key, value in trained_config.items():
-                    expected[key if key in config else f"config.{key}"] = value
-            if not config["remove_table"] or expected.get("remove_table") is False:
+            # Real 导出将用户参数放在 config 内，DexJoCo 直接记录 num_points。
+            for values in (current, expected):
+                if isinstance(values.get("config"), dict):
+                    values.update(values.pop("config"))
+            if not current["remove_table"] or expected.get("remove_table") is False:
                 for key in ("table_margin_m", "table_plane_abcd"):
                     current.pop(key, None)
                     expected.pop(key, None)

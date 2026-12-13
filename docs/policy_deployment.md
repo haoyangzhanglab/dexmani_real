@@ -28,10 +28,16 @@ python scripts/run_policy.py /path/to/checkpoints/latest.pt \
 | `async` | 提前请求下一段，按采样以来经过的控制步对齐动作。 |
 | `rtc` | 提前请求下一段时提供剩余动作前缀，交接时按已提交的动作数对齐。 |
 
-Async 和 RTC 可通过 `execution.prefetch_steps` 调整预取步数。物体点云缺失或过期，或 XHand 读取出现 CRC 错误、仍在等待新反馈时，系统暂停策略动作并请求保持，恢复后从新观测重新推理。关节反馈过期、场景点云失效或预测超出截止时间会结束本轮。录制期间 Raw 相机来源失效也会结束本轮，并在 `recording_truncated_reason` 中记录原因。
+三种模式下，新动作都须在上一条机械臂目标到期前完成提交，进入或刷新 HOLD、人工接管和恢复策略时也一样。清空预测或收到新预测都不会延长旧目标的有效期。若读取反馈、动作映射或 IK 期间旧目标已到期，系统停止本轮。
+
+Async 和 RTC 要求模型至少预测 3 步。`execution.action_steps` 是执行步数上限，`execution.prefetch_steps` 是预取步数上限，实际预取最多为 `future_steps - 2`。调度器按预测剩余时间缩短执行段，预留最后一个完整控制周期用于交接。若错过交接时旧目标仍有效且推理未超时，系统请求保持并从新观测重新预测。
+
+物体点云缺失或过期，或 XHand 读取出现 CRC 错误、仍在等待新反馈时，系统暂停策略动作并请求保持，恢复后从新观测重新推理。关节反馈过期、场景点云失效或预测已无可执行时间会结束本轮。录制期间 Raw 相机来源失效也会结束本轮，并在 `recording_truncated_reason` 中记录原因。
 
 ## 评测口径
 
+- 在 `run_config.yaml` 中，`declared_execution` 保存实验声明，`effective_parameters.execution` 保存结合检查点解析后的执行参数。`training_processing` 和 `actual_processing` 分别保存训练与现场的处理设置。
+- 触觉策略每轮开始前会核对校准条件。与检查点不符、来源混合或缺少记录时会提示，仍允许运行。做触觉对照时，待命状态下确认五指无接触再按 **T** 校准。使用触觉策略或录制 Raw 时，`session_result.json` 的 `episodes[].tactile_calibration` 记录[当轮校准状态](data.md#导出训练数据)。
 - `session_result.json` 中的 `episodes` 保留每次尝试。按 `started_utc` 非空统计实际轮数。准备失败或取消不占轮数，进入控制后即使尚未提交动作、按 **D** 丢弃录制或提前终止，也占一轮。
 - 每轮从获准控制开始计时。准备、预热和录制收尾不计时，等待首个预测、暂停保持和人工干预都计时。`duration_complete` 只表示用完时限。试次结束原因记录在 `episodes[].termination_reason` 和 `termination_details` 中，任务成功需按实验标准另行判定。
 - 对照实验应固定录制设置和执行模式。开启 Raw 会增加负载。每个连续段从首次完整提交起记录。段内若某一拍没有新提交，仍保留观测，动作字段记为 NaN。检查录制时同时查看 `raw.status`、`raw.path` 和 `raw.error`，已发布目录也可能有收尾异常。[Raw 录制](data.md#raw-录制)

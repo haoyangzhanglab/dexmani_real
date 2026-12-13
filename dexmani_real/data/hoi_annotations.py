@@ -3,42 +3,33 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.config.perception import HOI_NUM_POINTS
-from dexmani_real.data.raw import (
-    CAMERA_TIMING_DTYPE,
-    CAMERA_TIMING_FIELDS,
-    RawDataError,
-)
+from dexmani_real.data.raw import CAMERA_TIMING_DTYPE, RawDataError
 from dexmani_real.geometry.pose import ROTATION_ATOL, validate_rigid_transform
 from dexmani_real.perception.hoi import transform_task_points, validate_task_template
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import atomic_file
 
 
 def write_hoi(
     path,
-    template,
-    poses,
-    base_from_camera,
+    template: dict[str, np.ndarray],
+    poses: np.ndarray,
+    base_from_camera: np.ndarray,
     *,
     camera_timing,
     quality,
     tracking_config,
-    object_valid,
+    object_valid: np.ndarray,
     overwrite=False,
 ) -> None:
-    """原子发布与 Raw 相机帧对齐的 HOI 标注。"""
+    """模板和外参由 load_task_template 和 RawReader 校验，这里核对新生成的标注并原子发布。"""
     import h5py
 
-    template = {key: np.asarray(value) for key, value in template.items()}
-    validate_task_template(template)
-    base_from_camera = validate_rigid_transform(base_from_camera, label="HOI base_from_camera")
     poses = np.array(poses, dtype=np.float32, copy=True)
     frames = len(poses)
     if camera_timing.shape != (frames,) or camera_timing.dtype != CAMERA_TIMING_DTYPE:
@@ -47,7 +38,6 @@ def write_hoi(
     expected = (frames, objects)
     if poses.shape != (*expected, 4, 4):
         raise ValueError("HOI pose shape mismatch")
-    object_valid = np.asarray(object_valid)
     if object_valid.shape != expected or object_valid.dtype != bool:
         raise ValueError("HOI validity shape/dtype mismatch")
     if not np.isfinite(poses[object_valid]).all():
@@ -56,45 +46,35 @@ def write_hoi(
     valid = object_valid.all(axis=1)
     if frames == 0 or len(quality) != frames or any(len(row) != objects for row in quality):
         raise ValueError("HOI quality shape does not match poses/template")
-    path = Path(path)
-    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
-    try:
-        os.close(fd)
-        with h5py.File(temporary, "w") as data:
-            data.attrs["tracking_config"] = json.dumps(tracking_config)
-            data.create_dataset("object_pose_camera", data=poses)
-            data.create_dataset("object_valid", data=object_valid)
-            data.create_dataset("base_from_camera", data=base_from_camera)
-            data.create_dataset("camera_timing", data=camera_timing)
-            saved_template = data.create_group("template")
-            for key, value in template.items():
-                if value.dtype.kind == "U":
-                    value = value.astype(h5py.string_dtype("utf-8"))
-                saved_template.create_dataset(key, data=value)
-            quality_group = data.create_group("quality")
-            for key in sorted({key for row in quality for obj in row for key in obj}):
-                values = np.array(
-                    [[obj.get(key, np.nan) for obj in row] for row in quality], dtype=float
-                )
-                quality_group.create_dataset(key, data=values)
-            cloud = data.create_dataset(
-                "object_pointcloud", (frames, HOI_NUM_POINTS, 3), dtype="f4",
-                chunks=(1, HOI_NUM_POINTS, 3),
+    with atomic_file(Path(path), "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
+        data.attrs["tracking_config"] = json.dumps(tracking_config)
+        data.create_dataset("object_pose_camera", data=poses)
+        data.create_dataset("object_valid", data=object_valid)
+        data.create_dataset("base_from_camera", data=base_from_camera)
+        data.create_dataset("camera_timing", data=camera_timing)
+        saved_template = data.create_group("template")
+        for key, value in template.items():
+            if value.dtype.kind == "U":
+                value = value.astype(h5py.string_dtype("utf-8"))
+            saved_template.create_dataset(key, data=value)
+        quality_group = data.create_group("quality")
+        for key in sorted({key for row in quality for obj in row for key in obj}):
+            values = np.array(
+                [[obj.get(key, np.nan) for obj in row] for row in quality], dtype=float
             )
-            for start in range(0, frames, 128):
-                selected = valid[start : start + 128]
-                points = np.zeros((len(selected), HOI_NUM_POINTS, 3), np.float32)
-                if selected.any():
-                    points[selected] = transform_task_points(
-                        template, poses[start : start + 128][selected], base_from_camera
-                    )
-                cloud[start : start + 128] = points
-        if overwrite:
-            os.replace(temporary, path)
-        else:
-            publish(temporary, path)
-    finally:
-        Path(temporary).unlink(missing_ok=True)
+            quality_group.create_dataset(key, data=values)
+        cloud = data.create_dataset(
+            "object_pointcloud", (frames, HOI_NUM_POINTS, 3), dtype="f4",
+            chunks=(1, HOI_NUM_POINTS, 3),
+        )
+        for start in range(0, frames, 128):
+            selected = valid[start : start + 128]
+            points = np.zeros((len(selected), HOI_NUM_POINTS, 3), np.float32)
+            if selected.any():
+                points[selected] = transform_task_points(
+                    template, poses[start : start + 128][selected], base_from_camera
+                )
+            cloud[start : start + 128] = points
 
 
 @contextmanager
@@ -142,6 +122,6 @@ def open_hoi_file(path: Path, raw_timing, base_from_camera):
         timing = annotations.get("camera_timing")
         if not isinstance(timing, h5py.Dataset) or timing.shape != raw_timing.shape or timing.dtype != CAMERA_TIMING_DTYPE:
             raise RawDataError(f"{path}: missing or invalid HOI camera_timing; re-annotate with --overwrite")
-        if not np.array_equal(timing[:], raw_timing.fields(CAMERA_TIMING_FIELDS)[:]):
+        if not np.array_equal(timing[:], raw_timing):
             raise RawDataError(f"{path}: HOI camera_timing differs from Raw; re-annotate with --overwrite")
         yield annotations, template

@@ -98,10 +98,10 @@ class ArmConfig:
             if not isfinite(value) or value <= 0:
                 raise ValueError("arm standstill thresholds must be finite and positive")
         speed = self.max_joint_velocity_rad_per_s
-        if not isfinite(speed) or not 0.0001 <= speed <= pi:
+        if not 0.0001 <= speed <= pi:
             raise ValueError("max_joint_velocity_deg_per_s must convert to [0.0001, π] rad/s")
         max_acc_rad = self.max_joint_acceleration_rad_per_s2
-        if not isfinite(max_acc_rad) or not 0.01 <= max_acc_rad <= 20.0:
+        if not 0.01 <= max_acc_rad <= 20.0:
             raise ValueError(
                 f"max_joint_acceleration_deg_per_s2={self.max_joint_acceleration_deg_per_s2} "
                 f"resolves to {max_acc_rad} rad/s², outside the SDK command range [0.01, 20]"

@@ -34,7 +34,7 @@ def publish(src: str | Path, dst: str | Path) -> Path:
 
 @contextmanager
 def atomic_file(
-    target: Path, mode: Literal["w", "wb"], *, overwrite: bool, check_abort: Callable[[], None] | None = None,
+    target: Path, mode: Literal["w", "wb", "w+b"], *, overwrite: bool, check_abort: Callable[[], None] | None = None,
 ) -> Iterator[IO]:
     """先写同目录临时文件，正常关闭后再按覆盖策略发布。"""
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)

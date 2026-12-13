@@ -26,7 +26,6 @@ from dexmani_real.robot.model import (
     HAND_JOINT_SHAPE,
     HAND_TACTILE_FORCE_SHAPE,
     HAND_TACTILE_SUM_SHAPE,
-    TACTILE_AXIS_COUNT,
     XHAND_RATED_QPOS_MAX_RAD,
     XHAND_RATED_QPOS_MIN_RAD,
     XHAND_SDK_JOINT_NAMES,
@@ -65,20 +64,7 @@ TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
 
 
-def _valid_tactile_modalities(code: int) -> tuple[bool, bool]:
-    """根据指尖板状态判断合力和分布力是否可用。"""
-    if code in (0, OVERCURRENT_WARNING_CODE, 202):
-        return True, True
-    if code == 200:
-        return False, True
-    if code == 201:
-        return True, False
-    return False, False
-
-
-def _parse_joints(
-    state: Any,
-) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
+def _parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
     qpos = np.full(HAND_JOINT_SHAPE, np.nan, dtype=np.float64)
     joints = {}
     overcurrent_joint_mask = np.zeros(HAND_JOINT_SHAPE, dtype=bool)
@@ -106,19 +92,28 @@ def _parse_joints(
     return validate_hand_qpos(qpos), joints, overcurrent_joint_mask
 
 
-def _parse_tactile(sensors, allowed: np.ndarray, *, dense: bool) -> tuple[np.ndarray | None, np.ndarray]:
-    shape = HAND_TACTILE_FORCE_SHAPE if dense else HAND_TACTILE_SUM_SHAPE
-    expected = shape[1:] if dense else (1, TACTILE_AXIS_COUNT)
-    values = np.full(shape, np.nan, dtype=np.float32)
+def _parse_tactile(sensors, tip_codes, summary_code, *, dense: bool) -> tuple[np.ndarray | None, np.ndarray]:
+    # 200 缺合力，201 缺分布力，202 只缺温度。保留未受影响的模态。
+    usable = (0, OVERCURRENT_WARNING_CODE, 202, 200 if dense else 201)
     valid = np.zeros(HAND_FINGER_COUNT, dtype=bool)
-    for index in np.flatnonzero(allowed):
+    # 汇总告警未定位到具体手指时，整种受影响模态不可用。
+    if summary_code not in usable and summary_code not in tip_codes:
+        return None, valid
+    shape = HAND_TACTILE_FORCE_SHAPE if dense else HAND_TACTILE_SUM_SHAPE
+    values = np.full(shape, np.nan, dtype=np.float32)
+    for index, code in enumerate(tip_codes):
+        if code not in usable:
+            continue
         try:
             sensor = sensors[index]
-            points = sensor.raw_force if dense else (sensor.calc_force,)
             with np.errstate(over="ignore", invalid="ignore"):
-                xyz = np.asarray([(p.fx, p.fy, p.fz) for p in points], dtype=np.float32)
-            if xyz.shape == expected and np.isfinite(xyz).all():
-                values[index] = xyz if dense else xyz[0]
+                if dense:
+                    xyz = np.asarray([(p.fx, p.fy, p.fz) for p in sensor.raw_force], dtype=np.float32)
+                else:
+                    p = sensor.calc_force
+                    xyz = np.asarray((p.fx, p.fy, p.fz), dtype=np.float32)
+            if xyz.shape == shape[1:] and np.isfinite(xyz).all():
+                values[index] = xyz
                 valid[index] = True
         except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
             # 只丢弃该指的该种触觉载荷。
@@ -330,7 +325,7 @@ class XHand:
             time.sleep(min(TACTILE_CALIBRATION_INTERVAL_NS, deadline_ns - now_ns) / 1e9)
         return None
 
-    def calibrate_tactile(self, *, no_contact: bool, cancel_requested) -> bool:
+    def calibrate_tactile(self, *, cancel_requested) -> bool:
         """在操作者确认无接触后复位五指，原始 SDK 样本以均值校正。"""
         def fail(issue):
             self._tactile_calibration_issue = issue
@@ -338,8 +333,6 @@ class XHand:
             return False
 
         self._tactile_calibration_issue = "calibration incomplete"
-        if no_contact is not True:
-            return fail("operator must confirm no contact")
         timeout_ns = int(self.cfg.tactile_calibration_timeout_s * 1e9)
         sample_count = self.cfg.tactile_calibration_samples + 1  # 含独立验证样本。
         min_timeout_ns = sample_count * TACTILE_CALIBRATION_INTERVAL_NS
@@ -396,10 +389,9 @@ class XHand:
         bias = self._tactile_bias if self._tactile_bias_applied else None
         if state is not None and bias is not None:
             for name, offset in zip(TACTILE_CHANNELS, bias):
-                field = f"tactile_{name}"
-                values = getattr(state, field)
+                values = getattr(state, f"tactile_{name}")
                 if values is not None:
-                    setattr(state, field, values - offset)
+                    values -= offset  # 每次解析独立分配，未写入逐指缓存。
         return state
 
     def _read_state(
@@ -461,15 +453,11 @@ class XHand:
             except (AttributeError, TypeError, ValueError, OverflowError):
                 tip_code = -1
             tip_codes.append(TACTILE_BOARD_CODES.get(tip_code, tip_code))
-        allowed = np.array([_valid_tactile_modalities(tip_code) for tip_code in tip_codes])
-        # 汇总告警已有明确的坏指时，保留其余手指。无逐指定位时废弃受影响的模态。
-        if summary_code not in tip_codes:
-            allowed &= _valid_tactile_modalities(summary_code)
         sensors = getattr(raw_state, "sensor_data", ())
-        for index, name in enumerate(TACTILE_CHANNELS):
+        for name in TACTILE_CHANNELS:
             if name not in tactile_channels:
                 continue
-            values, valid = _parse_tactile(sensors, allowed[:, index], dense=name == "dense")
+            values, valid = _parse_tactile(sensors, tip_codes, summary_code, dense=name == "dense")
             if not valid.all():
                 self.warn_limited(name, "XHand tactile %s unavailable for finger indices %s (SDK code=%s)",
                                   name, np.flatnonzero(~valid).tolist(), code)
@@ -565,10 +553,10 @@ class XHand:
         for index, (joint, position) in enumerate(zip(joints, qpos, strict=True)):
             joint.id = index
             joint.position = float(position)
-            joint.kp = int(self.cfg.kp[index])
-            joint.ki = int(self.cfg.ki)
-            joint.kd = int(self.cfg.kd)
-            joint.tor_max = int(self.cfg.tor_max[index])
+            joint.kp = self.cfg.kp[index]
+            joint.ki = self.cfg.ki
+            joint.kd = self.cfg.kd
+            joint.tor_max = self.cfg.tor_max[index]
             joint.mode = POSITION_MODE
             joint.res0 = 0
             joint.res1 = 0

@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.perception import HandCloudConfig
+from dexmani_real.config.perception import HandCloudConfig, validate_num_points
 from dexmani_real.geometry.sampling import (
     allocate_surface_counts,
     sample_surface_points,
@@ -26,7 +26,7 @@ def generate_hand_template(
 ) -> Path:
     import trimesh
 
-    HandCloudConfig(num_points=num_points).validate()
+    validate_num_points(num_points)
     path = output_dir / f"hand_{num_points}.npz"
     if path.exists() and not overwrite:
         raise FileExistsError(f"Hand template already exists: {path}; use --overwrite to regenerate")

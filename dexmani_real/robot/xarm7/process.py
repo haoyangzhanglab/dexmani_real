@@ -4,8 +4,9 @@ import logging
 import multiprocessing as mp
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from multiprocessing.process import BaseProcess
 
+from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.xarm7.protocol import (
     EXECUTOR_TIMEOUT_S,
@@ -17,24 +18,13 @@ from dexmani_real.robot.xarm7.protocol import (
 )
 from dexmani_real.utils.timing import sample_is_fresh
 
-if TYPE_CHECKING:
-    from multiprocessing.process import BaseProcess
-
-    from dexmani_real.robot.authority import MotionAuthority
-
 logger = logging.getLogger(__name__)
 
 STOP_REPLY_GRACE_S = 0.05
 
 
 class ArmProcess:
-    def __init__(
-        self,
-        cfg,
-        *,
-        motion: "MotionAuthority",
-        timing=None,
-    ):
+    def __init__(self, cfg, *, motion: MotionAuthority, timing=None):
         self.motion = motion
         self.cfg = cfg
         self.timing = timing
@@ -167,10 +157,7 @@ class ArmProcess:
         self.check_error()
         if not self.is_connected:
             raise RuntimeError("arm unavailable for feedback snapshot")
-        status = self.io.read_status(timeout_s=self.cfg.feedback_max_age_s)
-        frame = status.reshape(1)
-        frame.flags.writeable = False
-        return frame
+        return self.io.read_status(timeout_s=self.cfg.feedback_max_age_s)
 
     def submit(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
         self.check_error()
@@ -184,9 +171,10 @@ class ArmProcess:
         if not self.is_connected:
             raise RuntimeError("arm unavailable for lifecycle operation")
         self.io.stop.set()
-        self._wait_for_sdk_stop(deadline_ns=min(
-            time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9), deadline_ns,
-        ))
+        self._wait_for_stop_event(
+            self.io.sdk_stop_handled, "arm SDK stop",
+            deadline_ns=min(time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9), deadline_ns),
+        )
         self.io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9)))
         with self.motion.lock:
             self.check_error()
@@ -302,7 +290,7 @@ class ArmProcess:
             cancel_epoch=cancel_epoch,
         )
 
-    def _wait_for_stop_event(self, event, *, deadline_ns, stage, service=None) -> None:
+    def _wait_for_stop_event(self, event, stage, *, deadline_ns, service=None) -> None:
         while not event.is_set():
             if self.process is None or not self.process.is_alive():
                 if event.is_set():
@@ -314,18 +302,14 @@ class ArmProcess:
             if remaining_ns <= 0:
                 raise TimeoutError(f"{stage} unresolved: owner reply timed out")
             event.wait(min(0.005 if service is not None else 0.05, remaining_ns / 1e9))
-
-    def _wait_for_sdk_stop(self, *, deadline_ns) -> None:
-        self._wait_for_stop_event(
-            self.io.sdk_stop_handled, deadline_ns=deadline_ns, stage="arm SDK stop",
-        )
         self._check_stop_result()
 
     def wait_physical_stop(self, *, service=None) -> None:
         """等待 SDK 停止和实测停稳，独立于此前的运动故障。"""
         if not self.io.stop.is_set():
             raise OperationCancelled("arm stop was not requested")
-        self._wait_for_sdk_stop(
+        self._wait_for_stop_event(
+            self.io.sdk_stop_handled, "arm SDK stop",
             deadline_ns=time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9),
         )
 
@@ -351,10 +335,8 @@ class ArmProcess:
                 self.io.closing.set()
                 raise
         self._wait_for_stop_event(
-            self.io.stop_observed, deadline_ns=reply_deadline_ns,
-            stage="arm physical stop", service=service,
+            self.io.stop_observed, "arm physical stop", deadline_ns=reply_deadline_ns, service=service,
         )
-        self._check_stop_result()
         if not self._has_fresh_stop_observation:
             raise RobotError("arm physical stop unconfirmed: observation unavailable or stale")
 

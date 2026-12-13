@@ -42,6 +42,15 @@ class RealConfig:
     environment: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     hoi_tracking: HOITrackingConfig = field(default_factory=HOITrackingConfig)
 
+    def validate_robot(self, *, hand_target_hz: float | None = None) -> None:
+        """连接前检查设备和 HOME 环境。仅连续下发手部目标的模式传入频率。"""
+        self.arm.validate()
+        self.hand.validate()
+        for box in self.environment.static_boxes:
+            box.validate()
+        if self.hand.enabled and hand_target_hz is not None and hand_target_hz > 83:
+            raise ValueError("XHand targets exceed the documented 83 Hz upper bound")
+
 
 def load_config(path: str | Path | None = None) -> RealConfig:
     """省略路径使用默认值；实验文件直接导出 CONFIG，不连接设备或读取标定。"""

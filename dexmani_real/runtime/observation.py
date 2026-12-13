@@ -82,14 +82,17 @@ def read_observation(
             }
     elif needs.camera_fields:
         camera = read_camera_frame(channels, fields=camera_fields)
-    vr_result = channels.vr_ring.read() if needs.vr else None
+    vr = None
+    if needs.vr and (packet := channels.vr_ring.read()) is not None:
+        vr, sequence = packet
+        vr["sequence_id"] = sequence
     observed_ns = time.monotonic_ns()
     hand = expire_tactile(state.hand, max_age_s=robot.hand_config.tactile_max_age_s, now_ns=observed_ns)
     return Observation(
         arm=state.arm,
         hand=hand,
         camera=camera,
-        vr=dict(vr_result[0], sequence_id=vr_result[1]) if vr_result is not None else None,
+        vr=vr,
         pointcloud_valid=valid,
         point_cloud=cloud,
         observation_timestamp_ns=observed_ns,

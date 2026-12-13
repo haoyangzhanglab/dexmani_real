@@ -80,16 +80,6 @@ class HandConfig:
     crc_retry_interval_s: float = 0.05
     home_tolerance_deg: float = 5.0
 
-    def __post_init__(self) -> None:
-        # SDK 参数和实验归档共用 Python 整数。NumPy 的 timedelta64 也继承 np.integer。
-        def native_int(value):
-            return int(value) if isinstance(value, np.integer) and value.dtype.kind in "iu" else value
-
-        for name in ("baudrate", "device_id", "ki", "kd"):
-            object.__setattr__(self, name, native_int(getattr(self, name)))
-        for name in ("kp", "tor_max"):
-            object.__setattr__(self, name, tuple(map(native_int, getattr(self, name))))
-
     def validate(self) -> None:
         if not self.enabled:
             # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
@@ -105,11 +95,7 @@ class HandConfig:
                     "hand device_name for EtherCAT must be an interface name, not a device path; "
                     "set hand.device_name to the interface name or null for discovery"
                 )
-        if (
-            not isinstance(self.device_id, int)
-            or isinstance(self.device_id, bool)
-            or not 0 <= self.device_id <= 255
-        ):
+        if type(self.device_id) is not int or not 0 <= self.device_id <= 255:
             raise ValueError("hand device_id must be an integer in [0, 255]")
 
         integer_fields = [("ki", 0), ("kd", 0)]
@@ -117,7 +103,7 @@ class HandConfig:
             integer_fields.append(("baudrate", 1))
         for name, minimum in integer_fields:
             value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+            if type(value) is not int or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")
         bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad))
         if bounds.shape != (2, HAND_DOF) or bounds.dtype.kind not in "iuf" or not np.isfinite(bounds).all():
@@ -127,18 +113,14 @@ class HandConfig:
             raise ValueError("hand command limits must have lower < upper")
         if np.any(lower < XHAND_RATED_QPOS_MIN_RAD) or np.any(upper > XHAND_RATED_QPOS_MAX_RAD):
             raise ValueError("hand command limits exceed the rated device envelope")
-        if len(self.kp) != HAND_DOF or any(
-            not isinstance(value, int) or isinstance(value, bool) or value <= 0
-            for value in self.kp
+        if type(self.kp) is not tuple or len(self.kp) != HAND_DOF or any(
+            type(value) is not int or value <= 0 for value in self.kp
         ):
-            raise ValueError("hand kp must contain twelve positive integer gains")
-        if len(self.tor_max) != HAND_DOF or any(
-            not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 400
-            for value in self.tor_max
+            raise ValueError("hand kp must be a tuple of twelve positive Python integers")
+        if type(self.tor_max) is not tuple or len(self.tor_max) != HAND_DOF or any(
+            type(value) is not int or not 0 <= value <= 400 for value in self.tor_max
         ):
-            raise ValueError(
-                "hand tor_max must contain twelve integers in [0, 400] (Mode 3 output scale)"
-            )
+            raise ValueError("hand tor_max must be a tuple of twelve Python integers in [0, 400]")
         if not isfinite(self.feedback_max_age_s) or int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= 2:

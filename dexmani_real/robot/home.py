@@ -21,10 +21,6 @@ from dexmani_real.robot.model import (
     arm_reference_from_feedback,
 )
 from dexmani_real.robot.xarm7.protocol import HOME_POSITION_TOLERANCE_RAD
-from dexmani_real.robot.xarm7.trajectory import (
-    calculate_home_trajectory,
-    validate_extrema,
-)
 from dexmani_real.robot.xhand.driver import (
     OVERCURRENT_BOARD_CODE,
     OVERCURRENT_WARNING_CODE,
@@ -53,6 +49,11 @@ class HomePathRejected(ValueError):
 
 def _plan_home(cfg, q, v, hand_q, collision, check):
     """规划回零轨迹，并按位移上限沿同一曲线采样检查碰撞。"""
+    from dexmani_real.robot.xarm7.trajectory import (
+        calculate_home_trajectory,
+        validate_extrema,
+    )
+
     check()
     max_speed = cfg.home_speed_rad_per_s
     if np.any(np.abs(v) > max_speed):
@@ -179,9 +180,8 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
     cfg, hand_cfg = robot.arm_config, robot.hand_config
     hand_enabled = hand_cfg.enabled
 
-    # 等待机械臂停稳时刷新反馈，随后直接发送 XHand HOME 目标。
     try:
-        robot.stop(hold_hand=False, service=robot.service_feedback if hand_enabled else None)
+        robot.stop(before_home=True)
     except Exception as exc:
         raise RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
     try:

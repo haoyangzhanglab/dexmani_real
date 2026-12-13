@@ -1,7 +1,6 @@
 """Command-line options shared by policy evaluation and DAgger recording."""
 
 import argparse
-import math
 import os
 from pathlib import Path
 from pprint import pprint
@@ -11,6 +10,7 @@ from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
     DEFAULT_NUM_EPISODES,
     POLICY_RUNTIME_SECTIONS,
+    resolve_budget,
 )
 
 
@@ -29,19 +29,11 @@ def nonnegative_int(raw: str) -> int:
 
 
 def duration_budget(raw: str) -> float | None:
-    if raw.lower() == "none":
-        return None
-    try:
-        seconds = float(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError("expected a duration in seconds or 'none'") from exc
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise argparse.ArgumentTypeError("duration must be finite and positive, or 'none'")
-    return seconds
+    return None if raw.lower() == "none" else float(raw)
 
 
 def build_mode_parser(mode: str) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(add_help=False)
+    parser = argparse.ArgumentParser()
     experiment = parser.add_argument_group("Experiment")
     experiment.add_argument(
         "policy", metavar="POLICY", nargs="?",
@@ -50,7 +42,7 @@ def build_mode_parser(mode: str) -> argparse.ArgumentParser:
     )
     experiment.add_argument("--config", type=Path, help="Trusted Python file executed to load CONFIG (RealConfig).")
     experiment.add_argument(
-        "--num-episodes", type=positive_int, default=DEFAULT_NUM_EPISODES, metavar="N",
+        "--num-episodes", type=int, default=DEFAULT_NUM_EPISODES, metavar="N",
         help="Count episodes from control admission, including discarded runs (default %(default)s).",
     )
     experiment.add_argument(
@@ -82,7 +74,6 @@ def build_mode_parser(mode: str) -> argparse.ArgumentParser:
 
     diagnostics = parser.add_argument_group("Diagnostics")
     diagnostics.add_argument("--print-config", action="store_true", help="Print the declared configuration and exit.")
-    diagnostics.add_argument("-h", "--help", action="help", help="Show this help and exit.")
 
     if mode == "eval":
         parser.description = "Evaluate a policy. Results go to the terminal unless --output or --record-raw is set."
@@ -105,20 +96,26 @@ def run_mode(mode: str, argv: list[str] | None = None) -> int:
     if options["policy"] is None and not print_config:
         parser.error("POLICY is required unless --print-config is used")
 
-    from dexmani_real.config.real import load_config
+    config = options.pop("config")
+    try:
+        if print_config:
+            from dexmani_real.config.real import load_config
 
-    runtime = load_config(options.pop("config"))
-    if print_config:
-        sections = (
-            (*POLICY_RUNTIME_SECTIONS, "teleop", "vr", "hand_retargeting")
-            if mode == "dagger" else POLICY_RUNTIME_SECTIONS
-        )
-        pprint({name: getattr(runtime, name) for name in sections}, sort_dicts=False)
-        return 0
+            resolve_budget(options["num_episodes"], options["max_duration_s"])
+            runtime = load_config(config)
+            sections = (
+                (*POLICY_RUNTIME_SECTIONS, "teleop", "vr", "hand_retargeting")
+                if mode == "dagger" else POLICY_RUNTIME_SECTIONS
+            )
+            pprint({name: getattr(runtime, name) for name in sections}, sort_dicts=False)
+            return 0
 
-    from dexmani_real.deployment.session import PolicySession
+        from dexmani_real.deployment.session import PolicySession
 
-    return PolicySession(runtime, **options).run()
+        session = PolicySession(config, **options)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return session.run()
 
 
 def entrypoint(mode: str):

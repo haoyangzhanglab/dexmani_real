@@ -7,66 +7,37 @@ python scripts/export_zarr.py episodes/pick_place_toy --fields point_cloud actio
 from __future__ import annotations
 
 import argparse
-import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path
 
 from dexmani_real.calibration.table_plane import load_table_plane
 from dexmani_real.config.real import load_config
-from dexmani_real.data.export import (
-    FIELD_INPUTS,
-    ExportConfig,
-    export_zarr,
-)
+from dexmani_real.data.export import FIELD_INPUTS, ExportConfig, export_zarr
+from dexmani_real.utils.log import configure_logging
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Export published Raw episodes of one task to canonical Zarr. "
-            "Export native segments; reject damaged whole Raw and continue."
-        )
-    )
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="按连续段导出 Zarr。输入损坏时跳过整条 Raw，继续处理其余示教。")
+    parser.add_argument("input_root", type=Path, help="包含 episode_* 的任务目录或单条 Raw 目录。")
     parser.add_argument(
-        "input_root",
-        type=Path,
-        metavar="INPUT_ROOT",
-        help="One Raw task directory containing episode_* subdirectories, or one episode directory.",
+        "--output", type=Path,
+        help="新输出路径，默认 datasets/<任务目录名>.zarr，单条 Raw 取父目录名。task_name 来自 Raw。",
     )
+    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
     parser.add_argument(
-        "--output",
-        type=Path,
+        "--fields", nargs="+", choices=FIELD_INPUTS, metavar="FIELD",
         help=(
-            "Alternative canonical Zarr output path for this task "
-            "(default: datasets/<supplied-task-directory>.zarr, using the parent for a single episode). "
-            "Stored task_name metadata comes from Raw meta.task_label. "
-            "The destination must be new; a new target inside the input directory is allowed."
+            f"可选字段包括 {', '.join(FIELD_INPUTS)}。 默认全部导出，任一所选 Raw 缺少 hoi.h5 时"
+            "默认跳过 object_pointcloud。 动作要求段首有完整提交，段内沿用最近目标。"
+            "关节状态与正向运动学使用实测关节角。 RGB 与深度使用固定内参的针孔图像。"
         ),
     )
     parser.add_argument(
-        "--config",
-        type=Path,
-        help="Trusted Python experiment file exporting CONFIG: RealConfig.",
+        "--exclude", action="append", default=[], metavar="EPISODE",
+        help="按目录名排除整条示教，可重复指定。名称不存在时报错。",
     )
-    parser.add_argument(
-        "--fields", nargs="+", choices=tuple(FIELD_INPUTS),
-        help=(
-            "Defaults to all Raw-derived fields, plus object_pointcloud if every selected episode "
-            "has hoi.h5. RGB/depth use the fixed-K pinhole grid. "
-            "action and action_ee require a complete submitted target at every segment start "
-            "and hold the latest target within each segment. Joint observations and their FK "
-            "geometry use measured joints from each Raw row. HOI clouds use annotations for those rows."
-        ),
-    )
-    parser.add_argument(
-        "--exclude",
-        action="append",
-        default=[],
-        metavar="EPISODE",
-        help="Exclude a whole episode by directory name; may be repeated. Unknown names are rejected.",
-    )
-    return parser
+    return parser.parse_args(argv)
 
 
 def default_output_path(input_root: Path) -> Path:
@@ -79,33 +50,18 @@ def default_output_path(input_root: Path) -> Path:
     return Path("datasets") / f"{output_stem}.zarr"
 
 
-def load_processing_config(path: Path | None, fields) -> ExportConfig:
-    """Load processing values; read the current table plane only for table removal."""
-    runtime = load_config(path)
-    plane = (
-        load_table_plane(runtime.environment.table_plane_path)
-        if (fields is None or "point_cloud" in fields) and runtime.pointcloud.remove_table else None
-    )
-    return ExportConfig(
-        pointcloud=runtime.pointcloud,
-        hand_pointcloud=runtime.hand_pointcloud,
-        table_plane_abcd=plane,
-    )
-
-
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    output_path = args.output or default_output_path(args.input_root)
-    processing = load_processing_config(args.config, args.fields)
-    from dexmani_real.utils.log import configure_logging
-
+    args = parse_args(argv)
     configure_logging()
-    result = export_zarr(args.input_root, output_path, processing=processing, fields=args.fields, exclude=args.exclude)
-    logging.getLogger(__name__).info(
-        "Published %s (%d sources, %d segments, %d frames, %d rejected, %d excluded)",
-        result["path"], result["source_count"], result["episode_count"], result["total_frames"],
-        len(result["rejected_episodes"]), len(result["excluded_episodes"]),
+    output_path = args.output or default_output_path(args.input_root)
+    runtime = load_config(args.config)
+    plane = None
+    if runtime.pointcloud.remove_table and (args.fields is None or "point_cloud" in args.fields):
+        plane = load_table_plane(runtime.environment.table_plane_path)
+    processing = ExportConfig(
+        pointcloud=runtime.pointcloud, hand_pointcloud=runtime.hand_pointcloud, table_plane_abcd=plane,
     )
+    export_zarr(args.input_root, output_path, processing=processing, fields=args.fields, exclude=args.exclude)
     return 0
 
 

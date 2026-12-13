@@ -1,15 +1,14 @@
 """Timestamp-aware One Euro filtering for calibrated Quest hand landmarks."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.geometry.hand import (
-    BONE_PARENTS,
     FINGER_CHAINS,
     HandGeometryRejected,
-    prepare_landmarks,
+    PalmLandmarks,
 )
 from dexmani_real.teleop.retargeting.landmarks import HandCalibration
 
@@ -30,7 +29,8 @@ class HandLandmarkFilterState:
     timestamp_ns: int
     direction_state: OneEuroState
     base_length_state: OneEuroState
-    landmarks: np.ndarray
+    palm: PalmLandmarks
+    before_batch: "HandLandmarkFilterState | None" = None
 
 
 def _alpha(cutoff_hz: np.ndarray | float, dt_s: float):
@@ -55,7 +55,7 @@ def _one_euro(
 
 
 def filter_landmarks(
-    landmarks: np.ndarray,
+    palm: PalmLandmarks,
     calibration: HandCalibration,
     config: HandRetargetingConfig,
     previous: HandLandmarkFilterState | None,
@@ -79,21 +79,19 @@ def filter_landmarks(
             return previous
         if sequence_id < previous.sequence_id:
             raise HandGeometryRejected("hand landmark sequence moved backwards without reset")
+        if timestamp_ns < previous.timestamp_ns:
+            raise HandGeometryRejected("hand landmark filter timestamp moved backwards")
+        if timestamp_ns == previous.timestamp_ns:
+            # 同批较新的包替换本批输入，从上一接收时刻重算，不重复推进滤波。
+            previous = previous.before_batch
+    if previous is not None:
         elapsed_ns = timestamp_ns - previous.timestamp_ns
-        if elapsed_ns <= 0:
-            raise HandGeometryRejected("hand landmark filter timestamp did not advance")
         if elapsed_ns > MAX_SAMPLE_GAP_NS:
             previous = None
         else:
             dt_s = elapsed_ns * 1e-9
-    vectors = landmarks[FINGER_CHAINS] - landmarks[BONE_PARENTS.reshape(5, 4)]
-    lengths = np.linalg.norm(vectors, axis=2)
-    if not np.isfinite(lengths).all() or np.any(lengths < 0.002) or np.any(lengths > 0.18):
-        raise HandGeometryRejected("hand filter received degenerate or implausible bone lengths")
-    directions = vectors / lengths[:, :, None]
-
-    direction_state = _one_euro(directions, previous.direction_state if previous else None, dt_s, config)
-    base_length_state = _one_euro(lengths[:, 0], previous.base_length_state if previous else None, dt_s, config)
+    direction_state = _one_euro(palm.directions, previous.direction_state if previous else None, dt_s, config)
+    base_length_state = _one_euro(palm.lengths[:, 0], previous.base_length_state if previous else None, dt_s, config)
 
     filtered_directions = direction_state.filtered
     direction_norms = np.linalg.norm(filtered_directions, axis=2, keepdims=True)
@@ -106,5 +104,6 @@ def filter_landmarks(
     # Independent direction updates can tilt the index-to-pinky axis. Restore
     # the same anatomical frame used by the solver, preserving all distances.
     return HandLandmarkFilterState(
-        sequence_id, timestamp_ns, direction_state, base_length_state, prepare_landmarks(reconstructed)
+        sequence_id, timestamp_ns, direction_state, base_length_state, PalmLandmarks(reconstructed),
+        replace(previous, before_batch=None) if previous is not None else None,
     )

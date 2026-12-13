@@ -12,7 +12,7 @@ from dexmani_real.config.xhand import HandConfig
 from dexmani_real.geometry.hand import (
     FINGER_CHAINS,
     HandGeometryRejected,
-    prepare_landmarks,
+    PalmLandmarks,
 )
 from dexmani_real.geometry.kinematics import HandFK
 from dexmani_real.robot.model import (
@@ -21,6 +21,7 @@ from dexmani_real.robot.model import (
     XHAND_SDK_JOINT_NAMES,
     HandTargetRejected,
     hand_reference_from_feedback,
+    validate_hand_qpos,
     validate_hand_target,
 )
 from dexmani_real.teleop.retargeting.filtering import (
@@ -218,18 +219,18 @@ class HandRetargeter:
         tau = self.config.smoothing_tau_s
         alpha = 1.0 if tau == 0 else -expm1(-dt_s / tau)
         try:
-            points = prepare_landmarks(landmarks)
-            raw_points = points
+            palm = PalmLandmarks(landmarks)
+            raw_points = palm.points
             tolerance = self.config.bone_length_tolerance
-            directions = calibration.calibrated_directions(points, tolerance)
+            calibration.check_lengths(palm, tolerance)
             if self.config.landmark_filter == "one_euro":
                 state = filter_landmarks(
-                    points, calibration, self.config, self._filter_state,
+                    palm, calibration, self.config, self._filter_state,
                     timestamp_ns=filter_timestamp_ns,
                     sequence_id=sequence_id,
                 )
-                points = state.landmarks
-                directions = calibration.calibrated_directions(points, tolerance)
+                palm = state.palm
+                calibration.check_lengths(palm, tolerance)
             if anchor is not None:
                 origin, palm_points = anchor
                 if np.allclose(raw_points, palm_points, atol=1e-9, rtol=0):
@@ -238,10 +239,10 @@ class HandRetargeter:
                     delta = np.clip(alpha * (origin - q_prev), -step, step)
                     result = np.clip(q_prev + delta, *self.limits.T)
                     return result, None, state
-            requested_q = calibration.project_qpos(directions, self.geometry)
+            requested_q = validate_hand_qpos(calibration.project_qpos(palm.directions[:, 1:], self.geometry))
             if q_prev is None:
                 q_prev = np.clip(requested_q, *self.limits.T)
-            objective = self._objective(points, requested_q, q_prev, dt_s)
+            objective = self._objective(palm.points, requested_q, q_prev, dt_s)
             # 在滤波前放宽速度界，使滤波后的目标仍可达到配置的最大关节速度。
             step = self.config.max_joint_speed_rad_s * dt_s / alpha
             lower = np.maximum(self.limits[:, 0], q_prev - step)

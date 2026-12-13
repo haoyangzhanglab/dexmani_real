@@ -79,7 +79,7 @@ class CameraCalibrator(KeyboardJog):
     def start(self) -> None:
         hand_qpos = self.runtime.hand.home_qpos_rad
         collision = CollisionModel(static_boxes=self.runtime.environment.static_boxes, margin_m=0.0)
-        self.jog.target_rejection = lambda qpos: collision.rejection(qpos, hand_qpos)
+        self.target_rejection = lambda qpos: collision.rejection(qpos, hand_qpos)
         print(f"ArUco {ARUCO_DICT_NAME}, ID={MARKER_ID}, 边长 {MARKER_SIZE_M * 1000:.1f} mm")
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")
         print("Space 停稳采样，Enter 求解，Backspace 撤销，X 剔除最差样本。")
@@ -207,7 +207,7 @@ class CameraCalibrator(KeyboardJog):
             print(f"采样拒绝：{exc}", flush=True)
             self.status = "Sample rejected. See terminal."
             return
-        eef = self.jog.solver.fk.forward(qpos)
+        eef = self.solver.fk.forward(qpos)
         self.check_operation(cancel_epoch, force_window_poll=True)
         self.samples.append((eef, marker_pose))
         self.worst_sample = None

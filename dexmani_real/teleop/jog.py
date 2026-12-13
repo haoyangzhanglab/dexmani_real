@@ -9,7 +9,6 @@ from typing import cast
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.validation import validate_robot_config
 from dexmani_real.control.ik import (
     IKReference,
     IKReferenceError,
@@ -17,7 +16,7 @@ from dexmani_real.control.ik import (
     IKSolver,
     prepare_reference,
 )
-from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose, quat_multiply
+from dexmani_real.geometry.pose import WXYZ_TO_XYZW, XYZW_TO_WXYZ, Pose
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
 from dexmani_real.robot.system import Robot
@@ -42,38 +41,36 @@ class KeyboardJog:
 
     def run(self):
         configure_logging()
-        validate_robot_config(self.runtime)
+        self.runtime.validate_robot()
         config = self.runtime.jog
         self.period_ns = config.validate()
-        solver = IKSolver(self.runtime)
-        workspace = solver.workspace
+        self.solver = IKSolver(self.runtime)
+        workspace = self.solver.workspace
         margin = config.workspace_command_margin_m
         lower, upper = workspace[:, 0] + margin, workspace[:, 1] - margin
         if np.any(lower >= upper):
             raise ValueError("jog workspace command margin leaves no interior workspace")
-        timing = (
-            TeleopTiming(
+        self.position_lower, self.position_upper = lower, upper
+        self.target_rejection: Callable[[np.ndarray], str | None] | None = None
+        self.ik_reference: IKReference | None = None
+        self.rejection_reason: str | None = None
+        self.timing = None
+        if self.timing_output is not None:
+            self.timing = TeleopTiming(
                 self.timing_output, mode="jog", control_hz=config.control_hz,
                 arm=self.runtime.arm, motion=self.runtime.motion,
-            ) if self.timing_output is not None else None
-        )
-        if timing is not None:
-            timing.add(
+            )
+            self.timing.add(
                 "config", delta_pos_m=config.delta_pos_m, delta_rpy_rad=config.delta_rpy_rad,
                 target_max_age_s=config.target_max_age_s, hand_enabled=self.runtime.hand.enabled,
             )
-        self.jog = CartesianJog(solver, config, (lower, upper), timing=timing)
         self.motion = MotionAuthority()
         self.robot = Robot(
             self.runtime.arm, self.runtime.hand, motion=self.motion,
-            check_services=self.check_services, timing=timing,
+            check_services=self.check_services, timing=self.timing,
         )
 
-        self.keys = Keyboard(
-            motion=self.motion,
-            bindings={'q': self.motion.request_quit},
-            timing=timing,
-        )
+        self.keys = Keyboard(self.motion, bindings={"q": self.motion.request_quit}, timing=self.timing)
         try:
             try:
                 self.start()
@@ -89,8 +86,8 @@ class KeyboardJog:
         finally:
             close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
             try:
-                if timing is not None:
-                    timing.write()
+                if self.timing is not None:
+                    self.timing.write()
             except Exception:
                 logger.exception("jog timing output failed")
                 clean = False
@@ -102,7 +99,6 @@ class KeyboardJog:
     def start(self):
         startup_epoch = self.motion.cancel_epoch
         self.keys.start()
-        self.keys.check_health()
         self.robot.connect()
         self.robot.check_health()
         if not self.motion.operation_current(startup_epoch):
@@ -122,7 +118,7 @@ class KeyboardJog:
         self.keys.check_health()
 
     def prepare_jog(self, cancel_epoch):
-        self.jog.ik_reference = None
+        self.ik_reference = None
         self.robot.prepare_streaming(cancel_epoch)
         if not self.motion.operation_current(cancel_epoch) or self.motion.stop_signal.is_set():
             raise OperationCancelled("jog cancelled during preparation")
@@ -130,8 +126,8 @@ class KeyboardJog:
             RobotCommand(arm_hold=True),
             expires_ns=time.monotonic_ns() + int(self.runtime.jog.target_max_age_s * 1e9),
         )
-        if self.jog.timing is not None:
-            self.jog.timing.add("jog_ready")
+        if self.timing is not None:
+            self.timing.add("jog_ready")
         logger.info("Keyboard jog ready")
 
     def run_control_loop(self):
@@ -155,12 +151,12 @@ class KeyboardJog:
                 continue
             if self.motion.stop_signal.is_set():
                 continue
-            timing = self.jog.timing
+            timing = self.timing
             if timing is not None:
                 missed_slots = (self.tick_due_ns - scheduled_ns) // self.period_ns - 1
                 if missed_slots > 0:
                     timing.add("control_miss", scheduled_ns=scheduled_ns, slots=missed_slots)
-            self.jog.step(self.robot, self.keys, self.runtime, scheduled_ns=scheduled_ns)
+            self.step(scheduled_ns)
         return bool(self.motion.quit_requested)
 
     def handle_operation(self, events) -> bool:
@@ -183,21 +179,9 @@ class KeyboardJog:
             self.tick_due_ns = time.monotonic_ns() + self.period_ns
         return True
 
-
-class CartesianJog:
-    """持有提交参考；下一次增量从已提交解的 FK 出发。"""
-
-    def __init__(self, solver, config, bounds, *, timing=None):
-        self.solver = solver
-        self.config = config
-        self.position_lower, self.position_upper = bounds
-        self.ik_reference = None
-        self.rejection_reason = None
-        self.timing = timing
-        self.target_rejection: Callable[[np.ndarray], str | None] | None = None
-
-    def step(self, robot: Robot, keys, runtime, *, scheduled_ns):
-        """发布点动目标或减速保持；故障由会话边界记录、撤权并收尾。"""
+    def step(self, scheduled_ns: int) -> None:
+        """仅在目标提交后推进 IK 参考，松键或拒解时减速保持。"""
+        robot, keys, runtime = self.robot, self.keys, self.runtime
         timing = self.timing
         trace_control_ns = time.monotonic_ns() if timing is not None else None
         pressed_keys = keys.snapshot() & JOG_CONTROL_KEYS
@@ -217,7 +201,7 @@ class CartesianJog:
             raise OperationCancelled("jog feedback rejected: " + "; ".join(issues))
         target = None
         rejection_reason = None
-        delta = jog_delta(pressed_keys, self.config.delta_pos_m, self.config.delta_rpy_rad)
+        delta = jog_delta(pressed_keys, runtime.jog.delta_pos_m, runtime.jog.delta_rpy_rad)
         if delta is not None:
             compute_ns = time.monotonic_ns()
             try:
@@ -248,7 +232,7 @@ class CartesianJog:
                 )
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
         submission = robot.send_action(
-            command, expires_ns=time.monotonic_ns() + int(self.config.target_max_age_s * 1e9),
+            command, expires_ns=time.monotonic_ns() + int(runtime.jog.target_max_age_s * 1e9),
         )
         if target is not None:
             self.ik_reference = IKReference(
@@ -265,7 +249,7 @@ class CartesianJog:
             self.ik_reference,
             measured_qpos,
             control_ns=control_ns,
-            period_s=1 / self.config.control_hz,
+            period_s=1 / self.runtime.jog.control_hz,
         )
         baseline_pose = self.solver.compute_eef_pose_base(command)
         pose = jog_pose(baseline_pose, dx, drpy, self.position_lower, self.position_upper)
@@ -315,6 +299,6 @@ def jog_pose(
     position = np.clip(p + dx, lower, upper)
     quaternion = command_pose.q
     if drpy.any():
-        delta_quaternion = Rotation.from_euler("xyz", drpy).as_quat()[XYZW_TO_WXYZ]
-        quaternion = quat_multiply(delta_quaternion, quaternion)
+        rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion[WXYZ_TO_XYZW])
+        quaternion = rotation.as_quat()[XYZW_TO_WXYZ]
     return Pose(p=position, q=quaternion)

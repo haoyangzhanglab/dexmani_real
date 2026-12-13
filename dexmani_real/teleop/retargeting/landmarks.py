@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from dexmani_real.config.teleop import HandRetargetingConfig
-from dexmani_real.geometry.hand import FINGER_CHAINS, HandGeometryRejected
+from dexmani_real.geometry.hand import HandGeometryRejected, PalmLandmarks
 
 
 @dataclass(frozen=True)
@@ -52,12 +52,6 @@ class HandCalibration:
     bone_lengths: np.ndarray
     palm_width: float
 
-    def __post_init__(self):
-        if self.bone_lengths.shape != (5, 3) or not np.isfinite(self.bone_lengths).all():
-            raise HandGeometryRejected("calibration requires fifteen finite phalanx lengths")
-        if np.any(self.bone_lengths <= 0) or not np.isfinite(self.palm_width) or self.palm_width <= 0:
-            raise HandGeometryRejected("calibrated bone lengths and palm width must be finite and positive")
-
     @classmethod
     def from_measurements(
         cls, measurements: Sequence[np.ndarray] | np.ndarray, config: HandRetargetingConfig,
@@ -84,15 +78,10 @@ class HandCalibration:
         ) / distal_lengths.sum(axis=1)[:, None]
         return directions
 
-    def calibrated_directions(self, points: np.ndarray, tolerance: float) -> np.ndarray:
-        """Check phalanx lengths and palm width before using the measured directions."""
-        bones = np.diff(points[FINGER_CHAINS], axis=1)
-        lengths = np.linalg.norm(bones, axis=2)
-        width = np.linalg.norm(points[5] - points[17])
-        if (np.any(np.abs(lengths / self.bone_lengths - 1) > tolerance)
-                or abs(width / self.palm_width - 1) > tolerance):
+    def check_lengths(self, palm: PalmLandmarks, tolerance: float) -> None:
+        if (np.any(np.abs(palm.lengths[:, 1:] / self.bone_lengths - 1) > tolerance)
+                or abs(palm.palm_width / self.palm_width - 1) > tolerance):
             raise HandGeometryRejected("hand bone lengths changed beyond the calibrated tolerance")
-        return bones / lengths[:, :, None]
 
     def project_qpos(self, unit_bones: np.ndarray, geometry: HandGeometry) -> np.ndarray:
         """将 HTS 骨段方向投影为 SDK 顺序的 XHand 关节角。"""

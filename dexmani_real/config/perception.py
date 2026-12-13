@@ -9,6 +9,11 @@ HOI_MIN_POINTS_PER_OBJECT = 64
 HOI_MAX_OBJECTS = HOI_NUM_POINTS // HOI_MIN_POINTS_PER_OBJECT
 
 
+def validate_num_points(num_points: int) -> None:
+    if type(num_points) is not int or num_points < 1:
+        raise ValueError("num_points must be a positive integer")
+
+
 @dataclass(frozen=True)
 class HOITrackingConfig:
     """实验参数在 HOI 入口转换为后端的有效配置。"""
@@ -31,7 +36,13 @@ class PointCloudConfig:
     table_margin_m: float = 0.010
     workspace: tuple[float, ...] = (0.15, -0.50, 0.0, 0.85, 0.50, 0.80)
 
-    def workspace_bounds(self) -> np.ndarray:
+    def validate(self) -> np.ndarray:
+        """启用点云时校验一次，返回工作空间的 XYZ 下界和上界。"""
+        validate_num_points(self.num_points)
+        if type(self.remove_table) is not bool:
+            raise TypeError("remove_table must be bool")
+        if self.remove_table and (not np.isfinite(self.table_margin_m) or self.table_margin_m < 0):
+            raise ValueError("table_margin_m must be finite and nonnegative")
         workspace = np.asarray(self.workspace, dtype=np.float64)
         if (
             workspace.shape != (6,)
@@ -41,22 +52,7 @@ class PointCloudConfig:
             raise ValueError("workspace must contain finite ordered xyz lower/upper bounds")
         return workspace.reshape(2, 3)
 
-    def validate(self) -> np.ndarray:
-        """校验配置，返回工作空间的 XYZ 下界和上界。"""
-        if type(self.remove_table) is not bool:
-            raise TypeError("remove_table must be bool")
-        if type(self.num_points) is not int or self.num_points < 1:
-            raise ValueError("num_points must be a positive integer")
-        bounds = self.workspace_bounds()
-        if self.remove_table and (not np.isfinite(self.table_margin_m) or self.table_margin_m < 0):
-            raise ValueError("table_margin_m must be finite and nonnegative")
-        return bounds
-
 
 @dataclass(frozen=True)
 class HandCloudConfig:
     num_points: int = 1024
-
-    def validate(self) -> None:
-        if type(self.num_points) is not int or self.num_points < 1:
-            raise ValueError("hand_pointcloud.num_points must be a positive integer")

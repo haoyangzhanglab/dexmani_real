@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import signal
 import time
-from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from dexmani_real.robot.commands import OperationCancelled, RobotError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
     from pathlib import Path
-
-    import numpy as np
+    from typing import Literal
 
     from dexmani_real.config.sensor import CameraConfig, VRConfig
-    from dexmani_real.data.recorder import EpisodeRecorder, RecordingCompletion
+    from dexmani_real.data.recorder import EpisodeRecorder
     from dexmani_real.geometry.camera import CameraSnapshot
     from dexmani_real.robot.authority import MotionAuthority
     from dexmani_real.runtime.state import SessionState
@@ -37,79 +34,6 @@ class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
 
 
-class TrialRecording:
-    """主线程持有本段待处置的 Recorder，释放后保留结果供应用读取。"""
-
-    def __init__(self, state: SessionState):
-        self.state = state
-        self.recorder: EpisodeRecorder | None = None
-        self.completion: RecordingCompletion | None = None
-        self.discard_requested: bool | None = None
-
-    @property
-    def writer_pending(self) -> bool:
-        return self.recorder is not None and self.recorder.writer_pending
-
-    def raw_result(self) -> dict | None:
-        if self.completion is not None:
-            return self.completion.raw
-        return self.recorder.result() if self.recorder is not None else None
-
-    @contextmanager
-    def control_tick(
-        self, append_row: Callable[[], None], errors: list[tuple[str, BaseException]],
-    ) -> Iterator[None]:
-        """控制失败先锁存停止。应用仍可录下已提交的动作，追加失败保留为次因。"""
-        try:
-            yield
-        except BaseException as primary:
-            motion = self.state.motion
-            if isinstance(primary, KeyboardInterrupt):
-                motion.request_emergency_stop()
-            else:
-                motion.stop_signal.set()
-            with motion.cleanup_stage(errors, "recording_append", primary=primary):
-                append_row()
-            raise
-        append_row()
-
-    def finish_while_stopped(
-        self, reason: str | None, *, poll_operator: Callable[[], object], service_feedback: Callable[[], None],
-    ) -> bool:
-        """段间继续服务输入和设备。退出时将剩余文件处置交给会话关闭。"""
-        motion = self.state.motion
-        while motion.accepts_operations:
-            poll_operator()
-            if not motion.accepts_operations:
-                break
-            service_feedback()
-            if not motion.accepts_operations:
-                break
-            if self.finish(reason, wait=False):
-                return True
-            time.sleep(0.005)
-        return False
-
-    def finish(
-        self, reason: str | None, *, wait: bool = True, on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
-    ) -> bool:
-        if self.discard_requested is None:
-            self.discard_requested = self.state.freeze_trial()
-        recorder = self.recorder
-        if recorder is not None:
-            # finish 缓存最终处置。超时后即使 writer 晚退出，也只释放引用。
-            self.completion = recorder.finish(
-                save=not self.discard_requested, reason=reason, wait=wait, on_interrupt=on_interrupt,
-            )
-            if self.completion is None:
-                return False
-            if not recorder.writer_pending:
-                self.recorder = None
-        if self.completion is not None and self.completion.error is not None:
-            raise self.completion.error
-        return True
-
-
 class SensorWorkers:
     def __init__(self, channels=None):
         self.channels = channels
@@ -118,21 +42,25 @@ class SensorWorkers:
 
     def start_camera(
         self, ctx, config: CameraConfig, calibration_path: str | Path | None, *, may_start: Callable[[], bool],
-        load_extrinsics: Callable[[str, str | Path | None], np.ndarray | None] | None = None,
+        extrinsics: Literal["required", "optional"] | None,
     ) -> CameraSnapshot:
-        from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot
+        from dexmani_real.calibration.camera.extrinsics import load_camera_extrinsics
+        from dexmani_real.geometry.camera import CameraSnapshot
         from dexmani_real.sensor.realsense import run_camera
 
         channels = self.channels
-        self.start(
-            ctx.Process(name="camera", target=run_camera, args=(channels, config)),
-            ring=channels.camera_ring, timeout_s=CAMERA_READY_TIMEOUT_S, may_start=may_start,
-        )
-        # Worker 在发布首帧之前写入相机参数，快照可在相机关闭后使用。
-        serial = channels.camera_serial.value.decode("utf-8").strip()
-        color = CameraIntrinsics(**json.loads(channels.camera_intrinsics.value))
-        scale = channels.camera_depth_scale.value if channels.camera_depth_scale is not None else None
-        transform = load_extrinsics(serial, calibration_path) if load_extrinsics is not None else None
+        # 相机参数只传一次。首帧就绪时子进程已发完参数并关闭写端。
+        reader, writer = ctx.Pipe(duplex=False)
+        with reader:
+            with writer:
+                self.start(
+                    ctx.Process(name="camera", target=run_camera, args=(channels, config, writer)),
+                    ring=channels.camera_ring, timeout_s=CAMERA_READY_TIMEOUT_S, may_start=may_start,
+                )
+            serial, color, scale = reader.recv()
+        transform = None
+        if extrinsics is not None:
+            transform = load_camera_extrinsics(serial, calibration_path, optional=extrinsics == "optional")
         return CameraSnapshot(serial, color, scale, transform)
 
     def start_vr(self, ctx, config: VRConfig, *, hand_enabled: bool, may_start: Callable[[], bool]) -> None:
@@ -244,10 +172,11 @@ def close_runtime(
 
 
 def close_session(
-    motion: MotionAuthority, robot, *, sensors, keyboard, recording: TrialRecording | None,
+    state: SessionState, robot, *, sensors, keyboard, recorder: EpisodeRecorder | None,
     reason: str | None, errors: list[tuple[str, BaseException]],
 ) -> tuple[bool, list[tuple[str, BaseException]]]:
     """先停设备，再处置录制。按顺序登记全部错误，返回录制错误供试次归因。"""
+    motion = state.motion
     recording_errors: list[tuple[str, BaseException]] = []
 
     def interrupted(exc):
@@ -258,11 +187,10 @@ def close_session(
         device_errors = close_runtime(motion, robot, sensors=sensors, keyboard=keyboard)
         errors.extend(device_errors)
     finally:
-        if recording is not None:
-            with motion.cleanup_stage(recording_errors, "recording_finalize"):
-                recording.finish(reason, on_interrupt=interrupted)
-            if recording.completion is not None:
-                recording_errors.extend(recording.completion.secondary_errors)
-            # 即使设备关闭被中断，外层收尾仍能获知录制失败。
-            errors.extend(recording_errors)
+        with motion.cleanup_stage(recording_errors, "recording_finalize"):
+            state.finish_recording(recorder, reason, on_interrupt=interrupted)
+        if recorder is not None and recorder.completion is not None:
+            recording_errors.extend(recorder.completion.secondary_errors)
+        # 即使设备关闭被中断，外层收尾仍能获知录制失败。
+        errors.extend(recording_errors)
     return not device_errors, recording_errors

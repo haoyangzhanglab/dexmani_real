@@ -9,6 +9,13 @@ import numpy as np
 from dexmani_real.utils.timing import sampling_clock_ns
 
 
+def _control_period_ns(control_hz: float, target_max_age_s: float) -> int:
+    period_ns = sampling_clock_ns(control_hz)
+    if not np.isfinite(target_max_age_s) or period_ns >= int(target_max_age_s * 1e9):
+        raise ValueError("target_max_age_s must be finite and longer than the control period")
+    return period_ns
+
+
 @dataclass(frozen=True)
 class TeleopConfig:
     control_hz: float = 16.0
@@ -28,16 +35,13 @@ class TeleopConfig:
         if not (0.0 <= self.ema_alpha_pos <= 1.0 and 0.0 <= self.ema_alpha_rot <= 1.0):
             raise ValueError("EMA alphas must be in [0, 1]")
         for name in (
-            "vr_pos_scale", "vr_stale_threshold_s", "target_max_age_s",
+            "vr_pos_scale", "vr_stale_threshold_s",
             "vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s",
         ):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"teleop.{name} must be finite and positive")
-        period_ns = sampling_clock_ns(self.control_hz)
-        if period_ns >= int(self.target_max_age_s * 1e9):
-            raise ValueError("VR control period must be shorter than teleop.target_max_age_s")
-        return period_ns
+        return _control_period_ns(self.control_hz, self.target_max_age_s)
 
 
 @dataclass(frozen=True)
@@ -50,17 +54,14 @@ class JogConfig:
     workspace_command_margin_m: float = 0.005
 
     def validate(self) -> int:
-        for name in ("target_max_age_s", "delta_pos_m", "delta_rpy_rad"):
+        for name in ("delta_pos_m", "delta_rpy_rad"):
             value = getattr(self, name)
             if not np.isfinite(value) or value <= 0:
                 raise ValueError(f"jog {name} must be finite and positive")
         margin = self.workspace_command_margin_m
         if not np.isfinite(margin) or margin < 0:
             raise ValueError("workspace_command_margin_m must be finite and non-negative")
-        period_ns = sampling_clock_ns(self.control_hz)
-        if period_ns >= int(self.target_max_age_s * 1e9):
-            raise ValueError("jog control period must be shorter than target_max_age_s")
-        return period_ns
+        return _control_period_ns(self.control_hz, self.target_max_age_s)
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,7 @@ class HandRetargetingConfig:
     def validate(self) -> None:
         if type(self.use_geometry_seed) is not bool:
             raise ValueError("hand_retargeting.use_geometry_seed must be a boolean")
-        if not isinstance(self.landmark_filter, str) or self.landmark_filter not in ("none", "one_euro"):
+        if self.landmark_filter not in ("none", "one_euro"):
             raise ValueError("hand_retargeting.landmark_filter must be 'none' or 'one_euro'")
         for name in ("calibration_samples", "max_evaluations"):
             value = getattr(self, name)
@@ -98,7 +99,7 @@ class HandRetargetingConfig:
                 raise ValueError(f"hand_retargeting.{name} must be an integer >= 2")
         for name in ("calibration_max_relative_mad", "bone_length_tolerance"):
             value = getattr(self, name)
-            if not np.isfinite(value) or not 0 < value < 1:
+            if not 0 < value < 1:
                 raise ValueError(f"hand_retargeting.{name} must be finite and in (0, 1)")
         for name in (
             "calibration_timeout_s",

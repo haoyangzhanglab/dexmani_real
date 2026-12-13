@@ -7,11 +7,7 @@ from math import acos, degrees
 
 import numpy as np
 
-from dexmani_real.geometry.hand import (
-    HandGeometryRejected,
-    hand_lengths,
-    prepare_landmarks,
-)
+from dexmani_real.geometry.hand import HandGeometryRejected, PalmLandmarks
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.utils.timing import sample_is_fresh
 
@@ -36,16 +32,21 @@ class VRMotionTracker:
         self.repeat_since_ns: int | None = None
 
     def update(self, row, control_dt_ns: int) -> tuple[bool, bool, bool] | None:
-        """首帧和重复帧不产生运动。新帧返回腕包是否更新、手姿是否相同、腕姿是否跳变。"""
+        """首帧和重复帧不产生运动。新帧返回腕包是否更新、整帧姿态是否相同、腕姿是否跳变。"""
         previous = self.previous
-        vr = self.previous = row.vr
+        vr = row.vr
         control_ns = row.control_timestamp_ns
         if previous is None:
+            self.previous = vr
             self.wrist_control_ns = self.repeat_since_ns = control_ns
             return None
-        if vr["sequence_id"] == previous["sequence_id"]:
+        # 两个来源都没推进时不续租。保留上次基准，下一拍仍需检查腕姿跳变。
+        if vr["wrist_recv_ts_ns"] <= previous["wrist_recv_ts_ns"] and (
+            not self.hand_enabled or vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"]
+        ):
             return None
 
+        self.previous = vr
         new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
         q, prev_q = vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"]
         same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
@@ -54,13 +55,13 @@ class VRMotionTracker:
         jumped = new_wrist and not same_wrist and self._wrist_pose_jumped(previous, row, control_dt_ns)
         if new_wrist:
             self.wrist_control_ns = control_ns
-        same_hand = same_wrist and (not self.hand_enabled or np.array_equal(vr["landmarks"], previous["landmarks"]))
-        return new_wrist, same_hand, jumped
+        pose_repeated = same_wrist and (not self.hand_enabled or np.array_equal(vr["landmarks"], previous["landmarks"]))
+        return new_wrist, pose_repeated, jumped
 
-    def check_repeat(self, row, same_hand: bool) -> None:
-        """新观测持续静止时只告警一次，手姿变化后重新计时。"""
+    def check_repeat(self, row, pose_repeated: bool) -> None:
+        """新观测持续静止时只告警一次，姿态变化后重新计时。"""
         control_ns = row.control_timestamp_ns
-        if not same_hand:
+        if not pose_repeated:
             self.repeat_since_ns = control_ns
             return
         if self.repeat_since_ns is None:
@@ -148,11 +149,11 @@ def calibrate_hand(retargeter, channels, stale_threshold_s: float, may_continue:
             ):
                 last_sequence = sequence
                 try:
-                    measurement = hand_lengths(prepare_landmarks(frame["landmarks"]))
+                    palm = PalmLandmarks(frame["landmarks"])
                 except HandGeometryRejected as exc:
                     last_error = str(exc)
                 else:
-                    measurements.append(measurement)
+                    measurements.append(np.r_[palm.lengths[:, 1:].ravel(), palm.palm_width])
                     if len(measurements) == config.calibration_samples:
                         continue  # 不再等待采样，先复核取消状态和连接 epoch。
         if time.monotonic_ns() >= deadline_ns:

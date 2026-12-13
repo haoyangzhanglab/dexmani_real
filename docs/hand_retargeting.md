@@ -4,7 +4,9 @@
 
 ## 采集示教
 
-完成 VR 朝向标定后，从仓库根目录运行。若要从录制中生成基座坐标系下的点云，采集前还需标定相机外参。
+先运行 `python scripts/calibrate_vr_heading.py` 标定 VR 朝向。若内点的角度标准差超过 2°，程序保留旧文件，请保持朝向稳定后重新采样。这个阈值检查采样期间的稳定性，绝对朝向仍需对准机器人基座的 +X 方向。
+
+完成标定后，从仓库根目录运行以下命令。若要从录制中生成基座坐标系下的点云，采集前还需标定相机外参。
 
 ```bash
 python scripts/collect_teleop.py my_task
@@ -16,7 +18,7 @@ python scripts/collect_teleop.py my_task
 | --- | --- |
 | **S** 或 **C** | 结束并保存本段。 |
 | **D** | 丢弃本段。 |
-| **Q** 两次 | 保存并退出。 |
+| **Q** 两次 | 保存并退出。按 **B** 开启新一轮后，之前的首次确认失效。 |
 | **Esc** | 急停。 |
 | **H** / **T** | 待命时按 **H** 回位。五指无接触时按 **T** 校准触觉。 |
 
@@ -26,4 +28,4 @@ python scripts/collect_teleop.py my_task
 
 ## 手部平滑
 
-默认在掌坐标系中拟合手形。可将实验配置中的 `hand_retargeting.landmark_filter` 设为 `"one_euro"` 平滑关键点，或调整 `hand_retargeting.smoothing_tau_s` 平滑关节目标。求解后的目标仍受关节限位和速度约束。Raw 保留滤波前的 VR 输入。[手部配置](../dexmani_real/config/teleop.py)
+默认在掌坐标系中拟合手形。可将实验配置中的 `hand_retargeting.landmark_filter` 设为 `"one_euro"` 平滑关键点，或调整 `hand_retargeting.smoothing_tau_s` 平滑关节目标。One Euro 收到相同接收时间的新关键点时，用较新的包重算该时刻的结果。腕姿和关键点的来源时间都未推进时，不续期动作。求解后的目标仍受关节限位和速度约束。Raw 保留滤波前的 VR 输入。[手部配置](../dexmani_real/config/teleop.py)

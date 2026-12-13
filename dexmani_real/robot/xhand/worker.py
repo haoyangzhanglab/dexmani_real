@@ -3,14 +3,13 @@
 import time
 
 from dexmani_real.config.xhand import FEEDBACK_PERIOD_NS
-from dexmani_real.robot.commands import (
-    CommandExpired,
-    OperationCancelled,
-)
+from dexmani_real.robot.commands import CommandExpired, OperationCancelled
 from dexmani_real.robot.xhand.driver import XHand
 from dexmani_real.robot.xhand.feedback import XHandFeedback
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns, optional_diagnostic
+
+POSITION_COMMANDS = ("submit", "send_position", "hold")
 
 
 def run_hand(cfg, channels, defer_crc, io, pipe, timing):
@@ -31,9 +30,6 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
     def lifecycle_cancelled():
         return cancelled() or time.monotonic_ns() >= deadline_ns
 
-    def publish():
-        return io.feedback.write(**{name: cache.frame[name][0] for name in io.feedback.field_names})
-
     def read(*, deadline_ns=None, retry_crc):
         nonlocal next_read_ns
         started = time.monotonic_ns()
@@ -53,7 +49,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                                  feedback_timestamp_ns=state.timestamp_ns if state is not None else 0)
         if state is not None:
             cache.consume(state)
-            return publish()
+            return io.feedback.write(frame=cache.frame)
         return None
 
     try:
@@ -73,9 +69,9 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     if op == "connect":
                         state = hand.connect(cancel_requested=lifecycle_cancelled)
                         cache.consume(state)
-                        result = publish()
+                        result = io.feedback.write(frame=cache.frame)
                         next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
-                    elif op in ("submit", "send_position", "hold"):
+                    elif op in POSITION_COMMANDS:
                         result = hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
                     elif op == "read":
                         result = read(retry_crc=True, deadline_ns=deadline_ns)
@@ -83,8 +79,8 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                         result = hand.device_info()
                     elif op == "calibrate":
                         cache.clear_tactile()
-                        publish()
-                        result = hand.calibrate_tactile(**args, cancel_requested=lifecycle_cancelled)
+                        io.feedback.write(frame=cache.frame)
+                        result = hand.calibrate_tactile(cancel_requested=lifecycle_cancelled)
                     else:
                         raise ValueError(f"unknown XHand operation {op!r}")
                 except Exception as exc:  # noqa: BLE001 -- Return the original SDK exception to its caller.
@@ -98,6 +94,10 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
             if io.ready.value and not io.closing.value and time.monotonic_ns() >= next_read_ns:
                 read(retry_crc=not defer_crc)
     except Exception as exc:  # noqa: BLE001 -- Periodic feedback faults have no requesting caller.
+        # 臂恢复时会清除普通停止信号，先永久拒绝新请求。
+        io.closing.value = True
+        if io.stop is not None:
+            io.stop.set()
         pipe.send((None, None, exc, None))
     finally:
         try:
