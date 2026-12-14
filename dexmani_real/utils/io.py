@@ -1,7 +1,5 @@
 """实验产物的原子写入与发布。"""
 
-from __future__ import annotations
-
 import ctypes
 import json
 import logging
@@ -34,7 +32,7 @@ def publish(src: str | Path, dst: str | Path) -> Path:
 
 @contextmanager
 def atomic_file(
-    target: Path, mode: Literal["w", "wb", "w+b"], *, overwrite: bool, check_abort: Callable[[], None] | None = None,
+    target: Path, mode: Literal["w", "wb", "w+b"], *, overwrite: bool, check_abort: Callable[[], None] | None = None
 ) -> Iterator[IO]:
     """先写同目录临时文件，正常关闭后再按覆盖策略发布。"""
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
@@ -65,7 +63,7 @@ def write_yaml(obj: object, path: str | Path) -> Path:
 
 
 def write_json(
-    obj: object, path: str | Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None,
+    obj: object, path: str | Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None
 ) -> Path:
     """流式写入同目录临时文件，关闭并检查取消后原子发布。"""
     target = Path(path)

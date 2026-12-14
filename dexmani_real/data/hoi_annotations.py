@@ -1,7 +1,5 @@
 """读写与 Raw 对齐的 HOI 标注和物体点云。"""
 
-from __future__ import annotations
-
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -9,8 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.config.perception import HOI_NUM_POINTS
-from dexmani_real.data.raw import CAMERA_TIMING_DTYPE, RawDataError
-from dexmani_real.geometry.pose import ROTATION_ATOL, validate_rigid_transform
+from dexmani_real.data.schema import CAMERA_TIMING_DTYPE, RawDataError
 from dexmani_real.perception.hoi import transform_task_points, validate_task_template
 from dexmani_real.utils.io import atomic_file
 
@@ -59,13 +56,10 @@ def write_hoi(
             saved_template.create_dataset(key, data=value)
         quality_group = data.create_group("quality")
         for key in sorted({key for row in quality for obj in row for key in obj}):
-            values = np.array(
-                [[obj.get(key, np.nan) for obj in row] for row in quality], dtype=float
-            )
+            values = np.array([[obj.get(key, np.nan) for obj in row] for row in quality], dtype=float)
             quality_group.create_dataset(key, data=values)
         cloud = data.create_dataset(
-            "object_pointcloud", (frames, HOI_NUM_POINTS, 3), dtype="f4",
-            chunks=(1, HOI_NUM_POINTS, 3),
+            "object_pointcloud", (frames, HOI_NUM_POINTS, 3), dtype="f4", chunks=(1, HOI_NUM_POINTS, 3)
         )
         for start in range(0, frames, 128):
             selected = valid[start : start + 128]
@@ -83,45 +77,32 @@ def open_hoi_file(path: Path, raw_timing, base_from_camera):
     import h5py
 
     with h5py.File(path, "r") as annotations:
-        transform = annotations.get("base_from_camera")
-        if not isinstance(transform, h5py.Dataset) or transform.shape != (4, 4):
-            raise RawDataError("HOI base_from_camera must be a (4, 4) dataset")
-        annotated = validate_rigid_transform(transform[()], label="HOI base_from_camera")
-        if not np.allclose(base_from_camera, annotated, atol=ROTATION_ATOL, rtol=0):
-            raise RawDataError("HOI base_from_camera conflicts with Raw camera_T_xarm_base_from_color")
-        template: dict[str, np.ndarray] = {}
-        for key in ("object_names", "offsets", "points_local"):
-            dataset = annotations.get(f"template/{key}")
-            if not isinstance(dataset, h5py.Dataset):
-                raise RawDataError(f"{path}: missing HOI template/{key}")
-            if key == "object_names":
-                if h5py.check_string_dtype(dataset.dtype) is None:
-                    raise RawDataError(f"{path}: HOI template/object_names must contain strings")
-                template[key] = np.asarray(dataset.asstr()[()], dtype=str)
-            else:
-                template[key] = np.asarray(dataset[()])
+        # 标注直接保存 Raw 中已核对的外参和来源时间，不重新估计或舍入。
         try:
+            if not np.array_equal(annotations["base_from_camera"][()], base_from_camera):
+                raise ValueError("HOI base_from_camera conflicts with Raw")
+            timing = annotations["camera_timing"]
+            if timing.dtype != CAMERA_TIMING_DTYPE or not np.array_equal(timing[:], raw_timing):
+                raise ValueError("HOI camera_timing differs from Raw")
+            saved = annotations["template"]
+            template = {
+                "object_names": np.asarray(saved["object_names"].asstr()[()], dtype=str),
+                "offsets": saved["offsets"][()],
+                "points_local": saved["points_local"][()],
+            }
             validate_task_template(template)
-        except ValueError as exc:
+            frames, objects = len(raw_timing), len(template["object_names"])
+            for name, shape, dtype in (
+                ("object_pose_camera", (frames, objects, 4, 4), np.float32),
+                ("object_valid", (frames, objects), bool),
+                ("object_pointcloud", (frames, HOI_NUM_POINTS, 3), np.float32),
+            ):
+                dataset = annotations[name]
+                if dataset.shape != shape or dataset.dtype != dtype:
+                    raise ValueError(f"invalid HOI {name} shape/dtype")
+            for name, dataset in annotations["quality"].items():
+                if dataset.shape != (frames, objects):
+                    raise ValueError(f"invalid HOI quality/{name} shape")
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}") from exc
-        frames, objects = len(raw_timing), len(template["object_names"])
-        for name, shape, dtype in (
-            ("object_pose_camera", (frames, objects, 4, 4), np.float32),
-            ("object_valid", (frames, objects), bool),
-            ("object_pointcloud", (frames, HOI_NUM_POINTS, 3), np.float32),
-        ):
-            dataset = annotations.get(name)
-            if not isinstance(dataset, h5py.Dataset) or dataset.shape != shape or dataset.dtype != dtype:
-                raise RawDataError(f"{path}: invalid HOI {name} shape/dtype")
-        quality = annotations.get("quality")
-        if not isinstance(quality, h5py.Group):
-            raise RawDataError(f"{path}: missing or invalid HOI quality group")
-        for name, dataset in quality.items():
-            if not isinstance(dataset, h5py.Dataset) or dataset.shape != (frames, objects):
-                raise RawDataError(f"{path}: invalid HOI quality/{name} shape")
-        timing = annotations.get("camera_timing")
-        if not isinstance(timing, h5py.Dataset) or timing.shape != raw_timing.shape or timing.dtype != CAMERA_TIMING_DTYPE:
-            raise RawDataError(f"{path}: missing or invalid HOI camera_timing; re-annotate with --overwrite")
-        if not np.array_equal(timing[:], raw_timing):
-            raise RawDataError(f"{path}: HOI camera_timing differs from Raw; re-annotate with --overwrite")
         yield annotations, template

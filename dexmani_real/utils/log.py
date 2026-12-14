@@ -1,11 +1,7 @@
-from __future__ import annotations
-
 import logging
 import sys
 
-CONSOLE_FORMATTER = logging.Formatter(
-    "[%(asctime)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S"
-)
+CONSOLE_FORMATTER = logging.Formatter("[%(asctime)s] %(levelname)s: %(message)s", datefmt="%H:%M:%S")
 
 
 def configure_logging() -> None:

@@ -1,9 +1,6 @@
 """WXYZ 四元数、列序 rot6d 与刚体变换。"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 
@@ -56,9 +53,9 @@ class Pose:
     p: np.ndarray
     q: np.ndarray
 
-    def __init__(self, p: Any, q: Any) -> None:
-        self.p = np.asarray(p, dtype=np.float64).reshape(3)
-        self.q = normalize_quat_wxyz(q)
+    def __post_init__(self) -> None:
+        self.p = np.asarray(self.p, dtype=np.float64).reshape(3)
+        self.q = normalize_quat_wxyz(self.q)
         if not np.isfinite(self.p).all():
             raise ValueError("Pose position must be finite")
 
@@ -71,9 +68,7 @@ def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
 
 def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
     """将内部 SE(3) 编码为外部 XYZ+列序 rot6d，支持 (...,4,4)。"""
-    return np.concatenate(
-        (transform[..., :3, 3], transform[..., :3, 0], transform[..., :3, 1]), axis=-1,
-    )
+    return np.concatenate((transform[..., :3, 3], transform[..., :3, 0], transform[..., :3, 1]), axis=-1)
 
 
 def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
@@ -84,19 +79,15 @@ def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
     first, second = values[..., :3], values[..., 3:]
     first_norm = np.linalg.norm(first, axis=-1, keepdims=True)
     second_norm = np.linalg.norm(second, axis=-1, keepdims=True)
-    if (
-        not np.isfinite([first_norm, second_norm]).all()
-        or np.any(np.minimum(first_norm, second_norm) < ROT6D_MIN_BASIS_NORM)
+    if not np.isfinite([first_norm, second_norm]).all() or np.any(
+        np.minimum(first_norm, second_norm) < ROT6D_MIN_BASIS_NORM
     ):
         raise DegenerateRotationError("rot6d contains a zero or unrepresentable basis")
 
     unit_first = first / first_norm
     orthogonal_second = second - np.sum(second * unit_first, axis=-1, keepdims=True) * unit_first
     orthogonal_norm = np.linalg.norm(orthogonal_second, axis=-1, keepdims=True)
-    if (
-        not np.isfinite(orthogonal_norm).all()
-        or np.any(orthogonal_norm / second_norm < ROT6D_MIN_ORTHOGONAL_RATIO)
-    ):
+    if not np.isfinite(orthogonal_norm).all() or np.any(orthogonal_norm / second_norm < ROT6D_MIN_ORTHOGONAL_RATIO):
         raise DegenerateRotationError("rot6d contains a near-collinear basis")
     unit_second = orthogonal_second / orthogonal_norm
     return np.stack((unit_first, unit_second, np.cross(unit_first, unit_second)), axis=-1)

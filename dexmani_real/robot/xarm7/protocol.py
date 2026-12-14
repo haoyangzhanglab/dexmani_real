@@ -5,8 +5,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.geometry.robot_model import ARM_JOINT_SHAPE
 from dexmani_real.robot.commands import CommandExpired, OperationCancelled, RobotCommand
-from dexmani_real.robot.model import ARM_JOINT_SHAPE
+from dexmani_real.utils.ipc import SPAWN
 
 # startup 和 prepare 的基础等待预算。
 READY_TIMEOUT_S = 15.0
@@ -15,11 +16,7 @@ STANDSTILL_DWELL_S = 0.30
 HOME_POSITION_TOLERANCE_RAD = 0.02
 
 ARM_STATE_DTYPE = np.dtype(
-    [
-        ("qpos", "<f8", ARM_JOINT_SHAPE),
-        ("qvel", "<f8", ARM_JOINT_SHAPE),
-        ("timestamp_ns", "<u8"),
-    ]
+    [("qpos", "<f8", ARM_JOINT_SHAPE), ("qvel", "<f8", ARM_JOINT_SHAPE), ("timestamp_ns", "<u8")]
 )
 
 GOAL_DTYPE = np.dtype(
@@ -51,22 +48,22 @@ class HomeRequest:
 
 
 class ArmChannels:
-    def __init__(self, ctx, *, stop_signal, emergency_signal):
+    def __init__(self, *, stop_signal, emergency_signal):
         self.stop, self.emergency = stop_signal, emergency_signal
-        self.closing, self.sdk_stop_handled, self.ready = (ctx.Event() for _ in range(3))
-        self.device_claimed = ctx.Event()  # Owner 已取得排他锁并进入 SDK 启动。
-        self.fault = ctx.Array("c", 1024, lock=False)
-        self.stop_failed = ctx.Event()
-        self.stop_error = ctx.Array("c", 1024, lock=False)
-        self.stop_observed = ctx.Event()
-        self.stop_observed_ns = ctx.RawValue("q", 0)
-        self.disconnect_error = ctx.Array("c", 1024, lock=False)
+        self.closing, self.sdk_stop_handled, self.ready = (SPAWN.Event() for _ in range(3))
+        self.device_claimed = SPAWN.Event()  # Owner 已取得排他锁并进入 SDK 启动。
+        self.fault = SPAWN.Array("c", 1024, lock=False)
+        self.stop_failed = SPAWN.Event()
+        self.stop_error = SPAWN.Array("c", 1024, lock=False)
+        self.stop_observed = SPAWN.Event()
+        self.stop_observed_ns = SPAWN.RawValue("q", 0)
+        self.disconnect_error = SPAWN.Array("c", 1024, lock=False)
         # 仅 Owner 写；先写原因再置 stop，接纳新操作时清除。
-        self.stop_reason = ctx.Array("c", 64, lock=False)
-        self.home_hand_stamp = ctx.Value("q", 0)
-        self.goal_lock, self.status_lock = ctx.Lock(), ctx.Lock()
-        self.goal = ctx.RawArray("b", GOAL_DTYPE.itemsize)
-        self.status = ctx.RawArray("b", ARM_STATE_DTYPE.itemsize)
+        self.stop_reason = SPAWN.Array("c", 64, lock=False)
+        self.home_hand_stamp = SPAWN.Value("q", 0)
+        self.goal_lock, self.status_lock = SPAWN.Lock(), SPAWN.Lock()
+        self.goal = SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
+        self.status = SPAWN.RawArray("b", ARM_STATE_DTYPE.itemsize)
 
     def publish_goal(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
         publish_by_ns = min(publish_by_ns, expires_ns)
@@ -83,13 +80,8 @@ class ArmChannels:
             published_ns = time.monotonic_ns()
             if published_ns >= publish_by_ns:
                 raise CommandExpired("arm target deadline expired")
-            slot[0] = (
-                True,
-                command.arm_hold,
-                expires_ns,
-                published_ns,
-                command.arm_qpos if command.arm_qpos is not None else 0.0,
-            )
+            qpos = command.arm_qpos if command.arm_qpos is not None else 0.0
+            slot[0] = (True, command.arm_hold, expires_ns, published_ns, qpos)
             return published_ns
         finally:
             self.goal_lock.release()

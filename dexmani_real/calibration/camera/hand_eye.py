@@ -36,10 +36,7 @@ class HandEyeResult:
 
     @property
     def quality_ok(self) -> bool:
-        return (
-            self.position_rms_mm <= MAX_POSITION_RMS_MM
-            and self.rotation_rms_deg <= MAX_ROTATION_RMS_DEG
-        )
+        return self.position_rms_mm <= MAX_POSITION_RMS_MM and self.rotation_rms_deg <= MAX_ROTATION_RMS_DEG
 
 
 def check_excitation(rotations: np.ndarray) -> None:
@@ -58,7 +55,7 @@ def check_excitation(rotations: np.ndarray) -> None:
 
 
 def closed_loop_errors(
-    transform: np.ndarray, eef_inverse: np.ndarray, marker_poses: np.ndarray,
+    transform: np.ndarray, eef_inverse: np.ndarray, marker_poses: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     marker_in_eef = eef_inverse @ transform @ marker_poses
     positions = marker_in_eef[:, :3, 3]
@@ -68,12 +65,12 @@ def closed_loop_errors(
     return position_errors, rotation_errors
 
 
-def _solve_candidate(
-    eef_inverse: np.ndarray, marker_poses: np.ndarray, name: str, method: int,
-) -> HandEyeResult:
+def _solve_candidate(eef_inverse: np.ndarray, marker_poses: np.ndarray, name: str, method: int) -> HandEyeResult:
     rotation, translation = cv2.calibrateHandEye(
-        list(eef_inverse[:, :3, :3]), list(eef_inverse[:, :3, 3]),
-        list(marker_poses[:, :3, :3]), list(marker_poses[:, :3, 3]),
+        list(eef_inverse[:, :3, :3]),
+        list(eef_inverse[:, :3, 3]),
+        list(marker_poses[:, :3, :3]),
+        list(marker_poses[:, :3, 3]),
         method=method,
     )
     transform = np.eye(4)

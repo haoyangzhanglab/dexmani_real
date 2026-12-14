@@ -10,8 +10,12 @@ logger = logging.getLogger(__name__)
 
 class PointCloudViewer:
     def __init__(
-        self, *, workspace: Sequence[float], base_from_color: np.ndarray,
-        title: str = "Point Cloud", keys: Sequence[str] = (),
+        self,
+        *,
+        workspace: Sequence[float],
+        base_from_color: np.ndarray,
+        title: str = "Point Cloud",
+        keys: Sequence[str] = (),
     ):
         import open3d as o3d
 
@@ -26,7 +30,7 @@ class PointCloudViewer:
             self.vis.add_geometry(self.cloud, reset_bounding_box=False)
             lower, upper = np.asarray(workspace).reshape(2, 3)
             box = o3d.geometry.LineSet.create_from_axis_aligned_bounding_box(
-                o3d.geometry.AxisAlignedBoundingBox(lower, upper),
+                o3d.geometry.AxisAlignedBoundingBox(lower, upper)
             )
             box.paint_uniform_color([0, 1, 0])
             self.vis.add_geometry(box)
@@ -48,10 +52,11 @@ class PointCloudViewer:
             raise
 
     def key_callback(self, key: str):
-        def callback(vis, action, mods):
+        def callback(_vis, action, _mods):
             if action == 1:
                 self.events.append(key)
             return False
+
         return callback
 
     def update(self, points: np.ndarray) -> None:

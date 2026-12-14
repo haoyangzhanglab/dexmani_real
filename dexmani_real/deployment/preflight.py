@@ -6,10 +6,11 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from dexmani_real.config.deployment import ExecutionConfig, validate_hoi_age
+from dexmani_real.config import positive_seconds
+from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.geometry.pose import EEF_POSE_DIM
+from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.robot.commands import COMMAND_LEASE_NS
-from dexmani_real.robot.model import ARM_DOF, HAND_DOF
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo
@@ -72,51 +73,40 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
     if "object_pointcloud" in fields:
         if "point_cloud" in fields:
             raise ValueError("HOI 与 point_cloud 不支持混合输入")
-        validate_hoi_age(execution.hoi_max_age_s)
+        positive_seconds("hoi_max_age_s", execution.hoi_max_age_s)
     elif "point_cloud" in fields:
         cloud = (info.data_processing or {}).get("point_cloud")
-        if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):
-            raise ValueError(f"point_cloud.xyz_unit: checkpoint={cloud['xyz_unit']}, Real=m")
+        if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
+            raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
     runtime.validate_robot(hand_target_hz=1.0 / cast(float, execution.control_dt_s))
     return replace(runtime, execution=execution)
 
 
 def processing_notes(info: PolicyInfo, actual: dict) -> list[str]:
-    """按已选择的观测比较可识别的训练元数据，返回终端与 YAML 共用的说明。"""
+    """对照 Real 导出和部署共用的点云元数据，保留影响本次观测的差异。"""
     training = info.data_processing or {}
     notes = []
-    for field, used in actual.items():
-        recorded = training.get(field)
-        if field == "object_pointcloud":
-            source = recorded if isinstance(recorded, dict) else {}
-            notes.append(f"object_pointcloud: 训练关节来源={source.get('joint_state_source', '无法确认')}，"
-                         f"训练点数={source.get('num_points', '无法确认')}，"
-                         f"现场为实时跟踪的基座系 {used['num_points']} 点，配当前关节快照")
-            continue
-        if not isinstance(recorded, dict):
-            notes.append(f"{field}: 无法确认，checkpoint 缺少可比较的处理参数")
-            continue
-        expected = dict(recorded)
-        current = dict(used)
-        if field == "point_cloud":
-            # Real 导出将用户参数放在 config 内，DexJoCo 直接记录 num_points。
-            for values in (current, expected):
-                if isinstance(values.get("config"), dict):
-                    values.update(values.pop("config"))
-            if not current["remove_table"] or expected.get("remove_table") is False:
-                for key in ("table_margin_m", "table_plane_abcd"):
-                    current.pop(key, None)
-                    expected.pop(key, None)
-        missing = current.keys() - expected.keys()
-        if missing:
-            notes.append(f"{field}: 无法确认训练值 {', '.join(sorted(missing))}")
+    if "object_pointcloud" in actual:
+        notes.append(
+            f"object_pointcloud: 训练记录={training.get('object_pointcloud')}，现场为实时跟踪的基座系 "
+            f"{actual['object_pointcloud']['num_points']} 点，配当前关节快照"
+        )
+    if "hand_pointcloud" in actual:
+        notes.append(
+            f"hand_pointcloud: 训练记录={training.get('hand_pointcloud')}，现场={actual['hand_pointcloud']}，"
+            "模板点序和 FK 模型需单独核对"
+        )
+    if "point_cloud" not in actual:
+        return notes
+
+    used, recorded = actual["point_cloud"], training["point_cloud"]
+    compare_table = used["config"]["remove_table"] and recorded["config"]["remove_table"]
+    for current, expected in ((used["config"], recorded["config"]), (used, recorded)):
         for key, value in current.items():
-            if key in expected and expected[key] != value:
+            if key == "config" or (key in {"table_margin_m", "table_plane_abcd"} and not compare_table):
+                continue
+            if expected[key] != value:
                 impact = "现场标定" if key == "table_plane_abcd" else "观测分布"
-                notes.append(f"{field}.{key}: 训练={expected[key]}，现场={value}（{impact}）")
-        for key in sorted(expected.keys() - current.keys()):
-            notes.append(f"{field}.{key}: 训练={expected[key]}，缺少可直接比较的现场元数据")
-        if field == "hand_pointcloud":
-            notes.append("hand_pointcloud: 点数以外的模板点序和 FK 模型身份无法由现有元数据确认")
+                notes.append(f"point_cloud.{key}: 训练={expected[key]}，现场={value}（{impact}）")
     return notes

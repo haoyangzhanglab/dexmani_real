@@ -5,35 +5,20 @@ import logging
 import os
 import stat
 import time
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 
 import numpy as np
 
-from dexmani_real.robot.commands import (
-    CommandExpired,
-    FeedbackUnavailable,
-    HomeTimeout,
-    OperationCancelled,
-)
-from dexmani_real.robot.model import ARM_DOF
-from dexmani_real.robot.xarm7.protocol import (
-    ARM_STATE_DTYPE,
-    EXECUTOR_TIMEOUT_S,
-    HOME_POSITION_TOLERANCE_RAD,
-    READY_TIMEOUT_S,
-    HomeRequest,
-    PhysicalStopRequest,
-    PrepareRequest,
-)
+from dexmani_real.geometry.robot_model import ARM_DOF
+from dexmani_real.robot.commands import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
+from dexmani_real.robot.xarm7 import protocol
 from dexmani_real.robot.xarm7.standstill import ArmStandstillTracker
 from dexmani_real.robot.xarm7.trajectory import ArmTrajectory
 from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import (
-    next_tick_ns,
-    optional_diagnostic,
-    sample_is_fresh,
-)
+from dexmani_real.utils.timing import next_tick_ns, optional_diagnostic, sample_is_fresh
 
 logger = logging.getLogger(__name__)
 
@@ -45,16 +30,21 @@ class ArmController:
         self.servo_period_ns = round(1e9 / cfg.servo_hz)
         self.feedback_period_ns = round(1e9 / cfg.feedback_hz)
         self.timing = timing
-        self.status = np.zeros((), dtype=ARM_STATE_DTYPE)
+        self.status = np.zeros((), dtype=protocol.ARM_STATE_DTYPE)
         self.active = None
         self.reference: ArmTrajectory | None = None
 
     def cancelled(self):
-        return (self.io.stop.is_set() or self.io.emergency.is_set()
-                or self.io.closing.is_set() or bool(self.io.fault.value))
+        return (
+            self.io.stop.is_set() or self.io.emergency.is_set() or self.io.closing.is_set() or bool(self.io.fault.value)
+        )
 
     def check_lifecycle(
-        self, *, deadline_ns: int, stage: str, while_stopped: bool = False,
+        self,
+        *,
+        deadline_ns: int,
+        stage: str,
+        while_stopped: bool = False,
         timeout_error: type[Exception] = TimeoutError,
     ) -> int:
         if self.pipe.poll():
@@ -66,7 +56,8 @@ class ArmController:
             raise RuntimeError("overlapping arm lifecycle requests")
         cancelled = (
             not self.io.stop.is_set() or self.io.closing.is_set() or bool(self.io.fault.value)
-            if while_stopped else self.cancelled()
+            if while_stopped
+            else self.cancelled()
         )
         if cancelled:
             raise OperationCancelled(f"{stage} cancelled")
@@ -100,30 +91,26 @@ class ArmController:
             if self.timing is not None:
                 succeeded = bool(self.status["timestamp_ns"])
                 with optional_diagnostic(
-                    "arm feedback timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
+                    "arm feedback timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set
                 ):
                     self.timing.feedback.write(
-                        started_ns=started, finished_ns=finished,
+                        started_ns=started,
+                        finished_ns=finished,
                         qpos=self.status["qpos"] if succeeded else 0.0,
-                        qvel=self.status["qvel"] if succeeded else 0.0, succeeded=succeeded,
+                        qvel=self.status["qvel"] if succeeded else 0.0,
+                        succeeded=succeeded,
                     )
 
-    def wait_settled(self, check_abort, *, stage, deadline_ns, target=None, while_stopped=False):
-        """在绝对期限内确认连续停稳；不合格样本重新累计。"""
+    def wait_settled(self, check: Callable[[], int] | None, *, stage, deadline_ns, target=None, while_stopped=False):
+        """检查函数同时返回核对过操作授权和期限的主机时刻。关闭时只受期限约束。"""
         tracker = ArmStandstillTracker(self.cfg, target=target)
         arm_state = self.status.reshape(1)
-        # Owner 退出前的最后一次观测不会因 closing 已置位而忙等。
-        if check_abort is None:
-            wait = time.sleep
-        else:
-            wait = (self.io.closing if while_stopped else self.io.stop).wait
-        while time.monotonic_ns() < deadline_ns:
-            if check_abort is not None:
-                check_abort()
+        cancel = self.io.closing if while_stopped else self.io.stop
+        wait = cancel.wait if check is not None else time.sleep
+        checked_now = check or time.monotonic_ns
+        while checked_now() < deadline_ns:
             self.read_feedback()
-            if check_abort is not None:
-                check_abort()
-            completed_ns = time.monotonic_ns()
+            completed_ns = checked_now()
             if completed_ns >= deadline_ns:
                 break
             sample_ns = int(self.status["timestamp_ns"])
@@ -134,11 +121,9 @@ class ArmController:
             # 按查询开始时刻限频，查询耗时既不拉长采样间隔，也不充作停稳时长。
             remaining_ns = min(sample_ns + self.feedback_period_ns, deadline_ns) - time.monotonic_ns()
             wait(max(0, remaining_ns) / 1e9)
-        if check_abort is not None:
-            check_abort()
         raise TimeoutError(f"{stage}: measured position/velocity dwell not confirmed")
 
-    def home(self, message: HomeRequest) -> None:
+    def home(self, message: protocol.HomeRequest) -> None:
         hand_max_age_s = message.hand_max_age_s
         last_hand_stamp = 0
 
@@ -174,10 +159,9 @@ class ArmController:
         stamp = int(self.status["timestamp_ns"])
         if not sample_is_fresh(stamp, self.cfg.feedback_max_age_s, now):
             raise FeedbackUnavailable("HOME start feedback stale")
-        start_tolerance = min(self.cfg.standstill_position_tolerance_rad, HOME_POSITION_TOLERANCE_RAD)
-        if (
-            np.max(np.abs(self.status["qpos"] - samples[0])) > start_tolerance
-            or np.max(np.abs(self.status["qvel"])) > self.cfg.standstill_velocity_tolerance_rad_s
+        start_tolerance = min(self.cfg.standstill_position_tolerance_rad, protocol.HOME_POSITION_TOLERANCE_RAD)
+        if np.max(np.abs(self.status["qpos"] - samples[0])) > start_tolerance or not self.cfg.within_standstill_speed(
+            self.status["qvel"]
         ):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
         start = time.monotonic_ns()
@@ -206,8 +190,9 @@ class ArmController:
                 raise RuntimeError(f"HOME point {index + 1}/{len(samples)} failed ({exc})") from exc
             if guarded() - due > lateness:
                 raise HomeTimeout("HOME servo call exceeded schedule budget")
-        self.wait_settled(guarded, stage="arm HOME", deadline_ns=message.deadline_ns,
-                          target=np.asarray(self.cfg.home_qpos))
+        self.wait_settled(
+            guarded, stage="arm HOME", deadline_ns=message.deadline_ns, target=np.asarray(self.cfg.home_qpos)
+        )
 
     def stop(self):
         self.io.stop.set()
@@ -229,45 +214,36 @@ class ArmController:
 
     def observe_stop(self, deadline_ns, *, closing=False):
         stage = "arm physical stop"
-        check_abort = None if closing else lambda: self.check_lifecycle(
-            deadline_ns=deadline_ns, stage=stage, while_stopped=True,
+        check = (
+            None if closing else partial(self.check_lifecycle, deadline_ns=deadline_ns, stage=stage, while_stopped=True)
         )
         self.io.stop_observed.clear()
         self.io.stop_observed_ns.value = 0
         try:
-            self.wait_settled(check_abort, stage=stage, deadline_ns=deadline_ns, while_stopped=True)
+            self.wait_settled(check, stage=stage, deadline_ns=deadline_ns, while_stopped=True)
             self.io.stop_observed_ns.value = int(self.status["timestamp_ns"])
         except BaseException as exc:  # noqa: BLE001 — 观测失败只描述停稳结果。
             self.stop_failure("physical stop unconfirmed", exc)
         finally:
             self.io.stop_observed.set()
 
-    def motion_operation(self, message: PrepareRequest | HomeRequest) -> BaseException | None:
+    def motion_operation(self, message: protocol.PrepareRequest | protocol.HomeRequest) -> BaseException | None:
         self.io.stop_reason.value = b""
         self.io.sdk_stop_handled.clear()
         self.io.stop_observed.clear()
         error = None
         try:
-            # request_operation 已等待本 owner 的停止确认，目标和伺服参考已清除。
-            if isinstance(message, HomeRequest):
+            # 父进程已等待停止确认，目标和伺服参考已清除。
+            if isinstance(message, protocol.HomeRequest):
                 self.home(message)
                 self.stop()
             else:
-                def check_abort():
-                    self.check_lifecycle(deadline_ns=message.deadline_ns, stage="prepare")
-
-                self.driver.prepare_motion(check_abort=check_abort, deadline_ns=message.deadline_ns)
-                settled_deadline_ns = min(
-                    message.deadline_ns,
-                    time.monotonic_ns() + int(READY_TIMEOUT_S * 1e9),
-                )
-                self.wait_settled(
-                    lambda: self.check_lifecycle(
-                        deadline_ns=settled_deadline_ns, stage="prepare standstill",
-                    ),
-                    stage="arm standstill", deadline_ns=settled_deadline_ns,
-                )
-                check_abort()
+                check = partial(self.check_lifecycle, deadline_ns=message.deadline_ns, stage="prepare")
+                self.driver.prepare_motion(check_abort=check, deadline_ns=message.deadline_ns)
+                deadline = min(message.deadline_ns, time.monotonic_ns() + int(protocol.READY_TIMEOUT_S * 1e9))
+                settled = partial(self.check_lifecycle, deadline_ns=deadline, stage="prepare standstill")
+                self.wait_settled(settled, stage="arm standstill", deadline_ns=deadline)
+                check()
                 self.reference = ArmTrajectory(self.cfg, self.status["qpos"], self.status["qvel"])
         except BaseException as exc:  # noqa: BLE001 — 生命周期请求须停止并向父进程报告中断或故障。
             error = exc
@@ -279,9 +255,9 @@ class ArmController:
                 self.io.closing.set()
         return error
 
-    def operation(self, message: PrepareRequest | HomeRequest | PhysicalStopRequest) -> None:
+    def operation(self, message: protocol.PrepareRequest | protocol.HomeRequest | protocol.PhysicalStopRequest) -> None:
         error: BaseException | None = None
-        if isinstance(message, PhysicalStopRequest):
+        if isinstance(message, protocol.PhysicalStopRequest):
             self.observe_stop(message.deadline_ns)
         else:
             error = self.motion_operation(message)
@@ -312,11 +288,15 @@ class ArmController:
 
         def record(started_ns, finished_ns, succeeded):
             with optional_diagnostic(
-                "arm servo timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set,
+                "arm servo timing", on_secondary_interrupt=None if succeeded else self.io.emergency.set
             ):
                 self.timing.servo.write(
-                    scheduled_ns=scheduled_ns, sdk_started_ns=started_ns, sdk_finished_ns=finished_ns,
-                    goal_published_ns=int(goal["published_ns"]), qpos=q, succeeded=succeeded,
+                    scheduled_ns=scheduled_ns,
+                    sdk_started_ns=started_ns,
+                    sdk_finished_ns=finished_ns,
+                    goal_published_ns=int(goal["published_ns"]),
+                    qpos=q,
+                    succeeded=succeeded,
                 )
 
         try:
@@ -326,7 +306,7 @@ class ArmController:
             if self.active is None:
                 # prepare 后可能还要等待观测或推理；首个目标使用当前实测起点。
                 q, v = self.status["qpos"], self.status["qvel"]
-                if np.max(np.abs(v)) > self.cfg.standstill_velocity_tolerance_rad_s:
+                if not self.cfg.within_standstill_speed(v):
                     raise RuntimeError("arm moved after standstill preparation")
                 self.reference.set_start(q, v)
             self.active = goal
@@ -342,9 +322,7 @@ class ArmController:
 
     def run(self, startup_deadline_ns):
         try:
-            def startup_abort():
-                self.check_lifecycle(deadline_ns=startup_deadline_ns, stage="startup")
-
+            startup_abort = partial(self.check_lifecycle, deadline_ns=startup_deadline_ns, stage="startup")
             startup_abort()
             self.io.device_claimed.set()
             self.driver.connect(check_abort=startup_abort)
@@ -371,9 +349,7 @@ class ArmController:
                 # 先刷新到期反馈，再判断伺服当前反馈，调度迟到不写永久 fault。
                 if now >= feedback_due:
                     self.read_feedback()
-                    feedback_due = next_tick_ns(
-                        feedback_due, self.feedback_period_ns, time.monotonic_ns(),
-                    )
+                    feedback_due = next_tick_ns(feedback_due, self.feedback_period_ns, time.monotonic_ns())
                 if time.monotonic_ns() >= tick:
                     sent_ns = self.tick(tick)
                     tick = (sent_ns if sent_ns is not None else time.monotonic_ns()) + self.servo_period_ns
@@ -396,7 +372,7 @@ class ArmController:
                 if not self.io.sdk_stop_handled.is_set():
                     self.stop()
                 if not self.io.stop_failed.is_set() and not self.io.stop_observed.is_set():
-                    self.observe_stop(time.monotonic_ns() + int(EXECUTOR_TIMEOUT_S * 1e9), closing=True)
+                    self.observe_stop(time.monotonic_ns() + int(protocol.EXECUTOR_TIMEOUT_S * 1e9), closing=True)
                 try:
                     self.driver.close()
                 except BaseException as exc:  # noqa: BLE001 — 保留独立的 SDK 断开错误。

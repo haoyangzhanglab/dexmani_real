@@ -67,9 +67,6 @@ def reconstruct_mesh(
     alpha = np.asarray(image)[..., 3]
     if not np.any(alpha > 0) or not np.any(alpha == 0):
         raise ValueError("重建输入须包含前景和透明背景")
-    validate_reconstruction_parameters(
-        seed=seed, steps=steps, octree_resolution=octree_resolution, num_chunks=num_chunks,
-    )
 
     import torch
 

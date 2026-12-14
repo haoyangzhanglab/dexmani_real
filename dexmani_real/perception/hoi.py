@@ -12,10 +12,7 @@ import numpy as np
 
 from dexmani_real import PROJECT_DIR
 from dexmani_real.config.perception import HOI_NUM_POINTS, HOITrackingConfig
-from dexmani_real.geometry.sampling import (
-    transform_point_segments,
-    validate_point_segments,
-)
+from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -41,12 +38,7 @@ def task_objects(task):
     names = set()
     for obj in objects:
         name = obj["name"]
-        if (
-            not isinstance(name, str)
-            or name in ("", ".", "..")
-            or "\0" in name
-            or Path(name).name != name
-        ):
+        if not isinstance(name, str) or name in ("", ".", "..") or "\0" in name or Path(name).name != name:
             raise ValueError(f"非法对象名：{name!r}")
         if name in names:
             raise ValueError(f"重复对象名：{name!r}")
@@ -63,9 +55,7 @@ def load_task_template(task: str | Path) -> dict[str, np.ndarray]:
     return template
 
 
-def load_tracking_inputs(
-    task: Path, names: Sequence[str],
-) -> tuple[dict[str, Path], dict[str, str]]:
+def load_tracking_inputs(task: Path, names: Sequence[str]) -> tuple[dict[str, Path], dict[str, str]]:
     """按模板顺序读取跟踪网格与提示词。"""
     prompts_by_name = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
     if set(names) != prompts_by_name.keys():
@@ -75,9 +65,7 @@ def load_tracking_inputs(
     return mesh_paths, prompts
 
 
-def load_hoi_task(
-    task: str | Path,
-) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
+def load_hoi_task(task: str | Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
     """加载已校验的模板及按模板顺序排列的跟踪输入。"""
     task = Path(task)
     template = load_task_template(task)
@@ -88,8 +76,11 @@ def load_hoi_task(
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
     """校验任务模板的固定点数和对象分段。"""
     validate_point_segments(
-        template["points_local"], template["object_names"], template["offsets"],
-        num_points=HOI_NUM_POINTS, label="HOI template",
+        template["points_local"],
+        template["object_names"],
+        template["offsets"],
+        num_points=HOI_NUM_POINTS,
+        label="HOI template",
     )
 
 
@@ -107,8 +98,6 @@ def prepare_tracking_config(config: HOITrackingConfig, prompts: dict[str, str]) 
     """转换实验配置并检查所选跟踪器的本地输入。"""
     from cordvip_geometry.tracking import TrackingConfig, check_tracking_resources
 
-    if not isinstance(config, HOITrackingConfig):
-        raise TypeError("tracking_config must be HOITrackingConfig")
     effective = TrackingConfig(**asdict(config))
     check_tracking_resources(PROJECT_DIR, effective, prompts)
     return effective

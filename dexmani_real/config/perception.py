@@ -4,14 +4,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.config import require_integers
+
 HOI_NUM_POINTS = 1024
 HOI_MIN_POINTS_PER_OBJECT = 64
 HOI_MAX_OBJECTS = HOI_NUM_POINTS // HOI_MIN_POINTS_PER_OBJECT
-
-
-def validate_num_points(num_points: int) -> None:
-    if type(num_points) is not int or num_points < 1:
-        raise ValueError("num_points must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -38,17 +35,13 @@ class PointCloudConfig:
 
     def validate(self) -> np.ndarray:
         """启用点云时校验一次，返回工作空间的 XYZ 下界和上界。"""
-        validate_num_points(self.num_points)
+        require_integers(self, "num_points", minimum=1)
         if type(self.remove_table) is not bool:
             raise TypeError("remove_table must be bool")
         if self.remove_table and (not np.isfinite(self.table_margin_m) or self.table_margin_m < 0):
             raise ValueError("table_margin_m must be finite and nonnegative")
         workspace = np.asarray(self.workspace, dtype=np.float64)
-        if (
-            workspace.shape != (6,)
-            or not np.isfinite(workspace).all()
-            or np.any(workspace[:3] >= workspace[3:])
-        ):
+        if workspace.shape != (6,) or not np.isfinite(workspace).all() or np.any(workspace[:3] >= workspace[3:]):
             raise ValueError("workspace must contain finite ordered xyz lower/upper bounds")
         return workspace.reshape(2, 3)
 

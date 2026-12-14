@@ -1,6 +1,5 @@
 """结合可见轮廓与实测深度的多物体位姿跟踪。"""
 
-import json
 import logging
 from dataclasses import dataclass, field
 from numbers import Real
@@ -62,30 +61,13 @@ class TrackingConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        for name in (
-            "depth_tolerance_m",
-            "max_center_l1_error_m",
-            "kf_measurement_noise_scale",
-        ):
+        positive = ("depth_tolerance_m", "max_center_l1_error_m", "kf_measurement_noise_scale")
+        fractions = ("min_depth_fraction", "min_depth_coverage", "min_precision", "min_recall")
+        for name in positive + fractions:
             value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, Real)
-                or not 0 < float(value) < np.inf
-            ):
+            if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < np.inf:
                 raise ValueError(f"{name} must be finite and positive")
-        for name in (
-            "min_depth_fraction",
-            "min_depth_coverage",
-            "min_precision",
-            "min_recall",
-        ):
-            value = getattr(self, name)
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, Real)
-                or not 0 < float(value) <= 1
-            ):
+            if name in fractions and value > 1:
                 raise ValueError(f"{name} must lie in (0, 1]")
         for name in ("recovery_enabled", "kalman_enabled"):
             if type(getattr(self, name)) is not bool:
@@ -252,31 +234,22 @@ def check_tracking_resources(workspace, config, prompts):
     sam, sam_config = resolve_sam_model(models)
     sam_directory = workspace / "third_party/Grounded-SAM-2/sam2"
     grounding = models / GROUNDING_WEIGHTS_DIR
-    configs = [
-        backend / "Cutie/cutie/config/eval_config.yaml", backend / "Cutie/cutie/config/model/base.yaml",
-        sam_directory / sam_config, grounding / "config.json", grounding / "preprocessor_config.json",
+    # 连接设备前只查必需文件。内容由实际模型加载器解析一次。
+    files = [
+        workspace / Path(config.cutie_checkpoint).expanduser(),
+        backend / "Cutie/cutie/config/eval_config.yaml",
+        backend / "Cutie/cutie/config/model/base.yaml",
+        sam, sam_directory / sam_config,
+        grounding / "config.json", grounding / "preprocessor_config.json", grounding / "model.safetensors",
     ]
-    files = [workspace / Path(config.cutie_checkpoint).expanduser(), sam, grounding / "model.safetensors"]
     for version in ("2023-10-28-18-33-37", "2024-01-11-20-02-45"):
         directory = backend / "FoundationPose/weights" / version
-        configs.append(directory / "config.yml")
-        files.append(directory / "model_best.pth")
+        files.extend((directory / "config.yml", directory / "model_best.pth"))
     if config.kalman_enabled:
         files.append(backend / "src/utils/kalman_filter_6d.py")
-    for path in files + configs:
+    for path in files:
         if not path.is_file():
             raise FileNotFoundError(f"Missing tracking resource: {path}")
-
-    import yaml
-
-    for path in configs:
-        try:
-            with path.open(encoding="utf-8") as stream:
-                settings = json.load(stream) if path.suffix == ".json" else yaml.safe_load(stream)
-        except (ValueError, yaml.YAMLError) as exc:
-            raise ValueError(f"Invalid tracking configuration {path}: {exc}") from exc
-        if not isinstance(settings, dict):
-            raise TypeError(f"Expected a configuration mapping in {path}")
 
 
 class SceneTracker:
@@ -292,9 +265,6 @@ class SceneTracker:
     ):
         if not mesh_paths:
             raise ValueError("SceneTracker requires at least one object mesh")
-        for name, mesh_path in mesh_paths.items():
-            if not Path(mesh_path).is_file():
-                raise FileNotFoundError(f"{name}: CAD mesh not found: {mesh_path}")
         import torch
 
         self.config = config

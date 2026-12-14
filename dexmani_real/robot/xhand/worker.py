@@ -33,8 +33,12 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                 next_read_ns = next_tick_ns(next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
             if timing is not None:
                 with optional_diagnostic("XHand feedback timing"):
-                    timing.write(timestamp_ns=started, finished_ns=finished, succeeded=state is not None,
-                                 feedback_timestamp_ns=state.timestamp_ns if state is not None else 0)
+                    timing.write(
+                        timestamp_ns=started,
+                        finished_ns=finished,
+                        succeeded=state is not None,
+                        feedback_timestamp_ns=state.timestamp_ns if state is not None else 0,
+                    )
         if state is not None:
             cache.consume(state)
             return io.feedback.write(frame=cache.frame)
@@ -47,9 +51,12 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
         emergency = io.emergency if op in ("connect", "calibrate", "submit", "send_position") else None
 
         def cancelled():
-            return (io.cancel.value or io.closing.value
-                    or (emergency is not None and emergency.is_set())
-                    or (stop is not None and stop.is_set()))
+            return (
+                io.cancel.value
+                or io.closing.value
+                or (emergency is not None and emergency.is_set())
+                or (stop is not None and stop.is_set())
+            )
 
         def check_abort():
             if cancelled():

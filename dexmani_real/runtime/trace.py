@@ -1,8 +1,5 @@
 """遥操作与回放的主机事件记录及设备时序缓冲。"""
 
-from __future__ import annotations
-
-import multiprocessing as mp
 import threading
 import time
 from collections import deque
@@ -13,27 +10,31 @@ from typing import cast
 import numpy as np
 
 from dexmani_real.config.xhand import FEEDBACK_PERIOD_NS
-from dexmani_real.ipc.ring import SharedRing
-from dexmani_real.robot.model import ARM_JOINT_SHAPE
+from dexmani_real.geometry.robot_model import ARM_JOINT_SHAPE
 from dexmani_real.utils.io import write_json
+from dexmani_real.utils.ipc import SharedRing
 
 TRACE_WINDOW_S = 120
 
-SERVO_DTYPE = np.dtype([
-    ("scheduled_ns", "<i8"),
-    ("sdk_started_ns", "<i8"),
-    ("sdk_finished_ns", "<i8"),
-    ("goal_published_ns", "<i8"),
-    ("qpos", "<f8", ARM_JOINT_SHAPE),
-    ("succeeded", "?"),
-])
-FEEDBACK_DTYPE = np.dtype([
-    ("started_ns", "<i8"),
-    ("finished_ns", "<i8"),
-    ("qpos", "<f8", ARM_JOINT_SHAPE),
-    ("qvel", "<f8", ARM_JOINT_SHAPE),
-    ("succeeded", "?"),
-])
+SERVO_DTYPE = np.dtype(
+    [
+        ("scheduled_ns", "<i8"),
+        ("sdk_started_ns", "<i8"),
+        ("sdk_finished_ns", "<i8"),
+        ("goal_published_ns", "<i8"),
+        ("qpos", "<f8", ARM_JOINT_SHAPE),
+        ("succeeded", "?"),
+    ]
+)
+FEEDBACK_DTYPE = np.dtype(
+    [
+        ("started_ns", "<i8"),
+        ("finished_ns", "<i8"),
+        ("qpos", "<f8", ARM_JOINT_SHAPE),
+        ("qvel", "<f8", ARM_JOINT_SHAPE),
+        ("succeeded", "?"),
+    ]
+)
 
 
 def copy_samples(ring: SharedRing) -> dict:
@@ -44,24 +45,24 @@ def copy_samples(ring: SharedRing) -> dict:
     return {"dropped": dropped, "samples": samples}
 
 
-class ArmTiming:
+class ArmTrace:
     """xarm-owner 独占写入的两路诊断缓冲区。"""
 
-    def __init__(self, ctx, arm):
-        self.servo = SharedRing(ctx, SERVO_DTYPE, ceil(TRACE_WINDOW_S * arm.servo_hz))
-        self.feedback = SharedRing(ctx, FEEDBACK_DTYPE, ceil(TRACE_WINDOW_S * arm.feedback_hz))
+    def __init__(self, arm):
+        self.servo = SharedRing(SERVO_DTYPE, ceil(TRACE_WINDOW_S * arm.servo_hz))
+        self.feedback = SharedRing(FEEDBACK_DTYPE, ceil(TRACE_WINDOW_S * arm.feedback_hz))
 
 
-class TeleopTiming:
+class ControlTrace:
     def __init__(self, path, *, mode, control_hz, arm, motion):
         self.path = Path(path).expanduser().absolute()
         if self.path.exists() or self.path.is_symlink():
             raise FileExistsError(self.path)
-        ctx = mp.get_context("spawn")
-        self.arm = ArmTiming(ctx, arm)
-        self.hand_feedback = SharedRing(ctx, [
-            ("timestamp_ns", "<i8"), ("finished_ns", "<i8"), ("feedback_timestamp_ns", "<i8"), ("succeeded", "?"),
-        ], ceil(TRACE_WINDOW_S * 1e9 / FEEDBACK_PERIOD_NS))
+        self.arm = ArmTrace(arm)
+        self.hand_feedback = SharedRing(
+            [("timestamp_ns", "<i8"), ("finished_ns", "<i8"), ("feedback_timestamp_ns", "<i8"), ("succeeded", "?")],
+            ceil(TRACE_WINDOW_S * 1e9 / FEEDBACK_PERIOD_NS),
+        )
         self.metadata = {
             "mode": mode,
             "clock": "monotonic_ns",
@@ -92,12 +93,20 @@ class TeleopTiming:
                 self.dropped += 1
             self.events.append(row)
 
-    def record_ik(self, pose, result, *, started_ns, control_ns, h, reference, measured):
+    def record_ik(self, pose, step, result, *, started_ns, control_ns):
         self.add(
-            "ik", timestamp_ns=started_ns, finished_ns=time.monotonic_ns(), control_ns=control_ns,
-            desired_position_m=pose.p, desired_quat_wxyz=pose.q, h_s=h,
-            reference_qpos=reference, measured_qpos=measured, goal_qpos=result.qpos,
-            rejection_reason=result.reason, ik_diagnostics=result.diagnostics,
+            "ik",
+            timestamp_ns=started_ns,
+            finished_ns=time.monotonic_ns(),
+            control_ns=control_ns,
+            desired_position_m=pose.p,
+            desired_quat_wxyz=pose.q,
+            h_s=step.dt_s,
+            reference_qpos=step.command,
+            measured_qpos=step.measured,
+            goal_qpos=result.qpos,
+            rejection_reason=result.reason,
+            ik_diagnostics=result.diagnostics,
         )
 
     def record_vr_tick(self, row, planned_ns: int, issues: list[str]) -> None:

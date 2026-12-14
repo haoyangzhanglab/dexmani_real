@@ -1,10 +1,8 @@
 """RealSense 与 VR 采集参数。"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
-from dexmani_real.config import require_positive
+from dexmani_real.config import require_integers, require_positive
 
 
 @dataclass(frozen=True)
@@ -24,13 +22,8 @@ class CameraConfig:
 
     def validate(self) -> None:
         require_positive(self, "max_frame_age_s")
-        for name in ("width", "height", "fps"):
-            value = getattr(self, name)
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"camera {name} must be a positive integer")
-        if self.serial is not None and (
-            not isinstance(self.serial, str) or not self.serial.strip()
-        ):
+        require_integers(self, "width", "height", "fps", minimum=1)
+        if self.serial is not None and (not isinstance(self.serial, str) or not self.serial.strip()):
             raise ValueError("camera serial must be a non-empty string or None")
 
 
@@ -43,13 +36,7 @@ class VRConfig:
     def validate(self) -> None:
         if self.transport not in ("udp", "tcp_server", "tcp_client"):
             raise ValueError("VR transport must be udp, tcp_server, or tcp_client")
-        if (
-            not isinstance(self.host, str)
-            or not self.host
-            or any(char.isspace() or char == "\0" for char in self.host)
-        ):
-            raise ValueError(
-                "VR host must be a non-empty address without whitespace or NUL"
-            )
+        if not isinstance(self.host, str) or not self.host or any(c.isspace() or c == "\0" for c in self.host):
+            raise ValueError("VR host must be a non-empty address without whitespace or NUL")
         if type(self.port) is not int or not 1 <= self.port <= 65535:
             raise ValueError("VR port must be an integer in [1, 65535]")

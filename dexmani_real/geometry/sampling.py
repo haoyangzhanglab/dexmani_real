@@ -5,33 +5,27 @@ from itertools import pairwise
 import numpy as np
 
 
-def allocate_surface_counts(areas, num_points: int, *, minimum: int = 0) -> np.ndarray:
-    """按已校验的面积分配点数，并以输入顺序打破余数相同的情况。"""
-    areas = np.asarray(areas, dtype=np.float64)
+def sample_mesh_surfaces(meshes, num_points: int, *, seeds, minimum: int = 0) -> tuple[np.ndarray, np.ndarray]:
+    """按面积分配点数，余数相同时保留输入顺序。返回各网格局部坐标和分段起点。"""
+    areas = np.asarray([mesh.area for mesh in meshes], dtype=np.float64)
     quota = (num_points - minimum * len(areas)) * (areas / areas.sum())
     counts = np.floor(quota).astype(np.int64)
     order = np.argsort(-(quota - counts), kind="stable")
     counts += minimum
-    counts[order[:num_points - int(counts.sum())]] += 1
-    return counts
+    counts[order[: num_points - int(counts.sum())]] += 1
+    if np.any(counts <= 0):
+        raise ValueError("Point budget leaves a surface without samples; increase num_points")
+    clouds = [_sample_surface(mesh, int(count), seed) for mesh, count, seed in zip(meshes, counts, seeds, strict=True)]
+    return np.concatenate(clouds), np.r_[0, np.cumsum(counts)]
 
 
 def validate_point_segments(
-    points: np.ndarray, names: np.ndarray, offsets: np.ndarray, *, num_points: int, label: str,
+    points: np.ndarray, names: np.ndarray, offsets: np.ndarray, *, num_points: int, label: str
 ) -> None:
     """校验固定点序模板中按对象或连杆划分的连续分段。"""
-    if (
-        names.ndim != 1
-        or names.dtype.kind != "U"
-        or not len(names)
-        or len(set(names)) != len(names)
-    ):
+    if names.ndim != 1 or names.dtype.kind != "U" or not len(names) or len(set(names)) != len(names):
         raise ValueError(f"{label}: names must be a nonempty 1-D array of unique Unicode strings")
-    if (
-        points.shape != (num_points, 3)
-        or points.dtype != np.float32
-        or not np.isfinite(points).all()
-    ):
+    if points.shape != (num_points, 3) or points.dtype != np.float32 or not np.isfinite(points).all():
         raise ValueError(f"{label}: points must be finite float32 values of shape ({num_points}, 3)")
     # 直接比较相邻值，避免整数差分溢出。
     if (
@@ -60,9 +54,9 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
     from fpsample import bucket_fps_kdline_sampling
 
     size = len(xyz)
-    indices = bucket_fps_kdline_sampling(
-        xyz, count, h=min(5, size.bit_length() - 1), start_idx=0,
-    ).astype(np.intp, copy=False)
+    indices = bucket_fps_kdline_sampling(xyz, count, h=min(5, size.bit_length() - 1), start_idx=0).astype(
+        np.intp, copy=False
+    )
     used = np.zeros(size, dtype=bool)
     used[indices] = True
     if np.count_nonzero(used) == count:
@@ -70,11 +64,11 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
 
     # 重合点耗尽非零距离时，QuickFPS 可能重复返回一个源索引。
     _, first = np.unique(indices, return_index=True)
-    remaining = np.flatnonzero(~used)[:count - first.size]
+    remaining = np.flatnonzero(~used)[: count - first.size]
     return np.concatenate((indices[np.sort(first)], remaining))
 
 
-def sample_surface_points(mesh, num_points, seed=0):
+def _sample_surface(mesh, num_points, seed):
     """从已校验的网格按面积采样，再用 FPS 选出固定点序。"""
     candidate_count = 8 * num_points
     areas = mesh.area_faces

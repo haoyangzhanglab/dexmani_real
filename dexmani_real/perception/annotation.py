@@ -1,26 +1,8 @@
 """按 Raw 相机来源跟踪，并在同一连续段内保持或修补短缺口。"""
 
-from collections.abc import Iterator
-
 import numpy as np
 
-from dexmani_real.utils.timing import sample_is_fresh
-
 GAP_WINDOW_NS = 1_000_000_000
-
-
-def _held_sources(timing, segment_starts, anchors, missing, max_age_s) -> Iterator[tuple[int, int]]:
-    """仅缺失行沿用同段直接观测到的完整场景，返回控制行到原始行的映射。"""
-    source = None
-    for row in range(len(timing)):
-        if row in segment_starts:
-            source = None
-        if anchors[row]:
-            source = row
-        elif missing[row] and source is not None and sample_is_fresh(
-            timing["camera_ns"][source], max_age_s, timing["observation_ns"][row]
-        ):
-            yield row, source
 
 
 def repair_gap(tracker, name, obj, gap, before, after, times, poses, valid, quality):
@@ -39,7 +21,8 @@ def repair_gap(tracker, name, obj, gap, before, after, times, poses, valid, qual
             # 深度可能无法区分朝向，接回相邻有效帧时拒绝超过 90° 的翻转。
             turns = (
                 np.trace(poses[neighbor, obj, :3, :3].T @ candidate[:3, :3])
-                for neighbor in (index - 1, index + 1) if valid[neighbor, obj]
+                for neighbor in (index - 1, index + 1)
+                if valid[neighbor, obj]
             )
             if any(turn < 1 for turn in turns):
                 break
@@ -54,7 +37,8 @@ def repair_gap(tracker, name, obj, gap, before, after, times, poses, valid, qual
 def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_max_age_s, repair_gaps):
     """提示词按模板排序，帧按控制行排列，重复来源为 None。"""
     sequence = timing["camera_sequence"]
-    fresh = timing["observation_ns"] - timing["camera_ns"] < int(hoi_max_age_s * 1e9)
+    max_age_ns = int(hoi_max_age_s * 1e9)
+    fresh = timing["observation_ns"] - timing["camera_ns"] < max_age_ns
     first = np.r_[True, sequence[1:] != sequence[:-1]]
     source = np.cumsum(first) - 1
     times = timing["camera_ns"][first]
@@ -64,10 +48,11 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
     valid = np.zeros_like(direct)
     quality = []
     repaired: dict[str, list[int]] = {}
-    segment_starts = set(segment_starts)
+    starts = np.zeros(len(timing), dtype=bool)
+    starts[list(segment_starts)] = True
 
     for row, frame in enumerate(frames):
-        if repair_gaps and row in segment_starts:
+        if repair_gaps and starts[row]:
             # Raw 以第 0 行开段。即使段首复用上一段的相机帧，也先清空锚点。
             anchors = [-1] * len(names)
             gaps: list[list] = [[] for _ in names]
@@ -105,15 +90,16 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
     print(f"直接接受 {observed.sum()}/{len(timing)} 行完整场景，逐物体 {accepted}")
     complete = first & observed & fresh
     missing = fresh & ~valid.all(axis=1)[source]
-    held_rows = {}
-    for row, anchor in _held_sources(timing, segment_starts, complete, missing, hoi_max_age_s):
-        source[row] = source[anchor]
-        held_rows[row] = int(sequence[anchor])
+    # 段首无条件覆盖旧锚点。新段没有直接观测到完整场景时，complete[anchor] 为假。
+    anchor = np.maximum.accumulate(np.where(starts | complete, np.arange(len(timing)), 0))
+    age_ns = timing["observation_ns"] - timing["camera_ns"][anchor]
+    held = missing & complete[anchor] & (age_ns < max_age_ns)
+    source[held] = source[anchor[held]]
+    held_rows = dict(zip(np.flatnonzero(held).tolist(), sequence[anchor[held]].tolist(), strict=True))
     valid = valid[source] & fresh[:, None]
     no_quality: tuple[dict, ...] = tuple({} for _ in names)
     row_quality = [
-        tuple(quality[index]) if fresh[row] and row not in held_rows else no_quality
-        for row, index in enumerate(source)
+        tuple(quality[index]) if fresh[row] and not held[row] else no_quality for row, index in enumerate(source)
     ]
     provenance: dict = {"short_hold": {"max_age_s": hoi_max_age_s, "held_rows": held_rows}}
     if repair_gaps:
@@ -121,8 +107,7 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
             # 同一序列的重复行可能只在部分行被整场景保持覆盖。
             retained = set(sequence[first][source[fresh]])
             repaired = {
-                name: kept for name, seqs in repaired.items()
-                if (kept := [seq for seq in seqs if seq in retained])
+                name: kept for name, seqs in repaired.items() if (kept := [seq for seq in seqs if seq in retained])
             }
         provenance["offline_backtrack"] = repaired
         print(f"补回 {sum(map(len, repaired.values()))} 个物体位姿")

@@ -1,8 +1,5 @@
 """相机参数、针孔图像矫正与原始 RGB-D 反投影。"""
 
-from __future__ import annotations
-
-import math
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -16,25 +13,14 @@ def parse_camera_matrix(values) -> np.ndarray:
     if values.dtype.kind not in "fiu":
         raise ValueError("camera_color_intrinsics must contain numeric values")
     matrix = values.astype(np.float64).reshape(3, 3)
-    pinhole = np.array([
-        [matrix[0, 0], 0, matrix[0, 2]],
-        [0, matrix[1, 1], matrix[1, 2]],
-        [0, 0, 1],
-    ])
-    if (not np.isfinite(matrix).all() or min(matrix[0, 0], matrix[1, 1]) <= 0
-            or not np.allclose(matrix, pinhole, rtol=0, atol=1e-9)):
+    pinhole = np.array([[matrix[0, 0], 0, matrix[0, 2]], [0, matrix[1, 1], matrix[1, 2]], [0, 0, 1]])
+    if (
+        not np.isfinite(matrix).all()
+        or min(matrix[0, 0], matrix[1, 1]) <= 0
+        or not np.allclose(matrix, pinhole, rtol=0, atol=1e-9)
+    ):
         raise ValueError("camera_color_intrinsics must be a finite pinhole matrix")
     return pinhole
-
-
-def depth_scales_match(a: float, b: float) -> bool:
-    """容纳 SDK/序列化的尺度表示误差，不改变原始深度计数。"""
-    return math.isclose(a, b, rel_tol=1e-6, abs_tol=0.0)
-
-
-def validate_distortion_model(model: str) -> None:
-    if model not in {"distortion.none", "distortion.brown_conrady"}:
-        raise ValueError(f"unsupported camera distortion model {model!r}")
 
 
 @dataclass(frozen=True)
@@ -51,43 +37,38 @@ class CameraIntrinsics:
     def __post_init__(self) -> None:
         if any(type(v) is not int or v <= 0 for v in (self.width, self.height)):
             raise ValueError("camera width and height must be positive integers")
-        if (
-            not np.isfinite((self.fx, self.fy, self.ppx, self.ppy)).all()
-            or min(self.fx, self.fy) <= 0
-        ):
+        if not np.isfinite((self.fx, self.fy, self.ppx, self.ppy)).all() or min(self.fx, self.fy) <= 0:
             raise ValueError("camera intrinsics must be finite with positive focal lengths")
-        coeffs = tuple(float(value) for value in self.distortion_coeffs)
-        if len(coeffs) != 5 or not np.all(np.isfinite(coeffs)):
+        coeffs = np.asarray(self.distortion_coeffs)
+        if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu" or not np.isfinite(coeffs).all():
             raise ValueError("distortion_coeffs must contain five finite values")
-        object.__setattr__(self, "distortion_coeffs", coeffs)
+        object.__setattr__(self, "distortion_coeffs", tuple(map(float, coeffs)))
 
     @property
     def has_distortion(self) -> bool:
-        validate_distortion_model(self.distortion_model)
-        return self.distortion_model == "distortion.brown_conrady" and any(self.distortion_coeffs)
+        if self.distortion_model == "distortion.none":
+            return False
+        if self.distortion_model == "distortion.brown_conrady":
+            return any(self.distortion_coeffs)
+        raise ValueError(f"unsupported camera distortion model {self.distortion_model!r}")
 
     def matrix(self) -> np.ndarray:
-        return np.array(
-            [[self.fx, 0.0, self.ppx], [0.0, self.fy, self.ppy], [0.0, 0.0, 1.0]],
-            dtype=np.float64,
-        )
+        return np.array([[self.fx, 0.0, self.ppx], [0.0, self.fy, self.ppy], [0.0, 0.0, 1.0]], dtype=np.float64)
 
 
 @dataclass(frozen=True)
 class CameraSnapshot:
-    """相机静态参数；serial 可省略，无深度时无尺度，变换为 color optical→xArm base（米）。"""
+    """使用实际连接的相机序列号。无深度时无尺度，变换为 color optical→xArm base（米）。"""
 
-    serial: str | None
+    serial: str
     color: CameraIntrinsics
     depth_scale_m: float | None
     T_xarm_base_from_color: np.ndarray | None
 
     def __post_init__(self):
-        if self.serial is not None and not isinstance(self.serial, str):
-            raise ValueError("camera serial must be a string or None")
-        if self.depth_scale_m is not None and (
-            not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0
-        ):
+        if not isinstance(self.serial, str) or not self.serial.strip():
+            raise ValueError("camera serial must be nonempty")
+        if self.depth_scale_m is not None and (not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0):
             raise ValueError("depth_scale_m must be finite and positive")
         if self.T_xarm_base_from_color is not None:
             transform = np.array(self.T_xarm_base_from_color, dtype=np.float64, copy=True)
@@ -101,8 +82,12 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
         return None
     matrix = intrinsics.matrix()
     return cv2.initUndistortRectifyMap(
-        matrix, np.asarray(intrinsics.distortion_coeffs), np.eye(3), matrix,
-        (intrinsics.width, intrinsics.height), cv2.CV_32FC1,
+        matrix,
+        np.asarray(intrinsics.distortion_coeffs),
+        np.eye(3),
+        matrix,
+        (intrinsics.width, intrinsics.height),
+        cv2.CV_32FC1,
     )
 
 
@@ -115,28 +100,20 @@ def pinhole_depth(depth: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None)
     return depth if maps is None else cv2.remap(depth, *maps, interpolation=cv2.INTER_NEAREST)
 
 
-def camera_features(
-    *, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None,
-) -> dict[str, np.ndarray]:
+def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None) -> dict[str, np.ndarray]:
     values = {}
     if intrinsic is not None:
         values["camera_intrinsic"] = np.asarray(intrinsic, dtype=np.float32).ravel()
     if base_from_color is not None:
-        values["camera_extrinsic"] = camera_extrinsic_cv(base_from_color)
+        # Raw 保存 color → base，策略使用其逆变换 base → color 的 [R | t]。
+        rotation = base_from_color[:3, :3].T
+        translation = -rotation @ base_from_color[:3, 3]
+        values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
     return values
 
 
-def camera_extrinsic_cv(T_xarm_base_from_color: np.ndarray) -> np.ndarray:
-    """已校验的 color→base 变换转为训练所用 base→color [R|t]。"""
-    rotation = T_xarm_base_from_color[:3, :3].T
-    translation = -rotation @ T_xarm_base_from_color[:3, 3]
-    return np.column_stack((rotation, translation)).astype(np.float32).ravel()
-
-
 def undistorted_depth_coordinates(
-    rows: np.ndarray,
-    columns: np.ndarray,
-    intrinsics: CameraIntrinsics,
+    rows: np.ndarray, columns: np.ndarray, intrinsics: CameraIntrinsics
 ) -> tuple[np.ndarray, np.ndarray]:
     xd = (np.asarray(columns, dtype=np.float32) - np.float32(intrinsics.ppx)) / np.float32(intrinsics.fx)
     yd = (np.asarray(rows, dtype=np.float32) - np.float32(intrinsics.ppy)) / np.float32(intrinsics.fy)
@@ -165,10 +142,7 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
 
 
 def depth_points_in_base(
-    depth_m: np.ndarray,
-    valid: np.ndarray,
-    intrinsics: CameraIntrinsics,
-    base_from_color: np.ndarray,
+    depth_m: np.ndarray, valid: np.ndarray, intrinsics: CameraIntrinsics, base_from_color: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """对齐深度按调用方的掩码反投影，保留原像素索引供 RGB 取色。"""
     rows, columns = np.nonzero(valid)

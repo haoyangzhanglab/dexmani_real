@@ -1,9 +1,10 @@
 """父进程的操作授权及设备进程共享的停止信号。"""
 
-import multiprocessing as mp
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+
+from dexmani_real.utils.ipc import SPAWN
 
 
 class MotionAuthority:
@@ -13,9 +14,8 @@ class MotionAuthority:
         # 取消计数和流程锁仅供父进程线程使用。
         self.lock = threading.RLock()
         self.cancel_epoch = 1
-        ctx = mp.get_context("spawn")
-        self.stop_signal = ctx.Event()
-        self.emergency_signal = ctx.Event()
+        self.stop_signal = SPAWN.Event()
+        self.emergency_signal = SPAWN.Event()
 
     @property
     def estop_request(self) -> bool:
@@ -54,16 +54,17 @@ class MotionAuthority:
             self.quit_requested = True
             self.request_stop()
 
+    def record_error(self, errors: list[tuple[str, BaseException]], stage: str, exc: BaseException) -> None:
+        """中断立即锁存急停。同一异常再次传出时保留首次归因。"""
+        if any(error is exc for _, error in errors):
+            return
+        if isinstance(exc, KeyboardInterrupt):
+            self.request_emergency_stop()
+        errors.append((stage, exc))
+
     @contextmanager
-    def cleanup_stage(
-        self, errors: list[tuple[str, BaseException]], stage: str, *, primary: BaseException | None = None,
-    ) -> Iterator[None]:
-        """收尾中断立即锁存急停。若同一故障再次抛出，保留最初的归因。"""
+    def cleanup_stage(self, errors: list[tuple[str, BaseException]], stage: str) -> Iterator[None]:
         try:
             yield
         except BaseException as exc:  # noqa: BLE001 — 调用方完成资源释放后报告这些错误。
-            if exc is primary:
-                return
-            errors.append((stage, exc))
-            if isinstance(exc, KeyboardInterrupt):
-                self.request_emergency_stop()
+            self.record_error(errors, stage, exc)

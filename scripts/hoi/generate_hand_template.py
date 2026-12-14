@@ -7,13 +7,10 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.perception import HandCloudConfig, validate_num_points
-from dexmani_real.geometry.sampling import (
-    allocate_surface_counts,
-    sample_surface_points,
-)
-from dexmani_real.perception.hand_cloud import HAND_TEMPLATE_DIR
-from dexmani_real.robot.model import XARM7_XHAND_RIGHT_URDF_PATH
+from dexmani_real.config.perception import HandCloudConfig
+from dexmani_real.geometry.robot_model import XARM7_XHAND_RIGHT_URDF_PATH
+from dexmani_real.geometry.sampling import sample_mesh_surfaces
+from dexmani_real.perception.features import HAND_TEMPLATE_DIR, hand_template_path
 from dexmani_real.utils.io import atomic_file
 
 
@@ -26,8 +23,7 @@ def generate_hand_template(
 ) -> Path:
     import trimesh
 
-    validate_num_points(num_points)
-    path = output_dir / f"hand_{num_points}.npz"
+    path = hand_template_path(num_points, output_dir)
     if path.exists() and not overwrite:
         raise FileExistsError(f"Hand template already exists: {path}; use --overwrite to regenerate")
     meshes, names = [], []
@@ -48,7 +44,7 @@ def generate_hand_template(
             transform = np.eye(4)
             transform[:3, 3] = np.fromstring(origin.get("xyz", "0 0 0"), sep=" ")
             transform[:3, :3] = Rotation.from_euler(
-                "xyz", np.fromstring(origin.get("rpy", "0 0 0"), sep=" "),
+                "xyz", np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")
             ).as_matrix()
             mesh.apply_transform(transform)
         if not np.isfinite(mesh.vertices).all() or not np.isfinite(mesh.area) or mesh.area <= 0:
@@ -61,23 +57,10 @@ def generate_hand_template(
     if not meshes:
         raise ValueError(f"No hand visual surfaces in {urdf_path}")
 
-    counts = allocate_surface_counts([mesh.area for mesh in meshes], num_points)
-    if np.any(counts == 0):
-        raise ValueError("Hand point budget leaves a retained link without samples; increase num_points")
-
-    clouds = [
-        sample_surface_points(mesh, int(count), seed=index)
-        for index, (mesh, count) in enumerate(zip(meshes, counts))
-    ]
-
+    points, offsets = sample_mesh_surfaces(meshes, num_points, seeds=range(len(meshes)))
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=overwrite) as stream:
-        np.savez_compressed(
-            stream,
-            points=np.concatenate(clouds),
-            part_names=np.asarray(names),
-            part_offsets=np.r_[0, np.cumsum(counts)],
-        )
+        np.savez_compressed(stream, points=points, part_names=np.asarray(names), part_offsets=offsets)
     return path
 
 
@@ -87,9 +70,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, default=HAND_TEMPLATE_DIR)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
-    path = generate_hand_template(
-        args.num_points, output_dir=args.output_dir, overwrite=args.overwrite,
-    )
+    path = generate_hand_template(args.num_points, output_dir=args.output_dir, overwrite=args.overwrite)
     print(f"Saved {path}: {args.num_points} points")
 
 

@@ -50,13 +50,12 @@ class RGBDRectifier:
     """固定相机的去畸变映射，初始化一次。"""
 
     def __init__(self, shape, intrinsics, distortion_model, distortion_coeffs):
-        model = distortion_model.removeprefix("distortion.")
-        if model not in {"none", "brown_conrady"}:
+        if distortion_model not in {"distortion.none", "distortion.brown_conrady"}:
             raise ValueError(f"Unsupported distortion model: {distortion_model}")
         height, width = shape
         self.shape = (height, width)
         self.maps = None
-        if model == "brown_conrady" and np.any(distortion_coeffs):
+        if distortion_model == "distortion.brown_conrady" and np.any(distortion_coeffs):
             import cv2
 
             self.maps = cv2.initUndistortRectifyMap(

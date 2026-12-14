@@ -34,7 +34,20 @@ include-package-data = true
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["dexmani_real*"]
-namespaces = true
+namespaces = false
 
 [tool.setuptools.package-data]
 "dexmani_real.config.calibration_data" = ["*.json"]
+
+[tool.ruff]
+line-length = 120
+extend-exclude = ["third_party", "assets"]
+
+[tool.ruff.lint]
+extend-select = ["I", "BLE001"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true

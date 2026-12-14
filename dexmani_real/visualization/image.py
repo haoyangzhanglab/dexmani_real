@@ -4,9 +4,7 @@ import cv2
 import numpy as np
 
 
-def colorize_depth(
-    depth_m: np.ndarray, depth_range_m: tuple[float, float],
-) -> np.ndarray:
+def colorize_depth(depth_m: np.ndarray, depth_range_m: tuple[float, float]) -> np.ndarray:
     lower, upper = depth_range_m
     if not lower < upper:
         raise ValueError("depth display range must be increasing")
@@ -18,13 +16,8 @@ def colorize_depth(
     return image
 
 
-def rgbd_panel(
-    rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[float, float],
-) -> np.ndarray:
-    return np.hstack((
-        cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
-        colorize_depth(depth_m, depth_range_m),
-    ))
+def rgbd_panel(rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[float, float]) -> np.ndarray:
+    return np.hstack((cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), colorize_depth(depth_m, depth_range_m)))
 
 
 class ImageViewer:

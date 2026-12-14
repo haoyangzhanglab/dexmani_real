@@ -1,7 +1,5 @@
 """预览 RealSense RGB-D，按 P 开关点云、S 切换 raw/processed。"""
 
-from __future__ import annotations
-
 import argparse
 from contextlib import closing
 from functools import cached_property
@@ -9,12 +7,11 @@ from typing import cast
 
 import numpy as np
 
-from dexmani_real.calibration.camera.extrinsics import load_camera_extrinsics
-from dexmani_real.calibration.table_plane import load_table_plane
+from dexmani_real.config.calibration import load_camera_extrinsics, load_table_plane
 from dexmani_real.config.real import load_config
 from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
 from dexmani_real.perception.pointcloud import DEPTH_RANGE_M, PointCloudProcessor
-from dexmani_real.sensor.realsense import RealSenseCamera
+from dexmani_real.sensors.realsense import RealSenseCamera
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.visualization.image import ImageViewer, rgbd_panel
 from dexmani_real.visualization.pointcloud import PointCloudViewer
@@ -37,7 +34,9 @@ class RealSenseViewer:
     def processor(self) -> PointCloudProcessor:
         config = self.runtime.pointcloud
         camera = self.camera
-        snapshot = CameraSnapshot(camera.active_serial, camera.color_intrinsics, camera.depth_scale_m, self.base_from_color)
+        snapshot = CameraSnapshot(
+            camera.active_serial, camera.color_intrinsics, camera.depth_scale_m, self.base_from_color
+        )
         plane = load_table_plane(self.runtime.environment.table_plane_path) if config.remove_table else None
         return PointCloudProcessor(snapshot, config, plane)
 
@@ -74,7 +73,8 @@ class RealSenseViewer:
                 if cloud_enabled and cloud_viewer is None:
                     cloud_viewer = PointCloudViewer(
                         workspace=self.runtime.pointcloud.workspace,
-                        base_from_color=self.base_from_color, keys="ps",
+                        base_from_color=self.base_from_color,
+                        keys="ps",
                         title="RealSense Point Cloud | P=cloud S=raw/processed Q/Esc=quit",
                     )
                 frame = self.camera.read()
@@ -87,7 +87,7 @@ class RealSenseViewer:
                         cloud = self.processor.process(depth, frame.rgb)
                     else:
                         xyz, rows, columns = depth_points_in_base(
-                            depth_m, depth > 0, self.camera.color_intrinsics, self.base_from_color,
+                            depth_m, depth > 0, self.camera.color_intrinsics, self.base_from_color
                         )
                         rgb = frame.rgb[rows, columns].astype(np.float32) / 255.0
                         cloud = np.column_stack((xyz, rgb))
@@ -100,7 +100,7 @@ class RealSenseViewer:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", help="Trusted Python experiment file exporting CONFIG: RealConfig")
+    parser.add_argument("--config", help="导出 CONFIG 的可信 Python 实验配置")
     parser.add_argument("--camera-calibration")
     parser.add_argument("--cloud", choices=("raw", "processed"), help="启动时打开点云并指定初始类型；P 开关，S 切换")
     args = parser.parse_args(argv)

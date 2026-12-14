@@ -1,27 +1,16 @@
 """实验配置的直接组装与可信本地 Python 文件入口。"""
 
-from __future__ import annotations
-
 import runpy
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dexmani_real.config.control import (
-    EnvironmentConfig,
-    MotionConfig,
-)
+import numpy as np
+
+from dexmani_real.config.control import EnvironmentConfig, MotionConfig
 from dexmani_real.config.deployment import ExecutionConfig
-from dexmani_real.config.perception import (
-    HandCloudConfig,
-    HOITrackingConfig,
-    PointCloudConfig,
-)
+from dexmani_real.config.perception import HandCloudConfig, HOITrackingConfig, PointCloudConfig
 from dexmani_real.config.sensor import CameraConfig, VRConfig
-from dexmani_real.config.teleop import (
-    HandRetargetingConfig,
-    JogConfig,
-    TeleopConfig,
-)
+from dexmani_real.config.teleop import HandRetargetingConfig, JogConfig, TeleopConfig
 from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.config.xhand import HandConfig
 
@@ -47,7 +36,9 @@ class RealConfig:
         self.arm.validate()
         self.hand.validate()
         for box in self.environment.static_boxes:
-            box.validate()
+            vectors = np.asarray((box.center_xyz_m, box.size_xyz_m), dtype=float)
+            if vectors.shape != (2, 3) or not np.isfinite(vectors).all() or np.any(vectors[1] <= 0):
+                raise ValueError("static collision boxes require finite XYZ centers and positive XYZ sizes")
         if self.hand.enabled and hand_target_hz is not None and hand_target_hz > 83:
             raise ValueError("XHand targets exceed the documented 83 Hz upper bound")
 

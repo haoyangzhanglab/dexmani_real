@@ -2,18 +2,20 @@
 
 from dataclasses import dataclass
 from math import isfinite
+from typing import cast
 
 import numpy as np
 from scipy.optimize import least_squares
 
 from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose
-from dexmani_real.robot.model import (
+from dexmani_real.geometry.robot_model import (
     ARM_DOF,
     PositionLimitError,
     arm_reference_from_feedback,
     validate_arm_target,
 )
+from dexmani_real.robot.commands import CommandSubmission
 
 JOINT_SCALE = np.sqrt([4.0, 1.8, 1.2, 0.6, 0.6, 0.9, 0.35])
 POSITION_SCALE_M = 0.3
@@ -49,6 +51,21 @@ class IKReference:
     anchor: np.ndarray
     submitted_ns: int
 
+    @classmethod
+    def from_submission(cls, submission: CommandSubmission, anchor: np.ndarray):
+        """由已提交的臂目标和邮箱发布时间推进参考，不使用求解时刻或手部回执。"""
+        return cls(cast(np.ndarray, submission.command.arm_qpos), anchor, cast(int, submission.arm_published_ns))
+
+
+@dataclass(frozen=True, slots=True)
+class IKStep:
+    """一次求解的输入。速度界从已提交的目标起算，实测关节只在首拍作为起点。"""
+
+    measured: np.ndarray
+    command: np.ndarray
+    anchor: np.ndarray
+    dt_s: float
+
 
 class IKSolver:
     def __init__(self, config):
@@ -62,20 +79,14 @@ class IKSolver:
         self.workspace = environment.workspace.as_array()
         tolerance = environment.eef_workspace_tolerance_m
         if not isfinite(tolerance) or tolerance < 0:
-            raise ValueError(
-                "eef_workspace_tolerance_m must be finite and non-negative"
-            )
+            raise ValueError("eef_workspace_tolerance_m must be finite and non-negative")
         self.workspace_with_tolerance = self.workspace + (-tolerance, tolerance)
         self.fk = ArmFK()
         model = self.fk.model
-        model_limits = np.column_stack(
-            (model.lowerPositionLimit, model.upperPositionLimit)
-        )
-        if not np.isfinite(model_limits).all() or np.any(model_limits[:, 0] >= model_limits[:, 1]):
+        lower, upper = model.lowerPositionLimit, model.upperPositionLimit
+        if not np.isfinite((lower, upper)).all() or np.any(lower >= upper):
             raise ValueError("arm model requires finite ordered joint limits")
-        if np.any(self.limits[:, 0] < model.lowerPositionLimit - 1e-5) or np.any(
-            self.limits[:, 1] > model.upperPositionLimit + 1e-5
-        ):
+        if np.any(self.limits[:, 0] < lower - 1e-5) or np.any(self.limits[:, 1] > upper + 1e-5):
             raise ValueError("operational limits exceed model limits")
 
     def measured_reference(self, qpos: np.ndarray) -> np.ndarray:
@@ -85,20 +96,29 @@ class IKSolver:
         except PositionLimitError as exc:
             raise IKReferenceError("measured arm outside operational limits") from exc
 
-    def compute_eef_pose_base(self, qpos: np.ndarray) -> Pose:
-        transform = self.fk.forward(qpos)
-        return Pose(
-            transform[:3, 3],
-            self.fk.pin.Quaternion(transform[:3, :3]).coeffs()[XYZW_TO_WXYZ],
-        )
+    def prepare_step(
+        self, previous: IKReference | None, measured: np.ndarray, *, control_ns: int, period_s: float
+    ) -> IKStep:
+        """首拍在实测位置锚定。后续从上次提交计时，速度预算最多一个周期。"""
+        measured = self.measured_reference(measured)
+        if previous is None:
+            return IKStep(measured, measured, measured, period_s)
+        elapsed_s = (control_ns - previous.submitted_ns) * 1e-9
+        return IKStep(measured, previous.command, previous.anchor, min(elapsed_s, period_s))
 
-    def bounds(self, command: np.ndarray, *, h: float) -> tuple[np.ndarray, np.ndarray]:
-        if not isfinite(h) or h < 0:
+    def eef_pose(self, qpos: np.ndarray) -> Pose:
+        """基座系中的 URDF 末端位姿。"""
+        transform = self.fk.forward(qpos)
+        quat = self.fk.pin.Quaternion(transform[:3, :3]).coeffs()
+        return Pose(transform[:3, 3], quat[XYZW_TO_WXYZ])
+
+    def _bounds(self, step: IKStep) -> tuple[np.ndarray, np.ndarray]:
+        if not isfinite(step.dt_s) or step.dt_s < 0:
             raise IKReferenceError("IK time step must be finite and non-negative")
-        step = self.speed * h
-        lower = np.maximum(self.limits[:, 0], command - step)
-        upper = np.minimum(self.limits[:, 1], command + step)
-        if np.any(lower > upper) or (h > 0 and np.any(lower == upper)):
+        delta = self.speed * step.dt_s
+        lower = np.maximum(self.limits[:, 0], step.command - delta)
+        upper = np.minimum(self.limits[:, 1], step.command + delta)
+        if np.any(lower > upper) or (step.dt_s > 0 and np.any(lower == upper)):
             raise IKReferenceError("IK feasible range unavailable")
         return lower, upper
 
@@ -119,13 +139,12 @@ class IKSolver:
             raise ValueError("non-finite IK residual/Jacobian")
         return residual, jacobian, transform.translation.copy(), local
 
-    def solve(self, target: Pose, command, anchor, *, h: float, trace: bool = False) -> IKResult:
-        lower, upper = self.bounds(command, h=h)
+    def solve(self, target: Pose, step: IKStep, *, trace: bool = False) -> IKResult:
+        lower, upper = self._bounds(step)
+        command = step.command
         pin = self.fk.pin
         goal = pin.SE3(pin.Quaternion(*target.q).matrix(), target.p)
-        reference = (
-            CONTINUITY_WEIGHT**2 * command + ANCHOR_WEIGHT**2 * anchor
-        ) / REFERENCE_WEIGHT**2
+        reference = (CONTINUITY_WEIGHT**2 * command + ANCHOR_WEIGHT**2 * step.anchor) / REFERENCE_WEIGHT**2
         cached_key = command.tobytes()
         cached_value = self._linearize(command, goal, reference)
 
@@ -142,7 +161,7 @@ class IKSolver:
         q = command
         status = None
         result = None
-        if h > 0:
+        if step.dt_s > 0:
             result = least_squares(
                 lambda x: evaluate(x)[0],
                 command,
@@ -170,9 +189,9 @@ class IKSolver:
 
         # 达到求解预算时允许部分进展，但末端误差不能增加。正常收敛只在记录时计算诊断。
         if trace or status == 0:
-            initial_pose_error = float(np.hypot(
-                np.linalg.norm(start_position - target.p) / POSITION_SCALE_M, np.linalg.norm(initial[3:6]),
-            ))
+            initial_pose_error = float(
+                np.hypot(np.linalg.norm(start_position - target.p) / POSITION_SCALE_M, np.linalg.norm(initial[3:6]))
+            )
             position_error = float(np.linalg.norm(position - target.p))
             rotation_error = float(np.linalg.norm(final[3:6]))
             final_pose_error = float(np.hypot(position_error / POSITION_SCALE_M, rotation_error))
@@ -180,15 +199,22 @@ class IKSolver:
         if trace:
             singular = np.linalg.svd(TASK_SCALE[:, None] * local, compute_uv=False)
             sigma_min = float(singular[-1])
-            condition = (singular[0] / sigma_min if sigma_min > SINGULARITY_EPSILON
-                         else max(singular[0], 1.0) / SINGULARITY_EPSILON)
+            condition = (
+                singular[0] / sigma_min
+                if sigma_min > SINGULARITY_EPSILON
+                else max(singular[0], 1.0) / SINGULARITY_EPSILON
+            )
             diagnostics = {
                 "termination": "no_step" if result is None else "max_nfev" if status == 0 else "converged",
-                "status": status, "nfev": int(result.nfev) if result is not None else 0,
+                "status": status,
+                "nfev": int(result.nfev) if result is not None else 0,
                 "optimality": float(result.optimality) if result is not None else None,
-                "position_error_m": position_error, "rotation_error_rad": rotation_error,
-                "initial_pose_error": initial_pose_error, "final_pose_error": final_pose_error,
-                "min_singular_value": sigma_min, "condition_number": float(condition),
+                "position_error_m": position_error,
+                "rotation_error_rad": rotation_error,
+                "initial_pose_error": initial_pose_error,
+                "final_pose_error": final_pose_error,
+                "min_singular_value": sigma_min,
+                "condition_number": float(condition),
             }
         if status == 0 and final_pose_error > initial_pose_error + POSE_PROGRESS_ROUNDOFF:
             reason = "ik_pose_error_increased"
@@ -199,22 +225,3 @@ class IKSolver:
         else:
             return IKResult(qpos=q.copy(), diagnostics=diagnostics)
         return IKResult(qpos=None, reason=reason, diagnostics=diagnostics)
-
-
-def prepare_reference(
-    solver: IKSolver,
-    reference: IKReference | None,
-    measured: np.ndarray,
-    *,
-    control_ns: int,
-    period_s: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """首帧给一个名义周期；后续按成功提交后的间隔分配，至多一个周期。"""
-    measured = solver.measured_reference(measured)
-    if reference is None:
-        command = anchor = measured
-        h = period_s
-    else:
-        command, anchor = reference.command, reference.anchor
-        h = min((control_ns - reference.submitted_ns) * 1e-9, period_s)
-    return measured, command, anchor, h

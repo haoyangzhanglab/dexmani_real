@@ -1,8 +1,6 @@
 """运动约束、工作空间与环境碰撞配置。"""
 
-from __future__ import annotations
-
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -29,8 +27,7 @@ class WorkspaceBounds:
 
     def as_array(self) -> np.ndarray:
         bounds = np.array(
-            ((self.x_min, self.x_max), (self.y_min, self.y_max), (self.z_min, self.z_max)),
-            dtype=np.float64,
+            ((self.x_min, self.x_max), (self.y_min, self.y_max), (self.z_min, self.z_max)), dtype=np.float64
         )
         if not np.isfinite(bounds).all() or np.any(bounds[:, 0] >= bounds[:, 1]):
             raise ValueError("workspace bounds must be finite and ordered")
@@ -44,19 +41,10 @@ class StaticCollisionBox:
     center_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
     size_xyz_m: tuple[float, float, float] = (1.0, 1.0, 1.0)
 
-    def validate(self) -> None:
-        vectors = np.asarray((self.center_xyz_m, self.size_xyz_m), dtype=np.float64)
-        if vectors.shape != (2, 3):
-            raise ValueError("static collision box center and size must both have shape (3,)")
-        if not np.isfinite(vectors).all():
-            raise ValueError("static collision box values must be finite")
-        if np.any(vectors[1] <= 0.0):
-            raise ValueError("static collision box size_xyz_m must contain positive full side lengths")
-
 
 @dataclass(frozen=True)
 class EnvironmentConfig:
-    workspace: WorkspaceBounds = field(default_factory=WorkspaceBounds)
+    workspace: WorkspaceBounds = WorkspaceBounds()
     # 最终 EEF 验收允许超出名义工作空间的距离，向外放宽边界。
     eef_workspace_tolerance_m: float = 0.005
     # HOME 使用的已标定静态障碍物。

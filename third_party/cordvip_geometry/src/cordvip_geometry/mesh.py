@@ -67,12 +67,8 @@ def validate_scale(*, scale_to_meters=None, size_axis=None, size_meters=None):
         raise ValueError("必须提供缩放因子或完整实测尺寸，二选一")
     if size_axis is not None and size_axis not in ("x", "y", "z"):
         raise ValueError("实测轴必须为 x、y 或 z")
-    if any(
-        value is not None and (
-            isinstance(value, bool) or not isinstance(value, Real) or not 0 < float(value) < np.inf
-        )
-        for value in (scale_to_meters, size_meters)
-    ):
+    value = scale_to_meters if size_axis is None else size_meters
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < np.inf:
         raise ValueError("尺度必须为有限正数")
 
 

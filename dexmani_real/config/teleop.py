@@ -1,18 +1,15 @@
 """遥操作与手部重定向参数；不导入优化器或设备后端。"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
+from math import inf, isfinite
 
-import numpy as np
-
-from dexmani_real.config import require_positive
+from dexmani_real.config import require_integers, require_positive
 from dexmani_real.utils.timing import sampling_clock_ns
 
 
 def _control_period_ns(control_hz: float, target_max_age_s: float) -> int:
     period_ns = sampling_clock_ns(control_hz)
-    if not np.isfinite(target_max_age_s) or period_ns >= int(target_max_age_s * 1e9):
+    if not isfinite(target_max_age_s) or period_ns >= int(target_max_age_s * 1e9):
         raise ValueError("target_max_age_s must be finite and longer than the control period")
     return period_ns
 
@@ -36,8 +33,7 @@ class TeleopConfig:
         if not (0.0 <= self.ema_alpha_pos <= 1.0 and 0.0 <= self.ema_alpha_rot <= 1.0):
             raise ValueError("EMA alphas must be in [0, 1]")
         require_positive(
-            self, "vr_pos_scale", "vr_stale_threshold_s",
-            "vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s",
+            self, "vr_pos_scale", "vr_stale_threshold_s", "vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s"
         )
         return _control_period_ns(self.control_hz, self.target_max_age_s)
 
@@ -53,8 +49,7 @@ class JogConfig:
 
     def validate(self) -> int:
         require_positive(self, "delta_pos_m", "delta_rpy_rad")
-        margin = self.workspace_command_margin_m
-        if not np.isfinite(margin) or margin < 0:
+        if not 0 <= self.workspace_command_margin_m < inf:
             raise ValueError("workspace_command_margin_m must be finite and non-negative")
         return _control_period_ns(self.control_hz, self.target_max_age_s)
 
@@ -88,26 +83,17 @@ class HandRetargetingConfig:
             raise ValueError("hand_retargeting.use_geometry_seed must be a boolean")
         if self.landmark_filter not in ("none", "one_euro"):
             raise ValueError("hand_retargeting.landmark_filter must be 'none' or 'one_euro'")
-        for name in ("calibration_samples", "max_evaluations"):
-            value = getattr(self, name)
-            if type(value) is not int or value < 2:
-                raise ValueError(f"hand_retargeting.{name} must be an integer >= 2")
-        for name in ("calibration_max_relative_mad", "bone_length_tolerance"):
-            value = getattr(self, name)
-            if not 0 < value < 1:
-                raise ValueError(f"hand_retargeting.{name} must be finite and in (0, 1)")
-        require_positive(
-            self, "calibration_timeout_s",
-            "huber_delta_m", "pinch_start_m", "pinch_full_m",
-            "max_joint_speed_rad_s", "max_solve_time_s",
-            "landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz",
-        )
-        for name in ("damping_s", "smoothing_tau_s", "direction_scale_m", "landmark_filter_beta"):
-            value = getattr(self, name)
-            if not np.isfinite(value) or value < 0:
-                raise ValueError(f"hand_retargeting.{name} must be finite and non-negative")
-        if self.pinch_full_m >= self.pinch_start_m:
+        require_integers(self, "calibration_samples", "max_evaluations", minimum=2)
+        if not (0 < self.calibration_max_relative_mad < 1 and 0 < self.bone_length_tolerance < 1):
+            raise ValueError("calibration_max_relative_mad and bone_length_tolerance must be in (0, 1)")
+        require_positive(self, "calibration_timeout_s", "huber_delta_m", "max_joint_speed_rad_s", "max_solve_time_s")
+        if not 0 < self.pinch_full_m < self.pinch_start_m < inf:
             raise ValueError("pinch distances must satisfy 0 < full < start")
+        # 关闭滤波时这些参数也会随实验配置写入 Raw。
+        require_positive(self, "landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz")
+        for name in ("damping_s", "smoothing_tau_s", "direction_scale_m", "landmark_filter_beta"):
+            if not 0 <= getattr(self, name) < inf:
+                raise ValueError(f"hand_retargeting.{name} must be finite and non-negative")
 
 
 DEFAULT_TASK_NAME = "test"

@@ -6,6 +6,7 @@ from typing import Literal, cast
 
 import numpy as np
 
+from dexmani_real.geometry.robot_model import validate_arm_target, validate_hand_target
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import (
     CommandSubmission,
@@ -15,13 +16,9 @@ from dexmani_real.robot.commands import (
     RobotCommand,
     RobotError,
 )
-from dexmani_real.robot.model import (
-    RobotState,
-    validate_arm_target,
-    validate_hand_target,
-)
+from dexmani_real.robot.state import RobotState
 from dexmani_real.robot.xarm7.process import ArmProcess
-from dexmani_real.robot.xhand.driver import OVERCURRENT_WARNING_CODE
+from dexmani_real.robot.xhand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.log import raise_cleanup_errors
 from dexmani_real.utils.timing import (
@@ -43,7 +40,6 @@ class Robot:
         motion: MotionAuthority,
         check_services: Callable[[], None] | None = None,
         timing=None,
-        hand_tactile_channels: tuple[str, ...] = (),
         defer_hand_crc: bool = True,
     ):
         self.arm_config, self.hand_config = arm_config, hand_config
@@ -56,7 +52,6 @@ class Robot:
         self.motion = motion
         self.check_services = check_services
         self.timing = timing
-        self.hand_tactile_channels = hand_tactile_channels
         self.defer_hand_crc = defer_hand_crc
         self.arm: ArmProcess | None = None
         self.hand: XHandProcess | None = None
@@ -85,7 +80,7 @@ class Robot:
         self.check_health()
         return (poll_operator is not None and poll_operator()) or not self.motion.operation_current(epoch)
 
-    def connect(self):
+    def connect(self, *, tactile_channels: tuple[str, ...] = ()):
         if self.arm is not None or self.hand is not None:
             raise RobotError("robot still owns devices; close the old connection before reconnecting")
         cancel_epoch = self.motion.cancel_epoch
@@ -97,17 +92,18 @@ class Robot:
         if cancelled():
             raise OperationCancelled("robot startup cancelled")
         self.arm = ArmProcess(
-            self.arm_config,
-            motion=self.motion,
-            timing=self.timing.arm if self.timing is not None else None,
+            self.arm_config, motion=self.motion, timing=self.timing.arm if self.timing is not None else None
         )
         self.arm.connect(check_services=self.check_services)
         if cancelled():
             raise OperationCancelled("robot startup cancelled before hand connection")
         if self.hand_config.enabled:
             self.hand = XHandProcess(
-                self.hand_config, tactile_channels=self.hand_tactile_channels, defer_crc=self.defer_hand_crc,
-                timing=self.timing.hand_feedback if self.timing is not None else None, motion=self.motion,
+                self.hand_config,
+                tactile_channels=tactile_channels,
+                defer_crc=self.defer_hand_crc,
+                timing=self.timing.hand_feedback if self.timing is not None else None,
+                motion=self.motion,
             )
             self.hand.hold_tor_max = self.hand_config.tor_max
             self.hand.connect(cancel_requested=cancelled)
@@ -127,19 +123,11 @@ class Robot:
             check_wait()
             state = self.read_state()
             check_wait()
-            now_ns = time.monotonic_ns()
-            if sample_is_fresh(state.arm["timestamp_ns"][0], self.arm_config.feedback_max_age_s, now_ns):
-                if state.hand is None:
-                    return
-                if not self.hand_feedback_pending and sample_is_fresh(
-                    state.hand["timestamp_ns"][0], self.hand_config.feedback_max_age_s, now_ns,
-                ):
-                    return
+            if not state.feedback_issues(self.arm_config, self.hand_config) and not self.hand_feedback_pending:
+                return
             time.sleep(0.005)
 
-    def calibrate_tactile(
-        self, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None,
-    ) -> bool:
+    def calibrate_tactile(self, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None) -> bool:
         if self.hand is None:
             raise RobotError("XHand unavailable for tactile calibration")
 
@@ -204,20 +192,29 @@ class Robot:
 
     def prepare_streaming(self, cancel_epoch, *, poll_operator=None):
         def service():
-            if poll_operator is not None:
-                poll_operator()
+            interrupted = poll_operator is not None and poll_operator()
             self.service_feedback()
-        service()
+            return interrupted
+
+        # VR 断线会结束本轮，但不会像按键一样撤销 epoch。不能让 prepare 清掉这次停止。
+        if service() or not self.motion.operation_current(cancel_epoch):
+            raise OperationCancelled("cancelled before streaming preparation")
         cast(ArmProcess, self.arm).prepare(cancel_epoch, service=service)
         self.check_motion_allowed()
 
     def send_action(
-        self, command: RobotCommand, *, expires_ns: int, arm_expires_ns: int | None = None,
+        self,
+        command: RobotCommand,
+        *,
+        expires_ns: int,
+        arm_expires_ns: int | None = None,
         on_failure: Callable[[dict], None] | None = None,
     ) -> CommandSubmission:
         """返回本次完整提交的回执，失败时记录各设备已发生的副作用。"""
         attempt = CommandSubmission(
-            time.monotonic_ns(), expires_ns, command,
+            time.monotonic_ns(),
+            expires_ns,
+            command,
             arm_expires_ns=expires_ns if arm_expires_ns is None else arm_expires_ns,
         )
         try:
@@ -231,10 +228,16 @@ class Robot:
             if isinstance(exc, KeyboardInterrupt):
                 self.motion.request_emergency_stop()
             # 异步中断可能发生在邮箱更新和返回发布时间之间。
-            if attempt.stage == "arm_publication" and attempt.arm_published_ns is None and not isinstance(exc, Exception):
+            if (
+                attempt.stage == "arm_publication"
+                and attempt.arm_published_ns is None
+                and not isinstance(exc, Exception)
+            ):
                 attempt.arm_publication_uncertain = True
             if on_failure is not None:
-                with optional_diagnostic("submission failure event", on_secondary_interrupt=self.motion.request_emergency_stop):
+                with optional_diagnostic(
+                    "submission failure event", on_secondary_interrupt=self.motion.request_emergency_stop
+                ):
                     on_failure(attempt.failure_event(exc))
             raise
         return attempt
@@ -249,14 +252,22 @@ class Robot:
         if writes:
             hand = cast(XHandProcess, self.hand)
             record_optional_timing(
-                self.timing, "hand_send", timestamp_ns=hand.send_started_ns,
+                self.timing,
+                "hand_send",
+                timestamp_ns=hand.send_started_ns,
                 finished_ns=writes[-1].reply_ns,
-                arm_published_ns=attempt.arm_published_ns, succeeded=attempt.hand_confirmed,
+                arm_published_ns=attempt.arm_published_ns,
+                succeeded=attempt.hand_confirmed,
                 on_secondary_interrupt=interrupted,
             )
         record_optional_timing(
-            self.timing, "command_submit", timestamp_ns=attempt.attempt_ns, finished_ns=finished_ns,
-            arm_published_ns=attempt.arm_published_ns, accepted=accepted, expires_ns=attempt.arm_expires_ns,
+            self.timing,
+            "command_submit",
+            timestamp_ns=attempt.attempt_ns,
+            finished_ns=finished_ns,
+            arm_published_ns=attempt.arm_published_ns,
+            accepted=accepted,
+            expires_ns=attempt.arm_expires_ns,
             hold=attempt.command.arm_hold,
             qpos=attempt.command.arm_qpos if attempt.arm_published_ns is not None else None,
             on_secondary_interrupt=interrupted,
@@ -301,13 +312,16 @@ class Robot:
             if arm is not None:
                 attempt.stage = "arm_publication"
                 attempt.arm_published_ns = arm.submit(
-                    command, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by_ns,
+                    command, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by_ns
                 )
             if hand is not None:
                 attempt.stage = "hand_submission"
                 hand.submit(
-                    hand_target, feedback_timestamp_ns=stamp, deadline_ns=publish_by_ns,
-                    check_abort=self.check_motion_allowed, writes=attempt.hand_writes,
+                    hand_target,
+                    feedback_timestamp_ns=stamp,
+                    deadline_ns=publish_by_ns,
+                    check_abort=self.check_motion_allowed,
+                    writes=attempt.hand_writes,
                 )
                 attempt.hand_confirmed = True
             attempt.stage = "runtime_postcheck"
@@ -329,8 +343,11 @@ class Robot:
             raise HomeTimeout("hand HOME budget exhausted before submission")
         tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in self.hand_config.tor_max)
         code = self.hand.send_position(
-            self.hand_home_qpos, tor_max=tor_max, feedback_timestamp_ns=feedback_timestamp_ns,
-            deadline_ns=min(deadline_ns, feedback_deadline_ns), check_abort=check_abort,
+            self.hand_home_qpos,
+            tor_max=tor_max,
+            feedback_timestamp_ns=feedback_timestamp_ns,
+            deadline_ns=min(deadline_ns, feedback_deadline_ns),
+            check_abort=check_abort,
         )
         return code == OVERCURRENT_WARNING_CODE
 
@@ -378,8 +395,8 @@ class Robot:
         """待命和控制拍之间处理已请求的停止，再消费反馈。"""
         stop_requested = self.motion.stop_signal.is_set() or self.motion.emergency_signal.is_set()
         if stop_requested and (
-            self.hand is not None and self.hand.hold_tor_max is not None
-            or self.arm is not None and not self.arm.physical_stop_confirmed
+            (self.hand is not None and self.hand.hold_tor_max is not None)
+            or (self.arm is not None and not self.arm.physical_stop_confirmed)
         ):
             self.stop()
         if self.connected:

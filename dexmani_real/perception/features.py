@@ -1,20 +1,37 @@
 """导出和部署共用的策略特征；FK 实例归调用方独占。"""
 
 from collections.abc import Collection, Mapping
+from pathlib import Path
 
 import numpy as np
 
+from dexmani_real import ASSET_DIR
 from dexmani_real.geometry.kinematics import ArmFK, HandFK, eef_poses
 from dexmani_real.geometry.pose import encode_eef_pose
-from dexmani_real.perception.hand_cloud import HandPointCloud
+from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 
+HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
-FK_INPUTS = {
-    "eef_pose": ("arm_qpos",),
-    "fingertip_xyz": JOINT_INPUTS,
-    "hand_pointcloud": JOINT_INPUTS,
-}
+FK_INPUTS = {"eef_pose": ("arm_qpos",), "fingertip_xyz": JOINT_INPUTS, "hand_pointcloud": JOINT_INPUTS}
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
+
+
+def hand_template_path(num_points: int, directory: Path = HAND_TEMPLATE_DIR) -> Path:
+    if type(num_points) is not int or num_points < 1:
+        raise ValueError("hand template num_points must be a positive integer")
+    return directory / f"hand_{num_points}.npz"
+
+
+def load_hand_template(fk: HandFK, num_points: int):
+    """模板中的 link 顺序决定 FK 帧顺序，点序在所有观测中固定。"""
+    path = hand_template_path(num_points)
+    with np.load(path, allow_pickle=False) as template:
+        points, names, offsets = template["points"], template["part_names"], template["part_offsets"]
+    validate_point_segments(points, names, offsets, num_points=num_points, label=str(path))
+    frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
+    if max(frames) >= fk.model.nframes:
+        raise ValueError(f"Hand template names a link missing from the FK model: {path}")
+    return points, offsets, frames
 
 
 class RobotFeatures:
@@ -29,10 +46,12 @@ class RobotFeatures:
             self.arm_fk = ArmFK()
         if "hand_qpos" in self.fk_inputs:
             self.hand_fk = HandFK()
-            self.cloud = HandPointCloud(self.hand_fk, hand_num_points) if "hand_pointcloud" in fields else None
             tips = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in fields else ()
             self.tip_count = len(tips)
-            self.frame_ids = tips + (self.cloud.frame_ids if self.cloud is not None else ())
+            self.frame_ids = tips
+            if "hand_pointcloud" in fields:
+                self.points, self.offsets, links = load_hand_template(self.hand_fk, hand_num_points)
+                self.frame_ids += links
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         result = {}
@@ -48,14 +67,12 @@ class RobotFeatures:
 
     def hand_geometry(self, poses: np.ndarray, hand_qpos: np.ndarray) -> dict[str, np.ndarray]:
         """指尖和表面点共享一次手部 FK，保持模板点序和 SDK 手指顺序。"""
-        placements = np.empty((len(poses), len(self.frame_ids), 4, 4))
-        for qpos, out in zip(hand_qpos, placements, strict=True):
-            self.hand_fk.forward(qpos, self.frame_ids, out=out)
+        placements = np.stack([self.hand_fk.forward(q, self.frame_ids) for q in hand_qpos])
         base_from_hand = poses @ self.arm_fk.eef_from_handbase
         links = base_from_hand[:, None] @ placements
         result = {}
         if self.tip_count:
-            result["fingertip_xyz"] = links[:, :self.tip_count, :3, 3].astype(np.float32)
-        if self.cloud is not None:
-            result["hand_pointcloud"] = self.cloud.transform_batch(links[:, self.tip_count:])
+            result["fingertip_xyz"] = links[:, : self.tip_count, :3, 3].astype(np.float32)
+        if "hand_pointcloud" in self.fields:
+            result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, links[:, self.tip_count :])
         return result

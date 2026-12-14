@@ -4,10 +4,7 @@ import numpy as np
 
 from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.robot.commands import FeedbackUnavailable
-from dexmani_real.robot.xarm7.protocol import (
-    HOME_POSITION_TOLERANCE_RAD,
-    STANDSTILL_DWELL_S,
-)
+from dexmani_real.robot.xarm7.protocol import HOME_POSITION_TOLERANCE_RAD, STANDSTILL_DWELL_S
 from dexmani_real.utils.timing import sample_is_fresh
 
 
@@ -36,7 +33,7 @@ class ArmStandstillTracker:
             if require_continuous:
                 raise FeedbackUnavailable("arm feedback gap exceeded freshness budget")
         self._previous_ns = sample_ns
-        valid = np.max(np.abs(v)) <= self.config.standstill_velocity_tolerance_rad_s
+        valid = self.config.within_standstill_speed(v)
         if self.target is not None:
             valid = valid and np.max(np.abs(q - self.target)) <= HOME_POSITION_TOLERANCE_RAD
         if not valid:

@@ -4,13 +4,8 @@ from itertools import combinations
 
 import numpy as np
 
-from dexmani_real.geometry.kinematics import sdk_q_indices
-from dexmani_real.robot.model import (
-    XARM7_JOINT_NAMES,
-    XARM7_XHAND_RIGHT_URDF_PATH,
-    XARM7_XHAND_SRDF_PATH,
-    XHAND_MODEL_DIR,
-)
+from dexmani_real.geometry import robot_model
+from dexmani_real.geometry.kinematics import load_xhand_model
 
 
 class CollisionModel:
@@ -19,12 +14,11 @@ class CollisionModel:
         from hppfcl.hppfcl import Box
 
         self.pin = pin
-        urdf = str(XARM7_XHAND_RIGHT_URDF_PATH)
-        self.model = pin.buildModelFromUrdf(urdf)
-        self.sdk_q_indices = sdk_q_indices(self.model, with_arm=True)
+        urdf = str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH)
+        self.model, self.sdk_q_indices = load_xhand_model(with_arm=True)
         self.data = self.model.createData()
         self.geometry = pin.buildGeomFromUrdf(
-            self.model, urdf, pin.GeometryType.COLLISION, package_dirs=[str(XHAND_MODEL_DIR)]
+            self.model, urdf, pin.GeometryType.COLLISION, package_dirs=[str(robot_model.XHAND_MODEL_DIR)]
         )
         robot_count = self.geometry.ngeoms
         hand_geometry_ids = {
@@ -37,7 +31,7 @@ class CollisionModel:
             if first in hand_geometry_ids and second in hand_geometry_ids:
                 continue
             self.geometry.addCollisionPair(pin.CollisionPair(first, second))
-        pin.removeCollisionPairs(self.model, self.geometry, str(XARM7_XHAND_SRDF_PATH))
+        pin.removeCollisionPairs(self.model, self.geometry, str(robot_model.XARM7_XHAND_SRDF_PATH))
         self.table_vertices = []
         if table_plane is not None:
             self.table_normal = np.asarray(table_plane[:3])
@@ -66,9 +60,10 @@ class CollisionModel:
         radii = np.array(self.geometry_data.radius)
         for joint in range(self.model.njoints - 1, 0, -1):
             parent = self.model.parents[joint]
-            radii[parent] = max(radii[parent], radii[joint] + np.linalg.norm(
-                self.model.jointPlacements[joint].translation))
-        self.arm_radii = np.array([radii[self.model.getJointId(n)] for n in XARM7_JOINT_NAMES])
+            radii[parent] = max(
+                radii[parent], radii[joint] + np.linalg.norm(self.model.jointPlacements[joint].translation)
+            )
+        self.arm_radii = np.array([radii[self.model.getJointId(n)] for n in robot_model.XARM7_JOINT_NAMES])
         if not np.isfinite(self.arm_radii).all() or np.any(self.arm_radii <= 0):
             raise ValueError("collision model has invalid arm geometry radii")
 
@@ -76,9 +71,7 @@ class CollisionModel:
         qpos = np.empty(self.model.nq)
         qpos[self.sdk_q_indices] = np.concatenate((arm_qpos, hand_qpos))
         # 命令限位由调用方检查；手部姿态按传入值参与几何计算。
-        collided = self.pin.computeCollisions(
-            self.model, self.data, self.geometry, self.geometry_data, qpos, True
-        )
+        collided = self.pin.computeCollisions(self.model, self.data, self.geometry, self.geometry_data, qpos, True)
         if not collided:
             # 平面投影在三角面内是线性的，最小值出现在网格顶点。
             for index, vertices in self.table_vertices:
@@ -89,15 +82,9 @@ class CollisionModel:
                 if projection < self.table_min_projection:
                     return f"environment_collision: {self.link_name(index)}/table"
             return None
-        index = next(
-            i
-            for i, result in enumerate(self.geometry_data.collisionResults)
-            if result.isCollision()
-        )
+        index = next(i for i, result in enumerate(self.geometry_data.collisionResults) if result.isCollision())
         pair = self.geometry.collisionPairs[index]
-        kind = (
-            "environment_collision" if pair.second in self.environment_names else "self_collision"
-        )
+        kind = "environment_collision" if pair.second in self.environment_names else "self_collision"
         return f"{kind}: {self.link_name(pair.first)}/{self.link_name(pair.second)}"
 
     def link_name(self, geom_id):

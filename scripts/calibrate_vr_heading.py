@@ -1,7 +1,5 @@
 """采集实时 VR 数据标定朝向，显示统计并保存对齐角度。"""
 
-from __future__ import annotations
-
 import argparse
 import logging
 import math
@@ -19,12 +17,7 @@ from dexmani_real.calibration.vr_heading import estimate_heading, save_vr_transf
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW
-from dexmani_real.sensor.vr import (
-    VRReceiveStatus,
-    VRSample,
-    iter_vr_events,
-    rotation_to_flu,
-)
+from dexmani_real.sensors.vr import VRReceiveStatus, VRSample, iter_vr_events, rotation_to_flu
 from dexmani_real.teleop.audio import play_wav
 from dexmani_real.utils.log import configure_logging
 
@@ -42,7 +35,7 @@ def events_until(events, deadline_ns: int):
     """仅在阻塞读取期间使用进程闹钟。采样窗口正常结束时停止迭代。"""
     from hand_tracking_sdk import TransportDisconnectedError
 
-    def expire(signum, frame):
+    def expire(_signum, _frame):
         raise _ReadDeadline
 
     while (remaining_ns := deadline_ns - time.monotonic_ns()) > 0:
@@ -81,12 +74,7 @@ def tracking_status(status: VRReceiveStatus, reference: str) -> str:
     return f"{status.transport_message} {message}" if status.transport_message else message
 
 
-def wait_for_vr_tracking(
-    events,
-    reference: str,
-    timeout_s: float,
-    status: VRReceiveStatus,
-) -> bool:
+def wait_for_vr_tracking(events, reference: str, timeout_s: float, status: VRReceiveStatus) -> bool:
     started_ns = time.monotonic_ns()
     last_print_ns = started_ns
     for event in events_until(events, started_ns + int(timeout_s * 1e9)):
@@ -130,28 +118,15 @@ def collect_headings(events, duration_s: float) -> np.ndarray:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="VR heading calibration")
+    parser = argparse.ArgumentParser(description="标定 VR 前向与机器人基座 +X 轴之间的水平夹角")
+    parser.add_argument("--duration", type=float, default=DEFAULT_DURATION_S, help="采样秒数（默认 %(default)g）")
+    parser.add_argument("--port", type=int, help="覆盖 CONFIG.vr.port")
+    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
+    parser.add_argument("--print-config", action="store_true", help="只打印 VR 配置，不连接设备")
     parser.add_argument(
-        "--duration",
-        type=float,
-        default=DEFAULT_DURATION_S,
-        help=f"collection duration (s), default: {DEFAULT_DURATION_S}",
+        "--ref", choices=("wrist", "head"), default="head", help="head 面朝机器人 +X，wrist 伸直右臂指向机器人 +X"
     )
-    parser.add_argument(
-        "--port", type=int, default=None, help="Override CONFIG.vr.port"
-    )
-    parser.add_argument("--config", type=Path, help="Trusted Python experiment file exporting CONFIG: RealConfig")
-    parser.add_argument("--print-config", action="store_true", help="Print declared VR config without connecting")
-    parser.add_argument(
-        "--ref",
-        choices=["wrist", "head"],
-        default="head",
-        help="reference: head=face robot +X, wrist=extend arm pointing at robot +X",
-    )
-    parser.add_argument(
-        "--output", type=Path, default=None,
-        help=f"VR alignment JSON destination (default: {VR_TRANSFORM_PATH})",
-    )
+    parser.add_argument("--output", type=Path, default=VR_TRANSFORM_PATH, help="标定 JSON 路径（默认 %(default)s）")
     args = parser.parse_args(argv)
 
     try:
@@ -168,16 +143,8 @@ def main(argv: list[str] | None = None) -> int:
     if not 0 < args.duration <= TIMEOUT_MAX - PREPARE_S:
         parser.error("--duration must be positive and within the host timer range")
 
-    ref_label = (
-        "head (face robot +X)" if args.ref == "head" else "wrist (extend arm, point at robot +X)"
-    )
-
-    print("=" * 55)
-    print("VR Heading Calibration")
-    print(f"  reference:  {ref_label}")
-    print(f"  duration:   {args.duration}s")
-    print(f"  transport:  {vr_config.transport} {vr_config.host}:{vr_config.port}")
-    print("=" * 55)
+    ref_label = "head (face robot +X)" if args.ref == "head" else "wrist (extend arm, point at robot +X)"
+    print(f"VR heading | {ref_label} | {args.duration:g} s | {vr_config.transport} {vr_config.host}:{vr_config.port}")
 
     configure_logging()
     status = VRReceiveStatus()
@@ -212,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         calibration = estimate_heading(forwards)
-        output_path = save_vr_transform(calibration, args.output or VR_TRANSFORM_PATH)
+        output_path = save_vr_transform(calibration, args.output)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -220,10 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         f"VR heading: {calibration.theta_deg:.2f}°, {calibration.frames} inliers, "
         f"{len(forwards) - calibration.frames} rejected"
     )
-    print(
-        f"Heading spread: σ={calibration.std_deg:.2f}°, "
-        f"max={calibration.max_deviation_deg:.2f}°"
-    )
+    print(f"Heading spread: σ={calibration.std_deg:.2f}°, max={calibration.max_deviation_deg:.2f}°")
 
     print(f"\nSaved to: {output_path}", flush=True)
     play_wav("轴向已标定.wav")

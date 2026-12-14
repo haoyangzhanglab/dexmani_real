@@ -1,7 +1,5 @@
 """绝对时钟调度与来源时效判断。"""
 
-from __future__ import annotations
-
 import logging
 import math
 from collections.abc import Sequence
@@ -17,13 +15,8 @@ def percentiles_ms(durations_ns: Sequence[int]) -> dict[str, float | None]:
     if not durations_ns:
         return dict.fromkeys(("p50", "p95", "p99", "max"))
     values = np.asarray(durations_ns, dtype=np.float64) / 1e6
-    p50, p95, p99 = np.percentile(values, (50, 95, 99))
-    return {
-        "p50": float(p50),
-        "p95": float(p95),
-        "p99": float(p99),
-        "max": float(values.max()),
-    }
+    p50, p95, p99 = np.asarray(np.percentile(values, [50, 95, 99])).tolist()
+    return {"p50": p50, "p95": p95, "p99": p99, "max": float(values.max())}
 
 
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
@@ -33,15 +26,12 @@ def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
 
 def sampling_clock_ns(control_hz: float) -> int:
     """验证采样频率并返回整数纳秒周期。"""
-    if not math.isfinite(control_hz) or control_hz <= 0:
+    if not 0 < control_hz < math.inf:
         raise ValueError("control_hz must be finite and positive")
     period_ns = 1e9 / control_hz
-    if not math.isfinite(period_ns):
-        raise ValueError("control period must be finite")
-    dt_ns = round(period_ns)
-    if dt_ns <= 0:
-        raise ValueError("control period must be at least one nanosecond")
-    return dt_ns
+    if not math.isfinite(period_ns) or (rounded := round(period_ns)) < 1:
+        raise ValueError("control period must round to at least one finite nanosecond")
+    return rounded
 
 
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):

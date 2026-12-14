@@ -1,46 +1,16 @@
 """离线查看 Raw episode 的观测与点云，或输出数据概要。"""
 
-from __future__ import annotations
-
 import argparse
 import logging
 import os
-import time
 from pathlib import Path
-from typing import cast
 
-os.environ.setdefault("RUST_LOG", "error")
+from dexmani_real.config.real import load_config
+from dexmani_real.data.reader import RawReader
+from dexmani_real.utils.log import configure_logging
+from dexmani_real.visualization.episode import show_episode
 
-import numpy as np
-
-from dexmani_real.calibration.table_plane import load_table_plane
-from dexmani_real.config.real import RealConfig, load_config
-from dexmani_real.data.raw import TACTILE_FINGER_ORDER
-from dexmani_real.data.raw_reader import RawReader
-from dexmani_real.geometry.camera import init_undistort_maps, pinhole_depth, pinhole_rgb
-from dexmani_real.perception.features import RobotFeatures
-from dexmani_real.perception.pointcloud import PointCloudProcessor
-from dexmani_real.robot.model import ARM_DOF
-from dexmani_real.visualization.rerun import (
-    episode_blueprint,
-    log_camera_geometry,
-    log_points,
-    log_rgbd,
-    log_series,
-)
-
-logger = logging.getLogger("dexmani_real.cli.visualize_episode")
-
-
-FINGERTIP_COLORS: tuple[tuple[int, int, int], ...] = (
-    (255, 60, 60),  # thumb  — red
-    (60, 255, 60),  # index  — green
-    (60, 120, 255),  # middle — blue
-    (255, 200, 40),  # ring   — gold
-    (220, 60, 255),  # pinky  — magenta
-)
-# 白色末端标记与五指颜色区分。
-EEF_COLOR = (255, 255, 255)
+logger = logging.getLogger(__name__)
 
 
 def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
@@ -49,6 +19,12 @@ def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
     with RawReader(episode_path) as reader:
         print(f"Episode: {episode_path} -> {reader.path}")
         print(f"RGB file exists: {reader.rgb_path.is_file()}")
+        timing = reader["timing/rows"][:]
+        paired = (timing["action_arm_publish_ns"] > 0) & (timing["action_hand_sdk_reply_ns"] > 0)
+        for index, (start, stop) in enumerate(reader.segments):
+            print(
+                f"Segment {index}: rows [{start}, {stop}), arm+hand timestamps {paired[start:stop].sum()}/{stop - start}"
+            )
         for name, value in reader.meta.items():
             print(f"  {name}: {value}")
 
@@ -63,204 +39,19 @@ def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
             annotations.visititems(describe)
 
 
-class EpisodeVisualizer:
-    def __init__(
-        self,
-        reader: RawReader,
-        runtime: RealConfig,
-        *,
-        point_cloud: bool,
-        max_frames: int | None = None,
-        hoi: bool = True,
-    ):
-        if max_frames is not None and max_frames <= 0:
-            raise ValueError("max_frames must be positive")
-
-        self.reader = reader
-        self.timing = reader.read_timing(stop=max_frames, source_clocks=("camera_ns",))
-        self.frame_count = len(self.timing)
-        self.time_ns = self.timing["observation_ns"] - self.timing["observation_ns"][0]
-
-        self.object_cloud = None
-        if hoi and (reader.path / "hoi.h5").is_file():
-            annotations, _ = reader.read_hoi(timing=self.timing)
-            self.object_cloud = annotations["object_pointcloud"]
-            self.hoi_valid = annotations["object_valid"][:self.frame_count].all(axis=1)
-
-        if not self.reader.rgb_path.is_file():
-            raise FileNotFoundError(self.reader.rgb_path)
-        self.depth = self.reader["depth"]
-
-        self.camera_model = self.reader.read_camera()
-        self.image_maps = init_undistort_maps(self.camera_model.color)
-        base_from_color = self.camera_model.T_xarm_base_from_color
-        self.pointcloud_processor = None
-        if point_cloud and base_from_color is None:
-            logger.warning("No camera extrinsics: camera point cloud disabled")
-        elif point_cloud:
-            config = runtime.pointcloud
-            config.validate()
-            table_plane = load_table_plane(runtime.environment.table_plane_path) if config.remove_table else None
-            self.pointcloud_processor = PointCloudProcessor(self.camera_model, config, table_plane)
-            logger.info(
-                "Canonical point cloud enabled: N=%d table=%s",
-                config.num_points,
-                "enabled" if table_plane is not None else "disabled",
-            )
-
-        logger.info("Frames=%d", self.frame_count)
-
-        self.geometry = RobotFeatures(("fingertip_xyz", "hand_pointcloud"), runtime.hand_pointcloud.num_points)
-        self.state = self.preload_state()
-
-    def show(self):
-        import rerun as rr
-
-        name = self.reader.path.name
-        self.rr = rr
-        rr.init(f"DexMani - {name}", recording_id=f"{name}-{time.time_ns()}")
-        try:
-            rr.spawn()
-            series_groups = self.log_recording_data()
-            rr.send_blueprint(
-                episode_blueprint(
-                    series_groups.items(),
-                    camera_in_base=self.camera_model.T_xarm_base_from_color is not None,
-                ),
-                make_active=True, make_default=True,
-            )
-            for step, rgb in enumerate(self.reader.iter_rgb_frames(self.timing, skip_repeats=True)):
-                self.log_step(step, rgb)
-        finally:
-            rr.disconnect()
-
-    def preload_state(self) -> dict[str, np.ndarray]:
-        targets, submitted = self.reader.read_actions(self.timing)
-        state = {
-            "submitted": submitted,
-            "arm_qpos": self.reader["arm_qpos"][:self.frame_count],
-            "hand_qpos": self.reader["hand_qpos"][:self.frame_count],
-            "action_arm_joint_target": targets[:, :ARM_DOF],
-            "action_hand_joint_target": targets[:, ARM_DOF:],
-        }
-
-        contact = self.reader["hand_contact"][: self.frame_count]
-        state["hand_contact_mag"] = np.hypot.reduce(contact, axis=2, dtype=np.float64)
-        state["hand_force_thumb"] = contact[:, 0, :]
-        state["hand_force_index"] = contact[:, 1, :]
-
-        return state
-
-    def log_recording_data(self) -> dict[str, list[str]]:
-        timing = self.timing
-        steps = np.arange(self.frame_count)
-        submitted = np.flatnonzero(self.state["submitted"])
-        groups: dict[str, list[str]] = {}
-        force_labels = tuple(f"{axis} (SDK / 255)" for axis in ("Fx", "Fy", "Fz"))
-        finger_labels = tuple(f"{finger} (SDK / 255)" for finger in TACTILE_FINGER_ORDER.split(","))
-        for group, field, clock, labels in (
-            ("State", "arm_qpos", None, None),
-            ("State", "hand_qpos", None, None),
-            ("Action", "action_arm_joint_target", "action_arm_publish_ns", None),
-            ("Action", "action_hand_joint_target", "action_hand_sdk_reply_ns", None),
-            ("Contact Force", "hand_contact_mag", None, finger_labels),
-            ("Contact Force", "hand_force_thumb", None, force_labels),
-            ("Contact Force", "hand_force_index", None, force_labels),
-        ):
-            path = f"{'action' if clock else 'state'}/{field}"
-            values = self.state[field]
-            row_ids, times = steps, self.time_ns
-            if clock:
-                if not submitted.size:
-                    continue
-                row_ids, values = submitted, values[submitted]
-                times = timing[clock][submitted] - timing["observation_ns"][0]
-            groups.setdefault(group, []).append(path)
-            log_series(path, values, labels=labels or tuple(map(str, range(values.shape[1]))), indexes=[
-                self.rr.TimeSequenceColumn("step", row_ids),
-                self.rr.TimeNanosColumn("time", times),
-            ])
-        log_camera_geometry(self.camera_model.color, self.camera_model.T_xarm_base_from_color)
-        return groups
-
-    def log_step(self, step_idx: int, rgb: np.ndarray | None) -> None:
-        self.rr.set_time_sequence("step", step_idx)
-        self.rr.set_time_nanos("time", int(self.time_ns[step_idx]))
-        if rgb is not None:
-            self.log_camera(step_idx, rgb)
-        self.log_hand_geometry(step_idx)
-        if self.object_cloud is not None:
-            points = None
-            if self.hoi_valid[step_idx]:
-                points = self.object_cloud[step_idx]
-                if not np.isfinite(points).all():
-                    raise ValueError(
-                        f"object_pointcloud contains nonfinite coordinates at row {step_idx}"
-                    )
-            log_points("object_pointcloud", points, colors=[255, 170, 0])
-
-    def log_hand_geometry(self, step_idx: int) -> None:
-        arm = self.state["arm_qpos"][step_idx]
-        hand = self.state["hand_qpos"][step_idx]
-        pose = self.geometry.arm_fk.forward(arm) if np.isfinite(arm).all() else None
-        fingertips, cloud = None, None
-        if pose is not None and np.isfinite(hand).all():
-            # 指尖和表面点共用一次手部 FK，逐帧发送避免缓存整段稠密点云。
-            geometry = self.geometry.hand_geometry(pose[None], hand[None])
-            fingertips = geometry["fingertip_xyz"][0]
-            cloud = geometry["hand_pointcloud"][0]
-        log_points("hand_pointcloud", cloud, colors=[100, 180, 255])
-        log_points(
-            "fingertips", fingertips,
-            colors=FINGERTIP_COLORS, radii=0.012,
-        )
-        log_points(
-            "eef", pose[None, :3, 3] if pose is not None else None,
-            colors=[EEF_COLOR], radii=0.020,
-        )
-
-    def log_camera(self, step_idx: int, rgb: np.ndarray) -> None:
-        depth = self.depth[step_idx]
-        depth_scale_m = cast(float, self.camera_model.depth_scale_m)
-        log_rgbd(
-            pinhole_rgb(rgb, self.image_maps),
-            pinhole_depth(depth, self.image_maps),
-            depth_scale_m=depth_scale_m,
-            depth_range_m=(0, 10000 * depth_scale_m),
-        )
-        if self.pointcloud_processor is not None:
-            log_points("pcd", self.pointcloud_processor.process(depth, rgb))
-
-
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Visualize Raw episodes with Rerun 3D."
-    )
-    parser.add_argument(
-        "episode",
-        type=Path,
-        help="Path to a current Raw episode directory (data.h5/rgb.mp4).",
-    )
-    parser.add_argument(
-        "--max-frames",
-        type=int,
-        help="Limit number of state frames to load.",
-    )
-    parser.add_argument(
-        "--config", type=Path, help="Trusted Python experiment file exporting CONFIG: RealConfig"
-    )
-    parser.add_argument(
-        "--info",
-        action="store_true",
-        help="Print structure summary and exit without starting a Rerun viewer.",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("episode", type=Path, help="含 data.h5 与 rgb.mp4 的 Raw 目录")
+    parser.add_argument("--max-frames", type=int, help="最多显示的帧数")
+    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
+    parser.add_argument("--info", action="store_true", help="只打印连续段与数据结构，不启动 Rerun")
     parser.add_argument(
         "--point-cloud",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Display the camera point cloud; FK hand cloud is always shown (default: enabled).",
+        help="显示相机点云，关闭后仍显示基于正向运动学的手部点云",
     )
-    parser.add_argument("--no-hoi", action="store_true", help="View Raw without opening HOI annotations.")
+    parser.add_argument("--no-hoi", action="store_true", help="跳过 HOI 标注")
     args = parser.parse_args(argv)
     episode_path = args.episode.expanduser()
     if not episode_path.is_dir():
@@ -271,14 +62,12 @@ def main(argv: list[str] | None = None) -> int:
         print_episode_info(episode_path, hoi=not args.no_hoi)
         return 0
 
-    runtime = load_config(path=args.config)
-    from dexmani_real.utils.log import configure_logging
+    runtime = load_config(args.config)
+    os.environ.setdefault("RUST_LOG", "error")
 
     configure_logging()
     with RawReader(episode_path) as reader:
-        EpisodeVisualizer(
-            reader, runtime, point_cloud=args.point_cloud, max_frames=args.max_frames, hoi=not args.no_hoi,
-        ).show()
+        show_episode(reader, runtime, point_cloud=args.point_cloud, max_frames=args.max_frames, hoi=not args.no_hoi)
     logger.info("数据已发送，脚本结束；可在 Rerun 中继续浏览。")
     return 0
 

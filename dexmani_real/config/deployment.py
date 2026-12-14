@@ -1,33 +1,19 @@
 """策略部署的执行参数与默认实验预算。"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
-from math import isfinite
 from typing import Literal
+
+from dexmani_real.config import positive_seconds
 
 DEFAULT_NUM_EPISODES = 20
 DEFAULT_MAX_DURATION_S = 60.0
 
 
-def validate_hoi_age(age_s: float) -> None:
-    """在线保持和离线标注使用同一来源年龄限制。"""
-    if type(age_s) not in (int, float) or not isfinite(age_s) or age_s <= 0:
-        raise ValueError("hoi_max_age_s requires a finite positive value")
-
-
 def resolve_budget(num_episodes: int | None, max_duration_s: float | None) -> tuple[int | None, float | None]:
-    if num_episodes is not None:
-        if type(num_episodes) is not int:
-            raise TypeError("num_episodes must be an integer or None")
-        if num_episodes < 1:
-            raise ValueError("num_episodes must be positive")
+    if num_episodes is not None and (type(num_episodes) is not int or num_episodes < 1):
+        raise ValueError("num_episodes must be a positive integer or None")
     if max_duration_s is not None:
-        if isinstance(max_duration_s, bool):
-            raise TypeError("max_duration_s must be a number or None")
-        max_duration_s = float(max_duration_s)
-        if not isfinite(max_duration_s) or max_duration_s <= 0:
-            raise ValueError("max_duration_s must be finite and positive")
+        max_duration_s = positive_seconds("max_duration_s", max_duration_s)
     return num_episodes, max_duration_s
 
 

@@ -31,15 +31,22 @@ class HandStandstillTracker:
             return False
         self._last_ns = stamp
         q = sample["qpos"]
-        if (stamp <= after_ns or sample["overcurrent"] or sample["overcurrent_joint_mask"].any()
-                or not np.isfinite(q).all()):
+        if (
+            stamp <= after_ns
+            or sample["overcurrent"]
+            or sample["overcurrent_joint_mask"].any()
+            or not np.isfinite(q).all()
+        ):
             self.reset()
             return False
         if self._anchor_ns <= after_ns:
             self.reset()
         if stamp > previous:
-            if (self.anchor is None or not sample_is_fresh(previous, self.max_age_s, stamp)
-                    or np.max(np.abs(q - self.anchor)) > HAND_HOLD_TOLERANCE_RAD):
+            if (
+                self.anchor is None
+                or not sample_is_fresh(previous, self.max_age_s, stamp)
+                or np.max(np.abs(q - self.anchor)) > HAND_HOLD_TOLERANCE_RAD
+            ):
                 self.anchor = q.copy()
                 self._anchor_ns = stamp
                 self._ready_ns = (observed_ns if dwell_from_receipt else stamp) + HAND_STANDSTILL_DWELL_NS

@@ -1,28 +1,22 @@
 """连接 XHand1 并读取设备状态。默认执行 HOME → fist → palm → V → OK → HOME，到位后各停留 1 秒。"""
 
-from __future__ import annotations
-
 import argparse
 import logging
 import resource
 import signal
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 
 from dexmani_real.config.real import load_config
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.robot.commands import (
-    FeedbackUnavailable,
-    OperationCancelled,
-)
-from dexmani_real.robot.model import (
-    HAND_DOF,
-    XHAND_TACTILE_SENSOR_FINGER_IDS,
-    validate_hand_target,
-)
+from dexmani_real.geometry.robot_model import HAND_DOF, validate_hand_target
+from dexmani_real.robot.commands import FeedbackUnavailable, OperationCancelled
+from dexmani_real.robot.xhand.feedback import TACTILE_JOINT_IDS
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import sample_is_fresh
@@ -36,10 +30,7 @@ ACTION_DWELL_S = 1.0
 
 # SDK 关节顺序，单位为度；HOME/palm 沿用当前配置，不裁剪超限姿态。
 PRESET_QPOS_DEG = {
-    "fist": (
-        11.85, 74.58, 40, -3.08, 106.02, 109.5,
-        109.75, 107.56, 107.66, 109.5, 109.1, 109.15,
-    ),
+    "fist": (11.85, 74.58, 40, -3.08, 106.02, 109.5, 109.75, 107.56, 107.66, 109.5, 109.1, 109.15),
     "V": (38.32, 90, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23),
     # 简化 OK：拇指、食指轻弯，其余手指张开，远端关节保留配置要求的 5° 下限。
     "OK": (49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0),
@@ -80,18 +71,13 @@ class XHandDiagnostic(XHandProcess):
 
     def print_device_info(self) -> None:
         software, (code, version), (info_code, fields), hand_type = self.device_info()
-        print("\nSDK versions")
-        print(f"  Software SDK: {software}")
-        print(f"  Hardware SDK: {version}" if code == 0 else f"  Hardware SDK unavailable (error_code={code})")
-
-        print("\nDevice info")
+        hardware = version if code == 0 else f"unavailable (error_code={code})"
+        print(f"SDK versions: software={software}, hardware={hardware}")
         if fields is None:
-            print(f"  Device info unavailable (error_code={info_code})")
+            print(f"Device info unavailable (error_code={info_code})")
             return
         serial_number, hand_id, ev_hand = fields
-        print(f"  serial_number: {serial_number}")
-        print(f"  hand_id:       {hand_id}")
-        print(f"  ev_hand:       {ev_hand}")
+        print(f"Device: serial_number={serial_number}, hand_id={hand_id}, ev_hand={ev_hand}")
         code, value = hand_type
         print(f"  hand_type:     {value}" if code == 0 else f"  hand_type unavailable (error_code={code})")
 
@@ -101,10 +87,10 @@ class XHandDiagnostic(XHandProcess):
         if action_deadline_ns is not None:
             deadline_ns = min(deadline_ns, action_deadline_ns)
         while True:
-            state = self.latest_feedback()[0]
+            state = cast(np.void, self.latest_feedback()[0])
             now_ns = self.check_active(deadline_ns)
             if int(state["timestamp_ns"]) > self.feedback_after_ns and sample_is_fresh(
-                state["timestamp_ns"], self.cfg.feedback_max_age_s, now_ns,
+                state["timestamp_ns"], self.cfg.feedback_max_age_s, now_ns
             ):
                 return state
             time.sleep(min(FEEDBACK_POLL_INTERVAL_S, (deadline_ns - now_ns) / 1e9))
@@ -116,8 +102,11 @@ class XHandDiagnostic(XHandProcess):
         stamp = int(state["timestamp_ns"])
         feedback_deadline_ns = stamp + int(self.cfg.feedback_max_age_s * 1e9)
         code = self.send_position(
-            target, tor_max=self.cfg.tor_max, feedback_timestamp_ns=stamp,
-            deadline_ns=min(deadline_ns, feedback_deadline_ns), check_abort=self.check_active,
+            target,
+            tor_max=self.cfg.tor_max,
+            feedback_timestamp_ns=stamp,
+            deadline_ns=min(deadline_ns, feedback_deadline_ns),
+            check_abort=self.check_active,
         )
         if code != 0:
             raise FeedbackUnavailable(f"XHand diagnostic position submission returned a warning (SDK code={code})")
@@ -163,10 +152,10 @@ class XHandDiagnostic(XHandProcess):
 def print_initial_state(state: np.void, finger_id: int) -> None:
     print(f"\nInitial feedback (finger {finger_id})")
     print("  joint positions (deg, SDK ids 0..11):", np.rad2deg(state["qpos"]).round(3).tolist())
-    if finger_id not in XHAND_TACTILE_SENSOR_FINGER_IDS:
+    if finger_id not in TACTILE_JOINT_IDS:
         print(f"  joint {finger_id} has no tactile sensor")
         return
-    index = XHAND_TACTILE_SENSOR_FINGER_IDS.index(finger_id)
+    index = TACTILE_JOINT_IDS.index(finger_id)
     aggregate = state["tactile_aggregate"][index]
     print("  tactile aggregate (SDK / 255):", aggregate.tolist() if np.isfinite(aggregate).all() else "unavailable")
     dense = state["tactile_dense"][index]
@@ -188,59 +177,51 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
         interrupted_signal = signum
 
     hand = XHandDiagnostic(config, cancel_requested=lambda: interrupted_signal is not None)
-    previous_handlers = {
-        signum: signal.signal(signum, request_interrupt)
-        for signum in (signal.SIGINT, signal.SIGTERM)
-    }
     result = 0
-    try:
-        hand.check_active()
-        initial = hand.connect(cancel_requested=hand.cancel_requested)
-        hand.check_active()
-        print_initial_state(initial[0], finger_id)
-        hand.print_device_info()
-        for name, target in actions:
-            print(f"\n  -> {name} (degrees): {np.rad2deg(target).round(3).tolist()}")
-            hand.execute_action(target)
-            hand.dwell()
-    except OperationCancelled as exc:
-        print("\nSequence interrupted; stopping any attempted action before closing")
-        if interrupted_signal is None:
-            print(str(exc), file=sys.stderr)
-            result = 2
-    except Exception:
-        logger.exception("XHand diagnostic failed")
-        result = 2
-    finally:
+    with ExitStack() as handlers:
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(signum, request_interrupt)
+            handlers.callback(signal.signal, signum, previous)
         try:
+            hand.check_active()
+            initial = hand.connect(cancel_requested=hand.cancel_requested)
+            hand.check_active()
+            print_initial_state(cast(np.void, initial[0]), finger_id)
+            hand.print_device_info()
+            for name, target in actions:
+                print(f"\n  -> {name} (degrees): {np.rad2deg(target).round(3).tolist()}")
+                hand.execute_action(target)
+                hand.dwell()
+        except OperationCancelled as exc:
+            print("\nSequence interrupted; stopping any attempted action before closing")
+            if interrupted_signal is None:
+                print(str(exc), file=sys.stderr)
+                result = 2
+        except Exception:
+            logger.exception("XHand diagnostic failed")
+            result = 2
+        finally:
             for stage, operation in (("stop", hand.stop_action), ("disconnect", hand.disconnect)):
                 try:
                     operation()
                 except Exception:
                     logger.exception("XHand %s failed; device cleanup unconfirmed", stage)
                     result = 2
-        finally:
-            for signum, handler in previous_handlers.items():
-                signal.signal(signum, handler)
     return result or (128 + interrupted_signal if interrupted_signal is not None else 0)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, help="可信 Python 实验配置，仅使用 CONFIG.hand")
     parser.add_argument(
-        "--config", type=Path, help="可信 Python 实验配置，仅使用 CONFIG.hand"
+        "--finger-id",
+        type=int,
+        choices=range(HAND_DOF),
+        default=5,
+        help="显示指定关节的触觉，带传感器的 SDK 编号为 2、5、7、9、11",
     )
-    parser.add_argument(
-        "--finger-id", type=int, choices=range(HAND_DOF), default=5,
-        help="显示指定 SDK 关节的触觉；带传感器的关节为 2、5、7、9、11",
-    )
-    parser.add_argument(
-        "--read-only", action="store_true",
-        help="连接设备，读取设备信息和反馈后断开，跳过诊断姿态序列。",
-    )
-    parser.add_argument(
-        "--print-config", action="store_true", help="打印手部配置，不连接硬件"
-    )
+    parser.add_argument("--read-only", action="store_true", help="只读取设备信息和反馈，跳过诊断动作")
+    parser.add_argument("--print-config", action="store_true", help="只打印手部配置，不连接设备")
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config).hand

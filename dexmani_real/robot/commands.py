@@ -2,10 +2,7 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
-from dexmani_real.robot.model import (
-    XARM7_JOINT_NAMES,
-    XHAND_SDK_JOINT_NAMES,
-)
+from dexmani_real.geometry.robot_model import XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
@@ -103,17 +100,24 @@ class CommandSubmission:
             return values.tolist()
 
         return {
-            "attempt_ns": self.attempt_ns, "expires_ns": int(self.expires_ns),
-            "arm_joint_names": XARM7_JOINT_NAMES, "hand_joint_names": XHAND_SDK_JOINT_NAMES,
+            "attempt_ns": self.attempt_ns,
+            "expires_ns": int(self.expires_ns),
+            "arm_joint_names": XARM7_JOINT_NAMES,
+            "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
-            "requested_arm_rad": positions(self.command.arm_qpos), "arm_hold": bool(self.command.arm_hold),
-            "requested_hand_rad": positions(self.command.hand_qpos), "arm_status": arm,
-            "arm_published_ns": self.arm_published_ns, "hand_status": hand,
+            "requested_arm_rad": positions(self.command.arm_qpos),
+            "arm_hold": bool(self.command.arm_hold),
+            "requested_hand_rad": positions(self.command.hand_qpos),
+            "arm_status": arm,
+            "arm_published_ns": self.arm_published_ns,
+            "hand_status": hand,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
-            "outcome": outcome, "failure_stage": self.stage,
-            "exception_type": type(error).__name__, "message": str(error),
+            "outcome": outcome,
+            "failure_stage": self.stage,
+            "exception_type": type(error).__name__,
+            "message": str(error),
         }
 
 

@@ -6,22 +6,15 @@ from dataclasses import asdict
 from pathlib import Path
 
 from dexmani_real import PROJECT_DIR
-from dexmani_real.config.deployment import ExecutionConfig, validate_hoi_age
+from dexmani_real.config import positive_seconds
+from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.perception import HOITrackingConfig
 from dexmani_real.config.real import load_config
 from dexmani_real.data.hoi_annotations import write_hoi
-from dexmani_real.data.raw import (
-    CAMERA_TIMING_DTYPE,
-    CAMERA_TIMING_FIELDS,
-    RawDataError,
-)
-from dexmani_real.data.raw_reader import RawReader, discover_episode_dirs
+from dexmani_real.data.reader import RawReader, discover_episode_dirs
+from dexmani_real.data.schema import CAMERA_TIMING_DTYPE, CAMERA_TIMING_FIELDS, RawDataError
 from dexmani_real.perception.annotation import annotate_episode
-from dexmani_real.perception.hoi import (
-    load_task_template,
-    load_tracking_inputs,
-    prepare_tracking_config,
-)
+from dexmani_real.perception.hoi import load_task_template, load_tracking_inputs, prepare_tracking_config
 
 
 def _rgbd_frames(reader, timing, camera, depth):
@@ -33,7 +26,8 @@ def _rgbd_frames(reader, timing, camera, depth):
             yield None
             continue
         yield RGBDFrame.from_camera(
-            camera, {"rgb": rgb, "depth": depth[row], "timestamp_ns": timing["camera_ns"][row]},
+            camera,
+            {"rgb": rgb, "depth": depth[row], "timestamp_ns": timing["camera_ns"][row]},
             source_sequence=timing["camera_sequence"][row],
         )
 
@@ -47,7 +41,7 @@ def annotate_episodes(
     repair_gaps: bool = False,
     hoi_max_age_s: float = ExecutionConfig().hoi_max_age_s,
 ) -> None:
-    validate_hoi_age(hoi_max_age_s)
+    positive_seconds("hoi_max_age_s", hoi_max_age_s)
     task = Path(task).expanduser().resolve()
     template = load_task_template(task)
     tracker = None
@@ -75,8 +69,7 @@ def annotate_episodes(
             print(f"标注 {reader.path}")
             frames = _rgbd_frames(reader, timing, camera, depth)
             poses, quality, valid, provenance = annotate_episode(
-                frames, tracker, prompts, timing, segment_starts,
-                hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps,
+                frames, tracker, prompts, timing, segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps
             )
 
         write_hoi(

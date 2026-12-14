@@ -1,20 +1,12 @@
 """XHand 通信、关节范围、增益与回零参数。"""
 
-from __future__ import annotations
-
 from dataclasses import dataclass
-from math import isfinite, radians
+from math import inf, isfinite, radians
 
 import numpy as np
 
-from dexmani_real.config import require_positive
-from dexmani_real.robot.model import (
-    HAND_DOF,
-    XHAND_RATED_QPOS_MAX_RAD,
-    XHAND_RATED_QPOS_MIN_RAD,
-    validate_hand_target,
-    validate_joint_limits,
-)
+from dexmani_real.config import require_integers, require_positive
+from dexmani_real.geometry import robot_model
 
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
@@ -33,41 +25,16 @@ class HandConfig:
 
     # SDK 顺序：拇指 3 轴、食指 3 轴，其余每指 2 轴。
     # 显式 HOME 在操作范围内部留出余量，5° 到位误差不会跨过默认边界。
-    home_qpos_deg: tuple[float, ...] = (
-        30.0, 55.33, 20.0,  # 拇指
-        0.17, 10.0, 15.0,   # 食指
-        10.0, 15.0,         # 中指
-        10.0, 15.0,         # 无名指
-        10.0, 15.0,         # 小指
-    )
+    home_qpos_deg: tuple[float, ...] = (30.0, 55.33, 20.0, 0.17, 10.0, 15.0) + (10.0, 15.0) * 3
+    qpos_min_rad: tuple[float, ...] = (0.0, -0.698, radians(10.0), -0.174, 0.0, radians(5.0)) + (0.0, radians(5.0)) * 3
+    qpos_max_rad: tuple[float, ...] = robot_model.XHAND_RATED_QPOS_MAX_RAD
 
-    qpos_min_rad: tuple[float, ...] = (
-        0.0, -0.698, radians(10.0),  # 拇指
-        -0.174, 0.0, radians(5.0),   # 食指
-        0.0, radians(5.0),           # 中指
-        0.0, radians(5.0),           # 无名指
-        0.0, radians(5.0),           # 小指
-    )
-    qpos_max_rad: tuple[float, ...] = XHAND_RATED_QPOS_MAX_RAD
-
-    kp: tuple[int, ...] = (
-        100, 100, 100,  # 拇指
-        120, 100, 100,  # 食指
-        100, 100,       # 中指
-        100, 100,       # 无名指
-        100, 100,       # 小指
-    )
+    kp: tuple[int, ...] = (100, 100, 100, 120, 100, 100) + (100, 100) * 3
     ki: int = 0
     kd: int = 0
 
     # Mode 3 输出范围为 0–400，400 表示 100%，单位不是 mA。
-    tor_max: tuple[int, ...] = (
-        360, 300, 300,  # 拇指
-        360, 300, 300,  # 食指
-        300, 300,       # 中指
-        300, 300,       # 无名指
-        300, 300,       # 小指
-    )
+    tor_max: tuple[int, ...] = (360, 300, 300, 360, 300, 300) + (300, 300) * 3
 
     # 关节及触觉各自使用主机查询时间判断时效。
     feedback_max_age_s: float = 0.20
@@ -83,9 +50,10 @@ class HandConfig:
     home_tolerance_deg: float = 5.0
 
     def validate(self) -> None:
+        rated = robot_model.XHAND_RATED_QPOS_MIN_RAD, robot_model.XHAND_RATED_QPOS_MAX_RAD
         if not self.enabled:
             # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
-            validate_hand_target(self.home_qpos_rad, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
+            robot_model.validate_hand_target(self.home_qpos_rad, *rated)
             return
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
@@ -93,43 +61,34 @@ class HandConfig:
             if not isinstance(self.device_name, str) or not self.device_name.strip():
                 raise ValueError("hand device_name must be a non-empty string or null")
             if self.comm_type == "ethercat" and "/" in self.device_name:
-                raise ValueError(
-                    "hand device_name for EtherCAT must be an interface name, not a device path; "
-                    "set hand.device_name to the interface name or null for discovery"
-                )
+                raise ValueError("EtherCAT device_name must be an interface name or None for discovery")
         if type(self.device_id) is not int or not 0 <= self.device_id <= 255:
             raise ValueError("hand device_id must be an integer in [0, 255]")
 
-        integer_fields = [("ki", 0), ("kd", 0), ("tactile_calibration_samples", 2)]
+        require_integers(self, "ki", "kd", minimum=0)
+        require_integers(self, "tactile_calibration_samples", minimum=2)
         if self.comm_type == "serial":
-            integer_fields.append(("baudrate", 1))
-        for name, minimum in integer_fields:
-            value = getattr(self, name)
-            if type(value) is not int or value < minimum:
-                raise ValueError(f"hand {name} must be an integer >= {minimum}")
-        validate_joint_limits(
-            "hand command limits", (self.qpos_min_rad, self.qpos_max_rad),
-            (XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD),
-        )
-        validate_hand_target(self.home_qpos_rad, self.qpos_min_rad, self.qpos_max_rad)
-        if type(self.kp) is not tuple or len(self.kp) != HAND_DOF or any(
-            type(value) is not int or value <= 0 for value in self.kp
-        ):
-            raise ValueError("hand kp must be a tuple of twelve positive Python integers")
-        if type(self.tor_max) is not tuple or len(self.tor_max) != HAND_DOF or any(
-            type(value) is not int or not 0 <= value <= 400 for value in self.tor_max
-        ):
-            raise ValueError("hand tor_max must be a tuple of twelve Python integers in [0, 400]")
+            require_integers(self, "baudrate", minimum=1)
+        limits = self.qpos_min_rad, self.qpos_max_rad
+        robot_model.validate_joint_limits("hand command limits", limits, rated)
+        robot_model.validate_hand_target(self.home_qpos_rad, *limits)
+        for name, values, low, high in (("kp", self.kp, 1, inf), ("tor_max", self.tor_max, 0, 400)):
+            if (
+                type(values) is not tuple
+                or len(values) != robot_model.HAND_DOF
+                or any(type(v) is not int or not low <= v <= high for v in values)
+            ):
+                raise ValueError(f"hand {name} must be a tuple of twelve integers in [{low}, {high}]")
         if not isfinite(self.feedback_max_age_s) or int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= 2:
             raise ValueError("hand crc_retries must be an integer in [0, 2]")
         require_positive(
-            self, "crc_retry_interval_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg",
+            self, "crc_retry_interval_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg"
         )
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
-            limits = getattr(self, name)
-            if len(limits) != 2 or any(not isfinite(limit) or limit <= 0 for limit in limits):
+            pair = getattr(self, name)
+            if len(pair) != 2 or not all(0 < v < inf for v in pair):
                 raise ValueError(f"hand {name} must contain two finite positive limits")
 
     @property

@@ -8,11 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real import PROJECT_DIR
-from dexmani_real.perception.hoi import (
-    METRIC_MESH_PATH,
-    TRACKING_MESH_NAME,
-    task_objects,
-)
+from dexmani_real.perception.hoi import METRIC_MESH_PATH, TRACKING_MESH_NAME, task_objects
 from dexmani_real.utils.io import atomic_file
 
 
@@ -52,9 +48,7 @@ def prepare_task(task):
         directory = task / name
         mesh_path = directory / METRIC_MESH_PATH
         existing = mesh_path.exists()
-        scaling = {
-            key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if obj.get(key) is not None
-        }
+        scaling = {key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if obj.get(key) is not None}
         if not existing or scaling:
             try:
                 validate_scale(**scaling)
@@ -75,9 +69,7 @@ def prepare_task(task):
             raise ValueError(f"{name}: instance 必须为非负整数")
         from cordvip_geometry.reconstruction import validate_reconstruction_parameters
 
-        parameters = {
-            key: obj[key] for key in ("seed", "steps", "octree_resolution", "num_chunks") if key in obj
-        }
+        parameters = {key: obj[key] for key in ("seed", "steps", "octree_resolution", "num_chunks") if key in obj}
         try:
             validate_reconstruction_parameters(**parameters)
         except ValueError as error:

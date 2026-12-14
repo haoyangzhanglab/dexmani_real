@@ -8,16 +8,12 @@ from typing import NamedTuple
 
 import numpy as np
 
-from dexmani_real.geometry.hand import HandGeometryRejected, PalmLandmarks
+from dexmani_real.retargeting.landmarks import HandGeometryRejected, PalmLandmarks
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
 
 VR_RECOVERY_SAMPLES = 3
-
-
-class StartPoseRejected(ValueError):
-    """实测起点无法建立 VR 映射。"""
 
 
 class VRUpdate(NamedTuple):
@@ -80,9 +76,13 @@ class VRMotionTracker:
             return
         self._repeat_since_ns = None
         sequence = row.vr["sequence_id"]
-        logger.warning("VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d", duration_ns / 1e9, sequence)
+        logger.warning(
+            "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d", duration_ns / 1e9, sequence
+        )
         if self.timing is not None:
-            self.timing.add("vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence, duration_ns=duration_ns)
+            self.timing.add(
+                "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence, duration_ns=duration_ns
+            )
 
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr

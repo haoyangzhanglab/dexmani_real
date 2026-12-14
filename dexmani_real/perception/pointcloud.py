@@ -6,11 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from dexmani_real.config.perception import (
-    HOI_NUM_POINTS,
-    HandCloudConfig,
-    PointCloudConfig,
-)
+from dexmani_real.config.perception import HOI_NUM_POINTS, HandCloudConfig, PointCloudConfig
 from dexmani_real.geometry.camera import CameraSnapshot, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 
@@ -29,27 +25,19 @@ OUTLIER_MIN_COMPONENT_POINTS = 10
 def filter_depth(depth_m: np.ndarray) -> np.ndarray:
     import cv2
 
-    valid = (depth_m >= DEPTH_RANGE_M[0]) & (depth_m <= DEPTH_RANGE_M[1])
-    local_min: np.ndarray = cv2.erode(
-        np.where(valid, depth_m, np.float32(np.inf)),
-        NEIGHBORHOOD_KERNEL,
-        borderType=cv2.BORDER_CONSTANT,
-        borderValue=(float("inf"),),
-    )
-    local_max: np.ndarray = cv2.dilate(
-        np.where(valid, depth_m, np.float32(-np.inf)),
-        NEIGHBORHOOD_KERNEL,
-        borderType=cv2.BORDER_CONSTANT,
-        borderValue=(float("-inf"),),
-    )
+    near, far = DEPTH_RANGE_M
+    valid = (depth_m >= near) & (depth_m <= far)
+    # 用量程两端填充无效像素，取 3×3 邻域内有效深度的极值。
+    local_min = cv2.erode(np.where(valid, depth_m, far), NEIGHBORHOOD_KERNEL)
+    local_max = cv2.dilate(np.where(valid, depth_m, near), NEIGHBORHOOD_KERNEL)
     # 断层中远离前后表面的中间值视为飞点。稀疏邻域由下方的支持数筛除。
-    edge = valid & ((local_max - local_min) > EDGE_JUMP_M)
-    np.subtract(depth_m, local_min, out=local_min)
-    np.subtract(local_max, depth_m, out=local_max)
-    distance = np.minimum(local_min, local_max, out=local_min)
-    trusted = valid & ~(edge & (distance > EDGE_SURFACE_BAND_M))
+    edge = np.subtract(local_max, local_min) > EDGE_JUMP_M
+    trusted = valid & (
+        ~edge | (depth_m - local_min <= EDGE_SURFACE_BAND_M) | (local_max - depth_m <= EDGE_SURFACE_BAND_M)
+    )
 
-    # 正邻接与对角邻接分别计数，再合并为八邻域支持数。
+    # NaN 不支持任何邻点。每对像素只比较一次，分别累加到两端。
+    depth = np.where(trusted, depth_m, np.nan)
     support_count = np.zeros(depth_m.shape, dtype=np.uint8)
     cardinal_count = np.zeros(depth_m.shape, dtype=np.uint8)
     for first, second, counts in (
@@ -58,16 +46,14 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
         (np.s_[:-1, :-1], np.s_[1:, 1:], support_count),
         (np.s_[:-1, 1:], np.s_[1:, :-1], support_count),
     ):
-        same_surface = trusted[first] & trusted[second] & (
-            np.abs(depth_m[first] - depth_m[second]) <= EDGE_SURFACE_BAND_M
-        )
+        if not depth[first].size:
+            continue
+        same_surface = np.less_equal(cv2.absdiff(depth[first], depth[second]), EDGE_SURFACE_BAND_M)
         counts[first] += same_surface
         counts[second] += same_surface
     support_count += cardinal_count
     return np.where(
-        edge,
-        (cardinal_count == 4) & (support_count >= EDGE_MIN_SUPPORT),
-        support_count >= DEPTH_MIN_SUPPORT,
+        edge, (cardinal_count == 4) & (support_count >= EDGE_MIN_SUPPORT), support_count >= DEPTH_MIN_SUPPORT
     )
 
 
@@ -76,13 +62,11 @@ def voxel_downsample(points: np.ndarray, colors: np.ndarray):
     keys = np.floor(points.T / np.float32(VOXEL_SIZE_M)).astype(np.int64, order="C")
     keys -= keys.min(axis=1)[:, None]
     packed = np.ravel_multi_index(keys, keys.max(axis=1) + 1)
-    _, inverse = np.unique(packed, return_inverse=True)
-    counts = np.bincount(inverse)
+    _, inverse, counts = np.unique(packed, return_inverse=True, return_counts=True)
 
     def mean(values):
-        return np.column_stack(
-            [np.bincount(inverse, weights=values[:, axis]) / counts for axis in range(3)]
-        ).astype(np.float32)
+        axes = [np.bincount(inverse, weights=axis) / counts for axis in values.T]
+        return np.column_stack(axes).astype(np.float32)
 
     return mean(points), mean(colors)
 
@@ -93,8 +77,7 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
     from scipy.spatial import cKDTree
 
     pairs = cKDTree(points, compact_nodes=False, balanced_tree=False).query_pairs(
-        OUTLIER_RADIUS_M,
-        output_type="ndarray",
+        OUTLIER_RADIUS_M, output_type="ndarray"
     )
     density_keep = np.bincount(pairs.ravel(), minlength=len(points)) >= OUTLIER_MIN_NEIGHBORS
     # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
@@ -168,7 +151,9 @@ class PointCloudProcessor:
 
 
 def pointcloud_metadata(
-    fields: Collection[str], scene: PointCloudConfig, hand: HandCloudConfig,
+    fields: Collection[str],
+    scene: PointCloudConfig,
+    hand: HandCloudConfig,
     table_plane_abcd: tuple[float, float, float, float] | None,
 ) -> dict[str, dict[str, Any]]:
     """导出和部署共用的实际点云配置及固定滤波参数。"""

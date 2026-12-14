@@ -3,27 +3,19 @@
 import logging
 import time
 from collections.abc import Callable
-from typing import cast
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.control.ik import (
-    IKReference,
-    IKReferenceError,
-    IKResult,
-    IKSolver,
-    prepare_reference,
-)
+from dexmani_real.control.ik import IKReference, IKReferenceError, IKResult, IKSolver
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW, XYZW_TO_WXYZ, Pose
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand
 from dexmani_real.robot.system import Robot
 from dexmani_real.runtime.keyboard import JOG_KEY_PAIRS, JOG_MOTION_KEYS, Keyboard
 from dexmani_real.runtime.lifecycle import close_runtime
-from dexmani_real.runtime.observation import check_device_feedback
-from dexmani_real.runtime.operator_actions import operator_home
-from dexmani_real.runtime.trace import TeleopTiming
+from dexmani_real.runtime.session import operator_home
+from dexmani_real.runtime.trace import ControlTrace
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns
 
@@ -55,18 +47,27 @@ class KeyboardJog:
         self.rejection_reason: str | None = None
         self.timing = None
         if self.timing_output is not None:
-            self.timing = TeleopTiming(
-                self.timing_output, mode="jog", control_hz=config.control_hz,
-                arm=self.runtime.arm, motion=self.runtime.motion,
+            self.timing = ControlTrace(
+                self.timing_output,
+                mode="jog",
+                control_hz=config.control_hz,
+                arm=self.runtime.arm,
+                motion=self.runtime.motion,
             )
             self.timing.add(
-                "config", delta_pos_m=config.delta_pos_m, delta_rpy_rad=config.delta_rpy_rad,
-                target_max_age_s=config.target_max_age_s, hand_enabled=self.runtime.hand.enabled,
+                "config",
+                delta_pos_m=config.delta_pos_m,
+                delta_rpy_rad=config.delta_rpy_rad,
+                target_max_age_s=config.target_max_age_s,
+                hand_enabled=self.runtime.hand.enabled,
             )
         self.motion = MotionAuthority(termination_requested=termination_requested)
         self.robot = Robot(
-            self.runtime.arm, self.runtime.hand, motion=self.motion,
-            check_services=self.check_services, timing=self.timing,
+            self.runtime.arm,
+            self.runtime.hand,
+            motion=self.motion,
+            check_services=self.check_services,
+            timing=self.timing,
         )
 
         self.keys = Keyboard(self.motion, bindings={"q": self.motion.request_quit}, timing=self.timing)
@@ -114,8 +115,7 @@ class KeyboardJog:
         if not self.motion.operation_current(cancel_epoch) or self.motion.stop_signal.is_set():
             raise OperationCancelled("jog cancelled during preparation")
         self.robot.send_action(
-            RobotCommand(arm_hold=True),
-            expires_ns=time.monotonic_ns() + int(self.runtime.jog.target_max_age_s * 1e9),
+            RobotCommand(arm_hold=True), expires_ns=time.monotonic_ns() + int(self.runtime.jog.target_max_age_s * 1e9)
         )
         if self.timing is not None:
             self.timing.add("jog_ready")
@@ -151,15 +151,7 @@ class KeyboardJog:
         cancel_epoch = self.keys.accept_operation()
         if cancel_epoch is None:
             return True
-        with self.motion.lock:
-            if not self.motion.operation_current(cancel_epoch):
-                logger.info("Ignored revoked HOME intent")
-                return True
-            self.motion.stop_signal.set()
-        logger.info("Returning home..." if self.runtime.hand.enabled else "Returning arm home...")
-
-        if operator_home(self.robot, self.runtime.environment, cancel_epoch):
-            logger.info("HOME completed")
+        operator_home(self.robot, self.runtime.environment, cancel_epoch)
         if self.motion.operation_current(cancel_epoch):
             self.prepare_jog(cancel_epoch)
         return True
@@ -177,11 +169,14 @@ class KeyboardJog:
         row = robot.read_state()
         if timing is not None:
             timing.add(
-                "control_tick", timestamp_ns=trace_control_ns, scheduled_ns=scheduled_ns,
-                observation_ns=time.monotonic_ns(), arm_feedback_ns=int(row.arm["timestamp_ns"][0]),
+                "control_tick",
+                timestamp_ns=trace_control_ns,
+                scheduled_ns=scheduled_ns,
+                observation_ns=time.monotonic_ns(),
+                arm_feedback_ns=int(row.arm["timestamp_ns"][0]),
                 keys=sorted(pressed_keys),
             )
-        issues = check_device_feedback(row, runtime)
+        issues = row.feedback_issues(runtime.arm, runtime.hand)
         if issues:
             raise OperationCancelled("jog feedback rejected: " + "; ".join(issues))
         target = None
@@ -191,13 +186,16 @@ class KeyboardJog:
             compute_ns = time.monotonic_ns()
             try:
                 result, anchor = self.propose(
-                    row.arm["qpos"][0], *delta, control_ns=compute_ns, trace_control_ns=trace_control_ns,
+                    row.arm["qpos"][0], *delta, control_ns=compute_ns, trace_control_ns=trace_control_ns
                 )
             except IKReferenceError as exc:
                 if timing is not None:
                     timing.add(
-                        "ik", timestamp_ns=compute_ns, control_ns=trace_control_ns,
-                        finished_ns=time.monotonic_ns(), rejection_reason=str(exc),
+                        "ik",
+                        timestamp_ns=compute_ns,
+                        control_ns=trace_control_ns,
+                        finished_ns=time.monotonic_ns(),
+                        rejection_reason=str(exc),
                     )
                 raise OperationCancelled(str(exc)) from exc
             if result.qpos is None:
@@ -205,50 +203,32 @@ class KeyboardJog:
             elif keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
                 target = result.qpos
         if rejection_reason is not None and rejection_reason != self.rejection_reason:
-            logger.warning(
-                "Jog target rejected; braking and holding: %s", rejection_reason
-            )
+            logger.warning("Jog target rejected; braking and holding: %s", rejection_reason)
         self.rejection_reason = rejection_reason
         if target is not None:
-            issues = check_device_feedback(row, runtime)
+            issues = row.feedback_issues(runtime.arm, runtime.hand)
             if issues:
-                raise OperationCancelled(
-                    "jog mapping sources expired: " + "; ".join(issues)
-                )
+                raise OperationCancelled("jog mapping sources expired: " + "; ".join(issues))
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
         submission = robot.send_action(
-            command, expires_ns=time.monotonic_ns() + int(runtime.jog.target_max_age_s * 1e9),
+            command, expires_ns=time.monotonic_ns() + int(runtime.jog.target_max_age_s * 1e9)
         )
-        if target is not None:
-            self.ik_reference = IKReference(
-                cast(np.ndarray, command.arm_qpos), anchor, cast(int, submission.arm_published_ns)
-            )
-        else:
-            self.ik_reference = None
+        self.ik_reference = IKReference.from_submission(submission, anchor) if target is not None else None
 
-    def propose(
-        self, measured_qpos, dx, drpy, *, control_ns, trace_control_ns
-    ) -> tuple[IKResult, np.ndarray]:
-        measured, command, anchor, h = prepare_reference(
-            self.solver,
-            self.ik_reference,
-            measured_qpos,
-            control_ns=control_ns,
-            period_s=1 / self.runtime.jog.control_hz,
+    def propose(self, measured_qpos, dx, drpy, *, control_ns, trace_control_ns) -> tuple[IKResult, np.ndarray]:
+        step = self.solver.prepare_step(
+            self.ik_reference, measured_qpos, control_ns=control_ns, period_s=1 / self.runtime.jog.control_hz
         )
-        baseline_pose = self.solver.compute_eef_pose_base(command)
+        baseline_pose = self.solver.eef_pose(step.command)
         pose = jog_pose(baseline_pose, dx, drpy, self.position_lower, self.position_upper)
-        result = self.solver.solve(pose, command, anchor, h=h, trace=self.timing is not None)
+        result = self.solver.solve(pose, step, trace=self.timing is not None)
         if result.qpos is not None and self.target_rejection is not None:
             reason = self.target_rejection(result.qpos)
             if reason is not None:
                 result = IKResult(qpos=None, reason=reason, diagnostics=result.diagnostics)
         if self.timing is not None:
-            self.timing.record_ik(
-                pose, result, started_ns=control_ns, control_ns=trace_control_ns,
-                h=h, reference=command, measured=measured,
-            )
-        return result, anchor
+            self.timing.record_ik(pose, step, result, started_ns=control_ns, control_ns=trace_control_ns)
+        return result, step.anchor
 
 
 def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:
@@ -256,8 +236,7 @@ def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple
     if not keys or keys & JOG_OVERRIDE_KEYS:
         return None
     directions = np.array(
-        [int(positive in keys) - int(negative in keys) for positive, negative in JOG_KEY_PAIRS],
-        dtype=np.float64,
+        [int(positive in keys) - int(negative in keys) for positive, negative in JOG_KEY_PAIRS], dtype=np.float64
     )
     if not directions.any():
         return None
@@ -268,11 +247,7 @@ def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple
 
 
 def jog_pose(
-    command_pose: Pose,
-    dx: np.ndarray,
-    drpy: np.ndarray,
-    position_lower: np.ndarray,
-    position_upper: np.ndarray,
+    command_pose: Pose, dx: np.ndarray, drpy: np.ndarray, position_lower: np.ndarray, position_upper: np.ndarray
 ) -> Pose:
     p = command_pose.p
     # 允许从内缩范围外逐步退回；无平移输入的轴保持原位。

@@ -1,6 +1,5 @@
 """模型生命周期与预测在同一个工作线程串行执行。"""
 
-import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -12,7 +11,6 @@ if TYPE_CHECKING:
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
-logger = logging.getLogger(__name__)
 
 
 class PolicyWorker:
@@ -28,23 +26,23 @@ class PolicyWorker:
             raise RuntimeError("Policy worker already has an unreclaimed task or is closing")
         self.future = self.executor.submit(function)
 
-    def _wait(self, stage: str, service: Callable[[], None]):
-        """启动阶段等待模型任务，同时处理设备和操作员事件。"""
-        deadline = time.monotonic() + POLICY_STARTUP_TIMEOUT_S
-        while True:
-            service()
+    def wait_for_task(self, stage: str, service: Callable[[], bool | None], *, timeout_s=POLICY_STARTUP_TIMEOUT_S):
+        """准备或段间等候唯一的在途任务。退出时保留任务，由 close 回收结果和错误。"""
+        deadline = time.monotonic() + timeout_s
+        message = f"{stage} timed out after {timeout_s:g}s"
+        while self.future is not None and service() is not False:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                break
-            future = self.poll()
-            if future is not None:
-                result = future.result()
-                service()
-                if time.monotonic() < deadline:
-                    return result
-                break
-            time.sleep(min(0.005, remaining))
-        raise TimeoutError(f"{stage} timed out after {POLICY_STARTUP_TIMEOUT_S:g}s")
+                raise TimeoutError(message)
+            if (future := self.poll()) is None:
+                wait((self.future,), timeout=min(0.005, remaining))
+                continue
+            result = future.result()
+            service()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(message)
+            return result
+        return None
 
     def load(self, policy, *, service, **kwargs):
         def load_model():
@@ -58,20 +56,22 @@ class PolicyWorker:
             return self.model.info
 
         self._submit(load_model)
-        return self._wait("policy model load", service)
+        return self.wait_for_task("policy model load", service)
 
     def warmup(self, inputs, row, *, execution, service):
         def warmup_model():
             model = cast("PolicyRuntime", self.model)
-            observation = inputs.build((row,))
+            observation = inputs.stack_history((row,))
             if execution.mode == "rtc":
-                model.warmup(observation, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap)
+                model.warmup(
+                    observation, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap
+                )
             else:
                 model.warmup(observation)
             self.warmed_up = True
 
         self._submit(warmup_model)
-        self._wait("policy warmup", service)
+        self.wait_for_task("policy warmup", service)
 
     def predict(self, inputs, rows, request, *, execution, reset_episode: bool, durations_ns: list[int]) -> None:
         prefix, delay = request.prefix, request.delay_steps
@@ -79,7 +79,7 @@ class PolicyWorker:
         def predict_window() -> tuple["np.ndarray", int]:
             started_ns = time.monotonic_ns()
             try:
-                observation = inputs.build(rows)
+                observation = inputs.stack_history(rows)
                 model = cast("PolicyRuntime", self.model)
                 if reset_episode:
                     model.reset_episode()
@@ -87,8 +87,9 @@ class PolicyWorker:
                 if prefix is None:
                     actions = model.predict(observation)
                 else:
-                    actions = model.predict(observation, rtc_prefix=prefix, delay_steps=delay,
-                                            rtc_guidance_cap=execution.rtc_guidance_cap)
+                    actions = model.predict(
+                        observation, rtc_prefix=prefix, delay_steps=delay, rtc_guidance_cap=execution.rtc_guidance_cap
+                    )
             finally:
                 finished_ns = time.monotonic_ns()
                 durations_ns.append(finished_ns - started_ns)
@@ -104,32 +105,32 @@ class PolicyWorker:
         return future
 
     def _close_model(self):
-        # 关闭和预测在同一线程串行执行，此时在途任务一定已结束。
-        pending, self.future = self.future, None
-        try:
-            if self.model is not None:
-                self.model.close()
-                self.model = None
-        except Exception:
-            if pending is None or pending.exception() is None:
-                raise
-            logger.exception("policy model close also failed")
-        if pending is not None:
-            pending.result()  # 首个任务异常不能被普通关闭错误覆盖。
+        if self.model is not None:
+            self.model.close()
+            self.model = None
 
-    def close(self, *, on_interrupt: Callable[[KeyboardInterrupt], None]) -> Future | None:
-        """在模型线程排空任务并关闭。仅当等待超时时返回仍需追踪的任务。"""
+    def close(
+        self,
+        *,
+        on_interrupt: Callable[[KeyboardInterrupt], None],
+        on_task_error: Callable[[BaseException], None] | None = None,
+    ) -> None:
+        """模型线程按序完成在途任务和关闭。控制线程分别接收两者的结果。"""
         if self.close_future is None:
             self.close_future = self.executor.submit(self._close_model)
             self.executor.shutdown(wait=False)
         deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
-        while not self.close_future.done():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return self.close_future
+        while not self.close_future.done() and (remaining := deadline - time.monotonic()) > 0:
             try:
                 wait((self.close_future,), timeout=remaining)
             except KeyboardInterrupt as exc:
                 on_interrupt(exc)
+        # 关闭可能阻塞在模型释放上。即使限时已到，仍回收已完成的预测或预热错误。
+        closed = self.close_future.done()
+        if (pending := self.poll()) is not None and (error := pending.exception()) is not None:
+            if on_task_error is None:
+                raise error
+            on_task_error(error)
+        if not closed:
+            raise TimeoutError(f"model close still pending after {MODEL_SHUTDOWN_TIMEOUT_S:g}s")
         self.close_future.result()
-        return None

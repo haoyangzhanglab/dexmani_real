@@ -1,22 +1,17 @@
 """ArUco 检测与静止机械臂上的多帧采样。"""
 
-from __future__ import annotations
-
 import time
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dexmani_real.config.sensor import CameraConfig
+from dexmani_real.config.xarm7 import ArmConfig
 from dexmani_real.geometry.camera import CameraIntrinsics
+from dexmani_real.sensors.realsense import CameraFrame
 from dexmani_real.utils.timing import sample_is_fresh
-
-if TYPE_CHECKING:
-    from dexmani_real.config.sensor import CameraConfig
-    from dexmani_real.config.xarm7 import ArmConfig
-    from dexmani_real.sensor.realsense import CameraFrame
 
 ARUCO_DICT = cv2.aruco.DICT_7X7_50
 ARUCO_DICT_NAME = "7x7_50"
@@ -40,8 +35,7 @@ class ArucoSampler:
         half = MARKER_SIZE_M / 2
         # IPPE_SQUARE 要求左上、右上、右下、左下的标记局部坐标。
         self.corners: np.ndarray = np.array(
-            [[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]],
-            dtype=np.float32,
+            [[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]], dtype=np.float32
         )
         parameters = cv2.aruco.DetectorParameters()
         parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -59,7 +53,7 @@ class ArucoSampler:
 
     def _estimate_pose(self, corners: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
         ok, rvec, tvec = cv2.solvePnP(
-            self.corners, corners, self.intrinsics, self.distortion, flags=cv2.SOLVEPNP_IPPE_SQUARE,
+            self.corners, corners, self.intrinsics, self.distortion, flags=cv2.SOLVEPNP_IPPE_SQUARE
         )
         if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
             return None
@@ -72,32 +66,35 @@ class ArucoSampler:
             return None
         return rvec.ravel(), tvec.ravel()
 
-    def _stationary_qpos(
-        self, read_arm: Callable[[], np.void], arm_config: ArmConfig, reference: np.ndarray | None = None,
-    ) -> np.ndarray:
-        arm = read_arm()
-        if np.max(np.abs(arm["qvel"])) > arm_config.standstill_velocity_tolerance_rad_s:
-            raise SampleRejected("arm is moving during calibration capture")
-        qpos = arm["qpos"]
-        if (
-            reference is not None
-            and np.max(np.abs(qpos - reference)) > arm_config.standstill_position_tolerance_rad
-        ):
-            raise SampleRejected("arm drifted during calibration capture")
-        return qpos
-
     def capture(
-        self, read_camera: Callable[[], CameraFrame | None], read_arm: Callable[[], np.void], *,
-        camera_config: CameraConfig, arm_config: ArmConfig,
+        self,
+        read_camera: Callable[[], CameraFrame | None],
+        read_arm: Callable[[], np.void],
+        *,
+        camera_config: CameraConfig,
+        arm_config: ArmConfig,
     ) -> tuple[np.ndarray, np.ndarray]:
         """返回停稳时的关节位置与 T_camera_from_marker。"""
-        arm_before = self._stationary_qpos(read_arm, arm_config)
+
+        def stationary_qpos(reference: np.ndarray | None = None) -> np.ndarray:
+            arm = read_arm()
+            if not arm_config.within_standstill_speed(arm["qvel"]):
+                raise SampleRejected("arm is moving during calibration capture")
+            qpos = arm["qpos"]
+            if (
+                reference is not None
+                and np.max(np.abs(qpos - reference)) > arm_config.standstill_position_tolerance_rad
+            ):
+                raise SampleRejected("arm drifted during calibration capture")
+            return qpos
+
+        arm_before = stationary_qpos()
         last_stamp, last_color_frame = time.monotonic_ns(), -1
         poses = []
         for _ in range(CAPTURE_FRAMES):
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                self._stationary_qpos(read_arm, arm_config, arm_before)
+                stationary_qpos(arm_before)
                 frame = read_camera()
                 if (
                     frame is not None
@@ -113,7 +110,7 @@ class ArucoSampler:
             _, pose = self.detect(frame.rgb)
             if pose is not None:
                 poses.append(pose)
-        arm_after = self._stationary_qpos(read_arm, arm_config, arm_before)
+        arm_after = stationary_qpos(arm_before)
         if len(poses) < MIN_DETECTED_FRAMES:
             raise SampleRejected(
                 f"marker has only {len(poses)}/{CAPTURE_FRAMES} valid PnP frames; need {MIN_DETECTED_FRAMES}"

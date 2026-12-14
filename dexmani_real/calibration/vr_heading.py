@@ -1,6 +1,5 @@
 """VR 朝向估计、统计与基座对齐。"""
 
-import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -46,23 +45,8 @@ def estimate_heading(forwards: np.ndarray) -> HeadingCalibration:
     theta = np.arctan2(mean[1], mean[0])
     deviation = np.rad2deg(np.angle(np.exp(1j * (angles[inliers] - theta))))
     return HeadingCalibration(
-        float(np.rad2deg(theta)),
-        float(deviation.std()),
-        float(np.abs(deviation).max()),
-        int(inliers.sum()),
+        float(np.rad2deg(theta)), float(deviation.std()), float(np.abs(deviation).max()), int(inliers.sum())
     )
-
-
-def load_vr_transform(path: str | Path) -> np.ndarray:
-    """从有限朝向角构造机器人基座对齐旋转。"""
-    payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    theta_deg = float(payload["theta_deg"])
-    if not np.isfinite(theta_deg):
-        raise ValueError("VR heading must be finite")
-    # R_z(-theta) 将 VR FLU 前向映射到机器人基座 +X。
-    theta = np.deg2rad(theta_deg)
-    cosine, sine = np.cos(theta), np.sin(theta)
-    return np.array([[cosine, sine, 0], [-sine, cosine, 0], [0, 0, 1]])
 
 
 def save_vr_transform(calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH) -> Path:

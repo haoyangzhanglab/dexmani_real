@@ -1,7 +1,5 @@
 """键盘点动。按 R 返回配置的 HOME 姿态，启用灵巧手时先手后臂。"""
 
-from __future__ import annotations
-
 import argparse
 from dataclasses import replace
 from pathlib import Path
@@ -11,9 +9,7 @@ from dexmani_real.config.real import load_config
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--config", type=Path, default=None, help="Trusted Python experiment file exporting CONFIG: RealConfig"
-    )
+    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
     parser.add_argument("--no-hand", action="store_true", help="不连接灵巧手，按 R 只回机械臂 HOME")
     parser.add_argument("--timing-output", type=Path, metavar="PATH", help="退出后保存遥操作时序诊断 JSON")
     args = parser.parse_args(argv)

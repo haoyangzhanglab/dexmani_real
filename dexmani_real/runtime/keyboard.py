@@ -1,7 +1,5 @@
 """全局按键事件与持续按键快照。"""
 
-from __future__ import annotations
-
 import logging
 import sys
 import termios
@@ -16,10 +14,7 @@ logger = logging.getLogger(__name__)
 
 LISTENER_START_TIMEOUT_S = 2.0
 LISTENER_STOP_TIMEOUT_S = 0.25
-JOG_KEY_PAIRS = (
-    ("w", "s"), ("d", "a"), ("up", "down"),
-    ("left", "right"), ("i", "k"), ("j", "l"),
-)
+JOG_KEY_PAIRS = (("w", "s"), ("d", "a"), ("up", "down"), ("left", "right"), ("i", "k"), ("j", "l"))
 JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
 OPERATION_KEYS = frozenset({"b", "h", "r", "t", "space", "enter", "backspace", "x"})
 
@@ -95,9 +90,7 @@ class Keyboard:
     def accept_operation(self) -> int | None:
         """与快停回调排序；返回主线程当前操作的取消上下文。"""
         with self.condition:
-            if not self.accepting_starts or any(
-                event in self.bindings or event == "esc" for event in self.events
-            ):
+            if not self.accepting_starts or any(event in self.bindings or event == "esc" for event in self.events):
                 return None
             self.accepting_starts = False
             self.events = [event for event in self.events if event not in OPERATION_KEYS]
@@ -181,8 +174,7 @@ class Keyboard:
         self.listener.start()
         with self.listener._condition:
             ready = self.listener._condition.wait_for(
-                lambda: self.listener._record_ready if is_xorg else self.listener._ready,
-                LISTENER_START_TIMEOUT_S,
+                lambda: self.listener._record_ready if is_xorg else self.listener._ready, LISTENER_START_TIMEOUT_S
             )
         if not self.listener.is_alive():
             self.listener.join(timeout=0)

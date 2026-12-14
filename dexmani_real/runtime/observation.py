@@ -1,7 +1,5 @@
 """按需读取传感器快照，保留各来源时间与相机帧对应关系。"""
 
-from __future__ import annotations
-
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -9,15 +7,12 @@ from typing import Literal
 
 import numpy as np
 
-from dexmani_real.ipc.sensors import read_camera_frame
-from dexmani_real.robot.model import RobotState
+from dexmani_real.robot.state import RobotState
 from dexmani_real.robot.xhand.feedback import tactile_validity
+from dexmani_real.sensors.streams import read_camera_frame
 from dexmani_real.utils.timing import sample_is_fresh
 
-_RECOVERABLE_HOI_ISSUES = frozenset({
-    "hoi_unavailable",
-    "hoi_stale",
-})
+_RECOVERABLE_HOI_ISSUES = frozenset({"hoi_unavailable", "hoi_stale"})
 _HOI_METADATA_FIELDS = ("episode_id", "timestamp_ns", "source_camera_sequence")
 
 
@@ -34,7 +29,6 @@ class ObservationNeeds:
 
 
 RAW_RECORDING_NEEDS = ObservationNeeds(camera_fields=("rgb", "depth"))
-HOI_RECORDING_NEEDS = replace(RAW_RECORDING_NEEDS, cloud_field="object_pointcloud")
 VR_NEEDS = ObservationNeeds(vr=True)
 VR_RECORDING_NEEDS = replace(RAW_RECORDING_NEEDS, vr=True)
 
@@ -50,10 +44,7 @@ class Observation(RobotState):
     control_timestamp_ns: int
 
 
-def read_observation(
-    channels, robot, *, needs: ObservationNeeds,
-    include_visual_payloads=True,
-) -> Observation:
+def read_observation(channels, robot, *, needs: ObservationNeeds, include_visual_payloads=True) -> Observation:
     """按需读取快照；就绪检查可只读取视觉来源元数据。"""
     control_ns = time.monotonic_ns()
     state = robot.read_state()
@@ -66,8 +57,7 @@ def read_observation(
         ring = channels.pointcloud_ring
         # 复制竞争退回的旧快照不能代表已发布的新处理状态。
         result = ring.read(
-            fields=("valid", "timestamp_ns", "source_camera_sequence", *fields),
-            minimum_sequence=ring.latest_sequence,
+            fields=("valid", "timestamp_ns", "source_camera_sequence", *fields), minimum_sequence=ring.latest_sequence
         )
         if result is not None:
             cloud, _ = result
@@ -93,41 +83,11 @@ def read_observation(
     )
 
 
-def joints_sampled_since(row: RobotState, after_ns: int | None, *, hand_enabled: bool) -> bool:
-    """检查启用的臂手关节反馈是否已在指定时刻之后采样。"""
-    return after_ns is None or (
-        int(row.arm["timestamp_ns"][0]) >= after_ns
-        and (not hand_enabled or row.hand is not None and int(row.hand["timestamp_ns"][0]) >= after_ns)
-    )
-
-
 def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
     """启动录制后需要新关节样本，手部 CRC 或未确认写入也必须已恢复。"""
-    if not joints_sampled_since(row, after_ns, hand_enabled=robot.hand_config.enabled) or robot.hand_feedback_pending:
+    if not row.sampled_since(after_ns, hand_enabled=robot.hand_config.enabled) or robot.hand_feedback_pending:
         return "initial_joint_feedback_unavailable"
     return None
-
-
-def arm_at_standstill(row: RobotState, runtime) -> bool:
-    return bool(np.max(np.abs(row.arm["qvel"][0])) <= runtime.arm.standstill_velocity_tolerance_rad_s)
-
-
-def arm_feedback_fresh(row: RobotState, runtime, now_ns: int) -> bool:
-    return sample_is_fresh(row.arm["timestamp_ns"][0], runtime.arm.feedback_max_age_s, now_ns)
-
-
-def check_device_feedback(row: RobotState, runtime, *, now_ns=None):
-    """设备事实；长计算后使用新的当前时间重新检查。"""
-    now = time.monotonic_ns() if now_ns is None else now_ns
-    issues = []
-    if not arm_feedback_fresh(row, runtime, now):
-        issues.append("arm_feedback_stale")
-    if runtime.hand.enabled:
-        if row.hand is None:
-            issues.append("hand_feedback_unavailable")
-        elif not sample_is_fresh(row.hand["timestamp_ns"][0], runtime.hand.feedback_max_age_s, now):
-            issues.append("hand_timestamp_ns_unavailable_or_stale")
-    return issues
 
 
 def check_observation(row, runtime, needs, *, now_ns=None):
@@ -156,11 +116,8 @@ def check_observation(row, runtime, needs, *, now_ns=None):
     if needs.vr:
         if row.vr is None:
             issues.append("vr_unavailable")
-        else:
-            stamp = int(row.vr["recv_ts_ns"])
-            age = runtime.teleop.vr_stale_threshold_s
-            if not sample_is_fresh(stamp, age, now):
-                issues.append("vr_stale")
+        elif not sample_is_fresh(row.vr["recv_ts_ns"], runtime.teleop.vr_stale_threshold_s, now):
+            issues.append("vr_stale")
     return issues
 
 
@@ -174,9 +131,11 @@ def _read_hoi(channels, *, fields=()):
         return None
     data, _ = result
     command, _ = request
-    if (data["episode_id"] != command["episode_id"]
-            or data["timestamp_ns"] <= command["after_ns"]
-            or data["source_camera_sequence"] <= command["after_sequence"]):
+    if (
+        data["episode_id"] != command["episode_id"]
+        or data["timestamp_ns"] <= command["after_ns"]
+        or data["source_camera_sequence"] <= command["after_sequence"]
+    ):
         return None
     return data
 
