@@ -20,8 +20,8 @@ from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
-    BackgroundShutdownTimeout,
     SensorWorkers,
+    check_background_shutdown,
     close_session,
 )
 from dexmani_real.runtime.state import SessionState
@@ -76,10 +76,13 @@ def run_teleop(
             hand_retargeting=asdict(runtime.hand_retargeting) if runtime.hand.enabled else None,
             **asdict(runtime.teleop),
         )
-    controller = VRController(runtime, vr_to_robot_rotation, timing=timing)
     ctx = mp.get_context("spawn")
     runtime_state = SessionState()
     motion = runtime_state.motion
+    motion.termination_requested = termination_requested
+    controller = VRController(
+        runtime, vr_to_robot_rotation, timing=timing, on_secondary_interrupt=motion.request_emergency_stop,
+    )
     startup_cancel_epoch = motion.cancel_epoch
     sensors = SensorWorkers(SensorChannels(ctx, camera=runtime.camera if record else None, vr=True))
     keyboard = Keyboard(
@@ -87,16 +90,9 @@ def run_teleop(
         bindings={"s": motion.request_stop, "c": motion.request_stop, "d": runtime_state.request_discard},
     )
 
-    def check_termination() -> None:
-        if termination_requested is None or not termination_requested() or not motion.accepts_operations:
-            return
-        motion.request_quit()
-        logger.info("收到 SIGTERM，正在结束采集会话。")
-        if loop.episode_cancel_epoch is not None:
-            loop.request_episode_end("SIGTERM")
-
     def check_services() -> None:
-        check_termination()
+        if motion.poll_termination() and loop.episode_cancel_epoch is not None:
+            loop.request_episode_end("SIGTERM")
         keyboard.check_health()
         sensors.check()
 
@@ -113,7 +109,7 @@ def run_teleop(
     try:
         try:
             initialize_teleop(
-                loop, ctx, cancel_epoch=startup_cancel_epoch, check_termination=check_termination,
+                loop, ctx, cancel_epoch=startup_cancel_epoch,
                 camera_calibration_path=camera_calibration_path,
             )
         except OperationCancelled:
@@ -138,28 +134,19 @@ def run_teleop(
     return exit_code
 
 
-def initialize_teleop(loop, ctx, *, cancel_epoch, check_termination, camera_calibration_path) -> None:
+def initialize_teleop(loop, ctx, *, cancel_epoch, camera_calibration_path) -> None:
     """连接设备并完成回位、相机与 VR 标定，全程沿用同一次启动授权。"""
     robot, sensors, runtime = loop.robot, loop.sensors, loop.runtime
     motion = loop.runtime_state.motion
 
-    def cancelled():
-        return loop.poll_blocking_commands() or motion.cancel_epoch != cancel_epoch
-
     def check_home():
-        if cancelled():
+        if robot.operation_cancelled(cancel_epoch, loop.poll_terminal_keys):
             raise OperationCancelled("XHand startup HOME cancelled")
 
-    def camera_allowed():
-        check_termination()
-        loop.keyboard.check_health()
-        return motion.operation_current(cancel_epoch)
-
-    def vr_allowed():
-        if cancelled():
-            return False
+    def check_startup():
         robot.service_idle()
-        return True
+        if loop.poll_terminal_keys() or not motion.operation_current(cancel_epoch):
+            raise OperationCancelled("teleop startup cancelled")
 
     loop.audio.start()
     loop.keyboard.start()
@@ -172,16 +159,12 @@ def initialize_teleop(loop, ctx, *, cancel_epoch, check_termination, camera_cali
     robot.stop()
     if loop.recording_dir is not None:
         loop.camera_snapshot = sensors.start_camera(
-            ctx, runtime.camera, camera_calibration_path, may_start=camera_allowed,
+            ctx, runtime.camera, camera_calibration_path, check_startup=check_startup,
             extrinsics="optional",
         )
-    robot.check_health()
-    if not motion.operation_current(cancel_epoch):
-        raise OperationCancelled("startup cancelled")
-    sensors.start_vr(ctx, runtime.vr, hand_enabled=runtime.hand.enabled, may_start=vr_allowed)
-    calibrate_hand(loop.controller.hand_retargeter, sensors.channels, runtime.teleop.vr_stale_threshold_s, vr_allowed)
-    if cancelled():
-        raise OperationCancelled("teleop startup cancelled")
+    sensors.start_vr(ctx, runtime.vr, hand_enabled=runtime.hand.enabled, check_startup=check_startup)
+    calibrate_hand(loop.controller.hand_retargeter, sensors.channels, runtime.teleop.vr_stale_threshold_s, check_startup)
+    check_startup()
     print(
         "就绪：B 空闲时开始新段 | S/C 保存结束本段 | D 丢弃本段 | "
         "Q 第一次提示，第二次保存并退出 | Esc 急停 | "
@@ -228,9 +211,6 @@ def close_teleop(loop: TeleopLoop) -> int:
             level = logging.WARNING if stage == "audio_close" and isinstance(error, Exception) else logging.ERROR
             logger.log(level, "teleop %s failed", stage, exc_info=error)
 
-    if (devices_closed and recorder is not None and recorder.writer_pending
-            and completion is not None and completion.timed_out):
-        raise BackgroundShutdownTimeout("recording writer still active") from errors[0][1]
-
+    check_background_shutdown(devices_closed, recorder, errors)
     failed = any(stage != "audio_close" or not isinstance(error, Exception) for stage, error in errors)
     return int(not motion.quit_requested or failed or motion.estop_request)

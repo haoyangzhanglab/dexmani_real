@@ -33,7 +33,11 @@ from dexmani_real.robot.model import (
     validate_hand_qpos,
     validate_hand_target,
 )
-from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS, XHandState
+from dexmani_real.robot.xhand.feedback import (
+    TACTILE_CHANNELS,
+    TactileSample,
+    XHandState,
+)
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
@@ -65,7 +69,7 @@ POSITION_MODE = 3
 
 
 def _parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
-    qpos = np.full(HAND_JOINT_SHAPE, np.nan, dtype=np.float64)
+    qpos = np.empty(HAND_JOINT_SHAPE, dtype=np.float64)
     joints = {}
     overcurrent_joint_mask = np.zeros(HAND_JOINT_SHAPE, dtype=bool)
     for joint in state.finger_state:
@@ -92,32 +96,34 @@ def _parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
     return validate_hand_qpos(qpos), joints, overcurrent_joint_mask
 
 
-def _parse_tactile(sensors, tip_codes, summary_code, *, dense: bool) -> tuple[np.ndarray | None, np.ndarray]:
+def _parse_tactile(sensors, tip_codes, summary_code, *, dense: bool, bias=None) -> tuple[np.ndarray | None, np.ndarray]:
     # 200 缺合力，201 缺分布力，202 只缺温度。保留未受影响的模态。
     usable = (0, OVERCURRENT_WARNING_CODE, 202, 200 if dense else 201)
-    valid = np.zeros(HAND_FINGER_COUNT, dtype=bool)
     # 汇总告警未定位到具体手指时，整种受影响模态不可用。
     if summary_code not in usable and summary_code not in tip_codes:
-        return None, valid
+        return None, np.zeros(HAND_FINGER_COUNT, dtype=bool)
     shape = HAND_TACTILE_FORCE_SHAPE if dense else HAND_TACTILE_SUM_SHAPE
     values = np.full(shape, np.nan, dtype=np.float32)
-    for index, code in enumerate(tip_codes):
-        if code not in usable:
-            continue
-        try:
-            sensor = sensors[index]
-            with np.errstate(over="ignore", invalid="ignore"):
+    with np.errstate(over="ignore", invalid="ignore"):
+        for index, code in enumerate(tip_codes):
+            if code not in usable:
+                continue
+            try:
+                sensor = sensors[index]
                 if dense:
-                    xyz = np.asarray([(p.fx, p.fy, p.fz) for p in sensor.raw_force], dtype=np.float32)
+                    sample = np.asarray([(p.fx, p.fy, p.fz) for p in sensor.raw_force], dtype=np.float32)
                 else:
                     p = sensor.calc_force
-                    xyz = np.asarray((p.fx, p.fy, p.fz), dtype=np.float32)
-            if xyz.shape == shape[1:] and np.isfinite(xyz).all():
-                values[index] = xyz
-                valid[index] = True
-        except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
-            # 只丢弃该指的该种触觉载荷。
-            continue
+                    sample = np.asarray((p.fx, p.fy, p.fz), dtype=np.float32)
+            except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
+                continue
+            if sample.shape == shape[1:]:
+                values[index] = sample
+        if bias is not None:
+            values -= bias
+    # 缺包、形状不符或任一轴非有限都只丢弃该通道的该指。
+    valid = np.isfinite(values).reshape(HAND_FINGER_COUNT, -1).all(axis=1)
+    values[~valid] = np.nan
     return (values if valid.any() else None), valid
 
 
@@ -181,45 +187,37 @@ class XHand:
             raise RuntimeError("XHand still owns a device handle; disconnect the old connection before reconnecting")
         from xhand_controller import xhand_control
 
-        try:
+        # run_hand 独占句柄，部分连接失败也在它的 finally 中断开一次。
+        if cancel_requested():
+            raise OperationCancelled("XHand connection cancelled")
+        self.control = xhand_control.XHandControl()
+        device_name = self.open_device()
+        deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
+        hand_ids: list[int] = []
+        while time.monotonic_ns() < deadline_ns:
             if cancel_requested():
                 raise OperationCancelled("XHand connection cancelled")
-            self.control = xhand_control.XHandControl()
-            device_name = self.open_device()
-            deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
-            hand_ids: list[int] = []
-            while time.monotonic_ns() < deadline_ns:
-                if cancel_requested():
-                    raise OperationCancelled("XHand connection cancelled")
-                # SDK 的串口读取线程异步发现设备；这里只查询已发现的 ID。
-                hand_ids = self.control.list_hands_id()
-                sample = None
-                if self.cfg.device_id in hand_ids:
-                    sample = self._read_state(deadline_ns=deadline_ns, tactile_channels=self.tactile_channels)
-                if cancel_requested():
-                    raise OperationCancelled("XHand connection cancelled")
-                remaining_ns = deadline_ns - time.monotonic_ns()
-                if remaining_ns <= 0:
-                    break
-                if sample is not None:
-                    self.command = self._make_command(xhand_control, sample.qpos)
-                    logger.info("XHand connected via %s on %s; device_id=%d, discovered=%s",
-                                self.cfg.comm_type, device_name, self.cfg.device_id, hand_ids)
-                    return sample
-                time.sleep(min(CONNECT_POLL_INTERVAL_S, remaining_ns / 1e9))
-            raise XHandError(
-                "connect", -1,
-                f"timed out waiting for device_id={self.cfg.device_id} and initial feedback on {device_name}; "
-                f"discovered={hand_ids}",
-            )
-        except BaseException as failure:
-            try:
-                self.disconnect()
-            except BaseException as cleanup:
-                if isinstance(cleanup, KeyboardInterrupt) or isinstance(failure, OperationCancelled):
-                    raise
-                logger.exception("XHand connection cleanup failed")
-            raise
+            # SDK 的串口读取线程异步发现设备；这里只查询已发现的 ID。
+            hand_ids = self.control.list_hands_id()
+            sample = None
+            if self.cfg.device_id in hand_ids:
+                sample = self._read_state(deadline_ns=deadline_ns, tactile_channels=self.tactile_channels)
+            if cancel_requested():
+                raise OperationCancelled("XHand connection cancelled")
+            remaining_ns = deadline_ns - time.monotonic_ns()
+            if remaining_ns <= 0:
+                break
+            if sample is not None:
+                self.command = self._make_command(xhand_control, sample.qpos)
+                logger.info("XHand connected via %s on %s; device_id=%d, discovered=%s",
+                            self.cfg.comm_type, device_name, self.cfg.device_id, hand_ids)
+                return sample
+            time.sleep(min(CONNECT_POLL_INTERVAL_S, remaining_ns / 1e9))
+        raise XHandError(
+            "connect", -1,
+            f"timed out waiting for device_id={self.cfg.device_id} and initial feedback on {device_name}; "
+            f"discovered={hand_ids}",
+        )
 
     def open_device(self) -> str:
         device_name = self.cfg.device_name
@@ -319,9 +317,9 @@ class XHand:
             if now_ns >= deadline_ns:
                 break
             if state is not None and sample_is_fresh(state.timestamp_ns, self.cfg.tactile_max_age_s, now_ns):
-                channels = (state.tactile_aggregate, state.tactile_dense)
-                if all(values is not None and np.isfinite(values).all() for values in channels):
-                    return channels
+                tactile = state.tactile
+                if all(name in tactile and tactile[name].valid.all() for name in TACTILE_CHANNELS):
+                    return tuple(tactile[name].values for name in TACTILE_CHANNELS)
             time.sleep(min(TACTILE_CALIBRATION_INTERVAL_NS, deadline_ns - now_ns) / 1e9)
         return None
 
@@ -343,9 +341,6 @@ class XHand:
         baseline = self._calibration_sample(time.monotonic_ns() + timeout_ns, cancel_requested)
         if baseline is None:
             return fail("missing fresh pre-reset tactile feedback")
-        bias = self._tactile_bias if self._tactile_bias_applied else None
-        if bias is not None:
-            baseline = tuple(values - offset for values, offset in zip(baseline, bias))
         if not _within_tactile_limits(baseline, self.cfg.tactile_contact_limits):
             return fail("pre-reset contact limit exceeded")
 
@@ -383,16 +378,9 @@ class XHand:
         """读关节及所需触觉，有已核验的 Bias 时应用校正。"""
         if not self.is_connected:
             raise RobotError("XHand is not connected")
-        state = self._read_state(
+        return self._read_state(
             deadline_ns=deadline_ns, tactile_channels=self.tactile_channels, retry_crc=retry_crc,
         )
-        bias = self._tactile_bias if self._tactile_bias_applied else None
-        if state is not None and bias is not None:
-            for name, offset in zip(TACTILE_CHANNELS, bias):
-                values = getattr(state, f"tactile_{name}")
-                if values is not None:
-                    values -= offset  # 每次解析独立分配，未写入逐指缓存。
-        return state
 
     def _read_state(
         self, *, deadline_ns: int | None, tactile_channels: tuple[str, ...], retry_crc: bool = True,
@@ -442,7 +430,7 @@ class XHand:
             overcurrent_joints = np.flatnonzero(overcurrent_joint_mask).tolist()
             self.warn_overcurrent("read", f"{error.error_message}; joints={overcurrent_joints}")
 
-        state = XHandState(qpos, None, None, query_started_ns, warned, overcurrent_joint_mask)
+        state = XHandState(qpos, query_started_ns, warned, overcurrent_joint_mask)
         if not tactile_channels:
             return state
 
@@ -454,14 +442,20 @@ class XHand:
                 tip_code = -1
             tip_codes.append(TACTILE_BOARD_CODES.get(tip_code, tip_code))
         sensors = getattr(raw_state, "sensor_data", ())
-        for name in TACTILE_CHANNELS:
+        # 采集和复校前的接触检查都使用当前偏置。首次复位调用前即停用旧偏置，
+        # 因而复位后的拟合和验证读取原始 SDK 值。
+        bias = self._tactile_bias if self._tactile_bias_applied else None
+        for i, name in enumerate(TACTILE_CHANNELS):
             if name not in tactile_channels:
                 continue
-            values, valid = _parse_tactile(sensors, tip_codes, summary_code, dense=name == "dense")
+            values, valid = _parse_tactile(
+                sensors, tip_codes, summary_code, dense=name == "dense", bias=None if bias is None else bias[i],
+            )
             if not valid.all():
                 self.warn_limited(name, "XHand tactile %s unavailable for finger indices %s (SDK code=%s)",
                                   name, np.flatnonzero(~valid).tolist(), code)
-            setattr(state, f"tactile_{name}", values)
+            if values is not None:
+                state.tactile[name] = TactileSample(values, valid)
         return state
 
     def send_position(
@@ -481,7 +475,6 @@ class XHand:
             joint.position = float(value)
 
         interval_s = self.cfg.crc_retry_interval_s
-        attempted = False
         for index, write in enumerate(self.write_slots):
             if index:
                 check_abort()
@@ -500,7 +493,6 @@ class XHand:
             if time.monotonic_ns() >= deadline_ns:
                 write.started_ns = 0
                 break
-            attempted = True
             code = self._send_command(write)
             if time.monotonic_ns() >= deadline_ns:
                 raise HandCommandUnconfirmed(
@@ -509,7 +501,7 @@ class XHand:
                 )
             if code != COMMUNICATION_CRC_ERROR_CODE:
                 return code
-        if attempted:
+        if self.write_slots[0].started_ns:
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
         raise CommandExpired("XHand command expired before SDK submission")
 

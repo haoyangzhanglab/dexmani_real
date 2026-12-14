@@ -1,11 +1,11 @@
 """父进程提交目标和生命周期请求，SDK 调用由子进程完成。"""
 
-import logging
 import multiprocessing as mp
 import time
 from collections.abc import Callable
 from multiprocessing.process import BaseProcess
 
+from dexmani_real.ipc.process import start_worker
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.xarm7.protocol import (
@@ -16,9 +16,8 @@ from dexmani_real.robot.xarm7.protocol import (
     PhysicalStopRequest,
     PrepareRequest,
 )
+from dexmani_real.utils.log import raise_cleanup_errors
 from dexmani_real.utils.timing import sample_is_fresh
-
-logger = logging.getLogger(__name__)
 
 STOP_REPLY_GRACE_S = 0.05
 
@@ -36,8 +35,7 @@ class ArmProcess:
         )
         self.pipe, self.child_pipe = self.ctx.Pipe()
         self.process: BaseProcess | None = None
-        self._reported_owner_error: str | None = None
-        self._reported_stop_error: str | None = None
+        self._reported_errors: set[str] = set()
 
     @property
     def is_connected(self) -> bool:
@@ -48,11 +46,8 @@ class ArmProcess:
         )
 
     @property
-    def is_closed(self):
-        return (
-            (self.process is None or not self.process.is_alive())
-            and self.pipe.closed and self.child_pipe.closed
-        )
+    def is_closed(self) -> bool:
+        return self.process is None and self.pipe.closed and self.child_pipe.closed
 
     @property
     def physical_stop_confirmed(self) -> bool:
@@ -81,7 +76,7 @@ class ArmProcess:
     def connect(self, *, check_services: Callable[[], None] | None = None):
         from dexmani_real.robot.xarm7.worker import run_arm
 
-        if self.process is not None:
+        if self.process is not None or self.pipe.closed:
             raise RuntimeError("arm process is single-use")
 
         cancel_epoch = self.motion.cancel_epoch
@@ -107,7 +102,7 @@ class ArmProcess:
             daemon=False,
         )
         try:
-            self.process.start()
+            start_worker(self.process)
             self.child_pipe.close()
             while not self.io.ready.wait(timeout=min(
                 0.05, max(0, startup_deadline_ns - time.monotonic_ns()) / 1e9,
@@ -115,61 +110,59 @@ class ArmProcess:
                 check_startup()
             check_startup()
         except BaseException as exc:
-            if isinstance(exc, KeyboardInterrupt):
-                self.motion.request_emergency_stop()
-            self.io.stop.set()
-            self.io.closing.set()
+            self._retire(exc)
             raise
 
-    def _read_owner_fault(self) -> RobotError | None:
-        issue = self.io.fault.value.decode(errors="replace")
-        return RobotError(f"xArm controller fault: {issue}") if issue else None
+    def _retire(self, error: BaseException) -> None:
+        """不能再接纳下一次操作，晚到的设备故障由 close 报告。"""
+        if isinstance(error, KeyboardInterrupt):
+            self.motion.request_emergency_stop()
+        self.io.stop.set()
+        self.io.closing.set()
 
-    def _read_owner_exit_error(self) -> RobotError | None:
+    def _owner_fault(self) -> str | None:
+        issue = self.io.fault.value.decode(errors="replace")
+        return f"xArm controller fault: {issue}" if issue else None
+
+    def _owner_exit_error(self) -> str | None:
         exitcode = self.process.exitcode if self.process is not None else None
         if exitcode is None:
             return None
         if exitcode != 0 or not self.io.closing.is_set():
-            return RobotError(f"arm owner exited: {exitcode}")
+            return f"arm owner exited: {exitcode}"
         if self.io.device_claimed.is_set() and not self.io.sdk_stop_handled.is_set():
-            return RobotError("arm owner exited without handling SDK stop")
+            return "arm owner exited without handling SDK stop"
         return None
 
-    def _read_stop_error(self) -> RobotError | None:
+    def _stop_error(self) -> str | None:
         if self.io.stop_failed.is_set():
-            return RobotError(self.io.stop_error.value.decode(errors="replace"))
+            return self.io.stop_error.value.decode(errors="replace")
         return None
 
-    def _check_stop_result(self) -> None:
-        error = self._read_stop_error()
-        if error is not None:
-            self._reported_stop_error = str(error)
-            raise error
+    def _raise_if_error(self, message: str | None) -> None:
+        if message is not None:
+            self._reported_errors.add(message)
+            raise RobotError(message)
 
     def check_error(self) -> None:
-        error = self._read_owner_fault() or self._read_owner_exit_error()
-        if error is not None:
-            self._reported_owner_error = str(error)
-            raise error
-        self._check_stop_result()
+        self._raise_if_error(self._owner_fault() or self._owner_exit_error() or self._stop_error())
 
-    def snapshot(self):
+    def _require_connected(self) -> None:
         self.check_error()
         if not self.is_connected:
-            raise RuntimeError("arm unavailable for feedback snapshot")
+            raise RobotError("arm owner unavailable")
+
+    def snapshot(self):
+        self._require_connected()
         return self.io.read_status(timeout_s=self.cfg.feedback_max_age_s)
 
     def submit(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
-        self.check_error()
-        if not self.is_connected:
-            raise RuntimeError("arm unavailable for target submission")
+        self._require_connected()
         return self.io.publish_goal(command, expires_ns=expires_ns, publish_by_ns=publish_by_ns)
 
     def resume(self, cancel_epoch, *, deadline_ns):
         """旧发布调用已返回；确认停止、清空邮箱后才恢复设备接纳。"""
-        self.check_error()
-        if not self.is_connected:
-            raise RuntimeError("arm unavailable for lifecycle operation")
+        self._require_connected()
         self.io.stop.set()
         self._wait_for_stop_event(
             self.io.sdk_stop_handled, "arm SDK stop",
@@ -185,83 +178,74 @@ class ArmProcess:
             # Owner 接纳请求时清除上一停止周期的确认。
             self.io.stop.clear()
 
-    def request_operation(self, request: PrepareRequest | HomeRequest, *, service, abort, cancel_epoch):
+    def request_operation(self, request: PrepareRequest | HomeRequest, *, service, cancel_epoch):
         """普通取消确认停止并消费回复后抛出；其他失败关闭 owner。"""
         deadline_ns = request.deadline_ns
         reply_pending = False
 
-        def receive_reply():
-            nonlocal reply_pending
-            error = self.pipe.recv()
-            # recv 成功即已消费；取消回复本身也会抛出异常。
-            reply_pending = False
-            if error is None:
-                return
-            if isinstance(error, Exception):
-                fault = self._read_owner_fault()
-                if fault is not None:
-                    self._reported_owner_error = str(fault)
-                    raise fault from error
-            raise error
+        def check_cancelled():
+            # HOME 成功后 owner 主动置 stop，流式准备成功后则必须仍可接收目标。
+            if not self.motion.operation_current(cancel_epoch) or (
+                isinstance(request, PrepareRequest) and self.io.stop.is_set()
+            ):
+                raise OperationCancelled("arm operation cancelled")
 
         try:
             self.resume(cancel_epoch, deadline_ns=deadline_ns)
             service()
-            if abort():
-                raise OperationCancelled("arm operation cancelled before submission")
+            check_cancelled()
             if time.monotonic_ns() >= deadline_ns:
                 raise TimeoutError("arm operation deadline expired before submission")
             self.pipe.send(request)
             reply_pending = True
             while not self.pipe.poll(0.005):
                 service()
-                if abort():
-                    raise OperationCancelled("arm operation cancelled")
+                check_cancelled()
                 if time.monotonic_ns() >= deadline_ns or not self.is_connected:
                     raise TimeoutError("arm operation unresolved before deadline")
-            receive_reply()
+            error = self.pipe.recv()
+            reply_pending = False
+            if error is not None:
+                if isinstance(error, Exception):
+                    self.check_error()
+                raise error
             self.check_error()
-            if abort():
-                raise OperationCancelled("arm operation cancelled")
+            check_cancelled()
         except BaseException as failure:
-            if isinstance(failure, KeyboardInterrupt):
-                self.motion.request_emergency_stop()
-            self.io.stop.set()
             if (not isinstance(failure, OperationCancelled)
                     or self.io.emergency.is_set() or self.io.closing.is_set()):
-                # 保留当前失败，最终 close 读取 owner 的晚到故障。
-                self.io.closing.set()
+                self._retire(failure)
                 raise
-
-            # 停止和消费本次回复共用预算，避免旧回复进入下一次操作。
-            cleanup_deadline = time.monotonic() + EXECUTOR_TIMEOUT_S
+            self.io.stop.set()
             try:
-                while True:
-                    service()
-                    self.check_error()
-                    if not self.is_connected:
-                        raise RobotError("arm owner unavailable after cancellation")
-                    if self.io.emergency.is_set():
-                        raise OperationCancelled("arm emergency stop during cancellation")
-                    remaining = cleanup_deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("arm cancellation unresolved: stop or lifecycle reply missing")
-                    if self.io.sdk_stop_handled.is_set() and not reply_pending:
-                        break
-                    wait_s = min(0.005, remaining)
-                    if not reply_pending:
-                        self.io.sdk_stop_handled.wait(wait_s)
-                    elif self.pipe.poll(wait_s):
-                        try:
-                            receive_reply()
-                        except OperationCancelled:
-                            pass  # 本次普通取消；真实错误仍向外传播。
+                self._finish_cancellation(service, reply_pending)
             except BaseException as cleanup:
-                if isinstance(cleanup, KeyboardInterrupt):
-                    self.motion.request_emergency_stop()
-                self.io.closing.set()
+                self._retire(cleanup)
                 raise
             raise
+
+    def _finish_cancellation(self, service, reply_pending: bool) -> None:
+        """同一预算内等到 SDK 停止并取走本次回复，防止下一次操作读到旧回复。"""
+        deadline = time.monotonic() + EXECUTOR_TIMEOUT_S
+        while True:
+            service()
+            self._require_connected()
+            if self.io.emergency.is_set():
+                raise OperationCancelled("arm emergency stop during cancellation")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("arm cancellation unresolved: stop or lifecycle reply missing")
+            wait_s = min(0.005, remaining)
+            if reply_pending:
+                if self.pipe.poll(wait_s):
+                    error = self.pipe.recv()
+                    if error is not None and not isinstance(error, OperationCancelled):
+                        raise error
+                    reply_pending = False
+            elif self.io.sdk_stop_handled.is_set():
+                return
+            else:
+                self.io.sdk_stop_handled.wait(wait_s)
 
     def prepare(self, cancel_epoch, *, service):
         self.request_operation(
@@ -269,7 +253,6 @@ class ArmProcess:
                 time.monotonic_ns() + int((READY_TIMEOUT_S + EXECUTOR_TIMEOUT_S) * 1e9),
             ),
             service=service,
-            abort=lambda: not self.motion.operation_current(cancel_epoch) or self.io.stop.is_set(),
             cancel_epoch=cancel_epoch,
         )
 
@@ -282,11 +265,10 @@ class ArmProcess:
         finally:
             value.get_lock().release()
 
-    def home(self, cancel_epoch, *, samples, hand_max_age_s, service, abort, deadline_ns):
+    def home(self, cancel_epoch, *, samples, hand_max_age_s, service, deadline_ns):
         self.request_operation(
             HomeRequest(deadline_ns, samples, hand_max_age_s),
             service=service,
-            abort=abort,
             cancel_epoch=cancel_epoch,
         )
 
@@ -302,7 +284,7 @@ class ArmProcess:
             if remaining_ns <= 0:
                 raise TimeoutError(f"{stage} unresolved: owner reply timed out")
             event.wait(min(0.005 if service is not None else 0.05, remaining_ns / 1e9))
-        self._check_stop_result()
+        self._raise_if_error(self._stop_error())
 
     def wait_physical_stop(self, *, service=None) -> None:
         """等待 SDK 停止和实测停稳，独立于此前的运动故障。"""
@@ -330,9 +312,8 @@ class ArmProcess:
                     self.pipe.recv()
             except (BrokenPipeError, EOFError):
                 self.io.closing.set()
-            except BaseException:
-                # 未消费的晚到回复不能进入下一次操作。
-                self.io.closing.set()
+            except BaseException as exc:
+                self._retire(exc)
                 raise
         self._wait_for_stop_event(
             self.io.stop_observed, "arm physical stop", deadline_ns=reply_deadline_ns, service=service,
@@ -344,43 +325,36 @@ class ArmProcess:
         """回收 Owner 和管道，物理停稳确认须在关闭反馈通道前完成。"""
         self.io.stop.set()
         self.io.closing.set()
-        errors: list[BaseException] = []
+        errors: list[tuple[str, BaseException]] = []
         if self.process is not None and self.process.pid is not None:
-            try:
+            with self.motion.cleanup_stage(errors, "join"):
                 self.process.join(EXECUTOR_TIMEOUT_S)
-            except BaseException as exc:  # noqa: BLE001 — 中断 join 后仍须检查 Owner 状态。
-                if isinstance(exc, KeyboardInterrupt):
-                    self.motion.request_emergency_stop()
-                errors.append(exc)
         # join 后报告晚到的故障和断开错误，已经传播的故障由其调用者保留。
-        fault = self._read_owner_fault()
-        if fault is not None and str(fault) != self._reported_owner_error:
-            errors.insert(0, fault)
-        stop_error = self._read_stop_error()
-        if stop_error is not None and str(stop_error) != self._reported_stop_error:
-            errors.append(stop_error)
+        fault = self._owner_fault()
+        if fault is not None and fault not in self._reported_errors:
+            errors.insert(0, ("owner", RobotError(fault)))
+        stop_error = self._stop_error()
+        if stop_error is not None and stop_error not in self._reported_errors:
+            errors.append(("stop", RobotError(stop_error)))
         disconnect_error = self.io.disconnect_error.value.decode(errors="replace")
         if disconnect_error:
-            errors.append(RobotError(f"xArm disconnect failed: {disconnect_error}"))
-        alive = self.process is not None and self.process.is_alive()
-        if alive:
-            errors.append(TimeoutError("arm owner process still active; stop/disconnect unresolved"))
+            errors.append(("disconnect", RobotError(f"xArm disconnect failed: {disconnect_error}")))
+        if self.process is not None and self.process.is_alive():
+            errors.append(("join", TimeoutError("arm owner process still active; stop/disconnect unresolved")))
         else:
-            exit_error = self._read_owner_exit_error()
-            if exit_error is not None and str(exit_error) != self._reported_owner_error:
+            exit_error = self._owner_exit_error()
+            if exit_error is not None and exit_error not in self._reported_errors:
+                # 有故障详情时退出码只作补充。否则进程异常退出是首要错误。
                 if fault is None:
-                    errors.insert(0, exit_error)
+                    errors.insert(0, ("exit", RobotError(exit_error)))
                 else:
-                    errors.append(exit_error)
-            # 活着的 owner 保留管道；确认退出后尝试关闭全部端点。
+                    errors.append(("exit", RobotError(exit_error)))
+            # join 只等待退出。读完退出码后释放进程句柄和两端管道。
+            if self.process is not None:
+                with self.motion.cleanup_stage(errors, "process_close"):
+                    self.process.close()
+                    self.process = None
             for pipe in (self.child_pipe, self.pipe):
-                try:
+                with self.motion.cleanup_stage(errors, "pipe"):
                     pipe.close()
-                except BaseException as exc:  # noqa: BLE001 — 其余管道仍须回收。
-                    if isinstance(exc, KeyboardInterrupt):
-                        self.motion.request_emergency_stop()
-                    errors.append(exc)
-        if errors:
-            for error in errors[1:]:
-                logger.error("additional arm close failure", exc_info=(type(error), error, error.__traceback__))
-            raise errors[0]
+        raise_cleanup_errors("arm", errors)

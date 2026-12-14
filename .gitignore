@@ -11,6 +11,8 @@
 
 # Python build and bytecode artifacts
 __pycache__/
+.ruff_cache/
+.mypy_cache/
 *.py[cod]
 *.so
 /build/

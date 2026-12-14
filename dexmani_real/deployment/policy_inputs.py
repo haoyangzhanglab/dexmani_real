@@ -9,14 +9,14 @@ from dexmani_real.geometry.camera import (
     pinhole_rgb,
 )
 from dexmani_real.perception.features import (
-    ARM_OBSERVATION_FK_FIELDS,
+    FK_INPUTS,
     TACTILE_CHANNEL_BY_FIELD,
     RobotFeatures,
 )
 from dexmani_real.runtime.observation import ObservationNeeds
 
 OBSERVATION_FIELDS = {
-    "object_pointcloud", "joint_state", *ARM_OBSERVATION_FK_FIELDS,
+    "object_pointcloud", "joint_state", *FK_INPUTS,
     *TACTILE_CHANNEL_BY_FIELD, "point_cloud", "rgb",
     "camera_intrinsic", "camera_extrinsic",
 }
@@ -62,8 +62,8 @@ class ObservationBuilder:
         for name, channel in self.tactile_fields.items():
             # 独立复制，避免聚合视图持有稠密载荷。
             values[name] = row.hand[f"tactile_{channel}"][0].copy()
-        if self.needs.cloud_field:
-            values[self.needs.cloud_field] = row.point_cloud
+        if field := self.needs.cloud_field:
+            values[field] = row.cloud[field]
         if self.needs.camera_fields:
             sequence = row.camera["ring_sequence"]
             if sequence != self.last_rgb_sequence:

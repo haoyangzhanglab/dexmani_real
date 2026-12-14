@@ -34,8 +34,12 @@ class ArmTrajectory:
         self.input.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * ARM_DOF
         self.input.max_jerk = [cfg.max_joint_jerk_rad_per_s3] * ARM_DOF
         self.input.target_velocity = [0.0] * ARM_DOF
+        self.set_start(q, v)
+
+    def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
+        """准备时核对起点，首拍前用最新反馈更新。开始步进后沿用已生成的参考。"""
         self.input.current_position = arm_reference_from_feedback(q, self.lower, self.upper).tolist()
-        if np.any(np.abs(v) > cfg.max_joint_velocity_rad_per_s + 1e-8):
+        if np.any(np.abs(v) > self.input.max_velocity[0] + 1e-8):
             raise ValueError("initial arm velocity exceeds limit")
         # SDK 停稳反馈仍有浮点残差；仅初始化时清理 <1e-12 rad/s 的噪声，
         # 避免同位目标触发 Ruckig 的近零时长同步退化。

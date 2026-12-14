@@ -19,8 +19,10 @@ def main(argv: list[str] | None = None) -> int:
 
     from dexmani_real.calibration.camera.interactive import CameraCalibrator
     from dexmani_real.config.real import load_config
+    from dexmani_real.runtime.lifecycle import run_session_cli
 
-    return CameraCalibrator(load_config(args.config), output_path=args.output).run()
+    calibrator = CameraCalibrator(load_config(args.config), output_path=args.output)
+    return run_session_cli(calibrator.run)
 
 
 if __name__ == "__main__":

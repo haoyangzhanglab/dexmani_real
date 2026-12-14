@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
-import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+import cv2
 import numpy as np
 
 from dexmani_real.config.sensor import CameraConfig
@@ -45,7 +46,6 @@ class RealSenseCamera:
         self.auto_exposure_priority = auto_exposure_priority
         self.depth_scale_m: float | None = None
         self.active_serial: str
-        self.context: rs.context | None = None
         self.pipeline: rs.pipeline | None = None
         self.condition = threading.Condition()
         self.pending_frame: tuple[rs.composite_frame, tuple[int, ...], tuple[int, ...]] | None = None
@@ -53,7 +53,9 @@ class RealSenseCamera:
         self.last_identity: tuple[int, ...] | None = None
         self.received_ns = [0, 0] if depth_enabled else [0]
 
-    def connect(self):
+    @contextmanager
+    def stream(self):
+        """启动、预热和消费期间由同一作用域持有 SDK 上下文，退出时停止回调。"""
         import pyrealsense2 as rs
 
         if self.pipeline is not None:
@@ -64,14 +66,12 @@ class RealSenseCamera:
             if len(devices) != 1:
                 raise RuntimeError("Expected one RealSense camera; configure a serial otherwise")
             self.active_serial = devices[0].get_info(rs.camera_info.serial_number)
+            if not isinstance(self.active_serial, str) or not self.active_serial.strip():
+                raise ValueError("active camera serial must be nonempty")
         else:
             self.active_serial = self.config.serial
-            if not any(
-                d.get_info(rs.camera_info.serial_number) == self.active_serial for d in devices
-            ):
+            if not any(d.get_info(rs.camera_info.serial_number) == self.active_serial for d in devices):
                 raise RuntimeError(f"No RealSense camera with serial={self.active_serial}")
-        if not isinstance(self.active_serial, str) or not self.active_serial.strip():
-            raise ValueError("active camera serial must be nonempty")
 
         config = rs.config()
         config.enable_device(self.active_serial)
@@ -83,49 +83,23 @@ class RealSenseCamera:
                 stream, self.config.width, self.config.height, pixel_format, self.config.fps
             )
 
+        # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
+        self.pending_frame = self.callback_error = self.last_identity = None
+        self.received_ns = [time.monotonic_ns()] * len(streams)
+        self.pipeline = rs.pipeline(context)
+        completed = False
         try:
-            # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
-            with self.condition:
-                self.pending_frame = self.callback_error = self.last_identity = None
-                self.received_ns = [time.monotonic_ns()] * len(streams)
-            self.context = context
-            self.pipeline = rs.pipeline(self.context)
             profile = self.pipeline.start(config, self.receive_frame)
             device = profile.get_device()
-            color_sensor = device.first_color_sensor()
             if self.depth_enabled:
-                depth_sensor = device.first_depth_sensor()
-                name = device.get_info(rs.camera_info.name)
-                product_line = device.get_info(rs.camera_info.product_line)
-                if product_line == "L500" or "L515" in name.upper():
-                    preset, confidence = self.config.l515_visual_preset, self.config.l515_confidence_threshold
-                    if type(preset) is not int or not 0 <= preset <= 5:
-                        raise ValueError("camera l515_visual_preset must be an integer in [0, 5]")
-                    if confidence is not None and (type(confidence) is not int or not 0 <= confidence <= 3):
-                        raise ValueError("camera l515_confidence_threshold must be in [0, 3] or null")
-                    depth_sensor.set_option(rs.option.visual_preset, self.config.l515_visual_preset)
-                    time.sleep(0.5)
-                    if confidence is not None:
-                        depth_sensor.set_option(rs.option.confidence_threshold, confidence)
-                else:
-                    for option, value in (
-                        (rs.option.emitter_enabled, 1.0),
-                        (rs.option.visual_preset, 3.0),
-                    ):
-                        if depth_sensor.supports(option):
-                            depth_sensor.set_option(option, value)
-                self.depth_scale_m = float(depth_sensor.get_depth_scale())
-                if not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0:
-                    raise ValueError("RealSense depth scale must be finite and positive")
-                self.aligner = rs.align(rs.stream.color)
+                self._configure_depth(device)
             if self.auto_exposure_priority is not None:
+                color_sensor = device.first_color_sensor()
                 option = rs.option.auto_exposure_priority
                 if color_sensor.supports(option):
                     color_sensor.set_option(option, self.auto_exposure_priority)
 
-            color = (
-                profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-            )
+            color = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
             self.color_intrinsics = CameraIntrinsics(
                 width=color.width,
                 height=color.height,
@@ -140,12 +114,46 @@ class RealSenseCamera:
                 raise ValueError("RealSense color profile differs from the configured image shape")
             for _ in range(WARMUP_FRAMES):
                 self.read()
-        except BaseException:
+            yield self
+            completed = True
+        finally:
+            # stop 等待在途回调退出，不能持有回调也要取得的 condition。
             try:
-                self.disconnect()
-            except BaseException:
-                logger.exception("RealSense startup cleanup failed")
-            raise
+                self.pipeline.stop()
+            except Exception:
+                if completed:
+                    raise
+                logger.exception("RealSense shutdown also failed")
+            else:
+                self.pipeline = self.pending_frame = None
+
+    def _configure_depth(self, device):
+        import pyrealsense2 as rs
+
+        depth_sensor = device.first_depth_sensor()
+        name = device.get_info(rs.camera_info.name)
+        product_line = device.get_info(rs.camera_info.product_line)
+        if product_line == "L500" or "L515" in name.upper():
+            preset, confidence = self.config.l515_visual_preset, self.config.l515_confidence_threshold
+            if type(preset) is not int or not 0 <= preset <= 5:
+                raise ValueError("camera l515_visual_preset must be an integer in [0, 5]")
+            if confidence is not None and (type(confidence) is not int or not 0 <= confidence <= 3):
+                raise ValueError("camera l515_confidence_threshold must be in [0, 3] or null")
+            depth_sensor.set_option(rs.option.visual_preset, preset)
+            time.sleep(0.5)
+            if confidence is not None:
+                depth_sensor.set_option(rs.option.confidence_threshold, confidence)
+        else:
+            for option, value in (
+                (rs.option.emitter_enabled, 1.0),
+                (rs.option.visual_preset, 3.0),
+            ):
+                if depth_sensor.supports(option):
+                    depth_sensor.set_option(option, value)
+        self.depth_scale_m = float(depth_sensor.get_depth_scale())
+        if not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0:
+            raise ValueError("RealSense depth scale must be finite and positive")
+        self.aligner = rs.align(rs.stream.color)
 
     def receive_frame(self, queued):
         """SDK 回调入口；帧和首次主机接收时间一起进入有界最新帧槽。"""
@@ -160,7 +168,7 @@ class RealSenseCamera:
                     raise RuntimeError(f"RealSense frameset is missing {name}")
             identity = tuple(frame.get_frame_number() for frame in channels)
             with self.condition:
-                if self.callback_error is not None:
+                if self.callback_error is not None or identity == self.last_identity:
                     return
                 for channel, (name, number) in enumerate(zip(("RGB", "depth"), identity)):
                     if number < 0 or (
@@ -171,8 +179,6 @@ class RealSenseCamera:
                         )
                     if self.last_identity is None or number != self.last_identity[channel]:
                         self.received_ns[channel] = received
-                if identity == self.last_identity:
-                    return
                 frames.keep()
                 self.pending_frame = frames, identity, tuple(self.received_ns)
                 self.last_identity = identity
@@ -219,29 +225,20 @@ class RealSenseCamera:
             depth = depth.copy()
         # SDK 缓冲在返回后可能复用；只复制实际采集的图像。
         return CameraFrame(
-            rgb=bgr[..., ::-1].copy(order="C"), depth=depth,
+            rgb=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), depth=depth,
             color_frame_number=identity[0],
             depth_frame_number=identity[1] if self.depth_enabled else None,
             timestamp_ns=min(received_ns),
         )
 
-    def disconnect(self):
-        # stop 失败时保留句柄，让资源所有者能继续收尾。
-        if self.pipeline is not None:
-            # stop 等待在途回调退出，不能持有回调也要取得的 condition。
-            self.pipeline.stop()
-            self.pipeline = None
-            with self.condition:
-                self.pending_frame = None
-        self.context = None
-
 
 def run_camera(shared, config: CameraConfig, metadata):
     configure_logging()
+    # 独立相机进程只做通道交换，无需唤醒 OpenCV 线程池。
+    cv2.setNumThreads(1)
     camera = RealSenseCamera(config, depth_enabled="depth" in shared.camera_ring.field_names)
-    try:
+    with camera.stream():
         with metadata:
-            camera.connect()
             metadata.send((camera.active_serial.strip(), camera.color_intrinsics, camera.depth_scale_m))
         while shared.is_running.value:
             frame = camera.read()
@@ -251,11 +248,3 @@ def run_camera(shared, config: CameraConfig, metadata):
             if frame.depth is not None:
                 values["depth"] = frame.depth
             shared.camera_ring.write(**values)
-    finally:
-        failure = sys.exc_info()[1]
-        try:
-            camera.disconnect()
-        except BaseException:
-            if failure is None:
-                raise
-            logger.exception("camera shutdown also failed")

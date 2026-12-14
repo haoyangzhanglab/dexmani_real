@@ -54,7 +54,7 @@ class ActionScheduler:
         self.dt_ns = round(cast(float, execution.control_dt_s) * 1e9)
         self.started_ns: int | None = None
         self.last_slot = -1
-        self._arm_expires_ns: int | None = None
+        self.arm_expires_ns: int | None = None
         self.clear()
 
     def clear(self) -> None:
@@ -87,12 +87,12 @@ class ActionScheduler:
         return skipped
 
     def submit_by_ns(self, window_deadline_ns: int) -> int:
-        if self._arm_expires_ns is None:
+        if self.arm_expires_ns is None:
             return window_deadline_ns
-        return min(window_deadline_ns, self._arm_expires_ns)
+        return min(window_deadline_ns, self.arm_expires_ns)
 
     def arm_expired(self, now_ns: int) -> bool:
-        return self._arm_expires_ns is not None and now_ns >= self._arm_expires_ns
+        return self.arm_expires_ns is not None and now_ns >= self.arm_expires_ns
 
     def _steps_left(self, deadline_ns: int, now_ns: int) -> int:
         # 到期前的最后一个完整槽留给交接，租期末尾的零头不可用。
@@ -212,7 +212,7 @@ class ActionScheduler:
 
     def commit(self, arm_expires_ns: int, *, policy: bool = True) -> None:
         """完整提交后才更新臂目标期限。保持和人工动作不消耗策略前缀。"""
-        self._arm_expires_ns = arm_expires_ns
+        self.arm_expires_ns = arm_expires_ns
         if not policy or self.mode == "async":
             return
         plan = cast(ActionChunk, self.plan)

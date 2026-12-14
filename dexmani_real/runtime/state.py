@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
@@ -11,7 +10,7 @@ from typing import TYPE_CHECKING
 from dexmani_real.robot.authority import MotionAuthority
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable
 
     from dexmani_real.data.recorder import EpisodeRecorder
 
@@ -55,24 +54,6 @@ class SessionState:
                 self.discard_requested = True
             self.motion.request_stop()
 
-    @contextmanager
-    def control_tick(
-        self, append_row: Callable[[], None], errors: list[tuple[str, BaseException]],
-    ) -> Iterator[None]:
-        """控制失败先锁存停止。应用仍可录下已提交的动作，追加失败保留为次因。"""
-        try:
-            yield
-        except BaseException as primary:
-            motion = self.motion
-            if isinstance(primary, KeyboardInterrupt):
-                motion.request_emergency_stop()
-            else:
-                motion.stop_signal.set()
-            with motion.cleanup_stage(errors, "recording_append", primary=primary):
-                append_row()
-            raise
-        append_row()
-
     def finish_while_stopped(
         self, recorder: EpisodeRecorder | None, reason: str | None, *,
         poll_operator: Callable[[], object], service_feedback: Callable[[], None],
@@ -101,7 +82,14 @@ class SessionState:
             save = not self.discard_requested
         if recorder is None:
             return True
-        result = recorder.finish(save=save, reason=reason, wait=wait, on_interrupt=on_interrupt)
+        while True:
+            try:
+                result = recorder.finish(save=save, reason=reason, wait=wait)
+                break
+            except KeyboardInterrupt as exc:
+                if on_interrupt is None:
+                    raise
+                on_interrupt(exc)
         if result is None:
             return False
         if result.error is not None:

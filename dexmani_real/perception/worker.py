@@ -24,13 +24,7 @@ def run_pointcloud_worker(
     camera: CameraSnapshot,
     table_plane_abcd: tuple[float, float, float, float] | None,
 ) -> None:
-    processor = PointCloudProcessor(
-        depth_scale_m=camera.depth_scale_m,
-        intrinsics=camera.color,
-        T_xarm_base_from_color=camera.T_xarm_base_from_color,
-        table_plane_abcd=table_plane_abcd,
-        config=pointcloud,
-    )
+    processor = PointCloudProcessor(camera, pointcloud, table_plane_abcd)
     last_camera_sequence = 0
     # 会话仅在相机和点云通道均已分配时启动本进程。
     camera_ring = cast("SharedRing", shared.camera_ring)
@@ -39,12 +33,8 @@ def run_pointcloud_worker(
 
     empty_cloud = np.full((pointcloud.num_points, 6), np.nan, dtype=np.float32)
     while shared.is_running.value:
-        if camera_ring.latest_sequence <= last_camera_sequence:
-            time.sleep(IDLE_POLL_S)
-            continue
-        result = camera_ring.read()
-        if result is None or result[1] <= last_camera_sequence:
-            # 复制竞争可能返回上一份完整快照，不重复处理同一来源帧。
+        result = camera_ring.read(minimum_sequence=last_camera_sequence + 1)
+        if result is None:
             time.sleep(IDLE_POLL_S)
             continue
         data, camera_sequence = result

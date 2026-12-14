@@ -5,9 +5,10 @@ from __future__ import annotations
 import argparse
 import logging
 import math
+import signal
 import sys
 import time
-from contextlib import closing, suppress
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import TIMEOUT_MAX
@@ -19,12 +20,10 @@ from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.real import load_config
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW
 from dexmani_real.sensor.vr import (
-    VRReadDeadline,
     VRReceiveStatus,
     VRSample,
     iter_vr_events,
     rotation_to_flu,
-    vr_events_before,
 )
 from dexmani_real.teleop.audio import play_wav
 from dexmani_real.utils.log import configure_logging
@@ -33,6 +32,34 @@ PRINT_INTERVAL_S = 5.0
 DEFAULT_DURATION_S = 10.0
 TRACKING_DATA_TIMEOUT_S = 120.0
 PREPARE_S = 6.0
+
+
+class _ReadDeadline(Exception):
+    """在 Linux 主线程中中止仍在等待半包的 SDK 读取。"""
+
+
+def events_until(events, deadline_ns: int):
+    """仅在阻塞读取期间使用进程闹钟。采样窗口正常结束时停止迭代。"""
+    from hand_tracking_sdk import TransportDisconnectedError
+
+    def expire(signum, frame):
+        raise _ReadDeadline
+
+    while (remaining_ns := deadline_ns - time.monotonic_ns()) > 0:
+        previous = signal.signal(signal.SIGALRM, expire)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining_ns / 1e9)
+            event = next(events)
+        except _ReadDeadline:
+            return
+        except StopIteration as exc:
+            raise TransportDisconnectedError("VR receiver stopped during calibration") from exc
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        # 末次读取已观测到的断线仍要交给标定流程处理。
+        if isinstance(event, TransportDisconnectedError) or time.monotonic_ns() < deadline_ns:
+            yield event
 
 
 def read_heading(sample: VRSample) -> np.ndarray | None:
@@ -62,16 +89,15 @@ def wait_for_vr_tracking(
 ) -> bool:
     started_ns = time.monotonic_ns()
     last_print_ns = started_ns
-    with suppress(VRReadDeadline):
-        for event in vr_events_before(events, started_ns + int(timeout_s * 1e9)):
-            if isinstance(event, VRSample) and read_heading(event) is not None:
-                print("  VR tracking active\n", flush=True)
-                return True
-            now_ns = time.monotonic_ns()
-            if now_ns - last_print_ns >= PRINT_INTERVAL_S * 1e9:
-                elapsed = (now_ns - started_ns) // 1_000_000_000
-                print(f"    {tracking_status(status, reference)} ({elapsed}s elapsed)", flush=True)
-                last_print_ns = now_ns
+    for event in events_until(events, started_ns + int(timeout_s * 1e9)):
+        if isinstance(event, VRSample) and read_heading(event) is not None:
+            print("  VR tracking active\n", flush=True)
+            return True
+        now_ns = time.monotonic_ns()
+        if now_ns - last_print_ns >= PRINT_INTERVAL_S * 1e9:
+            elapsed = (now_ns - started_ns) // 1_000_000_000
+            print(f"    {tracking_status(status, reference)} ({elapsed}s elapsed)", flush=True)
+            last_print_ns = now_ns
     return False
 
 
@@ -84,26 +110,23 @@ def collect_headings(events, duration_s: float) -> np.ndarray:
     deadline_ns = start_ns + int(duration_s * 1e9)
     forwards = []
     last_count = None
-    try:
-        for event in vr_events_before(events, deadline_ns):
-            if isinstance(event, TransportDisconnectedError):
-                raise event
-            now_ns = time.monotonic_ns()
-            count = max(0, math.ceil((start_ns - now_ns) / 1e9))
-            if count <= 3 and count != last_count:
-                print(f"  {count}..." if count else f"  Collecting {duration_s:g}s (hold still)...", flush=True)
-                last_count = count
-            if (
-                isinstance(event, VRSample)
-                and start_ns <= event.pose_recv_ts_ns < deadline_ns
-                and event.pose_recv_ts_ns <= now_ns
-            ):
-                quaternion = read_heading(event)
-                if quaternion is not None:
-                    forwards.append(Rotation.from_quat(quaternion[WXYZ_TO_XYZW]).apply([1, 0, 0]))
-    except VRReadDeadline:
-        return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
-    raise RuntimeError("VR receiver stopped during calibration")
+    for event in events_until(events, deadline_ns):
+        if isinstance(event, TransportDisconnectedError):
+            raise event
+        now_ns = time.monotonic_ns()
+        count = max(0, math.ceil((start_ns - now_ns) / 1e9))
+        if count <= 3 and count != last_count:
+            print(f"  {count}..." if count else f"  Collecting {duration_s:g}s (hold still)...", flush=True)
+            last_count = count
+        if (
+            isinstance(event, VRSample)
+            and start_ns <= event.pose_recv_ts_ns < deadline_ns
+            and event.pose_recv_ts_ns <= now_ns
+        ):
+            quaternion = read_heading(event)
+            if quaternion is not None:
+                forwards.append(Rotation.from_quat(quaternion[WXYZ_TO_XYZW]).apply([1, 0, 0]))
+    return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -43,11 +43,42 @@ def operator_home(robot, environment, epoch, *, poll_operator=None) -> bool:
     return False
 
 
-def calibrate_tactile(robot, epoch, *, poll_operator=None):
-    """仅响应待命时的 T 键，由操作者确认五指无接触。"""
-    try:
-        robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
-    except OperationCancelled as exc:
-        if not robot.operation_cancelled(epoch):
-            raise
-        logger.info("触觉校准已取消：%s", exc)
+def handle_idle_keys(
+    keys: Sequence[str], keyboard, robot, environment, *, poll_operator=None, audio=None,
+) -> int | None:
+    """同一批按键仅接纳首个待命操作。B 返回试次代次，H/T 同步完成后继续待命。"""
+    key = next((key for key in keys if key in {"b", "h", "t"}), None)
+    if key is None or (epoch := keyboard.accept_operation()) is None:
+        return None
+    if key == "b":
+        return epoch  # begin_trial 在锁内复核代次。
+    if key == "t":
+        if not robot.hand_config.enabled:
+            logger.info("T ignored: hand is disabled")
+            return None
+        logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
+        try:
+            robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
+        except OperationCancelled as exc:
+            if not robot.operation_cancelled(epoch):
+                raise
+            logger.info("触觉校准已取消：%s", exc)
+        return None
+
+    with robot.motion.lock:
+        if not robot.motion.operation_current(epoch):
+            return None
+        robot.motion.stop_signal.set()
+    if robot.operation_cancelled(epoch, poll_operator):
+        return None
+    logger.info("正在回初始位…")
+    if audio is not None:
+        audio.play("home")
+    if operator_home(robot, environment, epoch, poll_operator=poll_operator):
+        logger.info("已回初始位，按 B 开始。")
+        if audio is not None:
+            audio.play("home_done")
+    if poll_operator is not None:
+        robot.check_health()
+        poll_operator()
+    return None

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dexmani_real import PACKAGE_DIR
+from dexmani_real import PROJECT_DIR
 from dexmani_real.geometry.plane import TablePlaneFit
 from dexmani_real.utils.io import write_json
 
@@ -20,7 +20,7 @@ def resolve_table_plane_path(value: str | Path | None) -> Path:
         raise ValueError("table_plane_path must be a non-empty path")
     path = Path(value).expanduser()
     if not path.is_absolute():
-        path = PACKAGE_DIR.parent / path
+        path = PROJECT_DIR / path
     return path.resolve()
 
 

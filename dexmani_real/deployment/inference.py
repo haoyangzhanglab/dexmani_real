@@ -1,7 +1,6 @@
 """模型生命周期与预测在同一个工作线程串行执行。"""
 
 import logging
-import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -104,29 +103,24 @@ class PolicyWorker:
         self.future = None
         return future
 
-    def _close_model(self, retired: Future | None):
+    def _close_model(self):
+        # 关闭和预测在同一线程串行执行，此时在途任务一定已结束。
+        pending, self.future = self.future, None
         try:
-            if retired is not None:
-                retired.result()
-        finally:
-            task_error = sys.exc_info()[1]
-            self.future = None
-            try:
-                if self.model is not None:
-                    self.model.close()
-                    self.model = None
-            except BaseException as close_error:
-                # 中断优先；其他收尾错误不能覆盖在途预测的首个失败。
-                if task_error is None or (
-                    isinstance(task_error, Exception) and not isinstance(close_error, Exception)
-                ):
-                    raise
-                logger.exception("policy model close also failed")
+            if self.model is not None:
+                self.model.close()
+                self.model = None
+        except Exception:
+            if pending is None or pending.exception() is None:
+                raise
+            logger.exception("policy model close also failed")
+        if pending is not None:
+            pending.result()  # 首个任务异常不能被普通关闭错误覆盖。
 
     def close(self, *, on_interrupt: Callable[[KeyboardInterrupt], None]) -> Future | None:
         """在模型线程排空任务并关闭。仅当等待超时时返回仍需追踪的任务。"""
         if self.close_future is None:
-            self.close_future = self.executor.submit(self._close_model, self.future)
+            self.close_future = self.executor.submit(self._close_model)
             self.executor.shutdown(wait=False)
         deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
         while not self.close_future.done():

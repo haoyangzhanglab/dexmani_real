@@ -62,16 +62,15 @@ class CameraCalibrator(KeyboardJog):
         self.marker_status = "WAITING FOR RGB"
         self.status = "Collect stationary poses with varied rotations."
 
-    def run(self) -> int:
+    def run(self, termination_requested=None) -> int:
         self.runtime.camera.validate()
         try:
             with ExitStack() as resources:
                 self.resources = resources
-                resources.callback(self.camera.disconnect)
-                exit_code = super().run()
+                exit_code = super().run(termination_requested)
         except KeyboardInterrupt:
             return 130
-        if exit_code == 0 and not self.calibration_saved:
+        if exit_code == 0 and not self.calibration_saved and not (termination_requested and termination_requested()):
             print("标定结束，未保存外参。")
             return 2
         return exit_code
@@ -84,7 +83,7 @@ class CameraCalibrator(KeyboardJog):
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")
         print("Space 停稳采样，Enter 求解，Backspace 撤销，X 剔除最差样本。")
         print(f"标定合格后更新外参文件：{self.output_path}")
-        self.camera.connect()
+        self.resources.enter_context(self.camera.stream())
         self.sampler = ArucoSampler(self.camera.color_intrinsics)
         self.preview = np.zeros((*self.runtime.camera.image_shape, 3), dtype=np.uint8)
         self.viewer = ImageViewer("ArUco Camera Calibration")
@@ -171,7 +170,6 @@ class CameraCalibrator(KeyboardJog):
                     else:
                         self.solve_and_save(cancel_epoch)
                     self.prepare_jog(cancel_epoch)
-                    self.tick_due_ns = time.monotonic_ns() + self.period_ns
                 return True
             elif key == "backspace" and self.samples:
                 self.samples.pop()

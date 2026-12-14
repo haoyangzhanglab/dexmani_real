@@ -18,18 +18,6 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
     cache = XHandFeedback()
     next_read_ns = 0
 
-    def cancelled():
-        return (io.cancel.value or io.closing.value
-                or (op in ("connect", "submit", "send_position", "calibrate")
-                    and io.emergency is not None and io.emergency.is_set()))
-
-    def check_abort():
-        if cancelled() or (op == "submit" and io.stop is not None and io.stop.is_set()):
-            raise OperationCancelled("XHand operation cancelled")
-
-    def lifecycle_cancelled():
-        return cancelled() or time.monotonic_ns() >= deadline_ns
-
     def read(*, deadline_ns=None, retry_crc):
         nonlocal next_read_ns
         started = time.monotonic_ns()
@@ -41,7 +29,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
             if defer_crc and 0 < io.crc.consecutive_read_crc <= cfg.crc_retries:
                 next_read_ns = finished + round(cfg.crc_retry_interval_s * 1e9)
             elif next_read_ns <= finished:
-                # Early explicit reads leave the next periodic slot in place.
+                # 提前的主动查询不改变下一次周期采样时间。
                 next_read_ns = next_tick_ns(next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
             if timing is not None:
                 with optional_diagnostic("XHand feedback timing"):
@@ -51,6 +39,44 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
             cache.consume(state)
             return io.feedback.write(frame=cache.frame)
         return None
+
+    def handle_request(op, deadline_ns, args):
+        nonlocal next_read_ns
+        # 清理 HOLD 允许在停机后发送。HOME 的普通取消由父进程通知。
+        stop = io.stop if op == "submit" else None
+        emergency = io.emergency if op in ("connect", "calibrate", "submit", "send_position") else None
+
+        def cancelled():
+            return (io.cancel.value or io.closing.value
+                    or (emergency is not None and emergency.is_set())
+                    or (stop is not None and stop.is_set()))
+
+        def check_abort():
+            if cancelled():
+                raise OperationCancelled("XHand operation cancelled")
+
+        def lifecycle_cancelled():
+            return cancelled() or time.monotonic_ns() >= deadline_ns
+
+        if time.monotonic_ns() >= deadline_ns:
+            raise CommandExpired(f"XHand {op} expired before SDK entry")
+        check_abort()
+        if op in POSITION_COMMANDS:
+            return hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
+        if op == "read":
+            return read(retry_crc=True, deadline_ns=deadline_ns)
+        if op == "connect":
+            state = hand.connect(cancel_requested=lifecycle_cancelled)
+            cache.consume(state)
+            next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
+            return io.feedback.write(frame=cache.frame)
+        if op == "calibrate":
+            cache.clear_tactile()
+            io.feedback.write(frame=cache.frame)
+            return hand.calibrate_tactile(cancel_requested=lifecycle_cancelled)
+        if op == "device_info":
+            return hand.device_info()
+        raise ValueError(f"unknown XHand operation {op!r}")
 
     try:
         while not io.closing.value:
@@ -63,26 +89,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                     return
                 result = error = metadata = None
                 try:
-                    if time.monotonic_ns() >= deadline_ns:
-                        raise CommandExpired(f"XHand {op} expired before SDK entry")
-                    check_abort()
-                    if op == "connect":
-                        state = hand.connect(cancel_requested=lifecycle_cancelled)
-                        cache.consume(state)
-                        result = io.feedback.write(frame=cache.frame)
-                        next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
-                    elif op in POSITION_COMMANDS:
-                        result = hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
-                    elif op == "read":
-                        result = read(retry_crc=True, deadline_ns=deadline_ns)
-                    elif op == "device_info":
-                        result = hand.device_info()
-                    elif op == "calibrate":
-                        cache.clear_tactile()
-                        io.feedback.write(frame=cache.frame)
-                        result = hand.calibrate_tactile(cancel_requested=lifecycle_cancelled)
-                    else:
-                        raise ValueError(f"unknown XHand operation {op!r}")
+                    result = handle_request(op, deadline_ns, args)
                 except Exception as exc:  # noqa: BLE001 -- Return the original SDK exception to its caller.
                     error = exc
                 if op in ("calibrate", "connect"):
@@ -90,7 +97,7 @@ def run_hand(cfg, channels, defer_crc, io, pipe, timing):
                 pipe.send((request_id, result, error, metadata))
                 if op == "connect" and error is not None:
                     return
-            # At most one command before servicing a due feedback read.
+            # 每次最多处理一个请求，避免连续命令挤占到期的反馈采样。
             if io.ready.value and not io.closing.value and time.monotonic_ns() >= next_read_ns:
                 read(retry_crc=not defer_crc)
     except Exception as exc:  # noqa: BLE001 -- Periodic feedback faults have no requesting caller.

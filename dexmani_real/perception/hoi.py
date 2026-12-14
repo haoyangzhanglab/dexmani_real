@@ -10,8 +10,12 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from dexmani_real import PROJECT_DIR
 from dexmani_real.config.perception import HOI_NUM_POINTS, HOITrackingConfig
-from dexmani_real.geometry.sampling import validate_point_segments
+from dexmani_real.geometry.sampling import (
+    transform_point_segments,
+    validate_point_segments,
+)
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -91,28 +95,20 @@ def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
 
 def transform_task_points(template, poses_camera, base_from_camera):
     """将 [..., objects, 4, 4] 位姿变换为 [..., 1024, 3] 基座系点云。"""
-    offsets = template["offsets"]
     # 在线与离线采用相同位姿精度。
-    poses_camera = np.asarray(poses_camera, dtype=np.float32)
-    points = np.empty((*poses_camera.shape[:-3], HOI_NUM_POINTS, 3), dtype=np.float32)
-    for index in range(len(offsets) - 1):
-        transform = base_from_camera @ poses_camera[..., index, :, :]
-        segment = slice(offsets[index], offsets[index + 1])
-        points[..., segment, :] = (
-            template["points_local"][segment] @ transform[..., :3, :3].swapaxes(-1, -2)
-            + transform[..., None, :3, 3]
-        )
+    base_from_objects = np.asarray(base_from_camera)[..., None, :, :] @ np.asarray(poses_camera, dtype=np.float32)
+    points = transform_point_segments(template["points_local"], template["offsets"], base_from_objects)
     if not np.isfinite(points).all():
         raise ValueError("HOI 变换产生非有限坐标")
     return points
 
 
-def prepare_tracking_config(config: HOITrackingConfig, workspace: Path, prompts: dict[str, str]) -> TrackingConfig:
+def prepare_tracking_config(config: HOITrackingConfig, prompts: dict[str, str]) -> TrackingConfig:
     """转换实验配置并检查所选跟踪器的本地输入。"""
     from cordvip_geometry.tracking import TrackingConfig, check_tracking_resources
 
     if not isinstance(config, HOITrackingConfig):
         raise TypeError("tracking_config must be HOITrackingConfig")
     effective = TrackingConfig(**asdict(config))
-    check_tracking_resources(workspace, effective, prompts)
+    check_tracking_resources(PROJECT_DIR, effective, prompts)
     return effective

@@ -37,21 +37,11 @@ FEEDBACK_DTYPE = np.dtype([
 
 
 def copy_samples(ring: SharedRing) -> dict:
-    """读取收尾时仍保留的样本，跳过未写完或已被覆盖的槽。"""
-    last = ring.latest_sequence
-    first = max(1, last - ring.capacity + 1)
-    slots = ring.slots
-    names = cast(tuple[str, ...], ring.dtype.names)
-    samples = []
-    for sequence in range(first, last + 1):
-        slot = slots[sequence % ring.capacity]
-        marker = sequence * 2
-        if int(slot["sequence"]) != marker:
-            continue
-        sample = slot["data"].copy()
-        if int(slot["sequence"]) == marker:
-            samples.append({name: sample[name].tolist() for name in names})
-    return {"dropped": last - len(samples), "samples": samples}
+    rows, dropped = ring.copy_window()
+    names = cast(tuple[str, ...], rows.dtype.names)
+    columns = [rows[name].tolist() for name in names]
+    samples = [dict(zip(names, row, strict=True)) for row in zip(*columns, strict=True)]
+    return {"dropped": dropped, "samples": samples}
 
 
 class ArmTiming:
@@ -101,6 +91,14 @@ class TeleopTiming:
             if len(self.events) == self.events.maxlen:
                 self.dropped += 1
             self.events.append(row)
+
+    def record_ik(self, pose, result, *, started_ns, control_ns, h, reference, measured):
+        self.add(
+            "ik", timestamp_ns=started_ns, finished_ns=time.monotonic_ns(), control_ns=control_ns,
+            desired_position_m=pose.p, desired_quat_wxyz=pose.q, h_s=h,
+            reference_qpos=reference, measured_qpos=measured, goal_qpos=result.qpos,
+            rejection_reason=result.reason, ik_diagnostics=result.diagnostics,
+        )
 
     def record_vr_tick(self, row, planned_ns: int, issues: list[str]) -> None:
         vr = row.vr or {}

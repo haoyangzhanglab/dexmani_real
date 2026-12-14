@@ -5,7 +5,6 @@ from math import expm1
 
 import nlopt
 import numpy as np
-from dex_retargeting.robot_wrapper import RobotWrapper
 
 from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.config.xhand import HandConfig
@@ -17,7 +16,6 @@ from dexmani_real.geometry.hand import (
 from dexmani_real.geometry.kinematics import HandFK
 from dexmani_real.robot.model import (
     HAND_DOF,
-    XHAND_FINGERTIP_LINK_NAMES,
     XHAND_SDK_JOINT_NAMES,
     HandTargetRejected,
     hand_reference_from_feedback,
@@ -44,6 +42,12 @@ FINGER_FRAME_NAMES = (
 )
 
 
+# 指尖依次为拇、食、中、无名、小指。前十行是两两差向量，后五行是手基座到指尖。
+PAIR_I, PAIR_J = np.triu_indices(5, k=1)
+_TIPS = np.eye(5)
+TIP_VECTORS = np.vstack((_TIPS[PAIR_I] - _TIPS[PAIR_J], _TIPS))
+
+
 def _smoothstep(value: np.ndarray) -> np.ndarray:
     value = np.clip(value, 0.0, 1.0)
     return value * value * (3.0 - 2.0 * value)
@@ -55,32 +59,20 @@ def _segment_directions(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return segments / lengths, lengths
 
 
-class _HandRobot(RobotWrapper):
-    """供 DexPilot 使用的 HandFK 模型和单次回调运动学结果。"""
-
-    def __init__(self, fk: HandFK):
-        self.model, self.data, self.pin = fk.model, fk.data, fk.pin
-        self.with_jacobians = False
-
-    def compute_forward_kinematics(self, qpos: np.ndarray) -> None:
-        if self.with_jacobians:
-            self.pin.computeJointJacobians(self.model, self.data, qpos)
-        else:
-            self.pin.forwardKinematics(self.model, self.data, qpos)
-        self.pin.updateFramePlacements(self.model, self.data)
-
-    def get_link_pose(self, link_id: int) -> np.ndarray:
-        return self.data.oMf[link_id].homogeneous
-
-    def compute_single_link_local_jacobian(self, _qpos: np.ndarray, link_id: int) -> np.ndarray:
-        return self.pin.getFrameJacobian(self.model, self.data, link_id, self.pin.ReferenceFrame.LOCAL)
+def _direction_loss(positions, jacobians, target_directions, direction_weight, gradient) -> float:
+    directions, lengths = _segment_directions(positions)
+    residual = directions - target_directions
+    weight = direction_weight / len(residual)
+    if jacobians is not None:
+        segment_jacobians = np.diff(jacobians, axis=1).reshape(-1, 3, HAND_DOF)
+        # 将单位向量雅可比的切平面投影作用到残差上。
+        tangent_residual = residual - directions * np.sum(residual * directions, axis=1, keepdims=True)
+        gradient += weight * np.einsum("si,sij->j", tangent_residual / lengths, segment_jacobians)
+    return 0.5 * weight * np.sum(residual**2)
 
 
 class HandRetargeter:
     def __init__(self, config: HandRetargetingConfig, hand_config: HandConfig):
-        import torch
-        from dex_retargeting.optimizer import DexPilotOptimizer
-
         config.validate()
         self.config = config
         self._direction_weight = config.direction_scale_m**2 / config.huber_delta_m
@@ -97,8 +89,8 @@ class HandRetargeter:
         if any(max(proximal, distal) >= model.nframes for proximal, distal, _ in finger_frames):
             raise ValueError("XHand retargeting frames are missing from the URDF")
         self._finger_frame_ids = tuple(fid for finger in finger_frames for fid in finger)
-        neutral = self.fk.forward(np.zeros(HAND_DOF), self._finger_frame_ids)
-        positions = neutral[:, :3, 3].reshape(5, 3, 3)
+        neutral, _ = self.fk.positions(np.zeros(HAND_DOF), self._finger_frame_ids)
+        positions = neutral.reshape(5, 3, 3)
         segments = np.diff(positions, axis=1)
         segment_lengths = np.linalg.norm(segments, axis=2)
         origins, axes = self.fk.neutral_joint_geometry()
@@ -136,30 +128,18 @@ class HandRetargeter:
             limit_centers=self.limits.mean(axis=1),
             base_directions=project_direction(base_vectors, base_axes),
         )
-        self._dexpilot = DexPilotOptimizer(
-            _HandRobot(self.fk), list(XHAND_SDK_JOINT_NAMES),
-            list(XHAND_FINGERTIP_LINK_NAMES), "right_hand_link",
-            huber_delta=config.huber_delta_m, norm_delta=0.0, project_dist=0.0, escape_dist=0.0,
-        )
-        # 上游按腕点以及每根手指的末点编号，行顺序为拇指对指、其他指尖配对、腕到各指尖。
-        self._origin, self._task = self._dexpilot.target_link_human_indices // FINGER_CHAINS.shape[1]
-        # 连续权重直接乘在上游逐行 Huber 损失上，继续由上游计算向量梯度。
-        huber_loss = self._dexpilot.huber_loss
-        row_scales = torch.ones(len(self._task), dtype=torch.float64)
-        self._dexpilot.huber_loss = lambda distance, zero: huber_loss(distance, zero) * row_scales
-        self._contact_scales = row_scales.numpy()[:10]
-
-        self.optimizer = self._dexpilot.opt
+        self.optimizer = nlopt.opt(nlopt.LD_SLSQP, HAND_DOF)
         self.optimizer.set_maxeval(config.max_evaluations)
         self.optimizer.set_maxtime(config.max_solve_time_s)
         self.optimizer.set_ftol_abs(1e-7)
 
     def calibrate(self, measurements: Sequence[np.ndarray] | np.ndarray) -> None:
         self.calibration = HandCalibration.from_measurements(measurements, self.config)
-        self.reset_landmark_filter()
+        self.clear()
 
-    def reset_landmark_filter(self) -> None:
-        """Clear temporal filter history whenever the VR hand anchor is discarded."""
+    def clear(self) -> None:
+        """更换标定或放弃锚点时，同时丢弃关节参考和滤波历史。"""
+        self.reference = None
         self._filter_state = None
 
     def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int) -> None:
@@ -170,7 +150,7 @@ class HandRetargeter:
         except HandTargetRejected as exc:
             raise StartPoseRejected(f"手部实测参考不满足要求，请先就位后再次按 B。{exc}") from exc
         self.reference = qpos, int(timestamp_ns)
-        self.reset_landmark_filter()
+        self._filter_state = None
 
     def propose_target(
         self,
@@ -180,7 +160,7 @@ class HandRetargeter:
         anchor: tuple[np.ndarray, np.ndarray] | None = None,
         filter_timestamp_ns: int,
         sequence_id: int,
-    ) -> tuple[np.ndarray | None, Exception | None, HandLandmarkFilterState | None]:
+    ) -> tuple[np.ndarray | None, str | None, HandLandmarkFilterState | None]:
         reference = self.reference
         if reference is None:
             raise RuntimeError("hand retargeting requires a reset pose")
@@ -221,8 +201,7 @@ class HandRetargeter:
         try:
             palm = PalmLandmarks(landmarks)
             raw_points = palm.points
-            tolerance = self.config.bone_length_tolerance
-            calibration.check_lengths(palm, tolerance)
+            calibration.check_lengths(palm, self.config.bone_length_tolerance)
             if self.config.landmark_filter == "one_euro":
                 state = filter_landmarks(
                     palm, calibration, self.config, self._filter_state,
@@ -230,7 +209,6 @@ class HandRetargeter:
                     sequence_id=sequence_id,
                 )
                 palm = state.palm
-                calibration.check_lengths(palm, tolerance)
             if anchor is not None:
                 origin, palm_points = anchor
                 if np.allclose(raw_points, palm_points, atol=1e-9, rtol=0):
@@ -266,7 +244,7 @@ class HandRetargeter:
                 solution = q_prev + alpha * (solution - q_prev)
             return solution, None, state
         except (nlopt.RoundoffLimited, HandGeometryRejected, HandTargetRejected) as exc:
-            return None, exc, None
+            return None, str(exc) or type(exc).__name__, None
 
     def commit(
         self,
@@ -285,18 +263,14 @@ class HandRetargeter:
     def _objective(
         self, points: np.ndarray, requested_q: np.ndarray, q_prev: np.ndarray, dt_s: float,
     ) -> Callable[[np.ndarray, np.ndarray], float]:
-        frame_ids = self._finger_frame_ids if self._direction_weight else self.fk.fingertip_frame_ids
-        positions = self.fk.forward(requested_q, frame_ids)[:, :3, 3]
-        target_directions = None
-        if self._direction_weight:
-            finger_positions = positions.reshape(5, 3, 3)
-            target_directions, _ = _segment_directions(finger_positions)
-            positions = finger_positions[:, -1]
-        projected = np.zeros((6, 3))
-        projected[1:] = positions
-        target_vectors = projected[self._task] - projected[self._origin]
-        human_origin, human_task = self._dexpilot.target_link_human_indices[:, :10]
-        human_vectors = points[human_task] - points[human_origin]
+        # NLopt 持有回调。只捕获 FK 和目标数据，避免回调反向持有求解器。
+        fk, direction_weight = self.fk, self._direction_weight
+        frame_ids = self._finger_frame_ids if direction_weight else fk.fingertip_frame_ids
+        positions, _ = fk.positions(requested_q, frame_ids)
+        fingers = positions.reshape(5, -1, 3)
+        target_directions = _segment_directions(fingers)[0] if direction_weight else None
+        target_vectors = TIP_VECTORS @ fingers[:, -1]
+        human_vectors = TIP_VECTORS[:10] @ points[FINGER_CHAINS[:, -1]]
         gaps = np.linalg.norm(human_vectors, axis=1)
         full = self.config.pinch_full_m
         start = self.config.pinch_start_m
@@ -306,46 +280,35 @@ class HandRetargeter:
         # 留给无名指主导动作的空间随领先幅度连续变化。
         thumb_gains *= _smoothstep((thumb_gaps[2] - thumb_gaps) / 0.005)
         pair_gains = np.minimum(
-            gains[4:], np.minimum(thumb_gains[self._origin[4:10] - 2], thumb_gains[self._task[4:10] - 2]),
+            gains[4:], np.minimum(thumb_gains[PAIR_I[4:] - 1], thumb_gains[PAIR_J[4:] - 1]),
         )
         target_thumb_vectors = target_vectors[:4]
         projected_gaps = np.linalg.norm(target_thumb_vectors, axis=1)
         shrink = np.minimum(1.0, np.maximum(thumb_gaps, full) / np.maximum(projected_gaps, 1e-9))
         target_thumb_vectors *= (1.0 + thumb_gains * (shrink - 1.0))[:, None]
         target_vectors[4:10] += pair_gains[:, None] * (human_vectors[4:] - target_vectors[4:10])
-        self._contact_scales[:4] = 1.0 + 15.0 * thumb_gains
-        self._contact_scales[4:] = 1.0 + 5.0 * pair_gains
-        dexpilot_objective = self._dexpilot.get_objective_function(target_vectors, np.empty(0), q_prev)
-        robot = self._dexpilot.robot
+        # 保持原 dex-retargeting 0.4.6 的目标精度和 15 行归一化，掌到指尖权重为 15。
+        target_vectors = target_vectors.astype(np.float32)
+        weights = np.concatenate((1 + 15 * thumb_gains, 1 + 5 * pair_gains, np.full(5, 15.0))) * (2 / 15)
+        delta = self.config.huber_delta_m
         damping = self.config.damping_s / dt_s
 
         def objective(candidate: np.ndarray, gradient: np.ndarray) -> float:
-            robot.with_jacobians = bool(gradient.size)
-            value = dexpilot_objective(candidate, gradient)
+            points, jacobians = fk.positions(candidate, frame_ids, with_jacobians=gradient.size > 0)
+            fingers = points.reshape(5, -1, 3)
+            residual = TIP_VECTORS @ fingers[:, -1] - target_vectors
+            lengths = np.linalg.norm(residual, axis=1)
+            # 对向量范数使用 Smooth L1。导数在零残差时自然为零。
+            quadratic = np.minimum(lengths, delta)
+            value = np.dot(weights, quadratic * (lengths - 0.5 * quadratic)) / delta
             difference = candidate - q_prev
-            if gradient.size:
-                gradient[:] = 2.0 * gradient + damping * difference
-            value = 2.0 * value + 0.5 * damping * np.dot(difference, difference)
+            value += 0.5 * damping * np.dot(difference, difference)
+            if jacobians is not None:
+                jacobians = jacobians.reshape(5, -1, 3, HAND_DOF)
+                tip_grad = TIP_VECTORS.T @ (residual * (weights / np.maximum(lengths, delta))[:, None])
+                gradient[:] = np.einsum("ij,ijk->k", tip_grad, jacobians[:, -1]) + damping * difference
             if target_directions is not None:
-                value += self._direction_loss(target_directions, gradient)
+                value += _direction_loss(fingers, jacobians, target_directions, direction_weight, gradient)
             return value
 
         return objective
-
-    def _direction_loss(self, target_directions: np.ndarray, gradient: np.ndarray) -> float:
-        pin, model, data = self.fk.pin, self.fk.model, self.fk.data
-        placements = data.oMf
-        positions = np.stack([placements[fid].translation for fid in self._finger_frame_ids])
-        directions, lengths = _segment_directions(positions.reshape(5, 3, 3))
-        residual = directions - target_directions
-        weight = self._direction_weight / len(residual)
-        if gradient.size:
-            jacobians = np.stack([
-                pin.getFrameJacobian(model, data, fid, pin.ReferenceFrame.LOCAL_WORLD_ALIGNED)[:3]
-                for fid in self._finger_frame_ids
-            ])[..., self._dexpilot.idx_pin2target].reshape(5, 3, 3, HAND_DOF)
-            segment_jacobians = np.diff(jacobians, axis=1).reshape(-1, 3, HAND_DOF)
-            # 将单位向量雅可比的切平面投影作用到残差上。
-            tangent_residual = residual - directions * np.sum(residual * directions, axis=1, keepdims=True)
-            gradient += weight * np.einsum("si,sij->j", tangent_residual / lengths, segment_jacobians)
-        return 0.5 * weight * np.sum(residual**2)

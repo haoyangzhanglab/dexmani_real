@@ -6,7 +6,7 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
-from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real.config.deployment import ExecutionConfig, validate_hoi_age
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.robot.commands import COMMAND_LEASE_NS
 from dexmani_real.robot.model import ARM_DOF, HAND_DOF
@@ -72,9 +72,7 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
     if "object_pointcloud" in fields:
         if "point_cloud" in fields:
             raise ValueError("HOI 与 point_cloud 不支持混合输入")
-        age = execution.hoi_max_age_s
-        if type(age) not in (int, float) or not math.isfinite(age) or age <= 0:
-            raise ValueError("hoi_max_age_s requires a finite positive value")
+        validate_hoi_age(execution.hoi_max_age_s)
     elif "point_cloud" in fields:
         cloud = (info.data_processing or {}).get("point_cloud")
         if isinstance(cloud, dict) and cloud.get("xyz_unit") in ("mm", "cm"):

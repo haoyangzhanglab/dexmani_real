@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import errno
 import logging
-import signal
 import socket
 import time
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -75,34 +74,6 @@ def rotation_to_flu(pose: WristPose | HeadPose) -> np.ndarray:
     return np.array([w, x, y, z])
 
 
-class VRReadDeadline(Exception):
-    """A timed CLI capture reached its deadline, including during a partial SDK read."""
-
-
-def vr_events_before(
-    events: Iterator[VRSample | TransportDisconnectedError | None], deadline_ns: int,
-) -> Iterator[VRSample | TransportDisconnectedError | None]:
-    """Bound blocking reads in a Linux CLI. Only the read owns the process alarm."""
-    def expire(signum, frame):
-        raise VRReadDeadline
-
-    while (remaining_ns := deadline_ns - time.monotonic_ns()) > 0:
-        previous = signal.signal(signal.SIGALRM, expire)
-        try:
-            signal.setitimer(signal.ITIMER_REAL, remaining_ns / 1e9)
-            event = next(events)
-        except StopIteration:
-            return
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, previous)
-        # An observed disconnect must reach calibration even on its last read.
-        if not isinstance(event, Exception) and time.monotonic_ns() >= deadline_ns:
-            break
-        yield event
-    raise VRReadDeadline
-
-
 def _connection_lost(error: OSError) -> bool:
     return isinstance(error, (ConnectionError, TimeoutError)) or error.errno in (
         errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTDOWN, errno.EHOSTUNREACH, socket.EAI_AGAIN,
@@ -146,6 +117,56 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
     logger.info("VR receiver exited")
 
 
+def _receive_packets(receiver, client_config, running, status: VRReceiveStatus):
+    """一次读操作产生一个包、断连通知或空事件，重连前先让控制端撤销旧连接。"""
+    from hand_tracking_sdk import (
+        ParseError,
+        TransportDisconnectedError,
+        TransportTimeoutError,
+        parse_line,
+    )
+
+    while running():
+        try:
+            line = receiver.recv_line()
+        except UnicodeDecodeError:
+            line = ""  # 与其他无法解析的行统一计数。
+        except TransportTimeoutError as exc:
+            status.transport_message = str(exc)
+            yield None
+            continue
+        except (TransportDisconnectedError, OSError) as exc:
+            if isinstance(exc, OSError) and (client_config is None or not _connection_lost(exc)):
+                raise
+            status.transport_message = str(exc)
+            yield exc if isinstance(exc, TransportDisconnectedError) else TransportDisconnectedError(str(exc))
+            if client_config is not None:
+                receiver.close()
+                while running():
+                    time.sleep(client_config.reconnect_delay_s)
+                    if not running():
+                        return
+                    try:
+                        receiver.open()
+                        break
+                    except OSError as error:
+                        if not _connection_lost(error):
+                            raise
+                        status.transport_message = str(error)
+                        yield None
+            continue
+        if not running():
+            return
+        status.lines_received += 1
+        status.transport_message = None
+        try:
+            packet = parse_line(line)
+        except ParseError:
+            status.parse_errors += 1
+            packet = None
+        yield packet
+
+
 def iter_vr_events(
     config: VRConfig, *, source: Literal["hand", "wrist", "head"], running: Callable[[], bool],
     status: VRReceiveStatus | None = None,
@@ -155,18 +176,15 @@ def iter_vr_events(
         HandSide,
         HeadPosePacket,
         LandmarksPacket,
-        ParseError,
         TCPClientConfig,
         TCPClientLineReceiver,
         TCPServerConfig,
         TCPServerLineReceiver,
         TransportDisconnectedError,
         TransportMode,
-        TransportTimeoutError,
         UDPLineReceiver,
         UDPReceiverConfig,
         WristPacket,
-        parse_line,
     )
 
     mode = TransportMode(config.transport)
@@ -190,56 +208,15 @@ def iter_vr_events(
         return
     with receiver:
         logger.info("VR receiver opened: %s %s:%d", mode.value, config.host, config.port)
-        while running():
-            try:
-                line = receiver.recv_line()
-            except UnicodeDecodeError:
-                line = None
-            except TransportTimeoutError as exc:
-                if status is not None:
-                    status.transport_message = str(exc)
-                yield None
-                continue
-            except (TransportDisconnectedError, OSError) as exc:
-                if isinstance(exc, OSError):
-                    if client_config is None or not _connection_lost(exc):
-                        raise
-                    exc = TransportDisconnectedError(str(exc))
-                if status is not None:
-                    status.transport_message = str(exc)
+        if status is None:
+            status = VRReceiveStatus()
+        for packet in _receive_packets(receiver, client_config, running, status):
+            if isinstance(packet, TransportDisconnectedError):
                 wrist = landmarks = None
                 last_wrist_ns = last_landmarks_ns = 0
-                # 先通知调用方撤销旧连接，再尝试客户端重连。
-                yield exc
-                if client_config is not None:
-                    receiver.close()
-                    while running():
-                        time.sleep(client_config.reconnect_delay_s)
-                        if not running():
-                            break
-                        try:
-                            receiver.open()
-                        except OSError as error:
-                            if not _connection_lost(error):
-                                raise
-                            if status is not None:
-                                status.transport_message = str(error)
-                            yield None
-                        else:
-                            break
+                yield packet
                 continue
-            if not running():
-                break
-            if status is not None:
-                status.lines_received += 1
-                status.transport_message = None
-            try:
-                packet = parse_line(line) if line is not None else None
-            except ParseError:
-                packet = None
             if packet is None:
-                if status is not None:
-                    status.parse_errors += 1
                 yield None
                 continue
             recv_ts_ns = receiver.last_recv_ts_ns

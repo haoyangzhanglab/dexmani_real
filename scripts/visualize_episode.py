@@ -101,13 +101,7 @@ class EpisodeVisualizer:
             config = runtime.pointcloud
             config.validate()
             table_plane = load_table_plane(runtime.environment.table_plane_path) if config.remove_table else None
-            self.pointcloud_processor = PointCloudProcessor(
-                depth_scale_m=self.camera_model.depth_scale_m,
-                intrinsics=self.camera_model.color,
-                T_xarm_base_from_color=base_from_color,
-                table_plane_abcd=table_plane,
-                config=config,
-            )
+            self.pointcloud_processor = PointCloudProcessor(self.camera_model, config, table_plane)
             logger.info(
                 "Canonical point cloud enabled: N=%d table=%s",
                 config.num_points,
@@ -135,7 +129,7 @@ class EpisodeVisualizer:
                 ),
                 make_active=True, make_default=True,
             )
-            for step, rgb in enumerate(self.reader.iter_rgb_frames(self.timing)):
+            for step, rgb in enumerate(self.reader.iter_rgb_frames(self.timing, skip_repeats=True)):
                 self.log_step(step, rgb)
         finally:
             rr.disconnect()
@@ -189,10 +183,11 @@ class EpisodeVisualizer:
         log_camera_geometry(self.camera_model.color, self.camera_model.T_xarm_base_from_color)
         return groups
 
-    def log_step(self, step_idx: int, rgb: np.ndarray) -> None:
+    def log_step(self, step_idx: int, rgb: np.ndarray | None) -> None:
         self.rr.set_time_sequence("step", step_idx)
         self.rr.set_time_nanos("time", int(self.time_ns[step_idx]))
-        self.log_camera(step_idx, rgb)
+        if rgb is not None:
+            self.log_camera(step_idx, rgb)
         self.log_hand_geometry(step_idx)
         if self.object_cloud is not None:
             points = None
@@ -233,9 +228,7 @@ class EpisodeVisualizer:
             depth_scale_m=depth_scale_m,
             depth_range_m=(0, 10000 * depth_scale_m),
         )
-        sequences = self.timing["camera_sequence"]
-        if self.pointcloud_processor is not None and (step_idx == 0 or sequences[step_idx] != sequences[step_idx - 1]):
-            # Rerun 在下一相机帧到达前沿用该点云，包括空点云发出的清除事件。
+        if self.pointcloud_processor is not None:
             log_points("pcd", self.pointcloud_processor.process(depth, rgb))
 
 

@@ -164,12 +164,15 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
     return rays
 
 
-def deproject_depth(
+def depth_points_in_base(
     depth_m: np.ndarray,
     valid: np.ndarray,
     intrinsics: CameraIntrinsics,
+    base_from_color: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """对齐深度按调用方的掩码反投影，保留原像素索引供 RGB 取色。"""
     rows, columns = np.nonzero(valid)
-    z = depth_m[rows, columns]
     rays = depth_rays(intrinsics)[rows, columns]
-    return np.ascontiguousarray(rays * z[:, None], dtype=np.float32), rows, columns
+    points = rays * depth_m[rows, columns, None]
+    xyz = points @ base_from_color[:3, :3].T + base_from_color[:3, 3]
+    return xyz.astype(np.float32), rows, columns

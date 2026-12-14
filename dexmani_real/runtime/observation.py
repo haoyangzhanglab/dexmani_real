@@ -5,16 +5,14 @@ from __future__ import annotations
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 
 from dexmani_real.ipc.sensors import read_camera_frame
-from dexmani_real.robot.xhand.feedback import expire_tactile, tactile_validity
+from dexmani_real.robot.model import RobotState
+from dexmani_real.robot.xhand.feedback import tactile_validity
 from dexmani_real.utils.timing import sample_is_fresh
-
-if TYPE_CHECKING:
-    from dexmani_real.robot.system import RobotState
 
 _RECOVERABLE_HOI_ISSUES = frozenset({
     "hoi_unavailable",
@@ -36,20 +34,20 @@ class ObservationNeeds:
 
 
 RAW_RECORDING_NEEDS = ObservationNeeds(camera_fields=("rgb", "depth"))
+HOI_RECORDING_NEEDS = replace(RAW_RECORDING_NEEDS, cloud_field="object_pointcloud")
 VR_NEEDS = ObservationNeeds(vr=True)
 VR_RECORDING_NEEDS = replace(RAW_RECORDING_NEEDS, vr=True)
 
 
 @dataclass(frozen=True)
-class Observation:
-    arm: np.ndarray
-    hand: np.ndarray | None
+class Observation(RobotState):
+    """在一次设备快照上附加本拍所需的传感器输入和观测时钟。"""
+
     camera: dict | None
     vr: dict | None
-    point_cloud: np.ndarray | None  # 场景或物体点云，由 needs.cloud_field 指定。
+    cloud: dict | None  # 场景或物体点云包，始终保留派生数据的相机来源时间和序号。
     observation_timestamp_ns: int
     control_timestamp_ns: int
-    pointcloud_valid: bool | None = None
 
 
 def read_observation(
@@ -60,25 +58,23 @@ def read_observation(
     control_ns = time.monotonic_ns()
     state = robot.read_state()
     camera_fields = needs.camera_fields if include_visual_payloads else ()
-    camera = cloud = valid = None
-    if needs.cloud_field:
-        fields = (needs.cloud_field, *camera_fields) if include_visual_payloads else ()
-        if needs.hoi:
-            source = _read_hoi(channels, fields=fields)
-        else:
-            ring = channels.pointcloud_ring
-            latest = ring.latest_sequence
-            result = ring.read(fields=("valid", "timestamp_ns", "source_camera_sequence", *fields))
-            # 复制竞争退回的旧快照不能代表已发布的新处理状态。
-            source = result[0] if result is not None and result[1] >= latest else None
-        if source is not None:
-            valid = needs.hoi or bool(source["valid"])
-            if valid and include_visual_payloads:
-                cloud = source[needs.cloud_field]
+    camera = cloud = None
+    if needs.hoi:
+        cloud = _read_hoi(channels, fields=("object_pointcloud",) if include_visual_payloads else ())
+    if needs.cloud_field == "point_cloud":
+        fields = ("point_cloud", *camera_fields) if include_visual_payloads else ()
+        ring = channels.pointcloud_ring
+        # 复制竞争退回的旧快照不能代表已发布的新处理状态。
+        result = ring.read(
+            fields=("valid", "timestamp_ns", "source_camera_sequence", *fields),
+            minimum_sequence=ring.latest_sequence,
+        )
+        if result is not None:
+            cloud, _ = result
             camera = {
-                "timestamp_ns": int(source["timestamp_ns"]),
-                "ring_sequence": int(source["source_camera_sequence"]),
-                **{name: source[name] for name in camera_fields},
+                "timestamp_ns": int(cloud["timestamp_ns"]),
+                "ring_sequence": int(cloud["source_camera_sequence"]),
+                **{name: cloud[name] for name in camera_fields},
             }
     elif needs.camera_fields:
         camera = read_camera_frame(channels, fields=camera_fields)
@@ -86,21 +82,18 @@ def read_observation(
     if needs.vr and (packet := channels.vr_ring.read()) is not None:
         vr, sequence = packet
         vr["sequence_id"] = sequence
-    observed_ns = time.monotonic_ns()
-    hand = expire_tactile(state.hand, max_age_s=robot.hand_config.tactile_max_age_s, now_ns=observed_ns)
     return Observation(
         arm=state.arm,
-        hand=hand,
+        hand=state.hand,
         camera=camera,
         vr=vr,
-        pointcloud_valid=valid,
-        point_cloud=cloud,
-        observation_timestamp_ns=observed_ns,
+        cloud=cloud,
+        observation_timestamp_ns=time.monotonic_ns(),
         control_timestamp_ns=control_ns,
     )
 
 
-def joints_sampled_since(row: RobotState | Observation, after_ns: int | None, *, hand_enabled: bool) -> bool:
+def joints_sampled_since(row: RobotState, after_ns: int | None, *, hand_enabled: bool) -> bool:
     """检查启用的臂手关节反馈是否已在指定时刻之后采样。"""
     return after_ns is None or (
         int(row.arm["timestamp_ns"][0]) >= after_ns
@@ -115,15 +108,15 @@ def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | 
     return None
 
 
-def arm_at_standstill(row: RobotState | Observation, runtime) -> bool:
+def arm_at_standstill(row: RobotState, runtime) -> bool:
     return bool(np.max(np.abs(row.arm["qvel"][0])) <= runtime.arm.standstill_velocity_tolerance_rad_s)
 
 
-def arm_feedback_fresh(row: RobotState | Observation, runtime, now_ns: int) -> bool:
+def arm_feedback_fresh(row: RobotState, runtime, now_ns: int) -> bool:
     return sample_is_fresh(row.arm["timestamp_ns"][0], runtime.arm.feedback_max_age_s, now_ns)
 
 
-def check_device_feedback(row, runtime, *, now_ns=None):
+def check_device_feedback(row: RobotState, runtime, *, now_ns=None):
     """设备事实；长计算后使用新的当前时间重新检查。"""
     now = time.monotonic_ns() if now_ns is None else now_ns
     issues = []
@@ -145,15 +138,15 @@ def check_observation(row, runtime, needs, *, now_ns=None):
         valid = tactile_validity(row.hand, channel, max_age_s=runtime.hand.tactile_max_age_s, now_ns=now)
         if not valid.all():
             issues.append(f"hand_tactile_{channel}_unavailable_or_stale: fingers={np.flatnonzero(~valid).tolist()}")
-    # 派生图像与对应的点云或 HOI 观测共用来源时间。
+    # 场景点云与 RGB 同帧。HOI 缺帧时沿用旧场景，仍须独立核对当前 RGB。
     if needs.hoi:
-        issues.extend(_hoi_issues(row.camera, runtime, now))
-    elif needs.cloud_field:
-        if row.pointcloud_valid is None:
+        issues.extend(_hoi_issues(row.cloud, runtime, now))
+    if needs.cloud_field == "point_cloud":
+        if row.cloud is None:
             issues.append("pointcloud_unavailable")
-        elif not row.pointcloud_valid:
+        elif not row.cloud["valid"]:
             issues.append("pointcloud_invalid")
-        elif not sample_is_fresh(row.camera["timestamp_ns"], runtime.camera.max_frame_age_s, now):
+        elif not sample_is_fresh(row.cloud["timestamp_ns"], runtime.camera.max_frame_age_s, now):
             issues.append("pointcloud_stale")
     elif needs.camera_fields:
         if row.camera is None:

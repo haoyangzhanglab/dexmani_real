@@ -10,6 +10,7 @@ from typing import Any
 
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import RobotError
+from dexmani_real.utils.log import raise_cleanup_errors
 
 logger = logging.getLogger(__name__)
 
@@ -174,26 +175,20 @@ class Keyboard:
 
         self.saved_termios = suppress_terminal_echo()
         self.active = True
-        try:
-            on_press, on_release = self.callbacks(keyboard)
-            self.listener = listener_type(on_press=on_press, on_release=on_release)
-            self.listener.start()
-            with self.listener._condition:
-                ready = self.listener._condition.wait_for(
-                    lambda: self.listener._record_ready if is_xorg else self.listener._ready,
-                    LISTENER_START_TIMEOUT_S,
-                )
-            if not self.listener.is_alive():
-                self.listener.join(timeout=0)
-                raise RuntimeError("keyboard listener exited during startup")
-            if not ready:
-                raise RuntimeError("keyboard listener startup timed out")
-        except BaseException:
-            try:
-                self.stop()
-            except BaseException:
-                logger.exception("keyboard startup cleanup failed")
-            raise
+        # 监听器启动到一半时也由会话的 close_runtime 统一停止并恢复终端。
+        on_press, on_release = self.callbacks(keyboard)
+        self.listener = listener_type(on_press=on_press, on_release=on_release)
+        self.listener.start()
+        with self.listener._condition:
+            ready = self.listener._condition.wait_for(
+                lambda: self.listener._record_ready if is_xorg else self.listener._ready,
+                LISTENER_START_TIMEOUT_S,
+            )
+        if not self.listener.is_alive():
+            self.listener.join(timeout=0)
+            raise RuntimeError("keyboard listener exited during startup")
+        if not ready:
+            raise RuntimeError("keyboard listener startup timed out")
 
     def stop(self):
         with self.condition:
@@ -202,23 +197,18 @@ class Keyboard:
             self.held_keys.clear()
             self.condition.notify_all()
         errors: list[tuple[str, BaseException]] = []
-        try:
-            if self.listener is not None:
-                with self.motion.cleanup_stage(errors, "listener stop"):
-                    self.listener.stop()
-                with self.motion.cleanup_stage(errors, "listener join"):
-                    if self.listener.ident is not None:
-                        self.listener.join(timeout=LISTENER_STOP_TIMEOUT_S)
-        finally:
-            with self.motion.cleanup_stage(errors, "terminal restore"):
-                restore_terminal_echo(self.saved_termios)
-                self.saved_termios = None
+        if self.listener is not None:
+            with self.motion.cleanup_stage(errors, "listener stop"):
+                self.listener.stop()
+            with self.motion.cleanup_stage(errors, "listener join"):
+                if self.listener.ident is not None:
+                    self.listener.join(timeout=LISTENER_STOP_TIMEOUT_S)
+        with self.motion.cleanup_stage(errors, "terminal restore"):
+            restore_terminal_echo(self.saved_termios)
+            self.saved_termios = None
         if self.listener is not None and self.listener.is_alive():
             errors.append(("listener join", TimeoutError("keyboard listener remains active after join")))
-        if errors:
-            for stage, error in errors[1:]:
-                logger.error("keyboard %s also failed", stage, exc_info=(type(error), error, error.__traceback__))
-            raise errors[0][1]
+        raise_cleanup_errors("keyboard", errors)
 
     def poll(self, *, timeout: float = 0.05) -> tuple[list[str], bool]:
         """事件与 stop 在同一输入临界区取快照；调用方在锁外处理。"""

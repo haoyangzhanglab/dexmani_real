@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
-from importlib.metadata import version
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -24,8 +24,6 @@ from dexmani_real.teleop.tracking import StartPoseRejected
 from dexmani_real.utils.timing import optional_diagnostic
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from dexmani_real.config.real import RealConfig
     from dexmani_real.config.teleop import TeleopConfig
     from dexmani_real.robot.commands import CommandSubmission
@@ -98,6 +96,7 @@ class VRController:
     def __init__(
         self, runtime: RealConfig, vr_to_robot_rot: np.ndarray, *,
         control_hz: float | None = None, solver: IKSolver | None = None, timing=None,
+        on_secondary_interrupt: Callable[[], None] | None = None,
     ):
         # DAgger 接管沿用策略频率，末端策略还可以共用 IK 求解器。
         self.config = runtime.teleop if control_hz is None else replace(runtime.teleop, control_hz=control_hz)
@@ -111,11 +110,14 @@ class VRController:
 
             self.hand_retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
         self.timing = timing
+        self.on_secondary_interrupt = on_secondary_interrupt
         self.wrist: WristMapping | None
         self.ik_reference: IKReference | None
         self.clear()
 
     def recording_parameters(self):
+        import nlopt
+
         retargeter = self.hand_retargeter
         assert retargeter is not None and retargeter.calibration is not None
         calibration = retargeter.calibration
@@ -123,7 +125,10 @@ class VRController:
             "teleop": asdict(self.config),
             "vr_to_robot_rotation": self.rotation.as_matrix().tolist(),
             "hand_retargeting": asdict(retargeter.config),
-            "dex_retargeting_version": version("dex-retargeting"),
+            "hand_retargeting_solver": {
+                "name": "DexPilot SLSQP", "gradient": "analytic",
+                "nlopt_version": nlopt.__version__, "pinocchio_version": retargeter.fk.pin.__version__,
+            },
             "hand_retargeting_calibration": {
                 "bone_lengths": calibration.bone_lengths.tolist(), "palm_width": calibration.palm_width,
             },
@@ -134,45 +139,47 @@ class VRController:
         self.wrist = None
         self.ik_reference = None
         if self.hand_retargeter is not None:
-            self.hand_retargeter.reset_landmark_filter()
+            self.hand_retargeter.clear()
 
     def reset(self, row, *, hand_target=None, relative_hand_reference=None):
-        self.clear()
         wrist = WristMapping(
             self.solver, self.config, self.rotation, row.arm["qpos"][0],
             row.vr["wrist_pos"], row.vr["wrist_quat_wxyz"],
         )
+        relative_anchor = None
         retargeter = self.hand_retargeter
         if retargeter is not None:
             if relative_hand_reference is not None:
                 initial = relative_hand_reference
                 robot_q = hand_reference_from_feedback(row.hand["qpos"][0], *retargeter.limits.T)
-                self.relative_hand_anchor = robot_q, initial, PalmLandmarks(row.vr["landmarks"]).points
+                relative_anchor = robot_q, initial, PalmLandmarks(row.vr["landmarks"]).points
             else:
                 initial = row.hand["qpos"][0] if hand_target is None else hand_target
             retargeter.reset(initial_qpos=initial, timestamp_ns=row.observation_timestamp_ns)
 
+        # 两侧起点均可用后再启用这组映射。
         self.wrist = wrist
+        self.relative_hand_anchor = relative_anchor
+        self.ik_reference = None
 
     @contextmanager
-    def _solver_timing(self, event, on_secondary_interrupt, **fields):
-        """正常诊断失败交给控制循环。求解已失败时保留求解首错。"""
+    def _solver_trace(self, event, **fields):
+        """一次实际求解对应一条记录，失败时保留求解器的原始异常。"""
         if self.timing is None:
-            yield fields
+            yield None
             return
-        started = time.monotonic_ns()
+        fields["timestamp_ns"] = time.monotonic_ns()
         try:
             yield fields
         except BaseException as exc:
-            with optional_diagnostic(event, on_secondary_interrupt=on_secondary_interrupt):
-                fields["rejection_reason"] = str(exc)
-                self.timing.add(event, timestamp_ns=started, finished_ns=time.monotonic_ns(), **fields)
+            with optional_diagnostic(event, on_secondary_interrupt=self.on_secondary_interrupt):
+                fields["finished_ns"] = time.monotonic_ns()
+                fields["rejection_reason"] = str(exc) or type(exc).__name__
+                self.timing.add(event, **fields)
             raise
-        self.timing.add(event, timestamp_ns=started, finished_ns=time.monotonic_ns(), **fields)
+        self.timing.add(event, finished_ns=time.monotonic_ns(), **fields)
 
-    def compute_target(
-        self, row, *, control_ns: int, on_secondary_interrupt: Callable[[], None],
-    ) -> VRTarget:
+    def compute_target(self, row, *, control_ns: int) -> VRTarget:
         measured, command, anchor, h = prepare_reference(
             self.solver, self.ik_reference, row.arm["qpos"][0],
             control_ns=control_ns,
@@ -187,11 +194,9 @@ class VRController:
         hand = retarget_qpos = filter_state = None
         retargeter = self.hand_retargeter
         if retargeter is not None:
-            with self._solver_timing(
-                "hand_retarget", on_secondary_interrupt, control_ns=row.control_timestamp_ns, succeeded=False,
-            ) as trace:
-                relative = self.relative_hand_anchor
-                retarget_qpos, error, filter_state = retargeter.propose_target(
+            relative = self.relative_hand_anchor
+            with self._solver_trace("hand_retarget", control_ns=row.control_timestamp_ns, succeeded=False) as trace:
+                retarget_qpos, reason, filter_state = retargeter.propose_target(
                     row.vr["landmarks"], timestamp_ns=control_ns,
                     anchor=None if relative is None else (relative[1], relative[2]),
                     filter_timestamp_ns=int(row.vr["landmarks_recv_ts_ns"]),
@@ -201,25 +206,19 @@ class VRController:
                 if relative is not None and hand is not None:
                     robot_origin, human_origin, _ = relative
                     hand = np.clip(robot_origin + (hand - human_origin), *retargeter.limits.T)
-                reason = (str(error) or type(error).__name__) if error is not None else None
-                trace.update(succeeded=hand is not None, rejection_reason=reason)
+                if trace is not None:
+                    trace.update(succeeded=hand is not None, rejection_reason=reason)
             if hand is None:
                 return VRTarget(None, reason, target, anchor, discarded_position_m, None)
 
-        with self._solver_timing(
-            "ik", on_secondary_interrupt, control_ns=row.control_timestamp_ns,
-            desired_position_m=target.p, desired_quat_wxyz=target.q, h_s=h,
-            reference_qpos=command, measured_qpos=measured, goal_qpos=None,
+        with self._solver_trace(
+            "ik", control_ns=row.control_timestamp_ns, h_s=h, reference_qpos=command,
+            measured_qpos=measured, desired_position_m=target.p, desired_quat_wxyz=target.q,
+            goal_qpos=None, ik_diagnostics=None,
         ) as trace:
-            result = self.solver.solve(target, command, anchor, h=h)
-            trace.update(
-                goal_qpos=result.qpos,
-                rejection_reason=result.reason,
-                ik_diagnostics=(
-                    asdict(result.diagnostics)
-                    if self.timing is not None and result.diagnostics is not None else None
-                ),
-            )
+            result = self.solver.solve(target, command, anchor, h=h, trace=trace is not None)
+            if trace is not None:
+                trace.update(goal_qpos=result.qpos, rejection_reason=result.reason, ik_diagnostics=result.diagnostics)
         return VRTarget(
             RobotCommand(result.qpos, hand) if result.qpos is not None else None,
             result.reason, target, anchor, discarded_position_m, retarget_qpos,

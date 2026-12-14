@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+
+from dexmani_real.config import require_positive
 
 
 @dataclass(frozen=True)
@@ -22,8 +23,7 @@ class CameraConfig:
         return (self.height, self.width)
 
     def validate(self) -> None:
-        if not isfinite(self.max_frame_age_s) or self.max_frame_age_s <= 0:
-            raise ValueError("camera max_frame_age_s must be finite and positive")
+        require_positive(self, "max_frame_age_s")
         for name in ("width", "height", "fps"):
             value = getattr(self, name)
             if type(value) is not int or value <= 0:

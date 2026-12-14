@@ -18,8 +18,12 @@ from dexmani_real.data.raw import (
     ACTION_SEMANTICS,
     ACTION_TARGET_FIELDS,
     CAMERA_TIMING_FIELDS,
+    JOINT_COLUMNS,
+    JOINT_DEVICE,
+    JOINT_NAMES,
     RGB_TIME_BASE,
     ROBOT_DATASET_SPECS,
+    TACTILE_DATASETS,
     TACTILE_FINGER_ORDER,
     TIMING_ROW_DTYPE,
     VR_DATASET_SPECS,
@@ -34,11 +38,7 @@ from dexmani_real.geometry.camera import (
     parse_camera_matrix,
 )
 from dexmani_real.geometry.pose import validate_rigid_transform
-from dexmani_real.robot.model import (
-    XARM7_JOINT_NAMES,
-    XHAND_SDK_JOINT_NAMES,
-    XHAND_TACTILE_SCALE_DIVISOR,
-)
+from dexmani_real.robot.model import XHAND_TACTILE_SCALE_DIVISOR
 from dexmani_real.utils.timing import sampling_clock_ns
 
 if TYPE_CHECKING:
@@ -173,21 +173,17 @@ class RawReader:
 
         # 同一只读文件中，每组列共用的元数据只在首次读取时检查。
         cached = self.dataset_cache.keys()
-        tactile = ("hand_contact", "hand_tactile_force")
-        arm = ("arm_qpos", "action_arm_joint_target")
-        hand = ("hand_qpos", "action_hand_joint_target")
+        tactile = TACTILE_DATASETS.values()
         if name in tactile and cached.isdisjoint(tactile):
             self.validate_tactile_metadata()
-        elif name in arm or name in hand:
-            if cached.isdisjoint(arm + hand) and self.meta["joint_units"] != "rad":
+        elif name in JOINT_DEVICE:
+            device = JOINT_DEVICE[name]
+            if cached.isdisjoint(JOINT_DEVICE) and self.meta["joint_units"] != "rad":
                 raise RawDataError("Raw joint_units: expected rad")
-            device, columns, joints = (
-                ("arm", arm, XARM7_JOINT_NAMES) if name in arm else ("hand", hand, XHAND_SDK_JOINT_NAMES)
-            )
-            if cached.isdisjoint(columns):
+            if cached.isdisjoint(JOINT_COLUMNS[device]):
                 key = f"{device}_joint_names"
                 encoded = self.meta[key]
-                if not isinstance(encoded, str) or json.loads(encoded) != list(joints):
+                if not isinstance(encoded, str) or json.loads(encoded) != list(JOINT_NAMES[device]):
                     raise RawDataError(f"Raw {key}: incompatible joint order")
             if name in ACTION_TARGET_FIELDS:
                 key = f"{device}_action_semantics"
@@ -282,8 +278,8 @@ class RawReader:
                 f"got {divisor!r}"
             )
 
-    def iter_rgb_frames(self, timing: np.ndarray):
-        """按已校验时间表的前缀解码；完整读取时同时核对视频帧数。"""
+    def iter_rgb_frames(self, timing: np.ndarray, *, skip_repeats: bool = False):
+        """逐行核对前缀视频。skip_repeats 时相同相机来源的后续行返回 None，保留行对齐。"""
         import av
         from av.video.reformatter import VideoReformatter
 
@@ -299,8 +295,9 @@ class RawReader:
             self._video = video
         else:
             self._video.seek(0)
-        expected = (*self.image_shape, 3)
+        expected = self.image_shape
         control_ns = timing["control_ns"]
+        sequences = timing["camera_sequence"] if skip_repeats else None
         frames = self._video.decode(video=0)
         reformatter = VideoReformatter()
         for index, stamp in enumerate(control_ns):
@@ -313,15 +310,19 @@ class RawReader:
                     f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
                     f"expected PTS {expected_pts}, got {frame.pts} with time base {frame.time_base}"
                 )
-            image = reformatter.reformat(frame, format="rgb24").to_ndarray()
-            if image.shape != expected:
+            if (frame.height, frame.width) != expected:
                 raise RawDataError(
                     f"Raw {self.path}: RGB grid invalid at row {index}, expected {expected}"
                 )
-            yield image
-            del image, frame
-        if len(timing) == self.num_frames and next(frames, None) is not None:
-            raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
+            # 消费方可按块只取约定行数。交付末行前核对帧数，前缀读取不触碰后续帧。
+            if index + 1 == self.num_frames and next(frames, None) is not None:
+                raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
+            # 重复编码的像素可能略有差别。特征、跟踪和显示统一使用该来源的首帧。
+            if sequences is not None and index and sequences[index] == sequences[index - 1]:
+                yield None
+            else:
+                yield reformatter.reformat(frame, format="rgb24").to_ndarray()
+            del frame
 
     def close(self):
         self.dataset_cache.clear()

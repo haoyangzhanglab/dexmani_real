@@ -2,12 +2,13 @@
 
 import multiprocessing as mp
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 
 class MotionAuthority:
-    def __init__(self):
+    def __init__(self, *, termination_requested: Callable[[], bool] | None = None):
+        self.termination_requested = termination_requested
         self.quit_requested = False
         # 取消计数和流程锁仅供父进程线程使用。
         self.lock = threading.RLock()
@@ -28,6 +29,13 @@ class MotionAuthority:
     def operation_current(self, epoch: int | None) -> bool:
         """操作未被取消或退出；准备阶段允许 stop 置位，提交时仍须单独检查。"""
         return self.cancel_epoch == epoch and self.accepts_operations
+
+    def poll_termination(self) -> bool:
+        """在正常服务点接纳一次外部退出请求，和操作员退出使用同一取消机制。"""
+        if self.termination_requested is None or not self.termination_requested() or not self.accepts_operations:
+            return False
+        self.request_quit()
+        return True
 
     def request_emergency_stop(self) -> None:
         self.emergency_signal.set()

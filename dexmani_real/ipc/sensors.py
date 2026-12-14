@@ -77,13 +77,10 @@ class SensorChannels:
 
         self.hoi_ring = self.hoi_request = self.hoi_ready = None
         if hoi:
-            fields: list[tuple] = [
+            self.hoi_ring = SharedRing(ctx, np.dtype([
                 ("episode_id", "u8"), ("timestamp_ns", "u8"), ("source_camera_sequence", "u8"),
                 ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)),
-            ]
-            if rgb_dtype is not None:
-                fields.append(("rgb", rgb_dtype))
-            self.hoi_ring = SharedRing(ctx, np.dtype(fields), 3)
+            ]), 3)
             self.hoi_request = SharedRing(ctx, np.dtype([
                 ("episode_id", "u8"), ("after_ns", "u8"), ("after_sequence", "u8"),
             ]), 3)

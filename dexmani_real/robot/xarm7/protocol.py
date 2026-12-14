@@ -73,16 +73,17 @@ class ArmChannels:
         if not self.goal_lock.acquire(timeout=max(0, publish_by_ns - time.monotonic_ns()) / 1e9):
             raise CommandExpired("arm target publication expired waiting for mailbox")
         try:
-            if (
-                self.closing.is_set()
-                or self.stop.is_set()
-                or self.emergency.is_set()
-            ):
+            if self.closing.is_set() or self.stop.is_set() or self.emergency.is_set():
                 raise OperationCancelled("arm target run cancelled")
+            # Owner 先取最新目标再检查时效。即使已取走上条目标，也不能覆盖已经发生的超时。
+            slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)
+            previous = int(slot["expires_ns"][0])
+            if previous:
+                publish_by_ns = min(publish_by_ns, previous)
             published_ns = time.monotonic_ns()
             if published_ns >= publish_by_ns:
                 raise CommandExpired("arm target deadline expired")
-            np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)[0] = (
+            slot[0] = (
                 True,
                 command.arm_hold,
                 expires_ns,
@@ -98,7 +99,7 @@ class ArmChannels:
         if not self.goal_lock.acquire(timeout=max(0, deadline_ns - time.monotonic_ns()) / 1e9):
             raise TimeoutError("arm mailbox clear timed out")
         try:
-            np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)["pending"][0] = False
+            np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1).fill(0)
         finally:
             self.goal_lock.release()
 

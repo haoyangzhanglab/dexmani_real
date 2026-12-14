@@ -11,7 +11,7 @@ from dexmani_real.config.perception import (
     HandCloudConfig,
     PointCloudConfig,
 )
-from dexmani_real.geometry.camera import CameraIntrinsics, deproject_depth, depth_rays
+from dexmani_real.geometry.camera import CameraSnapshot, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 
 DEPTH_RANGE_M = (0.30, 1.50)
@@ -71,10 +71,6 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
     )
 
 
-def transform_points(points: np.ndarray, transform: np.ndarray) -> np.ndarray:
-    return (points @ transform[:3, :3].T + transform[:3, 3]).astype(np.float32)
-
-
 def voxel_downsample(points: np.ndarray, colors: np.ndarray):
     # 每个坐标轴连续存放，减少逐轴归约的跨步访存。
     keys = np.floor(points.T / np.float32(VOXEL_SIZE_M)).astype(np.int64, order="C")
@@ -102,9 +98,10 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
     )
     density_keep = np.bincount(pairs.ravel(), minlength=len(points)) >= OUTLIER_MIN_NEIGHBORS
     # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
-    pairs = pairs[density_keep[pairs[:, 0]] & density_keep[pairs[:, 1]]]
+    source, target = pairs.T
+    keep = density_keep[source] & density_keep[target]
     graph = coo_matrix(
-        (np.ones(len(pairs), dtype=np.uint8), (pairs[:, 0], pairs[:, 1])),
+        (np.ones(np.count_nonzero(keep), dtype=np.uint8), (source[keep], target[keep])),
         shape=(len(points), len(points)),
     )
     _, labels = connected_components(graph, directed=False, return_labels=True)
@@ -112,62 +109,22 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
     return component_sizes[labels] >= OUTLIER_MIN_COMPONENT_POINTS
 
 
-def aligned_depth_points_in_base(
-    *,
-    depth_raw: np.ndarray,
-    depth_scale_m: float,
-    aligned_depth_intrinsics: CameraIntrinsics,
-    T_xarm_base_from_color: np.ndarray,
-) -> np.ndarray:
-    """桌面标定使用深度过滤后的点，不执行桌面和工作空间裁剪。"""
-    depth_m = depth_raw.astype(np.float32)
-    depth_m *= np.float32(depth_scale_m)
-    points, _, _ = deproject_depth(
-        depth_m,
-        filter_depth(depth_m),
-        aligned_depth_intrinsics,
-    )
-    return transform_points(points, T_xarm_base_from_color)
-
-
-def build_raw_point_cloud(
-    *,
-    depth_raw: np.ndarray,
-    color: np.ndarray,
-    depth_scale_m: float,
-    intrinsics: CameraIntrinsics,
-    T_xarm_base_from_color: np.ndarray,
-) -> np.ndarray:
-    depth_m = depth_raw.astype(np.float32)
-    depth_m *= np.float32(depth_scale_m)
-    points, rows, columns = deproject_depth(depth_m, depth_raw > 0, intrinsics)
-    xyz = transform_points(points, T_xarm_base_from_color)
-    rgb = color[rows, columns].astype(np.float32)
-    rgb /= 255.0
-    return np.column_stack((xyz, rgb))
-
-
 class PointCloudProcessor:
     """入口负责校验点云配置、归一化桌面平面。每台相机只预计算自己的投影参数。"""
 
     def __init__(
         self,
-        *,
-        depth_scale_m: float | None,
-        intrinsics: CameraIntrinsics,
-        T_xarm_base_from_color: np.ndarray | None,
-        table_plane_abcd: tuple[float, float, float, float] | None,
+        camera: CameraSnapshot,
         config: PointCloudConfig,
+        table_plane_abcd: tuple[float, float, float, float] | None,
     ):
-        if T_xarm_base_from_color is None:
-            raise ValueError("pointcloud requires camera extrinsics")
-        if depth_scale_m is None:
-            raise ValueError("pointcloud requires a camera depth scale")
+        transform = camera.T_xarm_base_from_color
+        if transform is None or camera.depth_scale_m is None:
+            raise ValueError("pointcloud requires camera extrinsics and a depth scale")
         self.config = config
-        self.depth_scale = np.float32(depth_scale_m)
+        self.depth_scale = np.float32(camera.depth_scale_m)
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
-        rays = depth_rays(intrinsics)
-        transform = T_xarm_base_from_color
+        rays = depth_rays(camera.color)
         self.rays_base = (rays @ transform[:3, :3].T).astype(np.float32)
         self.translation = transform[:3, 3].astype(np.float32)
         if config.remove_table:
@@ -193,26 +150,21 @@ class PointCloudProcessor:
         pixels = np.flatnonzero(valid)
         if not len(pixels):
             return np.empty((0, 6), dtype=np.float32)
-        points = self.rays_base.reshape(-1, 3)[pixels]
-        points *= depth_m.ravel()[pixels, None]
+        points = self.rays_base.reshape(-1, 3).take(pixels, axis=0)
+        points *= depth_m.take(pixels)[:, None]
         points += self.translation
-        colors = color.reshape(-1, 3)[pixels].astype(np.float32)
+        colors = color.reshape(-1, 3).take(pixels, axis=0).astype(np.float32)
         colors /= 255.0
         points, colors = voxel_downsample(points, colors)
-        keep = radius_inliers(points)
-        points, colors = points[keep], colors[keep]
-        available = len(points)
-        if available == 0:
-            return np.empty((0, 6), dtype=np.float32)
-
+        # 点序由 XYZ 决定，颜色只需按最终索引取一次。点数不足时按原顺序循环补齐。
+        indices = np.flatnonzero(radius_inliers(points))
         num_points = self.config.num_points
-        if available != num_points:
-            selected = (
-                farthest_point_indices(points, num_points)
-                if available > num_points else np.arange(num_points) % available
-            )
-            points, colors = points[selected], colors[selected]
-        return np.column_stack((points, colors))
+        if len(indices) > num_points:
+            selected = farthest_point_indices(points.take(indices, axis=0), num_points)
+            indices = indices[selected]
+        elif 0 < len(indices) < num_points:
+            indices = np.resize(indices, num_points)
+        return np.column_stack((points[indices], colors[indices]))
 
 
 def pointcloud_metadata(

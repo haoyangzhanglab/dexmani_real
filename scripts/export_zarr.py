@@ -11,9 +11,8 @@ import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from dexmani_real.calibration.table_plane import load_table_plane
 from dexmani_real.config.real import load_config
-from dexmani_real.data.export import FIELD_INPUTS, ExportConfig, export_zarr
+from dexmani_real.data.export import FIELD_INPUTS, export_zarr
 from dexmani_real.utils.log import configure_logging
 
 
@@ -55,13 +54,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging()
     output_path = args.output or default_output_path(args.input_root)
     runtime = load_config(args.config)
-    plane = None
-    if runtime.pointcloud.remove_table and (args.fields is None or "point_cloud" in args.fields):
-        plane = load_table_plane(runtime.environment.table_plane_path)
-    processing = ExportConfig(
-        pointcloud=runtime.pointcloud, hand_pointcloud=runtime.hand_pointcloud, table_plane_abcd=plane,
-    )
-    export_zarr(args.input_root, output_path, processing=processing, fields=args.fields, exclude=args.exclude)
+    export_zarr(args.input_root, output_path, runtime, fields=args.fields, exclude=args.exclude)
     return 0
 
 

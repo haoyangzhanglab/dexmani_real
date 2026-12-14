@@ -20,7 +20,7 @@ from dexmani_real.config.deployment import (
     DEFAULT_NUM_EPISODES,
     resolve_budget,
 )
-from dexmani_real.config.real import RealConfig, load_config
+from dexmani_real.config.real import RealConfig
 from dexmani_real.control.ik import IKSolver
 from dexmani_real.data.raw import (
     camera_metadata,
@@ -47,17 +47,14 @@ from dexmani_real.robot.system import Robot
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.runtime.keyboard import Keyboard
 from dexmani_real.runtime.lifecycle import (
+    HOI_READY_TIMEOUT_S,
     POINTCLOUD_READY_TIMEOUT_S,
-    BackgroundShutdownTimeout,
     SensorWorkers,
+    check_background_shutdown,
     close_session,
 )
-from dexmani_real.runtime.operator_actions import (
-    calibrate_tactile,
-    operator_home,
-    terminal_action,
-)
-from dexmani_real.runtime.state import SessionState
+from dexmani_real.runtime.operator_actions import handle_idle_keys, terminal_action
+from dexmani_real.runtime.state import RunEndReason, SessionState
 from dexmani_real.teleop.tracking import calibrate_hand
 from dexmani_real.teleop.vr import VRController
 from dexmani_real.utils.io import write_json, write_yaml
@@ -105,13 +102,13 @@ class PolicySession:
     """指定 dagger_vr_transform 时开启人工接管，只录制人工干预。"""
 
     def __init__(
-        self, runtime: RealConfig | Path | None, policy, *, weights=None, inference_steps=None, output_root=None,
+        self, runtime: RealConfig, policy, *, weights=None, inference_steps=None, output_root=None,
         device="cuda:0", seed=0, max_duration_s: float | None = DEFAULT_MAX_DURATION_S,
         num_episodes=DEFAULT_NUM_EPISODES, record_raw=False, camera_calibration_path=None,
         task_dir=None, dagger_vr_transform: str | Path | None = None,
     ):
         self.num_episodes, self.max_duration_s = resolve_budget(num_episodes, max_duration_s)
-        self.runtime = runtime if isinstance(runtime, RealConfig) else load_config(runtime)
+        self.runtime = runtime
         self.policy = policy
         self.weights, self.inference_steps = weights, inference_steps
         self.device, self.seed = device, seed
@@ -144,10 +141,11 @@ class PolicySession:
         self.errors: list[dict[str, str]] = []
         self.summary = {"started_utc": utc_now(), "ended_utc": None, "termination_reason": None}
 
-    def run(self):
+    def run(self, termination_requested=None) -> int:
         configure_logging()
         print("正在加载策略模型…", flush=True)
         motion = self.runtime_state.motion
+        motion.termination_requested = termination_requested
         failure: BaseException | None = None
         try:
             try:
@@ -247,20 +245,7 @@ class PolicySession:
             if "v" in signals and isinstance(self.episode, DaggerRollout):
                 self.episode.toggle()
             return None
-        signal = next((key for key in signals if key in {"b", "h", "t"}), None)
-        epoch = self.keyboard.accept_operation() if signal is not None else None
-        if epoch is None or not self.runtime_state.motion.operation_current(epoch):
-            return None
-        if signal == "b":
-            return epoch
-        if signal == "h":
-            logger.info("正在回初始位…")
-            if operator_home(self.robot, self.runtime.environment, epoch):
-                logger.info("已回初始位，按 B 开始。")
-        else:
-            logger.info("正在校准触觉，请保持五指无接触；S/Q/Esc 可中断。")
-            calibrate_tactile(self.robot, epoch)
-        return None
+        return handle_idle_keys(signals, self.keyboard, self.robot, self.runtime.environment)
 
     def prepare_experiment(self) -> PolicyExperiment:
         """按模型需求装配一次资源，每段只更新序号和操作授权。"""
@@ -285,7 +270,7 @@ class PolicySession:
                 raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
             task_dir = Path(self.task_dir).expanduser().resolve()
             template, meshes, prompts = load_hoi_task(task_dir)
-            hoi_tracking = prepare_tracking_config(runtime.hoi_tracking, Path(__file__).resolve().parents[2], prompts)
+            hoi_tracking = prepare_tracking_config(runtime.hoi_tracking, prompts)
             hoi_args = (template, meshes, prompts, hoi_tracking)
         elif needs.cloud_field and runtime.pointcloud.remove_table:
             table_plane = load_table_plane(runtime.environment.table_plane_path)
@@ -338,6 +323,8 @@ class PolicySession:
         )
 
     def check_services(self) -> None:
+        if self.runtime_state.motion.poll_termination() and self.episode is not None:
+            self.episode.stop("SIGTERM", run_end_reason=RunEndReason.QUIT)
         self.keyboard.check_health()
         self.sensors.check()
 
@@ -355,7 +342,7 @@ class PolicySession:
                 ctx, camera=runtime.camera, vr=controller is not None, hoi=needs.hoi,
                 depth_enabled=self.record_raw or needs.cloud_field is not None,
                 pointcloud_num_points=runtime.pointcloud.num_points if needs.cloud_field == "point_cloud" else None,
-                include_derived_rgb="rgb" in needs.camera_fields,
+                include_derived_rgb=needs.cloud_field == "point_cloud" and "rgb" in needs.camera_fields,
             )
         robot = self.robot = Robot(
             runtime.arm, runtime.hand, motion=self.runtime_state.motion,
@@ -367,14 +354,13 @@ class PolicySession:
         robot.connect()
         # 后续初始化可能阻塞超过反馈 TTL；保持停止，由有界观测等待接纳新帧。
         robot.stop()
-        self.check_startup()
 
         camera = None
         channels = self.sensors.channels
         if channels is not None:
             needs_extrinsics = needs.cloud_field is not None or "camera_extrinsic" in observations.info.observation_fields
             camera = self.sensors.start_camera(
-                ctx, runtime.camera, self.camera_calibration_path, may_start=self.startup_allowed,
+                ctx, runtime.camera, self.camera_calibration_path, check_startup=self.check_startup,
                 extrinsics="required" if needs_extrinsics else "optional" if self.record_raw else None,
             )
             observations.configure_camera(camera)
@@ -384,19 +370,11 @@ class PolicySession:
         if hoi_args is not None:
             from dexmani_real.perception.hoi_worker import run_hoi_worker
 
-            self.sensors.start(ctx.Process(
-                name="hoi", target=run_hoi_worker,
-                args=(channels, camera, *hoi_args),
-            ), may_start=self.startup_allowed)
-            deadline = time.monotonic() + 120
-            while True:
-                self.check_startup()
-                ready = channels.hoi_ready.value
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("HOI model startup timeout")
-                if ready:
-                    break
-                time.sleep(0.01)
+            self.sensors.start(
+                ctx.Process(name="hoi", target=run_hoi_worker, args=(channels, camera, *hoi_args)),
+                ready=lambda: channels.hoi_ready.value, timeout_s=HOI_READY_TIMEOUT_S,
+                check_startup=self.check_startup,
+            )
         elif needs.cloud_field:
             from dexmani_real.perception.worker import run_pointcloud_worker
 
@@ -405,33 +383,23 @@ class PolicySession:
                     name="pointcloud", target=run_pointcloud_worker,
                     args=(channels, runtime.pointcloud, camera, table_plane),
                 ),
-                ring=channels.pointcloud_ring,
+                ready=lambda: channels.pointcloud_ring.latest_sequence,
                 timeout_s=POINTCLOUD_READY_TIMEOUT_S,
-                may_start=self.startup_allowed,
+                check_startup=self.check_startup,
             )
-        self.check_startup()
 
         if controller is not None:
-            def vr_allowed():
-                robot.service_idle()
-                return self.startup_allowed()
-
-            self.sensors.start_vr(ctx, runtime.vr, hand_enabled=True, may_start=vr_allowed)
+            self.sensors.start_vr(ctx, runtime.vr, hand_enabled=True, check_startup=self.check_startup)
             calibrate_hand(controller.hand_retargeter, channels,
-                           controller.config.vr_stale_threshold_s, vr_allowed)
-            self.check_startup()
-
+                           controller.config.vr_stale_threshold_s, self.check_startup)
+        self.check_startup()
         return camera, controller
 
-    def startup_allowed(self) -> bool:
-        self.keyboard.check_health()
-        return self.runtime_state.motion.operation_current(self.startup_cancel_epoch)
-
-    def check_startup(self):
-        if self.robot is None:
-            self.keyboard.check_health()
+    def check_startup(self) -> None:
+        if self.robot is None or not self.robot.connected:
+            self.check_services()
         else:
-            self.robot.service_feedback()
+            self.robot.service_idle()
         if not self.runtime_state.motion.operation_current(self.startup_cancel_epoch):
             raise OperationCancelled("startup cancelled")
 
@@ -508,23 +476,23 @@ class PolicySession:
 
     def close(self, *, failure=None):
         motion = self.runtime_state.motion
-        errors = [] if failure is None else [("session", failure)]
+        close_errors = [] if failure is None else [("session", failure)]
         episode = self.episode
         recorder = episode.recorder if episode is not None else None
         pending_model_close = None
 
         def model_wait_interrupted(exc):
             motion.request_emergency_stop()
-            errors.append(("model_wait", exc))
+            close_errors.append(("model_wait", exc))
 
         try:
             devices_closed, recording_errors = close_session(
-                self.runtime_state, self.robot, sensors=self.sensors, keyboard=self.keyboard, errors=errors,
+                self.runtime_state, self.robot, sensors=self.sensors, keyboard=self.keyboard, errors=close_errors,
                 recorder=recorder, reason=episode.result.termination_reason if episode is not None else None,
             )
         finally:
             if self.model is not None:
-                with motion.cleanup_stage(errors, "model_close"):
+                with motion.cleanup_stage(close_errors, "model_close"):
                     pending_model_close = self.model.close(on_interrupt=model_wait_interrupted)
                     if pending_model_close is not None:
                         raise TimeoutError(f"model close still pending after {MODEL_SHUTDOWN_TIMEOUT_S:g}s")
@@ -534,9 +502,9 @@ class PolicySession:
             for stage, error in recording_errors:
                 episode.fail(stage, error)
             trial_errors = episode.errors
-            # 试次异常可能又被 run 捕获，只保留最初归属。
-            reported = {id(exc) for _, exc in trial_errors}
-            errors = [(stage, exc) for stage, exc in errors if id(exc) not in reported]
+        # 收尾沿用原始故障顺序，汇总时不重复登记已归入试次的错误。
+        reported = {id(exc) for _, exc in trial_errors}
+        errors = [(stage, exc) for stage, exc in close_errors if id(exc) not in reported]
         with motion.cleanup_stage(errors, "reporting"):
             if episode is not None:
                 self.log_episode(episode.snapshot_result())
@@ -562,17 +530,7 @@ class PolicySession:
                 logger.exception("policy results_write failed")
             self.summary["termination_reason"] = "estop" if motion.estop_request else "failed"
 
-        writer_pending = recorder is not None and recorder.writer_pending
-        writer_timed_out = recorder is not None and recorder.completion is not None and recorder.completion.timed_out
-        timed_out = []
-        if writer_pending and writer_timed_out:
-            timed_out.append("recording writer")
-        if pending_model_close is not None and not pending_model_close.done():
-            timed_out.append("policy model")
-        # 仍在排空的 writer 有自己的收尾期限。
-        if devices_closed and timed_out and (not writer_pending or writer_timed_out):
-            cause = failure or (recording_errors or errors)[0][1]
-            raise BackgroundShutdownTimeout(f"still active: {', '.join(timed_out)}") from cause
+        check_background_shutdown(devices_closed, recorder, close_errors, model_close=pending_model_close)
         for _, error in errors + trial_errors:
             if isinstance(error, SystemExit):
                 raise error

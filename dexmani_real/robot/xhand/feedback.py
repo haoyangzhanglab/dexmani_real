@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import numpy as np
 
@@ -32,16 +33,20 @@ HAND_STATE_DTYPE = np.dtype(
 )
 
 
+class TactileSample(NamedTuple):
+    values: np.ndarray
+    valid: np.ndarray
+
+
 @dataclass
 class XHandState:
-    """触觉采用 SDK 单位，可应用 Bias。单指缺失为 NaN，整种模态缺失为 None。"""
+    """设备层快照。每个可用触觉通道保留 SDK 数值与解析时确定的逐指有效性。"""
 
     qpos: np.ndarray
-    tactile_aggregate: np.ndarray | None
-    tactile_dense: np.ndarray | None
     timestamp_ns: int
     overcurrent: bool
     overcurrent_joint_mask: np.ndarray
+    tactile: dict[str, TactileSample] = field(default_factory=dict)
 
 
 class XHandFeedback:
@@ -61,13 +66,12 @@ class XHandFeedback:
         frame["qpos"] = state.qpos
         frame["overcurrent"] = state.overcurrent
         frame["overcurrent_joint_mask"] = state.overcurrent_joint_mask
-        for channel in TACTILE_CHANNELS:
-            field = f"tactile_{channel}"
-            values = getattr(state, field)
-            if values is not None:
-                valid = np.isfinite(values).reshape(HAND_FINGER_COUNT, -1).all(axis=1)
-                frame[field][valid] = values[valid] / XHAND_TACTILE_SCALE_DIVISOR
-                frame[f"{field}_timestamp_ns"][valid] = state.timestamp_ns
+        for channel, (values, valid) in state.tactile.items():
+            key = f"tactile_{channel}"
+            # 掩码沿合力的 XYZ 或分布力的 120×XYZ 广播，缺失指尖保留原值与原时间。
+            mask = valid[:, None] if channel == "aggregate" else valid[:, None, None]
+            np.divide(values, XHAND_TACTILE_SCALE_DIVISOR, out=frame[key], where=mask)
+            frame[f"{key}_timestamp_ns"][valid] = state.timestamp_ns
         frame["timestamp_ns"] = state.timestamp_ns
 
 
@@ -78,20 +82,3 @@ def tactile_validity(frame, channel, *, max_age_s, now_ns):
     stamps = frame[f"tactile_{channel}_timestamp_ns"][0]
     oldest_ns = max(0, now_ns - int(max_age_s * 1e9))
     return (stamps > oldest_ns) & (stamps <= now_ns)
-
-
-def expire_tactile(frame, *, max_age_s, now_ns):
-    """为观测裁掉过期触觉，保留缓存自身与关节反馈。"""
-    if frame is None:
-        return None
-    result = frame
-    for channel in TACTILE_CHANNELS:
-        timestamps = f"tactile_{channel}_timestamp_ns"
-        expired = (frame[timestamps][0] != 0) & ~tactile_validity(frame, channel, max_age_s=max_age_s, now_ns=now_ns)
-        if expired.any():
-            if result is frame:
-                result = frame.copy()
-            result[f"tactile_{channel}"][0, expired] = np.nan
-            result[timestamps][0, expired] = 0
-    result.flags.writeable = False
-    return result

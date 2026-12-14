@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run policy rollouts with VR intervention recording."""
 
-from dexmani_real.deployment.cli import entrypoint
+from dexmani_real.deployment.cli import main
 
 if __name__ == "__main__":
-    entrypoint("dagger")
+    raise SystemExit(main(dagger=True))

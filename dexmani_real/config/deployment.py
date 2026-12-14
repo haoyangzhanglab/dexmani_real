@@ -10,6 +10,12 @@ DEFAULT_NUM_EPISODES = 20
 DEFAULT_MAX_DURATION_S = 60.0
 
 
+def validate_hoi_age(age_s: float) -> None:
+    """在线保持和离线标注使用同一来源年龄限制。"""
+    if type(age_s) not in (int, float) or not isfinite(age_s) or age_s <= 0:
+        raise ValueError("hoi_max_age_s requires a finite positive value")
+
+
 def resolve_budget(num_episodes: int | None, max_duration_s: float | None) -> tuple[int | None, float | None]:
     if num_episodes is not None:
         if type(num_episodes) is not int:
@@ -39,9 +45,3 @@ class ExecutionConfig:
     rtc_guidance_cap: float = 10.0
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25
-
-
-POLICY_RUNTIME_SECTIONS = (
-    "execution", "arm", "hand", "motion", "camera", "pointcloud", "hand_pointcloud",
-    "hoi_tracking", "environment",
-)

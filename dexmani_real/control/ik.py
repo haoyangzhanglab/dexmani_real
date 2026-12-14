@@ -34,27 +34,11 @@ class IKReferenceError(RuntimeError):
     """参考无法支持本段继续运动；调用方须终段。"""
 
 
-@dataclass(frozen=True)
-class IKDiagnostics:
-    """本次 IK 质量诊断；不代表机器人已经到达目标。"""
-
-    termination: str
-    status: int | None
-    nfev: int
-    optimality: float | None
-    position_error_m: float
-    rotation_error_rad: float
-    initial_pose_error: float
-    final_pose_error: float
-    min_singular_value: float
-    condition_number: float
-
-
 @dataclass(kw_only=True)
 class IKResult:
     qpos: np.ndarray | None
     reason: str | None = None
-    diagnostics: IKDiagnostics | None = None
+    diagnostics: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -64,22 +48,6 @@ class IKReference:
     command: np.ndarray
     anchor: np.ndarray
     submitted_ns: int
-
-
-def jacobian_singularity_metrics(jacobian: np.ndarray) -> tuple[float, float]:
-    """返回 6D 任务雅可比的最小奇异值与条件数。"""
-    matrix = np.asarray(jacobian, dtype=np.float64)
-    if matrix.shape != (6, ARM_DOF):
-        raise ValueError("task Jacobian must have shape (6, 7)")
-    if not np.isfinite(matrix).all():
-        raise ValueError("task Jacobian must contain only finite values")
-    singular_values = np.linalg.svd(matrix, compute_uv=False)
-    sigma_min = float(singular_values[-1])
-    if sigma_min <= SINGULARITY_EPSILON:
-        condition_number = float(max(singular_values[0], 1.0) / SINGULARITY_EPSILON)
-    else:
-        condition_number = float(singular_values[0] / sigma_min)
-    return sigma_min, condition_number
 
 
 class IKSolver:
@@ -151,7 +119,7 @@ class IKSolver:
             raise ValueError("non-finite IK residual/Jacobian")
         return residual, jacobian, transform.translation.copy(), local
 
-    def solve(self, target: Pose, command, anchor, *, h: float) -> IKResult:
+    def solve(self, target: Pose, command, anchor, *, h: float, trace: bool = False) -> IKResult:
         lower, upper = self.bounds(command, h=h)
         pin = self.fk.pin
         goal = pin.SE3(pin.Quaternion(*target.q).matrix(), target.p)
@@ -169,23 +137,11 @@ class IKSolver:
                 cached_key = key
             return cached_value
 
-        initial, _, position, local = cached_value
-        sigma_min, condition_number = jacobian_singularity_metrics(
-            TASK_SCALE[:, None] * local
-        )
+        initial, _, start_position, local = cached_value
         initial_cost = initial @ initial
-        # Pinocchio log6 has linear then angular rows. Its angular norm is the SO(3) angle.
-        initial_pose_error = float(
-            np.hypot(
-                np.linalg.norm(position - target.p) / POSITION_SCALE_M,
-                np.linalg.norm(initial[3:6]),
-            )
-        )
         q = command
         status = None
-        termination = "no_step"
-        nfev = 0
-        optimality = None
+        result = None
         if h > 0:
             result = least_squares(
                 lambda x: evaluate(x)[0],
@@ -200,12 +156,9 @@ class IKSolver:
                 gtol=1e-8,
             )
             status = int(result.status)
-            nfev = int(result.nfev)
             if status < 0:
                 raise RuntimeError(f"IK optimizer failed: {result.message}")
-            termination = "max_nfev" if status == 0 else "converged"
-            optimality = float(result.optimality)
-            if not isfinite(optimality):
+            if not isfinite(result.optimality):
                 raise RuntimeError("IK optimizer returned non-finite optimality")
             q = result.x
 
@@ -215,26 +168,28 @@ class IKSolver:
         if final @ final > initial_cost + OBJECTIVE_ROUNDOFF * max(1.0, initial_cost):
             raise RuntimeError("IK objective increased")
 
-        position_error = float(np.linalg.norm(position - target.p))
-        rotation_error = float(np.linalg.norm(final[3:6]))
-        final_pose_error = float(
-            np.hypot(position_error / POSITION_SCALE_M, rotation_error)
-        )
-        diagnostics = IKDiagnostics(
-            termination=termination,
-            status=status,
-            nfev=nfev,
-            optimality=optimality,
-            position_error_m=position_error,
-            rotation_error_rad=rotation_error,
-            initial_pose_error=initial_pose_error,
-            final_pose_error=final_pose_error,
-            min_singular_value=sigma_min,
-            condition_number=condition_number,
-        )
-
-        # status=0 是达到 max_nfev，不是正常收敛。允许有界的部分进展，
-        # 但不接受它把末端误差推向更差的方向。
+        # 达到求解预算时允许部分进展，但末端误差不能增加。正常收敛只在记录时计算诊断。
+        if trace or status == 0:
+            initial_pose_error = float(np.hypot(
+                np.linalg.norm(start_position - target.p) / POSITION_SCALE_M, np.linalg.norm(initial[3:6]),
+            ))
+            position_error = float(np.linalg.norm(position - target.p))
+            rotation_error = float(np.linalg.norm(final[3:6]))
+            final_pose_error = float(np.hypot(position_error / POSITION_SCALE_M, rotation_error))
+        diagnostics = None
+        if trace:
+            singular = np.linalg.svd(TASK_SCALE[:, None] * local, compute_uv=False)
+            sigma_min = float(singular[-1])
+            condition = (singular[0] / sigma_min if sigma_min > SINGULARITY_EPSILON
+                         else max(singular[0], 1.0) / SINGULARITY_EPSILON)
+            diagnostics = {
+                "termination": "no_step" if result is None else "max_nfev" if status == 0 else "converged",
+                "status": status, "nfev": int(result.nfev) if result is not None else 0,
+                "optimality": float(result.optimality) if result is not None else None,
+                "position_error_m": position_error, "rotation_error_rad": rotation_error,
+                "initial_pose_error": initial_pose_error, "final_pose_error": final_pose_error,
+                "min_singular_value": sigma_min, "condition_number": float(condition),
+            }
         if status == 0 and final_pose_error > initial_pose_error + POSE_PROGRESS_ROUNDOFF:
             reason = "ik_pose_error_increased"
         elif np.any(position < self.workspace_with_tolerance[:, 0]) or np.any(

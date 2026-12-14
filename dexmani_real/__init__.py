@@ -1,4 +1,5 @@
 from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).parent.resolve()
-ASSET_DIR = PACKAGE_DIR.parent / "assets"
+PROJECT_DIR = PACKAGE_DIR.parent
+ASSET_DIR = PROJECT_DIR / "assets"

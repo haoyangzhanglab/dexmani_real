@@ -6,8 +6,6 @@
 from __future__ import annotations
 
 import argparse
-import os
-import signal
 from pathlib import Path
 from pprint import pprint
 
@@ -61,26 +59,11 @@ def main(argv: list[str] | None = None) -> int:
         pprint({"runtime": runtime, "collection": {"enabled": options.pop("record"), **options}}, sort_dicts=False)
         return 0
 
+    from dexmani_real.runtime.lifecycle import run_session_cli
     from dexmani_real.teleop.run import run_teleop
 
-    terminated = False
-
-    def request_termination(_signum, _frame):
-        nonlocal terminated
-        terminated = True
-
-    previous = signal.signal(signal.SIGTERM, request_termination)
-    try:
-        result = run_teleop(runtime, termination_requested=lambda: terminated, **options)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-    return 128 + signal.SIGTERM if terminated and result == 0 else result
+    return run_session_cli(lambda terminated: run_teleop(runtime, termination_requested=terminated, **options))
 
 
 if __name__ == "__main__":
-    from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout
-
-    try:
-        raise SystemExit(main())
-    except BackgroundShutdownTimeout:
-        os._exit(1)
+    raise SystemExit(main())

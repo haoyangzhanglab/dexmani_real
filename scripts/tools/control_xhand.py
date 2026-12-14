@@ -16,7 +16,6 @@ from dexmani_real.config.real import load_config
 from dexmani_real.config.xhand import HandConfig
 from dexmani_real.robot.commands import (
     FeedbackUnavailable,
-    HandWrite,
     OperationCancelled,
 )
 from dexmani_real.robot.model import (
@@ -69,7 +68,6 @@ class XHandDiagnostic(XHandProcess):
     def __init__(self, config: HandConfig, *, cancel_requested=lambda: False) -> None:
         super().__init__(config)
         self.cancel_requested = cancel_requested
-        self.hold_required = False
 
     def check_active(self, deadline_ns: int | None = None) -> int:
         """检查取消及固定期限，并返回本次检查的时刻。"""
@@ -105,7 +103,7 @@ class XHandDiagnostic(XHandProcess):
         while True:
             state = self.latest_feedback()[0]
             now_ns = self.check_active(deadline_ns)
-            if int(state["timestamp_ns"]) > self.last_read_crc_ns and sample_is_fresh(
+            if int(state["timestamp_ns"]) > self.feedback_after_ns and sample_is_fresh(
                 state["timestamp_ns"], self.cfg.feedback_max_age_s, now_ns,
             ):
                 return state
@@ -117,16 +115,10 @@ class XHandDiagnostic(XHandProcess):
         state = self.read_fresh_state(action_deadline_ns=deadline_ns)
         stamp = int(state["timestamp_ns"])
         feedback_deadline_ns = stamp + int(self.cfg.feedback_max_age_s * 1e9)
-        writes: list[HandWrite] = []
-        try:
-            code = self.send_position(
-                target, tor_max=self.cfg.tor_max, feedback_timestamp_ns=stamp,
-                deadline_ns=min(deadline_ns, feedback_deadline_ns),
-                check_abort=self.check_active, writes=writes,
-            )
-        finally:
-            if writes:
-                self.hold_required = True
+        code = self.send_position(
+            target, tor_max=self.cfg.tor_max, feedback_timestamp_ns=stamp,
+            deadline_ns=min(deadline_ns, feedback_deadline_ns), check_abort=self.check_active,
+        )
         if code != 0:
             raise FeedbackUnavailable(f"XHand diagnostic position submission returned a warning (SDK code={code})")
         last_sample_ns = time.monotonic_ns()
@@ -157,14 +149,11 @@ class XHandDiagnostic(XHandProcess):
         self.check_active()
 
     def stop_action(self) -> None:
-        if not self.hold_required:
+        if self.hold_tor_max is None:
             return
-        # 取消后仍查询反馈，用实测位置完成保持收尾。
-        frame = self.get_state()
-        code = self.hold(frame[0], tor_max=self.cfg.tor_max) if frame is not None else None
+        code = self.hold(after_ns=time.monotonic_ns())
         if code is None:
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
-        self.hold_required = False
         if code:
             logger.warning("XHand diagnostic hold acknowledged with overcurrent warning (SDK code=%d)", code)
         else:
@@ -192,13 +181,11 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
     actions = action_sequence(config, read_only=read_only)
     configure_logging()
     interrupted_signal = None
-    cleaning_up = False
 
     def request_interrupt(signum, _):
         nonlocal interrupted_signal
+        # 交给在途请求的取消检查处理，避免在回执到达前打断通信和后续保持。
         interrupted_signal = signum
-        if not cleaning_up:
-            raise OperationCancelled("XHand action sequence interrupted")
 
     hand = XHandDiagnostic(config, cancel_requested=lambda: interrupted_signal is not None)
     previous_handlers = {
@@ -225,7 +212,6 @@ def run_hardware_session(config: HandConfig, *, finger_id: int, read_only: bool)
         logger.exception("XHand diagnostic failed")
         result = 2
     finally:
-        cleaning_up = True
         try:
             for stage, operation in (("stop", hand.stop_action), ("disconnect", hand.disconnect)):
                 try:

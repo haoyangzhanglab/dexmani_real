@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import logging
-import signal
 import time
 from collections.abc import Mapping
-from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dexmani_real import PROJECT_DIR
 from dexmani_real.perception.hoi import transform_task_points
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     import numpy as np
     from cordvip_geometry import TrackingConfig
 
@@ -30,17 +31,10 @@ def run_hoi_worker(
 ) -> None:
     from cordvip_geometry import RGBDFrame, SceneTracker
 
-    def terminate(signum, frame):
-        raise SystemExit(0)
-
-    signal.signal(signal.SIGTERM, terminate)
     names = template["object_names"].tolist()
-    publish_rgb = "rgb" in shared.hoi_ring.field_names
     active_request = last_sequence = 0
     initialize = True
-    tracker = SceneTracker(
-        mesh_paths, workspace=Path(__file__).resolve().parents[2], config=tracking_config,
-    )
+    tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=tracking_config)
     shared.hoi_ready.value = True
     while shared.is_running.value:
         request = shared.hoi_request.read()
@@ -52,8 +46,8 @@ def run_hoi_worker(
             active_request = request_sequence
             initialize = True
             last_sequence = int(command["after_sequence"])
-        camera_result = shared.camera_ring.read()
-        if camera_result is None or camera_result[1] <= last_sequence:
+        camera_result = shared.camera_ring.read(minimum_sequence=last_sequence + 1)
+        if camera_result is None:
             time.sleep(0.001)
             continue
         data, sequence = camera_result
@@ -78,5 +72,4 @@ def run_hoi_worker(
             timestamp_ns=data["timestamp_ns"],
             source_camera_sequence=sequence,
             object_pointcloud=points,
-            **({"rgb": data["rgb"]} if publish_rgb else {}),
         )

@@ -7,12 +7,14 @@ from math import isfinite, pi, radians
 
 import numpy as np
 
+from dexmani_real.config import require_positive
 from dexmani_real.robot.model import (
-    ARM_DOF,
     XARM7_HARD_LOWER,
     XARM7_HARD_UPPER,
     validate_arm_target,
+    validate_joint_limits,
 )
+from dexmani_real.utils.timing import sampling_clock_ns
 
 
 @dataclass(frozen=True)
@@ -65,40 +67,22 @@ class ArmConfig:
         return min(radians(self.homing.max_speed_deg_s), self.max_joint_velocity_rad_per_s)
 
     def validate(self) -> None:
-        joint_values = np.asarray(
-            (self.joint_limit_lower, self.joint_limit_upper), dtype=np.float64,
+        validate_joint_limits(
+            "arm joint limits", (self.joint_limit_lower, self.joint_limit_upper), (XARM7_HARD_LOWER, XARM7_HARD_UPPER),
         )
-        if joint_values.shape != (2, ARM_DOF):
-            raise ValueError(f"arm joint limits must each have {ARM_DOF} elements")
-        lower, upper = joint_values
-        if not np.isfinite(joint_values).all() or np.any(lower >= upper):
-            raise ValueError("arm joint limits must be finite and ordered")
-        if np.any(lower < XARM7_HARD_LOWER) or np.any(upper > XARM7_HARD_UPPER):
-            raise ValueError("operational arm limits must be inside device effective limits")
         if not isinstance(self.ip, str) or not self.ip.strip():
             raise ValueError("arm ip must be non-empty")
         sensitivity = self.collision_sensitivity
         if sensitivity is not None and (type(sensitivity) is not int or not 0 <= sensitivity <= 5):
             raise ValueError("arm collision_sensitivity must be None or an integer in [0, 5]")
-        for name in (
-            "servo_hz",
-            "feedback_hz",
-            "feedback_max_age_s",
-            "max_joint_jerk_deg_per_s3",
-        ):
-            value = getattr(self, name)
-            if not isfinite(value) or value <= 0:
-                raise ValueError(f"arm {name} must be finite and positive")
-        if 1 / self.feedback_hz >= self.feedback_max_age_s:
+        require_positive(
+            self, "feedback_max_age_s", "max_joint_jerk_deg_per_s3",
+            "standstill_position_tolerance_rad", "standstill_velocity_tolerance_rad_s",
+        )
+        sampling_clock_ns(self.servo_hz)
+        if sampling_clock_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9):
             raise ValueError("feedback period must fit freshness budget")
-        for value in (
-            self.standstill_position_tolerance_rad,
-            self.standstill_velocity_tolerance_rad_s,
-        ):
-            if not isfinite(value) or value <= 0:
-                raise ValueError("arm standstill thresholds must be finite and positive")
-        speed = self.max_joint_velocity_rad_per_s
-        if not 0.0001 <= speed <= pi:
+        if not 0.0001 <= self.max_joint_velocity_rad_per_s <= pi:
             raise ValueError("max_joint_velocity_deg_per_s must convert to [0.0001, π] rad/s")
         max_acc_rad = self.max_joint_acceleration_rad_per_s2
         if not 0.01 <= max_acc_rad <= 20.0:
@@ -115,7 +99,5 @@ class ArmConfig:
         speed = radians(self.homing.max_speed_deg_s)
         if not isfinite(speed) or speed < 0.0001:
             raise ValueError("homing.max_speed_deg_s must convert to at least 0.0001 rad/s")
-        margin = self.homing.collision_margin_m
-        if not isfinite(margin) or margin <= 0:
-            raise ValueError("homing.collision_margin_m must be finite and positive")
+        require_positive(self.homing, "collision_margin_m")
         validate_arm_target(self.home_qpos, self.joint_limit_lower, self.joint_limit_upper)

@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from dexmani_real.robot.model import (
-    ARM_JOINT_SHAPE,
-    HAND_JOINT_SHAPE,
     HAND_TACTILE_FORCE_SHAPE,
     HAND_TACTILE_SUM_SHAPE,
+    XARM7_JOINT_NAMES,
+    XHAND_SDK_JOINT_NAMES,
 )
 
 if TYPE_CHECKING:
@@ -32,19 +32,24 @@ ACTION_SEMANTICS = {
     "arm_action_semantics": "q_goal_mailbox_published",
     "hand_action_semantics": "q_goal_sdk_write_acknowledged",
 }
-ACTION_TARGET_FIELDS = ("action_arm_joint_target", "action_hand_joint_target")
+# 同一设备的实测和目标使用相同关节顺序，拼接顺序固定为臂、手。提交时间另存。
+JOINT_NAMES = {"arm": XARM7_JOINT_NAMES, "hand": XHAND_SDK_JOINT_NAMES}
+JOINT_COLUMNS = {
+    "arm": ("arm_qpos", "action_arm_joint_target"),
+    "hand": ("hand_qpos", "action_hand_joint_target"),
+}
+JOINT_DEVICE = {column: device for device, columns in JOINT_COLUMNS.items() for column in columns}
+ACTION_TARGET_FIELDS = tuple(target for _, target in JOINT_COLUMNS.values())
+TACTILE_DATASETS = {"aggregate": "hand_contact", "dense": "hand_tactile_force"}
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 
 
 ROBOT_DATASET_SPECS: dict[str, tuple[tuple[int, ...], np.dtype]] = {
-    "arm_qpos": (ARM_JOINT_SHAPE, np.dtype(np.float64)),
-    "hand_qpos": (HAND_JOINT_SHAPE, np.dtype(np.float64)),
+    # 无新提交的行以两组全 NaN 目标表示。
+    **{column: ((len(JOINT_NAMES[device]),), np.dtype(np.float64)) for column, device in JOINT_DEVICE.items()},
     # 触觉保留校正后 SDK / 255，无法使用的指尖以 NaN 表示。
     "hand_contact": (HAND_TACTILE_SUM_SHAPE, np.dtype(np.float32)),
     "hand_tactile_force": (HAND_TACTILE_FORCE_SHAPE, np.dtype(np.float32)),
-    # 无新提交的观测行以两组全 NaN 目标表示。
-    "action_arm_joint_target": (ARM_JOINT_SHAPE, np.dtype(np.float64)),
-    "action_hand_joint_target": (HAND_JOINT_SHAPE, np.dtype(np.float64)),
 }
 
 

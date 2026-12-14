@@ -33,7 +33,6 @@ from dexmani_real.utils.timing import (
     next_tick_ns,
     optional_diagnostic,
     sample_is_fresh,
-    sampling_clock_ns,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,6 +41,9 @@ logger = logging.getLogger(__name__)
 class ArmController:
     def __init__(self, cfg, io, pipe, driver, *, timing=None):
         self.cfg, self.io, self.pipe, self.driver = cfg, io, pipe, driver
+        # 配置入口已检查两个时钟，流式控制、停稳和 HOME 使用相同的整数周期。
+        self.servo_period_ns = round(1e9 / cfg.servo_hz)
+        self.feedback_period_ns = round(1e9 / cfg.feedback_hz)
         self.timing = timing
         self.status = np.zeros((), dtype=ARM_STATE_DTYPE)
         self.active = None
@@ -81,7 +83,7 @@ class ArmController:
             self.io.stop_observed.clear()
             self.io.fault.value = f"{type(reason).__name__}: {reason}".encode()[:1023]
         # traceback 不能经共享字符串/普通 pickle 传递，在 SDK 所有者处保留。
-        logger.error("arm controller failed", exc_info=(type(reason), reason, reason.__traceback__))
+        logger.error("arm controller failed", exc_info=reason)
 
     def read_feedback(self):
         started = time.monotonic_ns()
@@ -106,19 +108,10 @@ class ArmController:
                         qvel=self.status["qvel"] if succeeded else 0.0, succeeded=succeeded,
                     )
 
-    def wait_settled(
-        self,
-        check_abort,
-        *,
-        stage,
-        deadline_ns,
-        target=None,
-        while_stopped=False,
-    ):
+    def wait_settled(self, check_abort, *, stage, deadline_ns, target=None, while_stopped=False):
         """在绝对期限内确认连续停稳；不合格样本重新累计。"""
         tracker = ArmStandstillTracker(self.cfg, target=target)
         arm_state = self.status.reshape(1)
-        interval_ns = round(1e9 / self.cfg.feedback_hz)
         # Owner 退出前的最后一次观测不会因 closing 已置位而忙等。
         if check_abort is None:
             wait = time.sleep
@@ -136,12 +129,10 @@ class ArmController:
             sample_ns = int(self.status["timestamp_ns"])
             if not sample_is_fresh(sample_ns, self.cfg.feedback_max_age_s, completed_ns):
                 raise FeedbackUnavailable(f"{stage}: current arm feedback unavailable/stale")
-            if tracker.feedback_gap(completed_ns):
-                raise FeedbackUnavailable(f"{stage}: arm feedback gap exceeded freshness budget")
-            if tracker.observe(arm_state, observed_ns=completed_ns):
+            if tracker.observe(arm_state, observed_ns=completed_ns, require_continuous=True):
                 return
             # 按查询开始时刻限频，查询耗时既不拉长采样间隔，也不充作停稳时长。
-            remaining_ns = min(sample_ns + interval_ns, deadline_ns) - time.monotonic_ns()
+            remaining_ns = min(sample_ns + self.feedback_period_ns, deadline_ns) - time.monotonic_ns()
             wait(max(0, remaining_ns) / 1e9)
         if check_abort is not None:
             check_abort()
@@ -189,11 +180,9 @@ class ArmController:
             or np.max(np.abs(self.status["qvel"])) > self.cfg.standstill_velocity_tolerance_rad_s
         ):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
-        period = round(1e9 / self.cfg.servo_hz)
         start = time.monotonic_ns()
-        feedback_interval_ns = round(1e9 / self.cfg.feedback_hz)
-        feedback_due = start + feedback_interval_ns
-        lateness = period * 4 // 5
+        feedback_due = start + self.feedback_period_ns
+        lateness = self.servo_period_ns * 4 // 5
 
         def check_point() -> int:
             now = guarded()
@@ -204,13 +193,11 @@ class ArmController:
             return now
 
         for index, point in enumerate(samples):
-            due = start + index * period
+            due = start + index * self.servo_period_ns
             self.io.stop.wait(max(0, due - time.monotonic_ns()) / 1e9)
-            guarded()
-            if time.monotonic_ns() >= feedback_due:
+            if guarded() >= feedback_due:
                 self.read_feedback()
-                stamp = int(self.status["timestamp_ns"])
-                feedback_due = stamp + feedback_interval_ns
+                feedback_due = int(self.status["timestamp_ns"]) + self.feedback_period_ns
             try:
                 self.driver.servo(point, check_submission=check_point)
             except OperationCancelled:
@@ -341,7 +328,7 @@ class ArmController:
                 q, v = self.status["qpos"], self.status["qvel"]
                 if np.max(np.abs(v)) > self.cfg.standstill_velocity_tolerance_rad_s:
                     raise RuntimeError("arm moved after standstill preparation")
-                self.reference = ArmTrajectory(self.cfg, q, v)
+                self.reference.set_start(q, v)
             self.active = goal
             q = self.reference.step(None if goal["hold"] else goal["q_goal"])
             return self.driver.servo(q, check_submission=check_goal, record=record if self.timing is not None else None)
@@ -364,10 +351,8 @@ class ArmController:
             self.read_feedback()
             startup_abort()
             self.io.ready.set()
-            period = round(1e9 / self.cfg.servo_hz)
-            feedback_period = sampling_clock_ns(self.cfg.feedback_hz)
-            tick = time.monotonic_ns() + period
-            feedback_due = time.monotonic_ns() + feedback_period
+            tick = time.monotonic_ns() + self.servo_period_ns
+            feedback_due = time.monotonic_ns() + self.feedback_period_ns
             while not self.io.closing.is_set() and not self.io.fault.value:
                 if self.io.stop.is_set() and not self.io.sdk_stop_handled.is_set():
                     self.stop()
@@ -379,7 +364,7 @@ class ArmController:
                         self.io.closing.set()
                         break
                     self.operation(message)
-                    tick = time.monotonic_ns() + period
+                    tick = time.monotonic_ns() + self.servo_period_ns
                     feedback_due = time.monotonic_ns()
                     continue
                 now = time.monotonic_ns()
@@ -387,11 +372,11 @@ class ArmController:
                 if now >= feedback_due:
                     self.read_feedback()
                     feedback_due = next_tick_ns(
-                        feedback_due, feedback_period, time.monotonic_ns(),
+                        feedback_due, self.feedback_period_ns, time.monotonic_ns(),
                     )
                 if time.monotonic_ns() >= tick:
                     sent_ns = self.tick(tick)
-                    tick = (sent_ns if sent_ns is not None else time.monotonic_ns()) + period
+                    tick = (sent_ns if sent_ns is not None else time.monotonic_ns()) + self.servo_period_ns
                 # 停止可中断等待，目标仅在计划的伺服时刻生效。
                 delay = max(0, min(tick, feedback_due) - time.monotonic_ns()) / 1e9
                 if self.io.sdk_stop_handled.is_set():

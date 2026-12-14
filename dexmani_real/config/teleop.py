@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.config import require_positive
 from dexmani_real.utils.timing import sampling_clock_ns
 
 
@@ -34,13 +35,10 @@ class TeleopConfig:
         """校验 VR 控制参数并返回实际调度周期（ns）。"""
         if not (0.0 <= self.ema_alpha_pos <= 1.0 and 0.0 <= self.ema_alpha_rot <= 1.0):
             raise ValueError("EMA alphas must be in [0, 1]")
-        for name in (
-            "vr_pos_scale", "vr_stale_threshold_s",
+        require_positive(
+            self, "vr_pos_scale", "vr_stale_threshold_s",
             "vr_max_wrist_speed_m_s", "vr_max_wrist_angular_speed_deg_s",
-        ):
-            value = getattr(self, name)
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"teleop.{name} must be finite and positive")
+        )
         return _control_period_ns(self.control_hz, self.target_max_age_s)
 
 
@@ -54,10 +52,7 @@ class JogConfig:
     workspace_command_margin_m: float = 0.005
 
     def validate(self) -> int:
-        for name in ("delta_pos_m", "delta_rpy_rad"):
-            value = getattr(self, name)
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"jog {name} must be finite and positive")
+        require_positive(self, "delta_pos_m", "delta_rpy_rad")
         margin = self.workspace_command_margin_m
         if not np.isfinite(margin) or margin < 0:
             raise ValueError("workspace_command_margin_m must be finite and non-negative")
@@ -101,15 +96,12 @@ class HandRetargetingConfig:
             value = getattr(self, name)
             if not 0 < value < 1:
                 raise ValueError(f"hand_retargeting.{name} must be finite and in (0, 1)")
-        for name in (
-            "calibration_timeout_s",
+        require_positive(
+            self, "calibration_timeout_s",
             "huber_delta_m", "pinch_start_m", "pinch_full_m",
             "max_joint_speed_rad_s", "max_solve_time_s",
             "landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz",
-        ):
-            value = getattr(self, name)
-            if not np.isfinite(value) or value <= 0:
-                raise ValueError(f"hand_retargeting.{name} must be finite and positive")
+        )
         for name in ("damping_s", "smoothing_tau_s", "direction_scale_m", "landmark_filter_beta"):
             value = getattr(self, name)
             if not np.isfinite(value) or value < 0:

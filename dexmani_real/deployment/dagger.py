@@ -43,7 +43,7 @@ class DaggerRollout(Rollout):
         self.controller = experiment.controller
         self.arm_standstill = ArmStandstillTracker(self.runtime.arm)
         self.hand_standstill = HandStandstillTracker(self.runtime.hand)
-        self.tracking = VRMotionTracker(self.controller.config, hand_enabled=True)
+        self.tracking = VRMotionTracker(self.controller.config, control_dt_ns=self.scheduler.dt_ns, hand_enabled=True)
         self.controller.clear()
         self.phase: Literal["POLICY", "TAKEOVER_PENDING", "EXPERT", "RETURN_PENDING"] = "POLICY"
         self.hold_ns: int | None = None  # 本次交接首次发布臂 HOLD 并确认手 HOLD 后的时间。
@@ -67,35 +67,43 @@ class DaggerRollout(Rollout):
             logger.info("交还策略，保持至首条新预测提交。")
 
     def step_active(self):
-        if self.state == "HOI_HOLD" or (self.phase == "POLICY" and self.hold_ns is None):
+        if self.state == "HOI_HOLD" or self.phase == "POLICY" and self.hold_ns is None:
             return super().step_active()
-        if self._expert_lease_expired():
-            return
-        if self.phase != "EXPERT":
-            self._handover_hold(start=self.hold_ns is None and self.hand_hold_ns is not None)
-            # 反馈服务可快于策略时钟；等待时也观察缓存，但同一来源时间不会增加停稳时长。
-            settled = self._settled_after_hold(self.robot.read_state())
-            if self.phase == "POLICY" and not settled:
-                self._begin_return()
-            if self.phase == "RETURN_PENDING":
-                idle = self._poll_prediction()
-                if self.finished:
-                    return
-                if not settled or not idle:
-                    self._advance_control_slot()
-                    return
-                self.phase = "POLICY"
-                self.state = "RESUMING"
-            if self.phase == "POLICY":
-                super().step_active()
-                if self.state == "RUNNING":
-                    self.hold_ns = None
+        if self.phase == "EXPERT":
+            if self._expert_lease_expired():
                 return
+        else:
+            # 反馈服务快于策略时钟。重复读取同一帧不会增加停稳时长。
+            self._handover_hold()
+            settled = self._settled_after_hold()
+            if self.phase != "TAKEOVER_PENDING":
+                self._resume_policy(settled)
+                return
+        self._step_expert()
+
+    def _resume_policy(self, settled: bool):
+        if self.phase == "POLICY" and not settled:
+            self._begin_return()
+        if self.phase == "RETURN_PENDING":
+            idle = self._poll_prediction()
+            if self.finished:
+                return
+            if not settled or not idle:
+                self._advance_control_slot()
+                return
+            self.phase = "POLICY"
+            self.state = "RESUMING"
+        # 本拍已续期，仍需检查视觉来源和策略窗口。
+        self._step_policy()
+        if self.state == "RUNNING":
+            self.hold_ns = None
+
+    def _step_expert(self):
         if self.hand_hold_ns is None or self.robot.hand_feedback_pending:
             if self.phase == "EXPERT":
                 self._begin_takeover(recovering=True)
             else:
-                self._reset_settling()
+                self._reset_anchor()
             self._advance_control_slot()
             return
         skipped = self._advance_control_slot()
@@ -105,7 +113,7 @@ class DaggerRollout(Rollout):
             if self.phase == "EXPERT":
                 self.recorder.mark_gap()
             else:
-                self._reset_settling()
+                self._reset_anchor()
         row = read_observation(self.experiment.channels, self.robot, needs=VR_RECORDING_NEEDS)
         if not self._valid_sources(row) or not self._accept_sample(row):
             return
@@ -124,12 +132,12 @@ class DaggerRollout(Rollout):
             return True
         return False
 
-    def _handover_hold(self, *, start: bool) -> None:
-        first_hold = start or self.hold_ns is None or self.hand_hold_ns is None
+    def _handover_hold(self, *, start=False) -> None:
+        # HOI 暂停已经发布过保持。恢复时只重建停稳窗口，不重复写入手部。
         self._refresh_hold(start=start)
         if self.hand_hold_ns is None:
             self.hold_ns = None
-        elif first_hold:
+        elif start or self.hold_ns is None:
             self.hold_ns = time.monotonic_ns()
             self.arm_standstill.reset()
 
@@ -145,23 +153,30 @@ class DaggerRollout(Rollout):
             if self._expert_lease_expired():
                 return
             self.recorder.mark_gap()
-        self.phase = "TAKEOVER_PENDING"
-        self._handover_hold(start=True)
+        # 同一次接管内的 VR 跳变或重连只重建映射，保持续期和告警重试沿用原来的时钟。
+        if self.phase != "TAKEOVER_PENDING":
+            self._handover_hold(start=self.phase == "EXPERT" or self.state == "RUNNING")
+            self.phase = "TAKEOVER_PENDING"
         self.tracking.reset()
         self.vr_epoch = self.experiment.channels.vr_connection_epoch.value
         self.recovery_wrist_times: deque[int] | None = deque(maxlen=VR_RECOVERY_SAMPLES) if recovering else None
-        self._reset_settling()
-        logger.info("已请求接管，等待臂手保持、停稳和 VR 锚定。")
+        self._reset_anchor()
+        logger.info("等待臂手停稳和 VR 锚定。请保持右手可见、手形稳定，提示接管成功后再动作。")
 
-    def _reset_settling(self):
+    def _reset_anchor(self):
         self.controller.clear()
         self.anchor_estimate = None
         self.stable_samples = 0
         if self.recovery_wrist_times is not None:
             self.recovery_wrist_times.clear()
 
-    def _settled_after_hold(self, row):
+    def _settled_after_hold(self):
+        row = self.robot.read_state()
         self._require_device_feedback(row)
+        return self._observe_standstill(row)
+
+    def _observe_standstill(self, row):
+        """用已核对时效的实测快照推进臂、手停稳窗口。"""
         if self.hold_ns is None or self.hand_hold_ns is None:
             return False
         now = time.monotonic_ns()
@@ -178,13 +193,13 @@ class DaggerRollout(Rollout):
         return arm_settled and hand_settled
 
     def prepare_command(self, row):
-        # 交还策略后，进入模型历史和发出第一条新动作都要求停稳。
-        if self.hold_ns is not None and not self._settled_after_hold(row):
+        # step_control 刚核对了本拍的关节反馈，只有停稳的观测能进入交还后的历史。
+        if self.hold_ns is not None and not self._observe_standstill(row):
             self._begin_return()
             return None
         prepared = super().prepare_command(row)
         # IK 或动作映射期间 Arm 反馈可以异步更新，首条恢复动作使用最新快照复核。
-        if prepared is not None and self.hold_ns is not None and not self._settled_after_hold(self.robot.read_state()):
+        if prepared is not None and self.hold_ns is not None and not self._settled_after_hold():
             self._begin_return()
             return None
         return prepared
@@ -202,14 +217,11 @@ class DaggerRollout(Rollout):
             self._begin_takeover(recovering=True)
         else:
             self.tracking.reset()
-            self._reset_settling()
+            self._reset_anchor()
         return False
 
     def _accept_sample(self, row):
-        vr, previous = row.vr, self.tracking.previous
-        motion = self.tracking.update(row, self.scheduler.dt_ns)
-        if previous is None:
-            return False
+        motion = self.tracking.update(row, active=self.phase == "EXPERT")
         if motion is None:
             if self.phase == "EXPERT":
                 # 重复帧不能续租，最迟在原目标过期前一拍开始保持。
@@ -217,22 +229,20 @@ class DaggerRollout(Rollout):
                     self._begin_takeover(recovering=True)
                 else:
                     self.recorder.mark_gap()
-            elif self.recovery_wrist_times is not None:
-                self._reset_settling()
+            elif self.recovery_wrist_times:
+                self._reset_anchor()
             return False
-        new_wrist, pose_repeated, jumped = motion
-        if jumped:
+        if motion.jumped:
             self._begin_takeover(recovering=True)
             return False
         if self.phase == "EXPERT":
-            self.tracking.check_repeat(row, pose_repeated)
             return True
         if self.recovery_wrist_times is not None:
-            if not new_wrist or pose_repeated:
-                self._reset_settling()
+            if not motion.new_wrist or motion.pose_repeated:
+                self._reset_anchor()
                 return False
-            self.recovery_wrist_times.append(vr["wrist_recv_ts_ns"])
-        return vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]
+            self.recovery_wrist_times.append(row.vr["wrist_recv_ts_ns"])
+        return motion.new_landmarks
 
     def _anchor_expert(self, row) -> bool:
         """等待人手参考稳定和臂手停稳，再将当前手势映射到实测姿态。"""
@@ -245,7 +255,7 @@ class DaggerRollout(Rollout):
             sequence_id=int(row.vr["landmarks_sequence_id"]),
         )
         if estimate is None:
-            self._reset_settling()
+            self._reset_anchor()
             return False
         self.anchor_estimate = estimate
         stable = (
@@ -254,11 +264,10 @@ class DaggerRollout(Rollout):
         )
         self.stable_samples = self.stable_samples + 1 if stable else 0
         # 人手估计可与机械臂减速同时进行；只在两个参考都就绪时锁定锚点。
-        if (
-            self.stable_samples < ANCHOR_STABLE_SAMPLES
-            or row.vr["recv_ts_ns"] <= self.hold_ns
-            or not self._settled_after_hold(row)
-        ):
+        if self.stable_samples < ANCHOR_STABLE_SAMPLES or row.vr["recv_ts_ns"] <= self.hold_ns:
+            return False
+        self._require_device_feedback(row)  # 人手估计可能耗尽本拍的反馈时限。
+        if not self._observe_standstill(row):
             return False
         if self.recovery_wrist_times is not None and (
             len(self.recovery_wrist_times) < VR_RECOVERY_SAMPLES
@@ -272,17 +281,13 @@ class DaggerRollout(Rollout):
         taking_over = self.phase == "TAKEOVER_PENDING"
         if taking_over and not self._anchor_expert(row):
             return
-        target = self.controller.compute_target(
-            row,
-            control_ns=time.monotonic_ns(),
-            on_secondary_interrupt=self.motion.request_emergency_stop,
-        )
+        target = self.controller.compute_target(row, control_ns=time.monotonic_ns())
         self.check_motion()
         self.recorder.check_error()
         command = target.command
         settled = True
         if taking_over and command is not None:
-            settled = self._settled_after_hold(self.robot.read_state())
+            settled = self._settled_after_hold()
         # 首条专家目标需要额外读取停稳反馈；读取完成后再复核租期和 VR 连接。
         if self.duration_expired():
             return
@@ -308,5 +313,4 @@ class DaggerRollout(Rollout):
         if taking_over:
             self.hold_ns = None
             self.phase = "EXPERT"
-            self.tracking.repeat_since_ns = row.control_timestamp_ns
             logger.info("人工控制已接管。")

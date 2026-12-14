@@ -3,7 +3,6 @@
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import asdict
 from typing import cast
 
 import numpy as np
@@ -39,7 +38,7 @@ class KeyboardJog:
         self.runtime = runtime
         self.timing_output = timing_output
 
-    def run(self):
+    def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
         configure_logging()
         self.runtime.validate_robot()
         config = self.runtime.jog
@@ -64,7 +63,7 @@ class KeyboardJog:
                 "config", delta_pos_m=config.delta_pos_m, delta_rpy_rad=config.delta_rpy_rad,
                 target_max_age_s=config.target_max_age_s, hand_enabled=self.runtime.hand.enabled,
             )
-        self.motion = MotionAuthority()
+        self.motion = MotionAuthority(termination_requested=termination_requested)
         self.robot = Robot(
             self.runtime.arm, self.runtime.hand, motion=self.motion,
             check_services=self.check_services, timing=self.timing,
@@ -74,26 +73,18 @@ class KeyboardJog:
         try:
             try:
                 self.start()
-                clean = self.run_control_loop()
-                self.robot.check_health()
+                self.run_control_loop()
             except OperationCancelled as exc:
-                self.robot.check_health()
                 logger.info("Keyboard jog cancelled: %s", exc)
-                clean = bool(self.motion.quit_requested)
+            self.robot.check_health()
+            clean = self.motion.quit_requested
         except KeyboardInterrupt:
             self.motion.request_emergency_stop()
             raise
         finally:
-            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
-            try:
-                if self.timing is not None:
-                    self.timing.write()
-            except Exception:
-                logger.exception("jog timing output failed")
-                clean = False
-            finally:
-                for stage, error in close_errors:
-                    logger.error("%s failed", stage, exc_info=error)
+            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys, timing=self.timing)
+            for stage, error in close_errors:
+                logger.error("%s failed", stage, exc_info=error)
         return int(not clean or bool(close_errors) or self.motion.estop_request)
 
     def start(self):
@@ -112,9 +103,9 @@ class KeyboardJog:
             "点动就绪。松开所有点动键或点动目标被拒绝时，机械臂减速停稳并保持位置。"
             "关节反馈或控制参考失效时，程序停止机械臂。"
         )
-        self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
     def check_services(self) -> None:
+        self.motion.poll_termination()
         self.keys.check_health()
 
     def prepare_jog(self, cancel_epoch):
@@ -129,27 +120,23 @@ class KeyboardJog:
         if self.timing is not None:
             self.timing.add("jog_ready")
         logger.info("Keyboard jog ready")
+        # 启动、回位和标定完成后都从同一入口重置点动时钟。
+        self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
-    def run_control_loop(self):
-        while not self.motion.quit_requested:
-            while time.monotonic_ns() < self.tick_due_ns:
-                self.robot.service_idle()
-                remaining_ns = self.tick_due_ns - time.monotonic_ns()
-                if remaining_ns > 0:
-                    time.sleep(min(0.005, remaining_ns / 1e9))
+    def run_control_loop(self) -> None:
+        while self.motion.accepts_operations:
+            self.robot.service_idle()
+            now_ns = time.monotonic_ns()
             scheduled_ns = self.tick_due_ns
-            self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, time.monotonic_ns())
-            self.robot.service_feedback()
+            if now_ns < scheduled_ns:
+                time.sleep(min(0.005, (scheduled_ns - now_ns) / 1e9))
+                continue
+            self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, now_ns)
             self.keys.allow_start()
             events = self.keys.poll(timeout=0)[0]
-            if self.motion.estop_request:
-                break
-            if self.motion.quit_requested:
-                return True
-
-            if self.handle_operation(events):
-                continue
-            if self.motion.stop_signal.is_set():
+            if not self.motion.accepts_operations:
+                return
+            if self.handle_operation(events) or self.motion.stop_signal.is_set():
                 continue
             timing = self.timing
             if timing is not None:
@@ -157,7 +144,6 @@ class KeyboardJog:
                 if missed_slots > 0:
                     timing.add("control_miss", scheduled_ns=scheduled_ns, slots=missed_slots)
             self.step(scheduled_ns)
-        return bool(self.motion.quit_requested)
 
     def handle_operation(self, events) -> bool:
         if "r" not in events:
@@ -176,7 +162,6 @@ class KeyboardJog:
             logger.info("HOME completed")
         if self.motion.operation_current(cancel_epoch):
             self.prepare_jog(cancel_epoch)
-            self.tick_due_ns = time.monotonic_ns() + self.period_ns
         return True
 
     def step(self, scheduled_ns: int) -> None:
@@ -253,18 +238,15 @@ class KeyboardJog:
         )
         baseline_pose = self.solver.compute_eef_pose_base(command)
         pose = jog_pose(baseline_pose, dx, drpy, self.position_lower, self.position_upper)
-        result = self.solver.solve(pose, command, anchor, h=h)
+        result = self.solver.solve(pose, command, anchor, h=h, trace=self.timing is not None)
         if result.qpos is not None and self.target_rejection is not None:
             reason = self.target_rejection(result.qpos)
             if reason is not None:
                 result = IKResult(qpos=None, reason=reason, diagnostics=result.diagnostics)
         if self.timing is not None:
-            self.timing.add(
-                "ik", timestamp_ns=control_ns, control_ns=trace_control_ns,
-                finished_ns=time.monotonic_ns(), desired_position_m=pose.p, desired_quat_wxyz=pose.q,
-                h_s=h, reference_qpos=command, measured_qpos=measured, goal_qpos=result.qpos,
-                rejection_reason=result.reason,
-                ik_diagnostics=asdict(result.diagnostics) if result.diagnostics is not None else None,
+            self.timing.record_ik(
+                pose, result, started_ns=control_ns, control_ns=trace_control_ns,
+                h=h, reference=command, measured=measured,
             )
         return result, anchor
 

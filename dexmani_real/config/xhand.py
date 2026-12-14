@@ -7,11 +7,13 @@ from math import isfinite, radians
 
 import numpy as np
 
+from dexmani_real.config import require_positive
 from dexmani_real.robot.model import (
     HAND_DOF,
     XHAND_RATED_QPOS_MAX_RAD,
     XHAND_RATED_QPOS_MIN_RAD,
     validate_hand_target,
+    validate_joint_limits,
 )
 
 FEEDBACK_HZ = 30
@@ -98,21 +100,18 @@ class HandConfig:
         if type(self.device_id) is not int or not 0 <= self.device_id <= 255:
             raise ValueError("hand device_id must be an integer in [0, 255]")
 
-        integer_fields = [("ki", 0), ("kd", 0)]
+        integer_fields = [("ki", 0), ("kd", 0), ("tactile_calibration_samples", 2)]
         if self.comm_type == "serial":
             integer_fields.append(("baudrate", 1))
         for name, minimum in integer_fields:
             value = getattr(self, name)
             if type(value) is not int or value < minimum:
                 raise ValueError(f"hand {name} must be an integer >= {minimum}")
-        bounds = np.asarray((self.qpos_min_rad, self.qpos_max_rad))
-        if bounds.shape != (2, HAND_DOF) or bounds.dtype.kind not in "iuf" or not np.isfinite(bounds).all():
-            raise ValueError("hand command limits must each contain 12 finite values")
-        lower, upper = bounds
-        if np.any(lower >= upper):
-            raise ValueError("hand command limits must have lower < upper")
-        if np.any(lower < XHAND_RATED_QPOS_MIN_RAD) or np.any(upper > XHAND_RATED_QPOS_MAX_RAD):
-            raise ValueError("hand command limits exceed the rated device envelope")
+        validate_joint_limits(
+            "hand command limits", (self.qpos_min_rad, self.qpos_max_rad),
+            (XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD),
+        )
+        validate_hand_target(self.home_qpos_rad, self.qpos_min_rad, self.qpos_max_rad)
         if type(self.kp) is not tuple or len(self.kp) != HAND_DOF or any(
             type(value) is not int or value <= 0 for value in self.kp
         ):
@@ -125,23 +124,13 @@ class HandConfig:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= 2:
             raise ValueError("hand crc_retries must be an integer in [0, 2]")
-        if not isfinite(self.crc_retry_interval_s) or self.crc_retry_interval_s <= 0:
-            raise ValueError("hand crc_retry_interval_s must be finite and positive")
-
-        for name in ("tactile_max_age_s", "tactile_calibration_timeout_s"):
-            value = getattr(self, name)
-            if not isfinite(value) or value <= 0:
-                raise ValueError(f"hand {name} must be finite and positive")
-        if type(self.tactile_calibration_samples) is not int or self.tactile_calibration_samples < 2:
-            raise ValueError("hand tactile_calibration_samples must be an integer >= 2")
+        require_positive(
+            self, "crc_retry_interval_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg",
+        )
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
             limits = getattr(self, name)
             if len(limits) != 2 or any(not isfinite(limit) or limit <= 0 for limit in limits):
                 raise ValueError(f"hand {name} must contain two finite positive limits")
-
-        validate_hand_target(self.home_qpos_rad, lower, upper)
-        if not isfinite(self.home_tolerance_deg) or self.home_tolerance_deg <= 0:
-            raise ValueError("hand.home_tolerance_deg must be finite and positive")
 
     @property
     def home_qpos_rad(self) -> np.ndarray:

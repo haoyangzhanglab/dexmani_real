@@ -1,12 +1,12 @@
 """离线跟踪已发布 Raw，短暂缺帧时保持最近一次完整场景。"""
 
 import argparse
-import math
 from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
 
-from dexmani_real.config.deployment import ExecutionConfig
+from dexmani_real import PROJECT_DIR
+from dexmani_real.config.deployment import ExecutionConfig, validate_hoi_age
 from dexmani_real.config.perception import HOITrackingConfig
 from dexmani_real.config.real import load_config
 from dexmani_real.data.hoi_annotations import write_hoi
@@ -23,7 +23,19 @@ from dexmani_real.perception.hoi import (
     prepare_tracking_config,
 )
 
-ROOT = Path(__file__).resolve().parents[2]
+
+def _rgbd_frames(reader, timing, camera, depth):
+    """逐控制行解码，重复来源只占一行，不再次构建跟踪帧。"""
+    from cordvip_geometry import RGBDFrame
+
+    for row, rgb in enumerate(reader.iter_rgb_frames(timing, skip_repeats=True)):
+        if rgb is None:
+            yield None
+            continue
+        yield RGBDFrame.from_camera(
+            camera, {"rgb": rgb, "depth": depth[row], "timestamp_ns": timing["camera_ns"][row]},
+            source_sequence=timing["camera_sequence"][row],
+        )
 
 
 def annotate_episodes(
@@ -35,8 +47,7 @@ def annotate_episodes(
     repair_gaps: bool = False,
     hoi_max_age_s: float = ExecutionConfig().hoi_max_age_s,
 ) -> None:
-    if type(hoi_max_age_s) not in (int, float) or not math.isfinite(hoi_max_age_s) or hoi_max_age_s <= 0:
-        raise ValueError("hoi_max_age_s requires a finite positive value")
+    validate_hoi_age(hoi_max_age_s)
     task = Path(task).expanduser().resolve()
     template = load_task_template(task)
     tracker = None
@@ -59,11 +70,13 @@ def annotate_episodes(
                 mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
                 from cordvip_geometry import SceneTracker
 
-                config = prepare_tracking_config(tracking_config, ROOT, prompts)
-                tracker = SceneTracker(mesh_paths, workspace=ROOT, config=config)
+                config = prepare_tracking_config(tracking_config, prompts)
+                tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
+            print(f"标注 {reader.path}")
+            frames = _rgbd_frames(reader, timing, camera, depth)
             poses, quality, valid, provenance = annotate_episode(
-                reader, tracker, template, prompts, timing, camera=camera, depth=depth,
-                segment_starts=segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps,
+                frames, tracker, prompts, timing, segment_starts,
+                hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps,
             )
 
         write_hoi(

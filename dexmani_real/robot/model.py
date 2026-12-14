@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from math import pi
 
 import numpy as np
@@ -103,12 +104,33 @@ XHAND_RATED_QPOS_MAX_RAD: tuple[float, ...] = (
 FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6
 
 
+@dataclass(frozen=True)
+class RobotState:
+    """来自设备进程的臂手实测快照。保留各自的采样时间，禁用手部时 hand 为 None。"""
+
+    arm: np.ndarray
+    hand: np.ndarray | None
+
+
 class HandTargetRejected(ValueError):
     """XHand 目标在发送前被拒绝。"""
 
 
 class PositionLimitError(ValueError):
     """机械臂目标或参考轨迹越过操作位置限位。"""
+
+
+def validate_joint_limits(name: str, bounds, rated) -> None:
+    """操作限位只能在对应设备的关节范围内收窄。"""
+    limits = np.asarray(bounds)
+    dof = len(rated[0])
+    if limits.shape != (2, dof) or limits.dtype.kind not in "iuf" or not np.isfinite(limits).all():
+        raise ValueError(f"{name} must each contain {dof} finite values")
+    lower, upper = limits
+    if np.any(lower >= upper):
+        raise ValueError(f"{name} must have lower < upper")
+    if np.any(lower < rated[0]) or np.any(upper > rated[1]):
+        raise ValueError(f"{name} exceed the rated device envelope")
 
 
 def validate_arm_target(qpos, lower, upper) -> np.ndarray:

@@ -1,4 +1,6 @@
-"""网格表面采样、点云最远点采样与模板分段校验。"""
+"""网格表面采样、点云最远点采样与分段模板变换。"""
+
+from itertools import pairwise
 
 import numpy as np
 
@@ -40,6 +42,17 @@ def validate_point_segments(
         or np.any(offsets[1:] <= offsets[:-1])
     ):
         raise ValueError(f"{label}: offsets must be strictly increasing integers from 0 to {num_points}")
+
+
+def transform_point_segments(points: np.ndarray, offsets: np.ndarray, transforms: np.ndarray) -> np.ndarray:
+    """每段使用一个刚体变换。[..., 段数, 4, 4] 转为固定点序的 [..., 点数, 3]。"""
+    xyz = np.empty((*transforms.shape[:-3], len(points), 3), dtype=np.float32)
+    for index, (start, end) in enumerate(pairwise(offsets)):
+        pose = transforms[..., index, :, :]
+        segment = points[start:end] @ pose[..., :3, :3].swapaxes(-1, -2)
+        segment += pose[..., None, :3, 3]
+        xyz[..., start:end, :] = segment
+    return xyz
 
 
 def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:

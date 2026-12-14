@@ -1,7 +1,6 @@
 """Command-line options shared by policy evaluation and DAgger recording."""
 
 import argparse
-import os
 from pathlib import Path
 from pprint import pprint
 
@@ -9,7 +8,6 @@ from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.deployment import (
     DEFAULT_MAX_DURATION_S,
     DEFAULT_NUM_EPISODES,
-    POLICY_RUNTIME_SECTIONS,
     resolve_budget,
 )
 
@@ -32,7 +30,7 @@ def duration_budget(raw: str) -> float | None:
     return None if raw.lower() == "none" else float(raw)
 
 
-def build_mode_parser(mode: str) -> argparse.ArgumentParser:
+def build_parser(*, dagger: bool) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     experiment = parser.add_argument_group("Experiment")
     experiment.add_argument(
@@ -75,53 +73,46 @@ def build_mode_parser(mode: str) -> argparse.ArgumentParser:
     diagnostics = parser.add_argument_group("Diagnostics")
     diagnostics.add_argument("--print-config", action="store_true", help="Print the declared configuration and exit.")
 
-    if mode == "eval":
+    if not dagger:
         parser.description = "Evaluate a policy. Results go to the terminal unless --output or --record-raw is set."
         data.add_argument("--record-raw", action="store_true", help="Start each Raw segment at a complete arm and hand submission.")
-    elif mode == "dagger":
+    else:
         parser.description = "Record only expert interventions in Raw. Press V to request a handover."
         data.add_argument(
             "--vr-transform", dest="dagger_vr_transform", type=Path, default=VR_TRANSFORM_PATH, metavar="JSON",
             help="Override the default VR orientation calibration.",
         )
-    else:
-        raise ValueError(f"Unknown policy mode {mode!r}. Expected 'eval' or 'dagger'.")
     return parser
 
 
-def run_mode(mode: str, argv: list[str] | None = None) -> int:
-    parser = build_mode_parser(mode)
+def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
+    parser = build_parser(dagger=dagger)
     options = vars(parser.parse_args(argv))
     print_config = options.pop("print_config")
     if options["policy"] is None and not print_config:
         parser.error("POLICY is required unless --print-config is used")
 
-    config = options.pop("config")
-    try:
-        if print_config:
-            from dexmani_real.config.real import load_config
+    from dexmani_real.config.real import load_config
 
+    try:
+        runtime = load_config(options.pop("config"))
+        if print_config:
             resolve_budget(options["num_episodes"], options["max_duration_s"])
-            runtime = load_config(config)
-            sections = (
-                (*POLICY_RUNTIME_SECTIONS, "teleop", "vr", "hand_retargeting")
-                if mode == "dagger" else POLICY_RUNTIME_SECTIONS
+            sections: tuple[str, ...] = (
+                "execution", "arm", "hand", "motion", "camera", "pointcloud", "hand_pointcloud",
+                "hoi_tracking", "environment",
             )
+            if dagger:
+                sections += ("teleop", "vr", "hand_retargeting")
             pprint({name: getattr(runtime, name) for name in sections}, sort_dicts=False)
             return 0
 
         from dexmani_real.deployment.session import PolicySession
 
-        session = PolicySession(config, **options)
-    except ValueError as exc:
+        session = PolicySession(runtime, **options)
+    except (OSError, SyntaxError, TypeError, ValueError) as exc:
         parser.error(str(exc))
-    return session.run()
 
+    from dexmani_real.runtime.lifecycle import run_session_cli
 
-def entrypoint(mode: str):
-    from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout
-
-    try:
-        raise SystemExit(run_mode(mode))
-    except BackgroundShutdownTimeout:
-        os._exit(1)
+    return run_session_cli(session.run)

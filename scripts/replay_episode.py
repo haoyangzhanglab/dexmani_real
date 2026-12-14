@@ -27,17 +27,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     from dexmani_real.replay.run import run_replay
+    from dexmani_real.runtime.lifecycle import run_session_cli
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()
     try:
-        run_replay(
-            args.episode, load_config(args.config), segment=args.segment, timing_output=args.timing_output,
-        )
+        runtime = load_config(args.config)
+        return run_session_cli(lambda terminated: run_replay(
+            args.episode, runtime, segment=args.segment, timing_output=args.timing_output,
+            termination_requested=terminated,
+        ))
     except (Exception, KeyboardInterrupt):
         logging.getLogger(__name__).exception("Replay failed")
         return 1
-    return 0
 
 
 if __name__ == "__main__":

@@ -8,9 +8,12 @@ from dexmani_real.geometry.kinematics import ArmFK, HandFK, eef_poses
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.perception.hand_cloud import HandPointCloud
 
-HAND_FK_FIELDS = frozenset({"fingertip_xyz", "hand_pointcloud"})
-ARM_OBSERVATION_FK_FIELDS = HAND_FK_FIELDS | {"eef_pose"}
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
+FK_INPUTS = {
+    "eef_pose": ("arm_qpos",),
+    "fingertip_xyz": JOINT_INPUTS,
+    "hand_pointcloud": JOINT_INPUTS,
+}
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
 
 
@@ -19,11 +22,7 @@ class RobotFeatures:
 
     def __init__(self, fields: Collection[str], hand_num_points: int):
         self.fields = fields
-        self.fk_inputs: tuple[str, ...] = ()
-        if HAND_FK_FIELDS.intersection(fields):
-            self.fk_inputs = JOINT_INPUTS
-        elif "eef_pose" in fields:
-            self.fk_inputs = ("arm_qpos",)
+        self.fk_inputs = tuple(dict.fromkeys(joint for name in fields for joint in FK_INPUTS.get(name, ())))
         self.joint_inputs = JOINT_INPUTS if "joint_state" in fields else self.fk_inputs
         # action_ee 用已提交目标单独做 FK，不要求测量关节列。
         if self.fk_inputs or "action_ee" in fields:

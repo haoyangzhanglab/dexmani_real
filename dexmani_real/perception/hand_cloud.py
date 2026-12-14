@@ -5,7 +5,10 @@ import numpy as np
 from dexmani_real import ASSET_DIR
 from dexmani_real.config.perception import validate_num_points
 from dexmani_real.geometry.kinematics import HandFK
-from dexmani_real.geometry.sampling import validate_point_segments
+from dexmani_real.geometry.sampling import (
+    transform_point_segments,
+    validate_point_segments,
+)
 
 HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 
@@ -33,11 +36,4 @@ class HandPointCloud:
 
     def transform_batch(self, base_from_links: np.ndarray) -> np.ndarray:
         """批量将 [T, links, 4, 4] 变换应用于固定点序的 link 局部点云。"""
-        xyz = np.empty((len(base_from_links), len(self.local_points), 3), dtype=np.float32)
-        # 模板已按 link 连续分段，无需为每个点复制一份 4×4 变换。
-        for index, (start, end) in enumerate(zip(self.part_offsets[:-1], self.part_offsets[1:])):
-            transform = base_from_links[:, index]
-            segment = self.local_points[start:end] @ transform[:, :3, :3].swapaxes(1, 2)
-            segment += transform[:, None, :3, 3]
-            xyz[:, start:end] = segment
-        return xyz
+        return transform_point_segments(self.local_points, self.part_offsets, base_from_links)

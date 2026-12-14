@@ -18,7 +18,7 @@ from dexmani_real.utils.io import publish, write_json
 from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from dexmani_real.geometry.camera import CameraSnapshot
     from dexmani_real.robot.commands import CommandSubmission, RobotCommand
@@ -31,6 +31,29 @@ logger = logging.getLogger(__name__)
 RECORDER_START_TIMEOUT_S = 10.0
 RECORDER_STOP_TIMEOUT_S = 60.0
 MAX_PENDING_FRAMES = 16
+
+
+def _reserve_episode(directory: Path, index: int | None) -> Path:
+    """以暂存目录占用段名。自动命名允许加后缀，指定编号必须原样使用。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    name = f"episode_{time.strftime('%Y%m%d_%H%M%S')}" if index is None else f"episode_{index:03d}"
+    suffix = 0
+    while True:
+        episode = f"{name}_{suffix}" if suffix else name
+        staging = directory / f".tmp_{episode}"
+        try:
+            staging.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            # 拿到段名后再查成品和故障记录，防止并发录制覆盖同名数据。
+            sidecar = directory / f"{episode}.submission-failures.json"
+            if not os.path.lexists(directory / episode) and not os.path.lexists(sidecar):
+                return staging
+            staging.rmdir()
+        if index is not None:
+            raise FileExistsError(f"explicit episode name already exists: {directory / episode}")
+        suffix += 1
 
 
 def format_recording_result(raw: dict | None) -> tuple[int, str]:
@@ -50,24 +73,25 @@ def format_recording_result(raw: dict | None) -> tuple[int, str]:
             level, description = logging.ERROR, "Raw 已发布，收尾发生异常"
         elif truncated is not None:
             level, description = logging.WARNING, "部分数据已保存，录制发生截断"
-    lines = [f"Raw：{status}（{description}）。",
-             f"Recorded rows{' (当前)' if status == 'pending' else ''}: {raw['row_count']}"]
-    if raw["path"] is not None:
-        lines.append(f"Path: {raw['path']}")
-    if truncated is not None:
-        lines.append(f"录制截断原因：{truncated}")
-    if raw["error"] is not None:
-        lines.append(f"录制错误：{raw['error']}")
-    xhand_crc = raw["xhand_crc_counts"]
-    if any(xhand_crc.values()):
-        lines.append(f"XHand CRC: {xhand_crc}")
-    if raw["staging_path"] is not None:
-        lines.append(f"Staging：{raw['staging_path']}")
-    if raw["submission_failure_path"] is not None:
-        lines.append(f"Submission failures: {raw['submission_failure_path']}")
     if raw["submission_persistence_error"] is not None:
         level = logging.ERROR
-        lines.append(f"Submission failure record: {raw['submission_persistence_error']}")
+
+    crc = raw["xhand_crc_counts"]
+    lines = [
+        f"Raw：{status}（{description}）。",
+        f"Recorded rows{' (当前)' if status == 'pending' else ''}: {raw['row_count']}",
+    ]
+    for label, value in (
+        ("Path: ", raw["path"]),
+        ("录制截断原因：", truncated),
+        ("录制错误：", raw["error"]),
+        ("XHand CRC: ", crc if any(crc.values()) else None),
+        ("Staging：", raw["staging_path"]),
+        ("Submission failures: ", raw["submission_failure_path"]),
+        ("Submission failure record: ", raw["submission_persistence_error"]),
+    ):
+        if value is not None:
+            lines.append(f"{label}{value}")
     return level, "\n".join(lines)
 
 
@@ -94,7 +118,7 @@ class EpisodeRecorder:
 
     def __init__(self, data_dir, *, control_hz, hand: XHandProcess):
         self.data_dir = Path(data_dir)
-        self.writer = RawWriter(control_hz=control_hz)
+        self.writer = RawWriter(control_hz=control_hz, tactile_max_age_s=hand.cfg.tactile_max_age_s)
         self._pending: deque[tuple[Observation, RobotCommand | None, bool, tuple[int, int]]] = deque()
         self._condition = threading.Condition()
         self.writer_pending = False
@@ -181,36 +205,11 @@ class EpisodeRecorder:
                     "tactile_calibration": self.hand.tactile_calibration_metadata,
                 }, allow_nan=False),
             }
-            self.data_dir.mkdir(parents=True, exist_ok=True)
-            name = (
-                f"episode_{time.strftime('%Y%m%d_%H%M%S')}"
-                if episode_index is None else f"episode_{episode_index:03d}"
-            )
-            suffix = 0
-            while True:
-                candidate = name if suffix == 0 else f"{name}_{suffix}"
-                destination, staging = (
-                    self.data_dir / candidate,
-                    self.data_dir / f".tmp_{candidate}",
-                )
-                sidecar = self.data_dir / f"{candidate}.submission-failures.json"
-                try:
-                    staging.mkdir(exist_ok=False)
-                except FileExistsError:
-                    pass
-                else:
-                    # 持有暂存目录期间，Raw 与故障记录共用同一个段名。
-                    if not os.path.lexists(destination) and not os.path.lexists(sidecar):
-                        break
-                    staging.rmdir()
-                if episode_index is not None:
-                    raise FileExistsError(f"explicit episode name already exists: {destination}")
-                suffix += 1
-            self.staging_path = staging
+            self.staging_path = _reserve_episode(self.data_dir, episode_index)
             ready = threading.Event()
             thread = threading.Thread(
                 target=self._write_episode,
-                args=(staging, metadata, ready),
+                args=(self.staging_path, metadata, ready),
                 name="episode-writer",
                 daemon=False,
             )
@@ -268,60 +267,30 @@ class EpisodeRecorder:
             self.submission_persistence_error["path"] = str(path)
             logger.exception("Could not persist submission failures in %s: %s", path, self.submission_failures)
 
-    def finish(
-        self, *, save: bool, reason: str | None, wait: bool = True,
-        on_interrupt: Callable[[KeyboardInterrupt], None] | None = None,
-    ) -> RecordingCompletion | None:
-        """wait=False 仅跳过等待 writer；Sidecar、目录发布和删除均同步执行。
-
-        原期限内 writer 未就绪返回 None。最终结果和处置决定只提交一次。
-        """
+    def finish(self, *, save: bool, reason: str | None, wait: bool = True) -> RecordingCompletion | None:
+        """首次请求冻结处置决定和期限。非阻塞轮询只跳过等待，仍同步完成文件处置。"""
         if self.completion is not None:
             return self.completion
-        while True:
-            try:
-                with self._condition:
-                    if self.finish_request is None:
-                        counts = self.hand.crc_counts if self.initial_xhand_crc else {}
-                        delta = {key: counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
-                        deadline = time.monotonic() + RECORDER_STOP_TIMEOUT_S
-                        self.finish_request = _FinishRequest(save, reason, deadline, delta)
-                    request = self.finish_request
-                    self._condition.notify()
-                self._persist_submission_failures()
-                with self._condition:
-                    remaining = request.deadline - time.monotonic()
-                    if self.writer_pending and not wait and remaining > 0:
-                        return None
-                    timed_out = not self._condition.wait_for(lambda: not self.writer_pending, remaining)
-                break
-            except KeyboardInterrupt as exc:
-                if on_interrupt is None:
-                    raise
-                on_interrupt(exc)
+        request = self.finish_request
+        if request is None:
+            counts = self.hand.crc_counts if self.initial_xhand_crc else {}
+            delta = {key: counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
+            request = _FinishRequest(save, reason, time.monotonic() + RECORDER_STOP_TIMEOUT_S, delta)
+            with self._condition:
+                # writer 取得锁后才能读请求。先唤醒，避免中断重试时留下未通知的请求。
+                self._condition.notify()
+                self.finish_request = request
+        self._persist_submission_failures()
+        with self._condition:
+            remaining = request.deadline - time.monotonic()
+            if self.writer_pending and not wait and remaining > 0:
+                return None
+            timed_out = not self._condition.wait_for(lambda: not self.writer_pending, remaining)
 
         if timed_out:
             self._record_error("recording_stop_wait", TimeoutError("recording writer did not exit before the deadline"))
         elif self.error is None and self.staging_path is not None:
-            staging = self.staging_path
-            source = None
-            try:
-                if request.save and self.writer.frame_count > 0:
-                    destination = staging.with_name(staging.name.removeprefix(".tmp_"))
-                    source = staging.lstat()
-                    self.published_path = publish(staging, destination)
-                else:
-                    shutil.rmtree(staging)
-                self.staging_path = None
-            except BaseException as exc:  # noqa: BLE001 — 文件处置失败由会话收尾统一报告。
-                self._record_error("recording_disposition", exc)
-                # rename 可能已经生效，但中断先于返回值赋值。只认本段目录，不能误认同名目标。
-                if source is not None:
-                    with suppress(OSError):
-                        if os.path.samestat(source, destination.lstat()):
-                            self.published_path = destination
-                if self.published_path is not None or not os.path.lexists(staging):
-                    self.staging_path = None
+            self._dispose(self.staging_path, save=request.save)
 
         with self._condition:
             self.completion = RecordingCompletion(
@@ -329,6 +298,27 @@ class EpisodeRecorder:
                 tuple(self._secondary_errors),
             )
         return self.completion
+
+    def _dispose(self, staging: Path, *, save: bool):
+        """writer 已成功关闭。只发布非空段，处置异常留给会话报告。"""
+        source = None
+        try:
+            if save and self.writer.frame_count:
+                destination = staging.with_name(staging.name.removeprefix(".tmp_"))
+                source = staging.lstat()
+                self.published_path = publish(staging, destination)
+            else:
+                shutil.rmtree(staging)
+            self.staging_path = None
+        except BaseException as exc:  # noqa: BLE001 — 包括发布中断，统一上报给会话。
+            self._record_error("recording_disposition", exc)
+            # rename 可能已生效，但中断先于赋值。按 inode 认领，不能误认同名目标。
+            if source is not None:
+                with suppress(OSError):
+                    if os.path.samestat(source, destination.lstat()):
+                        self.published_path = destination
+            if self.published_path is not None or not os.path.lexists(staging):
+                self.staging_path = None
 
     def _write_episode(self, staging: Path, metadata, ready: threading.Event):
         try:

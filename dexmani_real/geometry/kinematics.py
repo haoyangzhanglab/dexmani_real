@@ -133,8 +133,9 @@ class HandFK:
 
         self.pin = pin
         self.model = pin.buildModelFromXML(kinematic_urdf("right_hand_link"))
-        # 输入是 SDK 顺序，按模型的 q 顺序取值。
-        self.sdk_to_urdf = np.argsort(sdk_q_indices(self.model, with_arm=False))
+        # FK 输入从 SDK 顺序转到模型顺序，雅可比列做反向排列。
+        self.sdk_q_indices = sdk_q_indices(self.model, with_arm=False)
+        self.sdk_to_urdf = np.argsort(self.sdk_q_indices)
         self.data = self.model.createData()
         self.fingertip_frame_ids = tuple(self.model.getFrameId(n) for n in XHAND_FINGERTIP_LINK_NAMES)
         if any(fid >= self.model.nframes for fid in self.fingertip_frame_ids):
@@ -153,6 +154,26 @@ class HandFK:
             )
             axes.append(jac[3:, joint.idx_v].copy())
         return np.array(origins), np.array(axes)
+
+    def positions(
+        self, qpos: np.ndarray, frame_ids: Sequence[int], *, with_jacobians: bool = False,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """手基座系下的点位置和可选位置雅可比。所有指节共用一次运动学计算。"""
+        pin, model, data = self.pin, self.model, self.data
+        q = qpos[self.sdk_to_urdf]
+        if with_jacobians:
+            pin.computeJointJacobians(model, data, q)
+        else:
+            pin.forwardKinematics(model, data, q)
+        pin.updateFramePlacements(model, data)
+        placements = data.oMf
+        points = np.array([placements[i].translation for i in frame_ids])
+        if not with_jacobians:
+            return points, None
+        jacobians = np.array([
+            pin.getFrameJacobian(model, data, i, pin.LOCAL_WORLD_ALIGNED)[:3] for i in frame_ids
+        ])
+        return points, jacobians[..., self.sdk_q_indices]
 
     def forward(
         self, qpos: np.ndarray, frame_ids: Sequence[int], *, out: np.ndarray | None = None,

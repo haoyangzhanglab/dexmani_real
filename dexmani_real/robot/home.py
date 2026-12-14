@@ -1,7 +1,6 @@
 """先回位 XHand，再对 xArm HOME 轨迹采样检查碰撞并执行。"""
 
 import logging
-import sys
 import time
 from collections.abc import Callable
 from math import ceil
@@ -167,23 +166,93 @@ def home_hand(robot, check) -> np.ndarray:
         time.sleep(0.005)
 
 
+def _home_arm(robot, model, hand_anchor, cancel_epoch, check):
+    """用同一手部姿态检查并执行机械臂轨迹，最后核实位置和速度。"""
+    cfg, hand_cfg = robot.arm_config, robot.hand_config
+    hand_enabled = hand_cfg.enabled
+    deadline = time.monotonic_ns() + int(ARM_HOME_TIMEOUT_S * 1e9)
+    published_hand_stamp = 0
+
+    def check_path():
+        nonlocal published_hand_stamp
+        check()
+        if time.monotonic_ns() >= deadline:
+            raise HomeTimeout("arm HOME budget exhausted")
+        if hand_enabled:
+            sample = _hand_sample(robot)
+            if robot.hand_feedback_pending:
+                raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
+            if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
+                raise FeedbackUnavailable("hand moved from the pose used for HOME collision checks")
+            stamp = int(sample["timestamp_ns"])
+            if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
+                robot.arm.publish_home_hand_stamp(stamp)
+                published_hand_stamp = stamp
+
+    check_path()
+    row = robot.arm.snapshot()[0]
+    q = arm_reference_from_feedback(
+        row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper
+    )
+    if not sample_is_fresh(
+        int(row["timestamp_ns"]), cfg.feedback_max_age_s, time.monotonic_ns()
+    ):
+        raise FeedbackUnavailable("HOME arm feedback stale")
+    if np.max(np.abs(row["qvel"])) > cfg.standstill_velocity_tolerance_rad_s:
+        raise OperationCancelled("arm moved after standstill")
+
+    home = np.asarray(cfg.home_qpos)
+    if np.max(np.abs(q - home)) <= HOME_POSITION_TOLERANCE_RAD:
+        reason = model.rejection(q, hand_anchor)
+        if reason:
+            raise HomePathRejected(reason)
+    else:
+        samples = _plan_home(cfg, q, row["qvel"], hand_anchor, model, check_path)
+
+        def execution_service():
+            # 取消收尾时只服务反馈和设备故障。
+            if robot.motion.stop_signal.is_set():
+                robot.service_feedback()
+            else:
+                check_path()
+
+        robot.arm.home(
+            cancel_epoch,
+            samples=samples,
+            hand_max_age_s=hand_cfg.feedback_max_age_s if hand_enabled else None,
+            service=execution_service,
+            deadline_ns=deadline,
+        )
+    check_path()
+    current = robot.arm.snapshot()[0]
+    check()
+    now_ns = time.monotonic_ns()
+    if now_ns >= deadline:
+        raise HomeTimeout("arm HOME feedback exceeded deadline")
+    if (
+        not sample_is_fresh(
+            int(current["timestamp_ns"]),
+            cfg.feedback_max_age_s,
+            now_ns,
+        )
+        or np.max(np.abs(current["qpos"] - home)) > HOME_POSITION_TOLERANCE_RAD
+        or np.max(np.abs(current["qvel"])) > cfg.standstill_velocity_tolerance_rad_s
+    ):
+        raise FeedbackUnavailable("arm HOME position/standstill not confirmed")
+
+
 def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
     """先确认初始停稳，回位期间轮询运动授权，退出时确认最终停止。"""
 
-    def cancelled():
-        return robot.operation_cancelled(cancel_epoch, poll_operator)
-
     def check():
-        if cancelled():
+        if robot.operation_cancelled(cancel_epoch, poll_operator):
             raise OperationCancelled("HOME cancelled")
-
-    cfg, hand_cfg = robot.arm_config, robot.hand_config
-    hand_enabled = hand_cfg.enabled
 
     try:
         robot.stop(before_home=True)
     except Exception as exc:
         raise RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
+    fatal = False
     try:
         check()
         if robot.home_collision_model is None:
@@ -195,92 +264,20 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
             robot.home_collision_model = CollisionModel(
                 static_boxes=environment.static_boxes,
                 table_plane=table_plane,
-                margin_m=cfg.homing.collision_margin_m,
+                margin_m=robot.arm_config.homing.collision_margin_m,
             )
-        model = robot.home_collision_model
-
-        hand_anchor = home_hand(robot, check) if hand_enabled else robot.hand_home_qpos
-        deadline = time.monotonic_ns() + int(ARM_HOME_TIMEOUT_S * 1e9)
-        published_hand_stamp = 0
-
-        def check_path():
-            nonlocal published_hand_stamp
-            check()
-            if time.monotonic_ns() >= deadline:
-                raise HomeTimeout("arm HOME budget exhausted")
-            if hand_enabled:
-                sample = _hand_sample(robot)
-                if robot.hand_feedback_pending:
-                    raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
-                if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
-                    raise FeedbackUnavailable("hand moved from the pose used for HOME collision checks")
-                stamp = int(sample["timestamp_ns"])
-                if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
-                    robot.arm.publish_home_hand_stamp(stamp)
-                    published_hand_stamp = stamp
-
-        check_path()
-        row = robot.arm.snapshot()[0]
-        q = arm_reference_from_feedback(
-            row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper
-        )
-        if not sample_is_fresh(
-            int(row["timestamp_ns"]), cfg.feedback_max_age_s, time.monotonic_ns()
-        ):
-            raise FeedbackUnavailable("HOME arm feedback stale")
-        if np.max(np.abs(row["qvel"])) > cfg.standstill_velocity_tolerance_rad_s:
-            raise OperationCancelled("arm moved after standstill")
-
-        home = np.asarray(cfg.home_qpos)
-        if np.max(np.abs(q - home)) <= HOME_POSITION_TOLERANCE_RAD:
-            reason = model.rejection(q, hand_anchor)
-            if reason:
-                raise HomePathRejected(reason)
-        else:
-            samples = _plan_home(cfg, q, row["qvel"], hand_anchor, model, check_path)
-
-            def execution_service():
-                # 取消收尾时只服务反馈和设备故障。
-                if robot.motion.stop_signal.is_set():
-                    robot.service_feedback()
-                else:
-                    check_path()
-
-            robot.arm.home(
-                cancel_epoch,
-                samples=samples,
-                hand_max_age_s=hand_cfg.feedback_max_age_s if hand_enabled else None,
-                service=execution_service,
-                abort=cancelled,
-                deadline_ns=deadline,
-            )
-        check_path()
-        current = robot.arm.snapshot()[0]
-        check()
-        now_ns = time.monotonic_ns()
-        if now_ns >= deadline:
-            raise HomeTimeout("arm HOME feedback exceeded deadline")
-        if (
-            not sample_is_fresh(
-                int(current["timestamp_ns"]),
-                cfg.feedback_max_age_s,
-                now_ns,
-            )
-            or np.max(np.abs(current["qpos"] - home)) > HOME_POSITION_TOLERANCE_RAD
-            or np.max(np.abs(current["qvel"])) > cfg.standstill_velocity_tolerance_rad_s
-        ):
-            raise FeedbackUnavailable("arm HOME position/standstill not confirmed")
-    except KeyboardInterrupt:
-        robot.motion.request_emergency_stop()
+        hand_anchor = home_hand(robot, check) if robot.hand_config.enabled else robot.hand_home_qpos
+        _home_arm(robot, robot.home_collision_model, hand_anchor, cancel_epoch, check)
+    except BaseException as exc:
+        fatal = not isinstance(exc, (OperationCancelled, HomeConfigurationError, HomePathRejected))
+        if isinstance(exc, KeyboardInterrupt):
+            robot.motion.request_emergency_stop()
         raise
     finally:
-        failure = sys.exc_info()[1]
         try:
             robot.stop()
         except Exception as exc:
-            # 可恢复的 HOME 失败仅在确认停止后才交回控制循环。
-            if failure is None or isinstance(
-                failure, (OperationCancelled, HomeConfigurationError, HomePathRejected),
-            ):
+            # 仅在本次操作已有不可恢复的错误时保留原异常。
+            if not fatal:
                 raise RobotError(f"HOME stop could not be confirmed: {exc}") from exc
             logger.exception("HOME stop also failed")

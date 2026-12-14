@@ -13,6 +13,7 @@ from dexmani_real.robot.model import XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 
 if TYPE_CHECKING:
     from dexmani_real.config.real import RealConfig
+    from dexmani_real.robot.model import RobotState
 
 
 @dataclass
@@ -20,6 +21,13 @@ class Trajectory:
     control_hz: float
     targets: np.ndarray  # 每行一次完整提交，臂关节在前，手关节在后。
     raw_start_row: int
+
+    def check_start(self, state: RobotState) -> None:
+        """回放入口已要求启用 XHand，执行前对照两台设备的新鲜实测状态。"""
+        assert state.hand is not None
+        initial = np.concatenate((state.arm["qpos"][0], state.hand["qpos"][0]))
+        if np.any(np.abs(initial - self.targets[0]) > np.deg2rad(10)):
+            raise ValueError("start differs by more than 10 degrees; position the robot before replay")
 
 
 def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: int | None = None) -> Trajectory:

@@ -11,23 +11,23 @@ import numpy as np
 
 from dexmani_real.data.raw import (
     ACTION_SEMANTICS,
+    JOINT_NAMES,
     RGB_TIME_BASE,
     ROBOT_DATASET_SPECS,
+    TACTILE_DATASETS,
     TACTILE_FINGER_ORDER,
     TIMING_ROW_DTYPE,
     VR_DATASET_SPECS,
     rgb_pts,
     termination_reason,
 )
-from dexmani_real.robot.model import (
-    XARM7_JOINT_NAMES,
-    XHAND_SDK_JOINT_NAMES,
-    XHAND_TACTILE_SCALE_DIVISOR,
-)
+from dexmani_real.robot.model import XHAND_TACTILE_SCALE_DIVISOR
+from dexmani_real.robot.xhand.feedback import tactile_validity
 
 
 class RawWriter:
-    def __init__(self, *, control_hz):
+    def __init__(self, *, control_hz, tactile_max_age_s):
+        self.tactile_max_age_s = tactile_max_age_s
         self.control_hz = float(control_hz)
         self.files = ExitStack()
         self.first_control_ns = None
@@ -48,8 +48,7 @@ class RawWriter:
             control_hz=self.control_hz,
             **ACTION_SEMANTICS,
             joint_units="rad",
-            arm_joint_names=json.dumps(XARM7_JOINT_NAMES),
-            hand_joint_names=json.dumps(XHAND_SDK_JOINT_NAMES),
+            **{f"{device}_joint_names": json.dumps(names) for device, names in JOINT_NAMES.items()},
             hand_tactile_finger_order=TACTILE_FINGER_ORDER,
             hand_tactile_scale_divisor=XHAND_TACTILE_SCALE_DIVISOR,
         )
@@ -115,8 +114,13 @@ class RawWriter:
         arrays, i = self.arrays, self.buffered
         arrays["arm_qpos"][i] = arm["qpos"]
         arrays["hand_qpos"][i] = hand["qpos"]
-        arrays["hand_contact"][i] = hand["tactile_aggregate"]
-        arrays["hand_tactile_force"][i] = hand["tactile_dense"]
+        # 只在独占的写入缓冲裁掉失效指尖，排队和编码耗时不计入来源年龄。
+        tactile_times = []
+        for channel, name in TACTILE_DATASETS.items():
+            valid = tactile_validity(row.hand, channel, max_age_s=self.tactile_max_age_s, now_ns=row.observation_timestamp_ns)
+            arrays[name][i] = hand[f"tactile_{channel}"]
+            arrays[name][i, ~valid] = np.nan
+            tactile_times.append(hand[f"tactile_{channel}_timestamp_ns"].min() if valid.all() else 0)
         if submitted_command is None:
             arrays["action_arm_joint_target"][i] = arrays["action_hand_joint_target"][i] = np.nan
         else:
@@ -127,7 +131,7 @@ class RawWriter:
         arrays["depth"][i] = camera["depth"]
         arrays["timing/rows"][i] = (
             row.observation_timestamp_ns, row.control_timestamp_ns, arm["timestamp_ns"], hand["timestamp_ns"],
-            hand["tactile_aggregate_timestamp_ns"].min(), hand["tactile_dense_timestamp_ns"].min(),
+            *tactile_times,
             camera["timestamp_ns"], camera["ring_sequence"], *action_timing,
         )
         if self.first_control_ns is None:
