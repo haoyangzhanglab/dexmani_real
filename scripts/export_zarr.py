@@ -1,8 +1,4 @@
-"""
-将 Raw episode 导出为 Canonical Zarr。
-python scripts/export_zarr.py episodes/pick_place_toy
-python scripts/export_zarr.py episodes/pick_place_toy --fields point_cloud action_ee joint_state
-"""
+"""按连续段导出 Zarr。输入损坏时跳过整条 Raw，继续处理其余示教。"""
 
 import argparse
 import os
@@ -10,7 +6,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dexmani_real.config.real import load_config
-from dexmani_real.data.export import FIELD_INPUTS, export_zarr
+from dexmani_real.data.export import export_zarr
+from dexmani_real.perception.features import FEATURE_FIELDS
 from dexmani_real.utils.log import configure_logging
 
 
@@ -24,32 +21,19 @@ def default_output_path(input_root: Path) -> Path:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="按连续段导出 Zarr。输入损坏时跳过整条 Raw，继续处理其余示教。")
-    parser.add_argument("input_root", type=Path, help="包含 episode_* 的任务目录或单条 Raw 目录。")
-    parser.add_argument(
-        "--output",
-        type=Path,
-        help="新输出路径，默认 datasets/<任务目录名>.zarr，单条 Raw 取父目录名。task_name 来自 Raw。",
-    )
-    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description=__doc__)
+    add = parser.add_argument
+    add("input_root", type=Path, help="包含 episode_* 的任务目录或单条 Raw 目录。")
+    add("--output", type=Path, help="默认 datasets/<任务目录名>.zarr，单条 Raw 取父目录名")
+    add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
+    add(
         "--fields",
         nargs="+",
-        choices=FIELD_INPUTS,
+        choices=FEATURE_FIELDS,
         metavar="FIELD",
-        help=(
-            f"可选字段包括 {', '.join(FIELD_INPUTS)}。 默认全部导出，任一所选 Raw 缺少 hoi.h5 时"
-            "默认跳过 object_pointcloud。 动作要求段首有完整提交，段内沿用最近目标。"
-            "关节状态与正向运动学使用实测关节角。 RGB 与深度使用固定内参的针孔图像。"
-        ),
+        help=f"可选 {', '.join(FEATURE_FIELDS)}。默认全选。任一 Raw 缺少 hoi.h5 时默认跳过 object_pointcloud。",
     )
-    parser.add_argument(
-        "--exclude",
-        action="append",
-        default=[],
-        metavar="EPISODE",
-        help="按目录名排除整条示教，可重复指定。名称不存在时报错。",
-    )
+    add("--exclude", action="append", default=[], metavar="EPISODE", help="按目录名排除示教，可重复指定")
     args = parser.parse_args(argv)
     configure_logging()
     output_path = args.output or default_output_path(args.input_root)

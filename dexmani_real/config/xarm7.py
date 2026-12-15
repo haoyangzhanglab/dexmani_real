@@ -6,12 +6,7 @@ from math import inf, pi, radians
 import numpy as np
 
 from dexmani_real.config import require_positive
-from dexmani_real.geometry.robot_model import (
-    XARM7_HARD_LOWER,
-    XARM7_HARD_UPPER,
-    validate_arm_target,
-    validate_joint_limits,
-)
+from dexmani_real.geometry import robot_model
 from dexmani_real.utils.timing import sampling_clock_ns
 
 
@@ -30,8 +25,8 @@ class ArmConfig:
 
     # J1–J7，位置和关节范围均使用 rad；运行范围只能在本设备有效限位内收窄。
     home_qpos: tuple[float, ...] = (0.0, 0.041888, 0.001745, 0.417134, -3.138102, 1.195551, 0.0)
-    joint_limit_lower: tuple[float, ...] = XARM7_HARD_LOWER
-    joint_limit_upper: tuple[float, ...] = XARM7_HARD_UPPER
+    joint_limit_lower: tuple[float, ...] = robot_model.XARM7_HARD_LOWER
+    joint_limit_upper: tuple[float, ...] = robot_model.XARM7_HARD_UPPER
 
     max_joint_velocity_deg_per_s: float = 180.0
     max_joint_acceleration_deg_per_s2: float = 1100.0
@@ -69,8 +64,10 @@ class ArmConfig:
         return bool(np.max(np.abs(qvel)) <= self.standstill_velocity_tolerance_rad_s)
 
     def validate(self) -> None:
-        validate_joint_limits(
-            "arm joint limits", (self.joint_limit_lower, self.joint_limit_upper), (XARM7_HARD_LOWER, XARM7_HARD_UPPER)
+        robot_model.validate_joint_limits(
+            "arm joint limits",
+            (self.joint_limit_lower, self.joint_limit_upper),
+            (robot_model.XARM7_HARD_LOWER, robot_model.XARM7_HARD_UPPER),
         )
         if not isinstance(self.ip, str) or not self.ip.strip():
             raise ValueError("arm ip must be non-empty")
@@ -100,4 +97,4 @@ class ArmConfig:
         if not 0.0001 <= radians(self.homing.max_speed_deg_s) < inf:
             raise ValueError("homing.max_speed_deg_s must convert to at least 0.0001 rad/s")
         require_positive(self.homing, "collision_margin_m")
-        validate_arm_target(self.home_qpos, self.joint_limit_lower, self.joint_limit_upper)
+        robot_model.validate_arm_target(self.home_qpos, self.joint_limit_lower, self.joint_limit_upper)

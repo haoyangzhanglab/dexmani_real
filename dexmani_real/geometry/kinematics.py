@@ -1,5 +1,6 @@
 """xArm 基座系的机械臂 FK，以及手基座系的 XHand link FK。"""
 
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 
 import numpy as np
@@ -7,29 +8,28 @@ import numpy as np
 from dexmani_real.geometry import robot_model
 
 
-def _hand_joint_frames(model, links):
-    """逐连杆比较父节点下的零位和运动轴，包括决定指尖位置的固定关节。"""
+def xhand_urdf() -> ET.Element:
+    """手部 FK 和表面点模板共用同一子树，掌根不包含安装变换。"""
+    root = ET.parse(robot_model.XARM7_XHAND_RIGHT_URDF_PATH).getroot()
+    links = [link for link in root.findall("link") if link.attrib["name"].startswith("right_hand_")]
+    names = {link.attrib["name"] for link in links}
+    joints = [
+        joint for joint in root.findall("joint") for parent in joint.findall("parent") if parent.attrib["link"] in names
+    ]
+    root[:] = links + joints
+    return root
+
+
+def load_xhand_model(*, with_arm: bool):
+    """碰撞与重定向共用组合 URDF，返回模型及 SDK 顺序的 q 索引。"""
     import pinocchio as pin
 
-    data = model.createData()
-    pin.computeJointJacobians(model, data, pin.neutral(model))
-    for name in links:
-        body = model.getFrameId(name, pin.BODY)
-        if body >= model.nframes:
-            raise ValueError(f"missing XHand link: {name}")
-        joint = model.frames[model.frames[body].previousFrame]
-        parent = model.frames[joint.previousFrame]
-        if joint.type == pin.JOINT:
-            idx = joint.parent
-            placement = model.jointPlacements[idx]
-            axis = pin.getJointJacobian(model, data, idx, pin.LOCAL)[:, model.joints[idx].idx_v]
-        else:
-            placement, axis = joint.placement, np.zeros(6)
-        yield (parent.name, joint.name), parent.placement.inverse() * placement, axis
-
-
-def _sdk_q_indices(model, names) -> np.ndarray:
-    """实际加载的 Pinocchio 模型中，各 SDK 关节在 q 中的位置。"""
+    names = robot_model.XHAND_SDK_JOINT_NAMES
+    if with_arm:
+        model = pin.buildModelFromUrdf(str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH))
+        names = robot_model.XARM7_JOINT_NAMES + names
+    else:
+        model = pin.buildModelFromXML(ET.tostring(xhand_urdf(), encoding="unicode"))
     if model.nq != len(names) or model.nv != len(names) or set(model.names[1:]) != set(names):
         raise ValueError("loaded model joints do not match the SDK joint names and dimensions")
     indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
@@ -39,28 +39,7 @@ def _sdk_q_indices(model, names) -> np.ndarray:
         and np.array_equal(model.upperPositionLimit[hand], robot_model.XHAND_RATED_QPOS_MAX_RAD)
     ):
         raise ValueError("loaded XHand model limits differ from rated SDK limits")
-    return indices
-
-
-def load_xhand_model(*, with_arm: bool):
-    """重定向用独立手模型，碰撞用组合模型。核对 SDK 顺序、关节轴和安装位置。"""
-    import pinocchio as pin
-
-    robot = pin.buildModelFromUrdf(str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH))
-    hand = pin.buildModelFromUrdf(str(robot_model.XHAND_RIGHT_URDF_PATH))
-    robot_indices = _sdk_q_indices(robot, robot_model.XARM7_JOINT_NAMES + robot_model.XHAND_SDK_JOINT_NAMES)
-    hand_indices = _sdk_q_indices(hand, robot_model.XHAND_SDK_JOINT_NAMES)
-    links = [f.name for f in hand.frames if f.type == pin.BODY and f.name != "right_hand_link"]
-    for name, (parent, origin, axis), (ref_parent, ref_origin, ref_axis) in zip(
-        links, _hand_joint_frames(robot, links), _hand_joint_frames(hand, links), strict=True
-    ):
-        if (
-            parent != ref_parent
-            or not origin.isApprox(ref_origin, 1e-9)
-            or not np.allclose(axis, ref_axis, rtol=0, atol=1e-9)
-        ):
-            raise ValueError(f"{name}: joint frame or motion axis differs from standalone XHand URDF")
-    return (robot, robot_indices) if with_arm else (hand, hand_indices)
+    return model, indices
 
 
 class ArmFK:
@@ -92,6 +71,10 @@ class ArmFK:
         self.pin.forwardKinematics(self.model, self.data, np.asarray(qpos, dtype=np.float64))
         pose = self.pin.updateFramePlacement(self.model, self.data, self.eef_frame_id)
         return pose.homogeneous
+
+    def forward_batch(self, qpos: np.ndarray) -> np.ndarray:
+        """一段臂关节轨迹的末端变换，形状 [T, 4, 4]，空轨迹保留矩阵形状。"""
+        return np.array([self.forward(q) for q in qpos]).reshape(-1, 4, 4)
 
 
 class HandFK:
@@ -133,18 +116,10 @@ class HandFK:
         points = np.array([self.translations[i] for i in frame_ids])
         if not with_jacobians:
             return points, None
-        jacobians = np.array([pin.getFrameJacobian(model, data, i, pin.LOCAL_WORLD_ALIGNED)[:3] for i in frame_ids])
-        return points, jacobians[..., self.sdk_q_indices]
+        jacobians = np.array([pin.getFrameJacobian(model, data, i, pin.LOCAL_WORLD_ALIGNED) for i in frame_ids])
+        return points, jacobians[:, :3, self.sdk_q_indices]
 
     def forward(self, qpos: np.ndarray, frame_ids: Sequence[int]) -> np.ndarray:
         """返回选定连杆在手基座系下的齐次变换，关节按 SDK 顺序排列。"""
         self.pin.framesForwardKinematics(self.model, self.data, qpos[self.sdk_to_urdf])
         return np.array([self.frames[i].homogeneous for i in frame_ids])
-
-
-def eef_poses(arm_qpos: np.ndarray, *, arm_fk: ArmFK) -> np.ndarray:
-    """用调用方拥有的 FK 返回 float64[T,4,4] 基座系 EEF 变换。"""
-    poses = np.empty((len(arm_qpos), 4, 4), dtype=np.float64)
-    for index, qpos in enumerate(arm_qpos):
-        poses[index] = arm_fk.forward(qpos)
-    return poses

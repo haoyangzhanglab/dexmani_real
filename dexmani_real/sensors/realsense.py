@@ -35,12 +35,10 @@ class CameraFrame:
 
 
 class RealSenseCamera:
-    def __init__(self, config: CameraConfig, *, depth_enabled: bool = True, auto_exposure_priority: float | None = 0.0):
-        if auto_exposure_priority is not None and not 0 <= auto_exposure_priority <= 1:
-            raise ValueError("auto_exposure_priority must be in [0, 1] or None")
+    def __init__(self, config: CameraConfig, *, depth_enabled: bool = True, prioritize_fps: bool = True):
         self.config = config
         self.depth_enabled = depth_enabled
-        self.auto_exposure_priority = auto_exposure_priority
+        self.prioritize_fps = prioritize_fps
         self.depth_scale_m: float | None = None
         self.active_serial: str
         self.pipeline: rs.pipeline | None = None
@@ -58,6 +56,37 @@ class RealSenseCamera:
         if self.pipeline is not None:
             raise RuntimeError("RealSense is already connected")
         context = rs.context()
+        config = self._stream_config(context)
+        # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
+        self.pending_frame = self.callback_error = None
+        self.last_identity = ()
+        self.received_ns = [time.monotonic_ns()] * len(self.received_ns)
+        self.pipeline = rs.pipeline(context)
+        completed = False
+        try:
+            profile = self.pipeline.start(config, self.receive_frame)
+            device = profile.get_device()
+            if self.depth_enabled:
+                self._configure_depth(device)
+            self._configure_color(profile, device)
+            for _ in range(WARMUP_FRAMES):
+                self.read()
+            yield self
+            completed = True
+        finally:
+            # stop 等待在途回调退出，不能持有回调也要取得的 condition。
+            try:
+                self.pipeline.stop()
+            except Exception:
+                if completed:
+                    raise
+                logger.exception("RealSense shutdown also failed")
+            else:
+                self.pipeline = self.pending_frame = None
+
+    def _stream_config(self, context):
+        import pyrealsense2 as rs
+
         devices = list(context.query_devices())
         if self.config.serial is None:
             if len(devices) != 1:
@@ -77,51 +106,23 @@ class RealSenseCamera:
             streams.append((rs.stream.depth, rs.format.z16))
         for stream, pixel_format in streams:
             config.enable_stream(stream, self.config.width, self.config.height, pixel_format, self.config.fps)
+        return config
 
-        # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
-        self.pending_frame = self.callback_error = None
-        self.last_identity = ()
-        self.received_ns = [time.monotonic_ns()] * len(streams)
-        self.pipeline = rs.pipeline(context)
-        completed = False
-        try:
-            profile = self.pipeline.start(config, self.receive_frame)
-            device = profile.get_device()
-            if self.depth_enabled:
-                self._configure_depth(device)
-            if self.auto_exposure_priority is not None:
-                color_sensor = device.first_color_sensor()
-                option = rs.option.auto_exposure_priority
-                if color_sensor.supports(option):
-                    color_sensor.set_option(option, self.auto_exposure_priority)
+    def _configure_color(self, profile, device):
+        import pyrealsense2 as rs
 
-            color = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-            self.color_intrinsics = CameraIntrinsics(
-                width=color.width,
-                height=color.height,
-                fx=color.fx,
-                fy=color.fy,
-                ppx=color.ppx,
-                ppy=color.ppy,
-                distortion_model=str(color.model),
-                distortion_coeffs=tuple(color.coeffs),
-            )
-            if (color.height, color.width) != self.config.image_shape:
-                raise ValueError("RealSense color profile differs from the configured image shape")
-            for _ in range(WARMUP_FRAMES):
-                self.read()
-            yield self
-            completed = True
-        finally:
-            # stop 等待在途回调退出，不能持有回调也要取得的 condition。
-            try:
-                self.pipeline.stop()
-            except Exception:
-                if completed:
-                    raise
-                logger.exception("RealSense shutdown also failed")
-            else:
-                self.pipeline = self.pending_frame = None
+        if self.prioritize_fps:
+            color_sensor = device.first_color_sensor()
+            option = rs.option.auto_exposure_priority
+            if color_sensor.supports(option):
+                color_sensor.set_option(option, 0.0)
+
+        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
+        self.color_intrinsics = CameraIntrinsics(
+            intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy, str(intr.model), tuple(intr.coeffs)
+        )
+        if (intr.height, intr.width) != self.config.image_shape:
+            raise ValueError("RealSense color profile differs from the configured image shape")
 
     def _configure_depth(self, device):
         import pyrealsense2 as rs
@@ -196,7 +197,7 @@ class RealSenseCamera:
                 return None
 
         bgr = np.asarray(frames.get_color_frame().get_data())
-        shape = (self.color_intrinsics.height, self.color_intrinsics.width)
+        shape = self.config.image_shape
         if bgr.dtype != np.uint8 or bgr.shape != (*shape, 3):
             raise ValueError("camera color must be uint8 [H,W,3] matching color intrinsics")
         depth = None
@@ -230,7 +231,5 @@ def run_camera(shared, config: CameraConfig, metadata):
             frame = camera.read()
             if frame is None:
                 continue
-            values = {"timestamp_ns": frame.timestamp_ns, "rgb": frame.rgb}
-            if frame.depth is not None:
-                values["depth"] = frame.depth
-            shared.camera_ring.write(**values)
+            depth = {} if frame.depth is None else {"depth": frame.depth}
+            shared.camera_ring.write(timestamp_ns=frame.timestamp_ns, rgb=frame.rgb, **depth)

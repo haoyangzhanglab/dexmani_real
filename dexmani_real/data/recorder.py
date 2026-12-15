@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from dexmani_real.geometry.camera import CameraSnapshot
     from dexmani_real.robot.commands import CommandSubmission, RobotCommand
     from dexmani_real.robot.xhand.process import XHandProcess
-    from dexmani_real.runtime.observation import Observation
+    from dexmani_real.sensors.observation import Observation
 
 CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 
@@ -56,45 +56,6 @@ def _reserve_episode(directory: Path, index: int | None) -> Path:
         if index is not None:
             raise FileExistsError(f"explicit episode name already exists: {directory / episode}")
         suffix += 1
-
-
-def format_recording_result(raw: dict | None) -> tuple[int, str]:
-    """展示 Recorder 的观察结果；不判断设备停止或是否允许开始新段。"""
-    if raw is None:
-        return logging.INFO, "Raw：未启用或尚未开始录制。"
-    status = raw["status"]
-    level, description = {
-        "published": (logging.INFO, "Raw 保存成功，已发布"),
-        "failed": (logging.ERROR, "Raw 录制失败，未发布有效 Episode"),
-        "not_published": (logging.INFO, "Raw 未发布"),
-        "pending": (logging.WARNING, "仍在收尾，尚无最终录制结果"),
-    }[status]
-    truncated = raw["recording_truncated_reason"]
-    if status == "published":
-        if raw["error"] is not None:
-            level, description = logging.ERROR, "Raw 已发布，收尾发生异常"
-        elif truncated is not None:
-            level, description = logging.WARNING, "部分数据已保存，录制发生截断"
-    if raw["submission_persistence_error"] is not None:
-        level = logging.ERROR
-
-    crc = raw["xhand_crc_counts"]
-    lines = [
-        f"Raw：{status}（{description}）。",
-        f"Recorded rows{' (当前)' if status == 'pending' else ''}: {raw['row_count']}",
-    ]
-    for label, value in (
-        ("Path: ", raw["path"]),
-        ("录制截断原因：", truncated),
-        ("录制错误：", raw["error"]),
-        ("XHand CRC: ", crc if any(crc.values()) else None),
-        ("Staging：", raw["staging_path"]),
-        ("Submission failures: ", raw["submission_failure_path"]),
-        ("Submission failure record: ", raw["submission_persistence_error"]),
-    ):
-        if value is not None:
-            lines.append(f"{label}{value}")
-    return level, "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -151,19 +112,16 @@ class EpisodeRecorder:
             raise error
 
     def mark_gap(self):
-        if not self.pending_segment_start:
-            self.pending_segment_start = True
-            logger.info("录制间断；下一行开始新的连续区间。")
+        self.pending_segment_start = True
 
     def result(self):
         """返回已缓存的终态，或未处置文件时的观测快照。"""
         if self.completion is not None:
             return self.completion.raw
-        error = self.error
-        pending = self.writer_pending or (self.staging_path is not None and error is None)
-        return self._snapshot(error, pending=pending)
+        return self._snapshot(pending=self.writer_pending or (self.staging_path is not None and self.error is None))
 
-    def _snapshot(self, error, *, pending=False):
+    def _snapshot(self, *, pending=False):
+        error = self.error
         # 超时是最终失败，即使后台 writer 仍未退出。
         if self.published_path is not None:
             status = "published"
@@ -198,26 +156,21 @@ class EpisodeRecorder:
         try:
             self.collection_source = collection_source
             self.initial_xhand_crc = self.hand.crc_counts
+            parameters = {
+                **effective_parameters,
+                "tactile_reset": self.hand.tactile_reset_metadata,
+                "tactile_calibration": self.hand.tactile_calibration_metadata,
+            }
             metadata = {
                 **camera_metadata(camera_snapshot),
                 "task_label": task_label,
                 "collection_source": collection_source,
-                "effective_parameters": json.dumps(
-                    {
-                        **effective_parameters,
-                        "tactile_reset": self.hand.tactile_reset_metadata,
-                        "tactile_calibration": self.hand.tactile_calibration_metadata,
-                    },
-                    allow_nan=False,
-                ),
+                "effective_parameters": json.dumps(parameters, allow_nan=False),
             }
             self.staging_path = _reserve_episode(self.data_dir, episode_index)
             ready = threading.Event()
             thread = threading.Thread(
-                target=self._write_episode,
-                args=(self.staging_path, metadata, ready),
-                name="episode-writer",
-                daemon=False,
+                target=self._write_episode, args=(metadata, ready), name="episode-writer", daemon=False
             )
             self.writer_pending = True
             thread.start()
@@ -297,9 +250,8 @@ class EpisodeRecorder:
             self._dispose(self.staging_path, save=request.save)
 
         with self._condition:
-            error = self.error
             self.completion = RecordingCompletion(
-                request.save, request.reason, self._snapshot(error), error, timed_out, tuple(self._errors[1:])
+                request.save, request.reason, self._snapshot(), self.error, timed_out, tuple(self._errors[1:])
             )
         return self.completion
 
@@ -324,9 +276,10 @@ class EpisodeRecorder:
             if self.published_path is not None or not os.path.lexists(staging):
                 self.staging_path = None
 
-    def _write_episode(self, staging: Path, metadata, ready: threading.Event):
+    def _write_episode(self, metadata, ready: threading.Event):
         try:
-            self.writer.open(staging, metadata)
+            assert self.staging_path is not None
+            self.writer.open(self.staging_path, metadata)
             ready.set()
             while True:
                 with self._condition:

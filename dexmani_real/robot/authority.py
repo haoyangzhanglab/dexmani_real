@@ -30,6 +30,10 @@ class MotionAuthority:
         """操作未被取消或退出；准备阶段允许 stop 置位，提交时仍须单独检查。"""
         return self.cancel_epoch == epoch and self.accepts_operations
 
+    def streaming_allowed(self, epoch: int) -> bool:
+        """与准备和回位不同，流式控制还要求停止信号已解除。"""
+        return self.operation_current(epoch) and not self.stop_signal.is_set()
+
     def poll_termination(self) -> bool:
         """在正常服务点接纳一次外部退出请求，和操作员退出使用同一取消机制。"""
         if self.termination_requested is None or not self.termination_requested() or not self.accepts_operations:
@@ -61,6 +65,15 @@ class MotionAuthority:
         if isinstance(exc, KeyboardInterrupt):
             self.request_emergency_stop()
         errors.append((stage, exc))
+
+    @contextmanager
+    def stop_on_error(self) -> Iterator[None]:
+        """反馈或提交中断时立即通知设备停止，原异常由调用方处理。"""
+        try:
+            yield
+        except BaseException:
+            self.stop_signal.set()
+            raise
 
     @contextmanager
     def cleanup_stage(self, errors: list[tuple[str, BaseException]], stage: str) -> Iterator[None]:

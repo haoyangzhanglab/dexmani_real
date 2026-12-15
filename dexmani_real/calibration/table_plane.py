@@ -1,12 +1,21 @@
 """基座系桌面标定。RANSAC 选内点，最小二乘拟合，结果同时用于 HOME 和场景点云。"""
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 
+from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
+from dexmani_real.perception.pointcloud import filter_depth
 from dexmani_real.utils.io import write_json
+
+INLIER_DISTANCE_M = 0.006
+MAX_TILT_DEG = 20.0
+MIN_INLIER_POINTS = 1000
+MIN_INLIER_RATIO = 0.20
+MAX_POINTS_PER_FRAME = 30_000
 
 
 @dataclass(frozen=True)
@@ -31,25 +40,11 @@ def _least_squares_plane(points: np.ndarray) -> tuple[np.ndarray, float]:
     return normal, -float(normal @ center)
 
 
-def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
-    distance_threshold_m, max_tilt_deg = 0.006, 20.0
-    min_inlier_points, min_inlier_ratio = 1000, 0.20
-    max_evaluated_points = 60_000
-    points = np.asarray(points_base, dtype=np.float64)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise ValueError("points_base must have shape [N,3]")
-    points = points[np.all(np.isfinite(points), axis=1)]
-    if len(points) < min_inlier_points:
-        raise ValueError("not enough finite points for table calibration")
-
-    rng = np.random.default_rng(0)
-    if len(points) > max_evaluated_points:
-        points = points[rng.choice(len(points), size=max_evaluated_points, replace=False)]
-
+def _ransac_inliers(points: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     # 每组独立无放回抽样，保留固定种子的候选顺序。批量求法向，逐平面打分以限制内存。
     triples = [rng.choice(len(points), 3, replace=False) for _ in range(500)]
     a, b, c = points[triples].transpose(1, 0, 2)
-    min_normal_z = np.cos(np.deg2rad(max_tilt_deg))
+    min_normal_z = np.cos(np.deg2rad(MAX_TILT_DEG))
     best_mask: np.ndarray | None = None
     best_score = (0, -np.inf)
     for origin, normal in zip(a, np.cross(b - a, c - a), strict=True):
@@ -58,32 +53,48 @@ def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
             continue
         normal /= norm
         residual = np.abs(points @ normal - normal @ origin)
-        inlier = residual <= distance_threshold_m
+        inlier = residual <= INLIER_DISTANCE_M
         count = int(np.count_nonzero(inlier))
         # 优先内点数，平局时选择平均误差较小的模型。
-        if count >= max(min_inlier_points, best_score[0]):
+        if count >= max(MIN_INLIER_POINTS, best_score[0]):
             score = count, -float(np.mean(residual[inlier]))
             if score > best_score:
                 best_score, best_mask = score, inlier
 
     if best_mask is None:
         raise ValueError("no table plane met the minimum inlier count")
-    if best_score[0] / len(points) < min_inlier_ratio:
+    if best_score[0] / len(points) < MIN_INLIER_RATIO:
         raise ValueError("dominant horizontal plane has insufficient support")
+    return best_mask
 
-    inlier = best_mask
+
+def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
+    """在基座系 XYZ 点上选取主平面，再用内点迭代拟合并检查倾角。"""
+    max_evaluated_points = 60_000
+    points = np.asarray(points_base, dtype=np.float64)
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError("points_base must have shape [N,3]")
+    points = points[np.all(np.isfinite(points), axis=1)]
+    if len(points) < MIN_INLIER_POINTS:
+        raise ValueError("not enough finite points for table calibration")
+
+    rng = np.random.default_rng(0)
+    if len(points) > max_evaluated_points:
+        points = points[rng.choice(len(points), size=max_evaluated_points, replace=False)]
+
+    inlier = _ransac_inliers(points, rng)
     for _ in range(3):
         normal, offset = _least_squares_plane(points[inlier])
         residual = np.abs(points @ normal + offset)
-        inlier = residual <= distance_threshold_m
+        inlier = residual <= INLIER_DISTANCE_M
         inlier_count = int(np.count_nonzero(inlier))
-        if inlier_count < min_inlier_points:
+        if inlier_count < MIN_INLIER_POINTS:
             raise ValueError("refined table plane lost required support")
-    if inlier_count / len(points) < min_inlier_ratio:
+    if inlier_count / len(points) < MIN_INLIER_RATIO:
         raise ValueError("final table plane has insufficient support")
     inlier_residual = residual[inlier]
     tilt_deg = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
-    if tilt_deg > max_tilt_deg:
+    if tilt_deg > MAX_TILT_DEG:
         raise ValueError("refined table plane exceeds maximum tilt")
     return TablePlaneFit(
         plane_abcd=(float(normal[0]), float(normal[1]), float(normal[2]), offset),
@@ -94,6 +105,27 @@ def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
         max_abs_residual_m=float(np.max(inlier_residual)),
         tilt_deg=tilt_deg,
     )
+
+
+def fit_table_from_depth(
+    depth_frames: Iterable[np.ndarray], camera: CameraSnapshot, bounds: np.ndarray
+) -> TablePlaneFit:
+    """反投影已去重的深度帧。每帧等距取点，限制高分辨率图像的计算量。"""
+    if camera.depth_scale_m is None or camera.T_xarm_base_from_color is None:
+        raise ValueError("table calibration requires camera extrinsics and a depth scale")
+    lower_xy, upper_xy = bounds[:, :2]
+    point_batches: list[np.ndarray] = []
+    for depth_raw in depth_frames:
+        depth_m = depth_raw.astype(np.float32) * camera.depth_scale_m
+        points, _, _ = depth_points_in_base(depth_m, filter_depth(depth_m), camera.color, camera.T_xarm_base_from_color)
+        # 标定仅限制 XY；Z 边界会单侧截断桌面噪声并偏移拟合高度。
+        xy = points[:, :2]
+        points = points[np.all((xy >= lower_xy) & (xy <= upper_xy), axis=1)]
+        if len(points) > MAX_POINTS_PER_FRAME:
+            indices = np.linspace(0, len(points) - 1, MAX_POINTS_PER_FRAME, dtype=np.intp)
+            points = points[indices]
+        point_batches.append(points)
+    return fit_table_plane(np.concatenate(point_batches))
 
 
 def save_table_plane(path: str | Path, fit: TablePlaneFit) -> None:

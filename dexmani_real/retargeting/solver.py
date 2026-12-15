@@ -32,7 +32,7 @@ def _smoothstep(value: np.ndarray) -> np.ndarray:
 
 
 def _segment_directions(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    segments = np.diff(positions, axis=1).reshape(-1, 3)
+    segments = (positions[:, 1:] - positions[:, :-1]).reshape(-1, 3)
     lengths = np.linalg.norm(segments, axis=1, keepdims=True)
     return segments / lengths, lengths
 
@@ -42,11 +42,35 @@ def _direction_loss(positions, jacobians, target_directions, direction_weight, g
     residual = directions - target_directions
     weight = direction_weight / len(residual)
     if jacobians is not None:
-        segment_jacobians = np.diff(jacobians, axis=1).reshape(-1, 3, robot_model.HAND_DOF)
+        segment_jacobians = (jacobians[:, 1:] - jacobians[:, :-1]).reshape(-1, 3, robot_model.HAND_DOF)
         # 将单位向量雅可比的切平面投影作用到残差上。
-        tangent_residual = residual - directions * np.sum(residual * directions, axis=1, keepdims=True)
+        tangent_residual = residual - directions * (residual * directions).sum(axis=1, keepdims=True)
         gradient += weight * np.einsum("si,sij->j", tangent_residual / lengths, segment_jacobians)
-    return 0.5 * weight * np.sum(residual**2)
+    return 0.5 * weight * (residual**2).sum()
+
+
+def _pinch_targets(points, fingertips, config: HandRetargetingConfig):
+    """将人手间距映射到机器人指尖向量，返回 10 个指间和 5 个掌到指尖的目标及权重。"""
+    target_vectors = TIP_VECTORS @ fingertips
+    human_vectors = TIP_VECTORS[:10] @ points[FINGER_CHAINS[:, -1]]
+    gaps = np.linalg.norm(human_vectors, axis=1)
+    full = config.pinch_full_m
+    start = config.pinch_start_m
+    gains = _smoothstep((start - gaps) / (start - full))
+    thumb_gaps = gaps[:4]
+    thumb_gains = gains[:4]
+    # 留给无名指主导动作的空间随领先幅度连续变化。
+    thumb_gains *= _smoothstep((thumb_gaps[2] - thumb_gaps) / 0.005)
+    pair_gains = np.minimum(gains[4:], np.minimum(thumb_gains[PAIR_I[4:] - 1], thumb_gains[PAIR_J[4:] - 1]))
+    target_thumb_vectors = target_vectors[:4]
+    projected_gaps = np.linalg.norm(target_thumb_vectors, axis=1)
+    shrink = np.minimum(1.0, np.maximum(thumb_gaps, full) / np.maximum(projected_gaps, 1e-9))
+    target_thumb_vectors *= (1.0 + thumb_gains * (shrink - 1.0))[:, None]
+    target_vectors[4:10] += pair_gains[:, None] * (human_vectors[4:] - target_vectors[4:10])
+    # 保持原 dex-retargeting 0.4.6 的目标精度和 15 行归一化，掌到指尖权重为 15。
+    target_vectors = target_vectors.astype(np.float32)
+    weights = np.concatenate((1 + 15 * thumb_gains, 1 + 5 * pair_gains, np.full(5, 15.0))) * (2 / 15)
+    return target_vectors, weights
 
 
 class HandRetargeter:
@@ -64,8 +88,18 @@ class HandRetargeter:
         self.optimizer.set_maxtime(config.max_solve_time_s)
         self.optimizer.set_ftol_abs(1e-7)
 
-    def calibrate(self, measurements: Sequence[np.ndarray] | np.ndarray) -> None:
-        self.calibration = HandCalibration.from_measurements(measurements, self.config)
+    def calibrate(self, samples: Sequence[PalmLandmarks]) -> None:
+        """用同一连接内的有效掌系样本估计骨长和掌宽，失稳时保留原标定。"""
+        if len(samples) < self.config.calibration_samples:
+            raise ValueError(f"hand calibration requires {self.config.calibration_samples} frames")
+        lengths = np.array([p.lengths[:, 1:] for p in samples])
+        widths = np.array([p.palm_width for p in samples])
+        bones, width = np.median(lengths, axis=0), np.median(widths)
+        bone_mad = np.median(np.abs(lengths - bones), axis=0) / bones
+        width_mad = np.median(np.abs(widths - width)) / width
+        if max(bone_mad.max(), width_mad) > self.config.calibration_max_relative_mad:
+            raise ValueError("hand calibration bone lengths are unstable")
+        self.calibration = HandCalibration(bones, float(width))
         self.clear()
 
     def clear(self) -> None:
@@ -140,33 +174,38 @@ class HandRetargeter:
             requested_q = robot_model.validate_hand_qpos(
                 calibration.project_qpos(palm.directions[:, 1:], self.geometry)
             )
-            if q_prev is None:
-                q_prev = np.clip(requested_q, *self.limits.T)
-            objective = self._objective(palm.points, requested_q, q_prev, dt_s)
-            # 在滤波前放宽速度界，使滤波后的目标仍可达到配置的最大关节速度。
-            step = self.config.max_joint_speed_rad_s * dt_s / alpha
-            lower = np.maximum(self.limits[:, 0], q_prev - step)
-            upper = np.minimum(self.limits[:, 1], q_prev + step)
-            initial_q = q_prev
-            if self.config.use_geometry_seed:
-                geometry_seed = np.clip(requested_q, lower, upper)
-                no_gradient = np.empty(0)
-                if not np.array_equal(q_prev, geometry_seed) and (
-                    objective(q_prev, no_gradient) > objective(geometry_seed, no_gradient)
-                ):
-                    initial_q = geometry_seed
-            self.optimizer.set_lower_bounds(lower)
-            self.optimizer.set_upper_bounds(upper)
-            self.optimizer.set_min_objective(objective)
-            solution = self.optimizer.optimize(initial_q.copy())
-            if not np.isfinite(self.optimizer.last_optimum_value()):
-                raise ValueError("hand solver objective is non-finite")
-            solution = robot_model.validate_hand_target(solution, lower, upper)
-            if alpha != 1.0:
-                solution = q_prev + alpha * (solution - q_prev)
+            solution = self._optimize(palm.points, requested_q, q_prev, dt_s, alpha)
             return solution, None, state
         except (nlopt.RoundoffLimited, HandGeometryRejected, robot_model.HandTargetRejected) as exc:
             return None, str(exc) or type(exc).__name__, None
+
+    def _optimize(self, points, requested_q, q_prev, dt_s, alpha) -> np.ndarray:
+        """用上次提交或误差更小的几何种子启动 SLSQP，返回速度受限的平滑解。"""
+        if q_prev is None:
+            q_prev = np.clip(requested_q, *self.limits.T)
+        objective = self._objective(points, requested_q, q_prev, dt_s)
+        # 在滤波前放宽速度界，使滤波后的目标仍可达到配置的最大关节速度。
+        step = self.config.max_joint_speed_rad_s * dt_s / alpha
+        lower = np.maximum(self.limits[:, 0], q_prev - step)
+        upper = np.minimum(self.limits[:, 1], q_prev + step)
+        initial_q = q_prev
+        if self.config.use_geometry_seed:
+            geometry_seed = np.clip(requested_q, lower, upper)
+            no_gradient = np.empty(0)
+            if not np.array_equal(q_prev, geometry_seed) and (
+                objective(q_prev, no_gradient) > objective(geometry_seed, no_gradient)
+            ):
+                initial_q = geometry_seed
+        self.optimizer.set_lower_bounds(lower)
+        self.optimizer.set_upper_bounds(upper)
+        self.optimizer.set_min_objective(objective)
+        solution = self.optimizer.optimize(initial_q.copy())
+        if not np.isfinite(self.optimizer.last_optimum_value()):
+            raise ValueError("hand solver objective is non-finite")
+        solution = robot_model.validate_hand_target(solution, lower, upper)
+        if alpha != 1.0:
+            solution = q_prev + alpha * (solution - q_prev)
+        return solution
 
     def commit(self, qpos: np.ndarray, *, timestamp_ns: int, filter_state: LandmarkFilterState | None = None) -> None:
         # 控制线程在发送正常返回后更新最后提交参考；拒绝的目标不推进滤波状态。
@@ -185,25 +224,7 @@ class HandRetargeter:
         positions, _ = fk.positions(requested_q, frame_ids)
         fingers = positions.reshape(5, -1, 3)
         target_directions = _segment_directions(fingers)[0] if direction_weight else None
-        target_vectors = TIP_VECTORS @ fingers[:, -1]
-        human_vectors = TIP_VECTORS[:10] @ points[FINGER_CHAINS[:, -1]]
-        gaps = np.linalg.norm(human_vectors, axis=1)
-        full = self.config.pinch_full_m
-        start = self.config.pinch_start_m
-        gains = _smoothstep((start - gaps) / (start - full))
-        thumb_gaps = gaps[:4]
-        thumb_gains = gains[:4]
-        # 留给无名指主导动作的空间随领先幅度连续变化。
-        thumb_gains *= _smoothstep((thumb_gaps[2] - thumb_gaps) / 0.005)
-        pair_gains = np.minimum(gains[4:], np.minimum(thumb_gains[PAIR_I[4:] - 1], thumb_gains[PAIR_J[4:] - 1]))
-        target_thumb_vectors = target_vectors[:4]
-        projected_gaps = np.linalg.norm(target_thumb_vectors, axis=1)
-        shrink = np.minimum(1.0, np.maximum(thumb_gaps, full) / np.maximum(projected_gaps, 1e-9))
-        target_thumb_vectors *= (1.0 + thumb_gains * (shrink - 1.0))[:, None]
-        target_vectors[4:10] += pair_gains[:, None] * (human_vectors[4:] - target_vectors[4:10])
-        # 保持原 dex-retargeting 0.4.6 的目标精度和 15 行归一化，掌到指尖权重为 15。
-        target_vectors = target_vectors.astype(np.float32)
-        weights = np.concatenate((1 + 15 * thumb_gains, 1 + 5 * pair_gains, np.full(5, 15.0))) * (2 / 15)
+        target_vectors, weights = _pinch_targets(points, fingers[:, -1], self.config)
         delta = self.config.huber_delta_m
         damping = self.config.damping_s / dt_s
 

@@ -1,6 +1,7 @@
 """设备与传感器共用的进程启动方式和单写多读缓冲区。"""
 
 import signal
+from contextlib import contextmanager
 from multiprocessing import get_context, resource_tracker
 from multiprocessing.process import BaseProcess
 
@@ -22,10 +23,19 @@ def start_worker(process: BaseProcess) -> None:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
-class SharedRing:
-    """Linux x86_64 上单写多读，以奇偶序列标记保护最新数据副本。
+@contextmanager
+def try_lock(lock, timeout_s: float = 0):
+    """有界持锁，默认立即返回是否成功。由调用点区分丢帧、沿用旧值和超时。"""
+    acquired = lock.acquire(timeout=timeout_s) if timeout_s else lock.acquire(False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
 
-    在线读取只取最新帧。诊断收尾可复制尚未覆盖的窗口，不保证完整历史。"""
+
+class SharedRing:
+    """Linux x86_64 上单写多读，以奇偶序列标记保护最新数据副本。"""
 
     def __init__(self, dtype: DTypeLike, capacity: int):
         if type(capacity) is not int or capacity <= 0:
@@ -63,10 +73,26 @@ class SharedRing:
         self._sequence.value = sequence
         return sequence
 
+    def _copy_slot(self, sequence, names):
+        """仅复制所选字段。复制期间槽位被改写时丢弃整份结果。"""
+        slot = self.slots[sequence % self.capacity]
+        marker = 2 * sequence
+        if int(slot["sequence"]) != marker:
+            return None
+        payload = slot["data"]
+        data = {}
+        for name in names:
+            value = payload[name]
+            if isinstance(value, (np.ndarray, np.void)):
+                # 保留字段 dtype 的形状。私有 bytes 让缓存无法被改回可写。
+                value = np.ndarray(1, dtype=self.dtype[name], buffer=value.tobytes())[0]
+            data[name] = value
+        return data if int(slot["sequence"]) == marker else None
+
     def read(self, *, fields=None, minimum_sequence: int = 1) -> tuple[dict, int] | None:
         """返回只读快照和来源序号。复制竞争时只允许回退到仍满足序号和字段要求的缓存。"""
         names = self.field_names if fields is None else frozenset(fields)
-        if fields is not None and not names <= self.field_names:
+        if not names <= self.field_names:
             raise ValueError(f"unknown ring fields: {sorted(names - self.field_names, key=repr)}")
         snapshot = self._last_snapshot
         if snapshot is not None and (snapshot[1] < minimum_sequence or not names <= snapshot[0].keys()):
@@ -77,21 +103,7 @@ class SharedRing:
                 return None
             if snapshot is not None and sequence == snapshot[1]:
                 break
-            slot = self.slots[sequence % self.capacity]
-            marker = 2 * sequence
-            if int(slot["sequence"]) != marker:
-                continue
-            payload = slot["data"]
-            data = {}
-            for name in names:
-                value = payload[name]
-                if value.ndim or isinstance(value, np.void):
-                    # 结构化标量也可能指向共享槽，须在取出标量前将副本设为只读。
-                    array = np.asarray(value).copy()
-                    array.flags.writeable = False
-                    value = array if array.ndim else array[()]
-                data[name] = value
-            if marker == int(slot["sequence"]):
+            if (data := self._copy_slot(sequence, names)) is not None:
                 self._last_snapshot = snapshot = (data, sequence)
                 break
         if snapshot is None:
@@ -100,18 +112,3 @@ class SharedRing:
         if len(names) == len(data):
             return data.copy(), sequence
         return {name: data[name] for name in names}, sequence
-
-    def copy_window(self) -> tuple[np.ndarray, int]:
-        """按发布顺序复制诊断窗口，返回稳定样本与丢弃数。"""
-        last = self.latest_sequence
-        sequence = np.arange(max(1, last - self.capacity + 1), last + 1, dtype=np.uint64)
-        indices = sequence % self.capacity
-        slots = self.slots
-        markers = 2 * sequence
-        # 两次检查之间用高级索引复制数据，剔除被并发改写的槽。
-        valid = slots["sequence"][indices] == markers
-        samples = slots["data"][indices]
-        valid &= slots["sequence"][indices] == markers
-        if not valid.all():
-            samples = samples[valid]
-        return samples, last - len(samples)

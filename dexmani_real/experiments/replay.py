@@ -4,6 +4,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -11,15 +12,14 @@ import numpy as np
 from dexmani_real.config.real import RealConfig
 from dexmani_real.control.homing import home_robot
 from dexmani_real.data.reader import RawReader
+from dexmani_real.experiments.lifecycle import close_runtime
+from dexmani_real.experiments.results import CommandTiming
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import COMMAND_LEASE_NS, OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.state import RobotState
 from dexmani_real.robot.system import Robot
-from dexmani_real.runtime.keyboard import Keyboard
-from dexmani_real.runtime.lifecycle import close_runtime
-from dexmani_real.runtime.trace import ControlTrace
-from dexmani_real.utils.timing import record_optional_timing
+from dexmani_real.teleop.keyboard import Keyboard
 
 logger = logging.getLogger(__name__)
 ENDPOINT_DWELL_NS = 500_000_000
@@ -82,33 +82,19 @@ class Replay:
         self.sent_count = 0
         self.timing = None
         if timing_output is not None:
-            self.timing = ControlTrace(
-                timing_output,
-                mode="replay",
-                control_hz=self.trajectory.control_hz,
-                arm=runtime.arm,
-                motion=runtime.motion,
-            )
+            self.timing = CommandTiming(timing_output, mode="replay", control_hz=self.trajectory.control_hz)
 
     def run(self, termination_requested: Callable[[], bool] | None = None) -> None:
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
-        started = time.monotonic()
-        keyboard = self.keyboard = Keyboard(
-            motion=motion, bindings={"s": motion.request_stop, "q": motion.request_quit}
-        )
+        keyboard = self.keyboard = Keyboard(motion, bindings={"s": motion.request_stop, "q": motion.request_quit})
 
         def check_services():
             motion.poll_termination()
             keyboard.check_health()
 
         robot = self.robot = Robot(
-            self.runtime.arm,
-            self.runtime.hand,
-            motion=motion,
-            check_services=check_services,
-            timing=self.timing,
-            defer_hand_crc=False,
+            self.runtime.arm, self.runtime.hand, motion=motion, check_services=check_services, defer_hand_crc=False
         )
         try:
             try:
@@ -120,11 +106,8 @@ class Replay:
                 self.play()
                 robot.stop()
                 if self.timing is not None:
-                    # 在等待按键或回位前保存诊断，保留末行驻留期间的反馈。
-                    trace, self.timing = self.timing, None
-                    if robot.hand is not None:
-                        trace.add("xhand_crc", counts=robot.hand.crc_counts)
-                    trace.write()
+                    timing, self.timing = self.timing, None
+                    timing.write()
                 self.wait_for_home()
             except OperationCancelled:
                 robot.check_health()
@@ -136,12 +119,7 @@ class Replay:
             raise
         finally:
             failures = close_runtime(motion, robot, keyboard=keyboard, timing=self.timing)
-            logger.info(
-                "Replay submitted %d/%d rows; session elapsed %.3f s",
-                self.sent_count,
-                len(self.trajectory.targets),
-                time.monotonic() - started,
-            )
+            logger.info("回放已提交 %d/%d 行", self.sent_count, len(self.trajectory.targets))
             for stage, error in failures:
                 logger.error("%s failed", stage, exc_info=error)
         if failures:
@@ -179,62 +157,24 @@ class Replay:
         trajectory.check_start(current)
         arm_max_age_ns = int(self.runtime.arm.feedback_max_age_s * 1e9)
         for i, target in enumerate(trajectory.targets):
+            raw_row = trajectory.raw_start_row + i
             last_row = i == len(trajectory.targets) - 1
-            submit_now_ns = time.monotonic_ns()
-            row_deadline_ns = submit_now_ns if last_row else submit_now_ns + period_ns
-            submission = None
-            failure: dict | None = {} if timing is not None else None
-            command = RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
-            try:
-                # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
-                lease_end = row_deadline_ns + COMMAND_LEASE_NS
-                submission = self.robot.send_action(
-                    command,
-                    expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
-                    arm_expires_ns=lease_end,
-                    on_failure=failure.update if failure is not None else None,
-                )
-                self.sent_count += 1
-            finally:
-                finished_ns = time.monotonic_ns()
-                if failure is not None:
-                    published_ns = submission.arm_published_ns if submission else failure.get("arm_published_ns")
-                    record_optional_timing(
-                        timing,
-                        "replay_row",
-                        timestamp_ns=submit_now_ns,
-                        finished_ns=finished_ns,
-                        raw_row=trajectory.raw_start_row + i,
-                        arm_published_ns=published_ns,
-                        accepted=submission is not None,
-                        on_secondary_interrupt=self.motion.request_emergency_stop if submission is None else None,
-                    )
-            if not last_row:
-                current = self.wait_for_feedback(row_deadline_ns)
-
-        # 轨迹入口已拒绝空段，末行完整提交后只驻留一次。
-        self.dwell(finished_ns)
-
-    def dwell(self, started_ns: int) -> None:
-        trajectory = self.trajectory
-        deadline_ns = started_ns + ENDPOINT_DWELL_NS
-        dwell_complete = False
-        try:
-            self.wait_for_feedback(deadline_ns)
-            dwell_complete = True
-        finally:
-            if self.timing is not None:
-                # 从 Owner 已记录的反馈中离线读取终点，不增加 SDK 查询。
-                record_optional_timing(
-                    self.timing,
-                    "replay_endpoint",
-                    timestamp_ns=started_ns,
-                    finished_ns=time.monotonic_ns(),
-                    deadline_ns=deadline_ns,
-                    raw_row=trajectory.raw_start_row + self.sent_count - 1,
-                    qpos=trajectory.targets[-1, :ARM_DOF],
-                    on_secondary_interrupt=None if dwell_complete else self.motion.request_emergency_stop,
-                )
+            row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
+            # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
+            lease_end = row_deadline_ns + COMMAND_LEASE_NS
+            submission = self.robot.send_action(
+                RobotCommand(target[:ARM_DOF], target[ARM_DOF:]),
+                expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
+                arm_expires_ns=lease_end,
+                on_failure=partial(timing.failure.update, raw_row=raw_row) if timing is not None else None,
+            )
+            self.sent_count += 1
+            # 末行完整提交后只驻留一次，等待期间持续检查输入和反馈。
+            if last_row:
+                row_deadline_ns = time.monotonic_ns() + ENDPOINT_DWELL_NS
+            if timing is not None:
+                timing.record(submission, raw_row=raw_row)
+            current = self.wait_for_feedback(row_deadline_ns)
 
     def wait_for_home(self) -> None:
         """已经停稳。H 只允许一次回位，S/Q/Esc 仍由键盘回调直接取消。"""

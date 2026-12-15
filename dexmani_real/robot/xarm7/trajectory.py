@@ -6,7 +6,8 @@ import numpy as np
 import ruckig
 
 from dexmani_real.config.xarm7 import ArmConfig
-from dexmani_real.geometry.robot_model import ARM_DOF, PositionLimitError, arm_reference_from_feedback
+from dexmani_real.geometry import robot_model
+from dexmani_real.geometry.robot_model import ARM_DOF
 
 # 仅容纳轨迹计算的浮点舍入误差（rad），不是运动或到位容差。
 _POSITION_ROUNDOFF_RAD = 1e-12
@@ -32,7 +33,7 @@ class ArmTrajectory:
 
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
         """准备时核对起点，首拍前用最新反馈更新。开始步进后沿用已生成的参考。"""
-        self.input.current_position = arm_reference_from_feedback(q, self.lower, self.upper).tolist()
+        self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
         if np.any(np.abs(v) > self.input.max_velocity[0] + 1e-8):
             raise ValueError("initial arm velocity exceeds limit")
         self.input.current_velocity = initial_velocity(v)
@@ -52,18 +53,25 @@ class ArmTrajectory:
             raise ValueError("Ruckig calculation failed")
         if self.output.new_calculation:
             validate_extrema(self.output.trajectory, self.input.current_position, self.lower, self.upper)
-        q = np.asarray(self.output.new_position)
-        if (
-            not np.isfinite(q).all()
-            or np.any(q < self.lower - _POSITION_ROUNDOFF_RAD)
-            or np.any(q > self.upper + _POSITION_ROUNDOFF_RAD)
-        ):
-            raise ValueError("reference position outside joint limits")
+        q = robot_model.validate_arm_target(
+            self.output.new_position, self.lower - _POSITION_ROUNDOFF_RAD, self.upper + _POSITION_ROUNDOFF_RAD
+        )
         # 完整轨迹已通过极值检查；只归一采样点的舍入越界。
         q = np.clip(q, self.lower, self.upper)
         self.output.pass_to_input(self.input)
         self.input.current_position = q.tolist()
         return q
+
+
+def _stationary_times(v, a, j) -> tuple[float, ...]:
+    """求恒 jerk 段内 v(t) = v + at + jt²/2 的零点，包含恒加速度情形。"""
+    if j == 0:
+        return (-v / a,) if a != 0 else ()
+    d = a * a - 2 * j * v
+    if d < 0:
+        return ()
+    delta = sqrt(d)
+    return ((-a - delta) / j, (-a + delta) / j)
 
 
 def validate_extrema(trajectory, start, lower, upper):
@@ -75,22 +83,13 @@ def validate_extrema(trajectory, start, lower, upper):
                 if t == 0:
                     continue
                 extrema.append(p)
-                roots: tuple[float, ...]
-                if j == 0:
-                    roots = (-v / a,) if a != 0 else ()
-                else:
-                    d = a * a - 2 * j * v
-                    if d < 0:
-                        continue
-                    delta = sqrt(d)
-                    roots = ((-a - delta) / j, (-a + delta) / j)
-                for tau in roots:
+                for tau in _stationary_times(v, a, j):
                     if 0 < tau < t:
                         extrema.append(p + tau * (v + tau * (a / 2 + tau * j / 6)))
         if not np.isfinite(extrema).all():
             raise RuntimeError("non-finite Ruckig profile")
         if min(extrema) < lower[i] - _POSITION_ROUNDOFF_RAD or max(extrema) > upper[i] + _POSITION_ROUNDOFF_RAD:
-            raise PositionLimitError(f"reference braking/position extremum outside joint {i + 1} limits")
+            raise robot_model.PositionLimitError(f"reference braking/position extremum outside joint {i + 1} limits")
 
 
 def calculate_home_trajectory(cfg, q, v):

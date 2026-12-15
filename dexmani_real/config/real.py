@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexmani_real.config.calibration import load_table_plane
 from dexmani_real.config.control import EnvironmentConfig, MotionConfig
 from dexmani_real.config.deployment import ExecutionConfig
 from dexmani_real.config.perception import HandCloudConfig, HOITrackingConfig, PointCloudConfig
@@ -30,6 +31,9 @@ class RealConfig:
     hand_retargeting: HandRetargetingConfig = field(default_factory=HandRetargetingConfig)
     environment: EnvironmentConfig = field(default_factory=EnvironmentConfig)
     hoi_tracking: HOITrackingConfig = field(default_factory=HOITrackingConfig)
+
+    def load_pointcloud_plane(self) -> tuple[float, float, float, float] | None:
+        return load_table_plane(self.environment.table_plane_path) if self.pointcloud.remove_table else None
 
     def validate_robot(self, *, hand_target_hz: float | None = None) -> None:
         """连接前检查设备和 HOME 环境。仅连续下发手部目标的模式传入频率。"""

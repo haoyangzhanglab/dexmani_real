@@ -3,7 +3,6 @@
 import json
 from contextlib import ExitStack
 from fractions import Fraction
-from math import prod
 from pathlib import Path
 
 import numpy as np
@@ -46,24 +45,23 @@ class RawWriter:
         columns = (
             schema.ROBOT_DATASET_SPECS
             | vr
-            | {"timing/rows": ((), schema.TIMING_ROW_DTYPE), "depth": ((height, width), np.dtype(np.uint16))}
+            | {"timing/rows": schema.TIMING_ROW_DTYPE, "depth": np.dtype((np.uint16, (height, width)))}
         )
         self.datasets = {}
-        for name, (shape, dtype) in columns.items():
-            options = {}
+        for name, dtype in columns.items():
+            shape = dtype.shape
+            options: dict = {"chunks": (32, *shape)} if name != "timing/rows" else {}
             if name == "depth":
                 options = {"chunks": (1, *shape), "compression": "gzip", "compression_opts": 1}
-            elif name != "timing/rows":
-                options = {"chunks": (32, *shape)}
             self.datasets[name] = data.create_dataset(
-                name, shape=(0, *shape), maxshape=(None, *shape), dtype=dtype, **options
+                name, shape=(0, *shape), maxshape=(None, *shape), dtype=dtype.base, **options
             )
         self.segment_starts = data.create_dataset("timing/segment_starts", (0,), maxshape=(None,), dtype=np.int64)
 
         # 每列复制一次，批缓冲不持有整份 RGB-D 快照。
-        row_bytes = sum(prod(shape) * dtype.itemsize for shape, dtype in columns.values())
+        row_bytes = sum(dtype.itemsize for dtype in columns.values())
         batch_size = max(1, min(32, 8 * 1024 * 1024 // row_bytes))
-        self.arrays = {name: np.empty((batch_size, *shape), dtype) for name, (shape, dtype) in columns.items()}
+        self.arrays = {name: np.empty(batch_size, dtype) for name, dtype in columns.items()}
         self.video = self.files.enter_context(av.open(str(path / "rgb.mp4"), "w", format="mp4"))
         rate = Fraction(str(self.control_hz)).limit_denominator(1_000_000)
         self.stream = self.video.add_stream("libx264", rate=rate)
@@ -95,11 +93,8 @@ class RawWriter:
             arrays[name][i] = hand[f"tactile_{channel}"]
             arrays[name][i, ~valid] = np.nan
             tactile_times.append(hand[f"tactile_{channel}_timestamp_ns"].min() if valid.all() else 0)
-        if submitted_command is None:
-            arrays["action_arm_joint_target"][i] = arrays["action_hand_joint_target"][i] = np.nan
-        else:
-            arrays["action_arm_joint_target"][i] = submitted_command.arm_qpos
-            arrays["action_hand_joint_target"][i] = submitted_command.hand_qpos
+        arrays["action_arm_joint_target"][i] = np.nan if submitted_command is None else submitted_command.arm_qpos
+        arrays["action_hand_joint_target"][i] = np.nan if submitted_command is None else submitted_command.hand_qpos
         for name, key in self.vr_fields.items():
             arrays[name][i] = row.vr[key]
         arrays["depth"][i] = camera["depth"]

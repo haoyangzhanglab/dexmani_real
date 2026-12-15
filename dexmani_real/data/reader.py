@@ -9,7 +9,6 @@ from contextlib import ExitStack
 from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import h5py
 import numpy as np
@@ -21,9 +20,6 @@ from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot, parse
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.robot.xhand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.utils.timing import sampling_clock_ns
-
-if TYPE_CHECKING:
-    from av.container import InputContainer
 
 logger = logging.getLogger(__name__)
 ROW_SPECS = schema.ROBOT_DATASET_SPECS | schema.VR_DATASET_SPECS
@@ -62,7 +58,6 @@ class RawReader:
     def __init__(self, episode_path: str | Path):
         self.path = published_raw_path(Path(episode_path).expanduser())
         self.rgb_path = self.path / "rgb.mp4"
-        self._video: InputContainer | None = None
         with ExitStack() as files:
             self.data_file = files.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = self.data_file["meta"].attrs
@@ -92,7 +87,7 @@ class RawReader:
             ((arm_publish != 0) & (arm_publish < observation), "action_before_observation", 0),
             (hand_reply < arm_publish, "hand_reply_before_arm_publication", 0),
             ((control < 0) | (observation < control), "invalid_control_or_observation_clock", 0),
-            (np.diff(control) <= 0, "control_clock_not_increasing", 1),
+            (control[1:] <= control[:-1], "control_clock_not_increasing", 1),
             (observation[1:] <= observation[:-1], "observation_clock_not_increasing", 1),
         ):
             if bad.any():
@@ -152,6 +147,17 @@ class RawReader:
         if name == "timing/segment_starts":
             return array  # 按段而非按行存储，由 segment_starts 核对边界。
 
+        self._check_column_metadata(name)
+        dtype = np.dtype((np.uint16, self.image_shape)) if name == "depth" else ROW_SPECS[name]
+        expected = (self.num_frames, *dtype.shape)
+        if array.shape != expected or array.dtype != dtype.base:
+            raise RawDataError(
+                f"Raw {name}: expected shape {expected} and dtype {dtype.base}, got {array.shape} and {array.dtype}"
+            )
+        self.dataset_cache[name] = array
+        return array
+
+    def _check_column_metadata(self, name: str) -> None:
         # 同一只读文件中，每组列共用的元数据只在首次读取时检查。
         cached = self.dataset_cache.keys()
         tactile = schema.TACTILE_DATASETS.values()
@@ -174,15 +180,6 @@ class RawReader:
                 actual = self.meta.get(key)
                 if actual != schema.ACTION_SEMANTICS[key]:
                     raise RawDataError(f"Raw {key}: expected {schema.ACTION_SEMANTICS[key]}, got {actual!r}")
-        shape, dtype = (self.image_shape, np.dtype(np.uint16)) if name == "depth" else ROW_SPECS[name]
-        expected = (self.num_frames, *shape)
-        if array.shape != expected or array.dtype != dtype:
-            raise RawDataError(
-                f"Raw {name}: expected shape {expected} and dtype {dtype}, "
-                f"got shape {array.shape} and dtype {array.dtype}"
-            )
-        self.dataset_cache[name] = array
-        return array
 
     @cached_property
     def image_shape(self) -> tuple[int, int]:
@@ -222,18 +219,9 @@ class RawReader:
         model = meta["camera_color_distortion_model"]
         if not isinstance(model, str):
             raise RawDataError("Raw camera_color_distortion_model must be a string")
-        matrix = self.camera_matrix
+        (fx, _, cx), (_, fy, cy), _ = self.camera_matrix.tolist()
         height, width = self.image_shape
-        color = CameraIntrinsics(
-            width=width,
-            height=height,
-            fx=float(matrix[0, 0]),
-            fy=float(matrix[1, 1]),
-            ppx=float(matrix[0, 2]),
-            ppy=float(matrix[1, 2]),
-            distortion_model=model,
-            distortion_coeffs=meta["camera_color_distortion_coeffs"],
-        )
+        color = CameraIntrinsics(width, height, fx, fy, cx, cy, model, meta["camera_color_distortion_coeffs"])
         transform = None
         if include_extrinsics and "camera_T_xarm_base_from_color" in meta:
             transform = self.camera_extrinsic
@@ -257,12 +245,17 @@ class RawReader:
         return flags
 
     def iter_rgb_frames(self, timing: np.ndarray, *, skip_repeats: bool = False):
-        """逐行核对前缀视频。skip_repeats 时相同相机来源的后续行返回 None，保留行对齐。"""
+        """每次读取独占解码器。迭代器提前退出或 Reader 关闭时释放视频。"""
+        decoder = self._decode_rgb(timing, skip_repeats)
+        self._files.callback(decoder.close)
+        yield from decoder
+
+    def _decode_rgb(self, timing: np.ndarray, skip_repeats: bool):
+        """逐行校验时间。去重时重复来源返回 None，保持与控制行对齐。"""
         import av
         from av.video.reformatter import VideoReformatter
 
-        if self._video is None:
-            video = self._files.enter_context(av.open(str(self.rgb_path), "r"))
+        with av.open(str(self.rgb_path), "r") as video:
             if not video.streams.video:
                 raise RawDataError(f"Raw {self.rgb_path}: missing video stream")
             stream = video.streams.video[0]
@@ -270,37 +263,33 @@ class RawReader:
                 raise RawDataError(
                     f"Raw {self.rgb_path}: expected RGB time base {schema.RGB_TIME_BASE}, got {stream.time_base}"
                 )
-            stream.thread_type = "AUTO"
-            stream.thread_count = 4
-            self._video = video
-        else:
-            self._video.seek(0)
-        expected = self.image_shape
-        control_ns = timing["control_ns"]
-        sequences = timing["camera_sequence"] if skip_repeats else None
-        frames = self._video.decode(video=0)
-        reformatter = VideoReformatter()
-        for index, stamp in enumerate(control_ns):
-            frame = next(frames, None)
-            if frame is None:
-                raise RawDataError(f"Raw {self.rgb_path}: RGB missing at row {index}")
-            expected_pts = rgb_pts(int(stamp - control_ns[0]))
-            if frame.pts != expected_pts:
-                raise RawDataError(
-                    f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
-                    f"expected PTS {expected_pts}, got {frame.pts} with time base {frame.time_base}"
-                )
-            if (frame.height, frame.width) != expected:
-                raise RawDataError(f"Raw {self.path}: RGB grid invalid at row {index}, expected {expected}")
-            # 消费方可按块只取约定行数。交付末行前核对帧数，前缀读取不触碰后续帧。
-            if index + 1 == self.num_frames and next(frames, None) is not None:
-                raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
-            # 重复编码的像素可能略有差别。特征、跟踪和显示统一使用该来源的首帧。
-            if sequences is not None and index and sequences[index] == sequences[index - 1]:
-                yield None
-            else:
-                yield reformatter.reformat(frame, format="rgb24").to_ndarray()
-            del frame
+            stream.thread_type, stream.thread_count = "AUTO", 4
+            expected = self.image_shape
+            control_ns = timing["control_ns"]
+            sequences = timing["camera_sequence"]
+            frames = video.decode(stream)
+            reformatter = VideoReformatter()
+            for index, stamp in enumerate(control_ns):
+                frame = next(frames, None)
+                if frame is None:
+                    raise RawDataError(f"Raw {self.rgb_path}: RGB missing at row {index}")
+                expected_pts = rgb_pts(int(stamp - control_ns[0]))
+                if frame.pts != expected_pts:
+                    raise RawDataError(
+                        f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
+                        f"expected PTS {expected_pts}, got {frame.pts} with time base {frame.time_base}"
+                    )
+                if (frame.height, frame.width) != expected:
+                    raise RawDataError(f"Raw {self.path}: RGB grid invalid at row {index}, expected {expected}")
+                # 消费方可按块只取约定行数。交付末行前核对帧数，前缀读取不触碰后续帧。
+                if index + 1 == self.num_frames and next(frames, None) is not None:
+                    raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
+                # 重复编码的像素可能略有差别。特征、跟踪和显示统一使用该来源的首帧。
+                if skip_repeats and index and sequences[index] == sequences[index - 1]:
+                    yield None
+                else:
+                    yield reformatter.reformat(frame, format="rgb24").to_ndarray()
+                del frame
 
     def close(self):
         self.dataset_cache.clear()

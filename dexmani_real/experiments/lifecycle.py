@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from concurrent.futures import Future
 
-    from dexmani_real.runtime.recorder import EpisodeRecorder
+    from dexmani_real.data.recorder import EpisodeRecorder
 
 
 class BackgroundShutdownTimeout(TimeoutError):

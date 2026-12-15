@@ -7,7 +7,7 @@ from multiprocessing.process import BaseProcess
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.xarm7 import protocol
-from dexmani_real.utils.ipc import SPAWN, start_worker
+from dexmani_real.utils.ipc import SPAWN, start_worker, try_lock
 from dexmani_real.utils.log import raise_cleanup_errors
 from dexmani_real.utils.timing import sample_is_fresh
 
@@ -17,10 +17,9 @@ EXECUTOR_TIMEOUT_NS = round(protocol.EXECUTOR_TIMEOUT_S * 1e9)
 
 
 class ArmProcess:
-    def __init__(self, cfg, *, motion: MotionAuthority, timing=None):
+    def __init__(self, cfg, *, motion: MotionAuthority):
         self.motion = motion
         self.cfg = cfg
-        self.timing = timing
         self.io = protocol.ArmChannels(stop_signal=motion.stop_signal, emergency_signal=motion.emergency_signal)
         self.pipe, self.child_pipe = SPAWN.Pipe()
         self.process: BaseProcess | None = None
@@ -29,11 +28,8 @@ class ArmProcess:
     @property
     def is_connected(self) -> bool:
         # ready 只表示连接初始化成功；不代表已准备运动。
-        return (
-            self.process is not None
-            and self.process.is_alive()
-            and self.io.ready.is_set()
-            and not self.io.closing.is_set()
+        return bool(
+            self.process and self.process.is_alive() and self.io.ready.is_set() and not self.io.closing.is_set()
         )
 
     @property
@@ -81,9 +77,7 @@ class ArmProcess:
 
         check_startup()
         self.process = SPAWN.Process(
-            target=run_arm,
-            name="xarm-owner",
-            args=(self.cfg, self.io, self.child_pipe, startup_deadline_ns, self.timing),
+            target=run_arm, name="xarm-owner", args=(self.cfg, self.io, self.child_pipe, startup_deadline_ns)
         )
         try:
             start_worker(self.process)
@@ -233,12 +227,10 @@ class ArmProcess:
 
     def publish_home_hand_stamp(self, stamp):
         value = self.io.home_hand_stamp
-        if not value.get_lock().acquire(timeout=self.cfg.feedback_max_age_s):
-            raise TimeoutError("HOME hand timestamp lock unavailable")
-        try:
+        with try_lock(value.get_lock(), self.cfg.feedback_max_age_s) as acquired:
+            if not acquired:
+                raise TimeoutError("HOME hand timestamp lock unavailable")
             value.get_obj().value = stamp
-        finally:
-            value.get_lock().release()
 
     def home(self, cancel_epoch, *, samples, hand_max_age_s, service, deadline_ns):
         self._request(protocol.HomeRequest(deadline_ns, samples, hand_max_age_s), cancel_epoch, service)

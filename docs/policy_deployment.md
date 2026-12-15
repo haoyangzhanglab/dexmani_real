@@ -1,73 +1,69 @@
 # 策略部署与评估
 
-[部署会话](../dexmani_real/deployment/session.py)加载一次检查点，按模型需要准备传感器，随后运行多轮评估。每轮从新的观测历史开始。需要操作者参与纠正时，使用 [DAgger 采集入口](dagger.md)。
+一次[评估会话](../dexmani_real/experiments/evaluate.py)加载一个检查点，可以连续运行多轮。每轮从新的观测历史开始。DexMani Policy 根据历史观测预测一段动作，DexMani Real 按控制周期选择动作、解码并提交臂手目标。
 
 ## 启动评估
 
-在真机环境中安装 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy)，完成 xArm7 和 XHand 的[真机准备](../README.md#标定与真机准备)。传感器和任务资产由观测字段及录制需求决定。
+先完成[安装](../README.md#安装与配置)和[真机准备](../README.md#标定与真机准备)，再根据模型输入和录制需求准备设备。
 
-| 输入或用途 | 需要准备 |
+| 模型输入或录制需求 | 现场条件 |
 | --- | --- |
-| `joint_state`、`eef_pose`、`fingertip_xyz` | 读取实测关节角，末端和指尖特征再由正运动学计算，无需相机 |
-| `hand_pointcloud` | 与训练一致的[手部模板](object_reconstruction.md)，该字段本身无需相机 |
-| 触觉 | 支持触觉反馈的 XHand SDK，核对训练和现场的偏置校准条件 |
-| RGB、相机参数或 Raw 录制 | RealSense 相机。使用 `camera_extrinsic` 时需对应相机的外参 |
-| `point_cloud` | RGB-D、相机外参、点云裁剪与采样配置。启用去桌面时还需桌面标定 |
-| `object_pointcloud` | RGB-D、相机外参、跟踪后端和[任务资产](object_reconstruction.md)。用 `--task-dir` 指定任务目录 |
+| 关节状态、末端位姿、指尖位置 | xArm7 和 XHand 的实测关节反馈 |
+| 触觉 | 支持相应触觉通道的 XHand，核对训练与现场的偏置校准条件 |
+| `rgb`、相机参数或 Raw 录制 | RealSense。使用 `camera_extrinsic` 时还需匹配当前相机的外参 |
+| `point_cloud` | RGB-D 和相机外参。裁剪和采样与训练保持一致，启用去桌面时需桌面标定 |
+| `hand_pointcloud` | 与训练一致的手部模板和运动学模型，该字段本身无需相机 |
+| `object_pointcloud` | RGB-D、相机外参和跟踪后端。用 `--task-dir` 指定[任务资产](object_reconstruction.md#准备任务资产) |
 
-传入可信的检查点文件或包含 `checkpoints/latest.pt` 的实验目录。`python scripts/run_policy.py --print-config` 只显示声明的配置，不加载模型或连接设备。**下面的评估命令会连接真机。**
+场景点云与物体点云最多选一种，均可搭配手部点云。`depth` 可离线导出，部署时不直接作为模型输入。使用场景点云时，检查点须保留预处理配置 `data_processing.point_cloud.config` 与单位 `xyz_unit=m`。
+
+以下命令使用[训练得到的 DP3 策略](data.md#训练-dp3)。将 `policy` 换成可信的检查点文件或包含 `checkpoints/latest.pt` 的实验目录。**运行命令会连接真机。** 仅核对本地配置时使用 `python scripts/run_policy.py --print-config`。
 
 ```bash
-python scripts/run_policy.py /path/to/checkpoints/latest.pt \
-  --num-episodes 20 --max-duration 60 \
-  --output rollouts/my_task --record-raw
+policy=/path/to/checkpoints/latest.pt
+python scripts/run_policy.py "$policy" \
+  --num-episodes 20 --max-duration 60 --output rollouts/pick_apple
 ```
 
-默认最多 20 轮，每轮 60 秒。`--max-duration none` 取消单轮时限。可用 `--config experiment.py` 指定[实验配置](../README.md#一份实验配置)，用 `--device` 选择推理设备，默认 `cuda:0`。
-
-`--output` 保存配置和评估结果，`--record-raw` 额外录制轨迹。只传录制选项时写入 `rollouts/session_*`，两者都省略时仅在终端报告。
+默认使用 `cuda:0`，最多 20 轮，每轮限时 60 秒。`--max-duration none` 取消单轮时限。加 `--record-raw` 可保存[原始录制](data.md#raw-录制)。需要用 VR 接管时改用 [DAgger 入口](dagger.md)。
 
 ## 操作一轮
 
 1. 待命时检查场景和初始姿态。按 **H** 回位，五指无接触时可按 **T** 校准触觉。
-2. 按 **B** 开始。程序等待观测就绪，首次运行时预热模型。进入控制后开始计时。
-3. 按 **S** 或 **C** 结束本轮并保留已启用的录制。按 **D** 丢弃录制，仍保留试次结果。等程序重新就绪后再开始下一轮。
-4. 按 **Q** 保留录制并退出会话，按 **Esc** 请求急停。
+2. 按 **B** 开始。程序等待观测就绪，首次运行时预热模型，随后进入控制。
+3. 按 **S** 或 **C** 结束本轮并保留已启用的录制。**D** 丢弃本轮录制，仍保留评估结果。
+4. 按 **Q** 保留录制并退出会话，**Esc** 请求急停。
 
 ## 从观测到动作
 
-[评估循环](../dexmani_real/deployment/rollout.py)按控制周期读取观测。[输入模块](../dexmani_real/deployment/observations.py)按模型要求组织历史帧，历史不足时用首帧补齐。[模型](../dexmani_real/deployment/inference.py)预测一段动作，[调度器](../dexmani_real/deployment/scheduler.py)选择当前动作，再由[解码器](../dexmani_real/deployment/actions.py)转换成臂手关节目标。
+[评估循环](../dexmani_real/experiments/rollout.py)按检查点要求组织[历史观测](../dexmani_real/policy/inputs.py)，不足时用首帧补齐。模型预测动作序列，[调度器](../dexmani_real/policy/scheduler.py)选取当前步，[动作解码器](../dexmani_real/policy/actions.py)将其转换为关节目标。
 
-| 动作模式 | 训练字段 | 解码方式 |
+| 训练标签 | 部署模式 | 一步动作 |
 | --- | --- | --- |
-| `joint` | `action` | 7 个臂关节目标和 12 个手关节目标，均为绝对角度 |
-| `eef` | `action_ee` | 将 9 维[末端位姿](data.md#字段与单位)通过逆运动学转换成臂关节目标，手部使用预测的 12 个关节角 |
+| `action` | `joint` | 19 维，直接使用 7 个臂关节和 12 个手关节的绝对目标角 |
+| `action_ee` | `eef` | 21 维，前 9 维为[末端位姿](data.md#字段与单位)，经逆运动学得到臂目标。后 12 维为手关节目标角 |
 
-仅当臂手目标[完整提交](data.md#raw-录制)后，才更新末端控制参考。[执行配置](../dexmani_real/config/deployment.py)中的 `control_dt_s` 和 `action_steps` 默认取自检查点，分别决定控制周期和每段预测最多执行的步数。`execution.mode` 决定两段预测如何衔接。
+[执行配置](../dexmani_real/config/deployment.py)中的 `control_dt_s` 和 `action_steps` 默认取自检查点，分别决定控制周期和每次预测最多执行的步数。例如以 16 Hz 连续执行 8 步，对应 0.5 秒。可在[实验配置](../README.md#实验配置)中设置 `execution.mode`，决定相邻预测如何衔接。
 
-| 模式 | 下一段预测如何开始 |
+| 模式 | 预测与执行 |
 | --- | --- |
-| `sync`（默认） | 当前段执行完再预测，等待期间可能没有新目标 |
-| `async` | 提前预测，按发起预测后经过的控制周期定位当前动作 |
-| `rtc` | 提前预测时把当前段剩余动作作为前缀传给模型，切换时按实际提交的步数衔接 |
+| `sync`（默认） | 当前动作段执行完再预测，等待期间可能没有新目标 |
+| `async` | 提前预测，按发起预测后经过的控制周期选择新序列中的动作 |
+| `rtc` | 提前预测时把当前序列的剩余动作作为前缀，切换时按实际提交的步数衔接 |
 
-后两种模式要求预测窗口至少有 3 步，`rtc` 还需要模型支持。跳过控制周期会清空观测历史，并缩短动作序列剩余的可用时间。
+`async` 和 `rtc` 要求至少能预测未来 3 步，`rtc` 还需模型支持。
 
-### 视觉输入与中断
+### 观测时序与中断
 
-场景点云和物体点云最多选一种，均可搭配手部点云。`depth` 可[离线导出](data.md#字段与单位)，当前部署入口不直接提供深度图作为模型输入。
+跳过控制周期会清空观测历史。物体点云缺失或过期、XHand 等待新反馈时，系统尝试保持臂手，恢复后重新预测。关节反馈过期、场景点云失效或预测超时会结束本轮。
 
-- **场景点云**与模型使用的 RGB 来自同一帧。现场使用 `RealConfig.pointcloud`，检查点需保留导出时的 `data_processing.point_cloud.config` 和米制标记 `xyz_unit=m`。
-- **物体点云**使用最近一次有效的完整跟踪结果，可能早于当前 RGB。
-- **Raw 录制**保存采集时读到的 RGB-D，可能与模型点云的来源帧不同。
-
-物体点云缺失或过期，或 XHand 通信校验失败后仍在等待新反馈时，程序会尝试保持臂手，恢复后重新预测。关节反馈过期、场景点云失效、预测超时或录制所需的相机帧失效会结束本轮。
+模型同时使用 RGB 和场景点云时，两者来自同一帧。物体点云可能来自更早的有效跟踪帧。Raw 保存录制时读取的 RGB-D，分析视觉延迟时需区分这些来源。
 
 ## 评测口径
 
-上例在 `rollouts/my_task/session_*` 中保存两份实验记录。各轮的 `raw.path` 指向已保存的[原始轨迹](data.md)。
+`--output` 指定结果根目录，上例会创建 `rollouts/pick_apple/session_*`。仅指定 `--record-raw` 时写入 `rollouts/session_*`，两项都省略时仅在终端报告。
 
-- `run_config.yaml` 记录实际执行参数 `effective_parameters.execution`。对比 `training_processing` 和 `actual_processing`，核对训练与现场的点云设置。
-- `session_result.json` 的 `episodes` 保存每次尝试的时长、停止原因、跳过的控制周期数和推理耗时。统计轮数时只计 `started_utc` 非空的条目。准备期间取消或失败不占轮数，进入控制后提前结束或丢弃录制仍计入。
+- `run_config.yaml` 保存实际执行参数，以及训练与现场的预处理配置。对比实验时核对 `training_processing` 与 `actual_processing`。
+- `session_result.json` 的 `episodes` 记录每次尝试的时长、停止原因、跳过的控制周期和推理耗时。仅 `started_utc` 非空的试次占用评估轮数，包括进入控制后提前结束或丢弃录制的试次。
 
-单轮时长包含等待首个预测、暂停和人工干预。`duration_complete` 只表示达到时限。**任务成功率需按实验标准另行判定**，比较自主策略时应将人工干预轮次单独统计。
+计时从进入控制开始，包含等待首次预测、暂停和人工干预。**`duration_complete` 仅表示达到时限。** 成功率按任务标准另行判定，人工接管轮次应与自主评估分开统计。

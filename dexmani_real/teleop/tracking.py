@@ -2,7 +2,6 @@
 
 import logging
 import time
-from collections.abc import Callable
 from math import acos, degrees
 from typing import NamedTuple
 
@@ -26,9 +25,9 @@ class VRUpdate(NamedTuple):
 class VRMotionTracker:
     """仅比较连续的 VR 观测。腕包和关键点独立更新，腕部限速沿用上次新腕包的控制时刻。"""
 
-    def __init__(self, config, *, control_dt_ns: int, hand_enabled: bool, timing=None):
+    def __init__(self, config, *, control_dt_ns: int, hand_enabled: bool):
         self.control_dt_ns = control_dt_ns
-        self.config, self.hand_enabled, self.timing = config, hand_enabled, timing
+        self.config, self.hand_enabled = config, hand_enabled
         self.reset()
 
     def reset(self):
@@ -75,14 +74,9 @@ class VRMotionTracker:
         if duration_ns < self.config.vr_stale_threshold_s * 1e9:
             return
         self._repeat_since_ns = None
-        sequence = row.vr["sequence_id"]
         logger.warning(
-            "VR 新观测的腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d", duration_ns / 1e9, sequence
+            "VR 腕姿与 21 个关键点已 %.2f s 完全相同，疑似追踪冻结，序号 %d", duration_ns / 1e9, row.vr["sequence_id"]
         )
-        if self.timing is not None:
-            self.timing.add(
-                "vr_pose_repeated", timestamp_ns=control_ns, vr_sequence_id=sequence, duration_ns=duration_ns
-            )
 
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr
@@ -99,49 +93,39 @@ class VRMotionTracker:
         ):
             return False
         logger.warning(
-            "VR 腕姿突变，暂停跟随，序号 %d，位移 %.1f mm，转角 %.1f°，"
-            "新腕包控制间隔 %.1f ms，接收间隔 %.1f ms（限值使用 %.1f ms）",
-            vr["sequence_id"],
-            displacement_m * 1e3,
-            rotation_deg,
-            control_interval_ns / 1e6,
-            wrist_interval_ns / 1e6,
-            budget_s * 1e3,
+            f"VR 腕姿突变，暂停跟随，序号 {vr['sequence_id']}，位移 {displacement_m * 1e3:.1f} mm，转角 {rotation_deg:.1f}°，"
+            f"新腕包控制间隔 {control_interval_ns / 1e6:.1f} ms，接收间隔 {wrist_interval_ns / 1e6:.1f} ms"
+            f"（限值使用 {budget_s * 1e3:.1f} ms）"
         )
-        if self.timing is not None:
-            self.timing.add(
-                "vr_pose_jump",
-                timestamp_ns=row.control_timestamp_ns,
-                vr_sequence_id=vr["sequence_id"],
-                displacement_m=displacement_m,
-                rotation_deg=rotation_deg,
-                budget_s=budget_s,
-                control_interval_ns=control_interval_ns,
-                wrist_recv_interval_ns=wrist_interval_ns,
-            )
         return True
 
 
-def calibrate_hand(retargeter, channels, stale_threshold_s: float, check_startup: Callable[[], None]) -> None:
-    """只统计新鲜的独立关键点包。"""
+def start_vr(sensors, teleoperator, vr_config) -> None:
+    """示教与接管共用 VR 启动。手形标定只统计同一次连接中新鲜的独立关键点包。"""
+    from dexmani_real.sensors.vr import run_vr
+
+    retargeter = teleoperator.hand_retargeter
+    sensors.start("vr", run_vr, vr_config, hand_enabled=retargeter is not None)
+    channels = sensors.channels
+    stale_threshold_s = teleoperator.config.vr_stale_threshold_s
     if retargeter is None:
         return
     config = retargeter.config
     print("正在标定手部骨长：请保持右手清晰可见；无需保持伸直。S 或 Esc 可取消。", flush=True)
     deadline_ns = time.monotonic_ns() + int(config.calibration_timeout_s * 1e9)
-    measurements: list[np.ndarray] = []
+    samples: list[PalmLandmarks] = []
     connection_epoch = channels.vr_connection_epoch.value
     last_sequence = 0
     last_error = "no fresh hand frames"
     while True:
-        check_startup()
+        sensors.check_startup()
         current_epoch = channels.vr_connection_epoch.value
         if current_epoch != connection_epoch:
             connection_epoch = current_epoch
-            measurements.clear()
+            samples.clear()
             last_sequence = 0
             last_error = "VR transport disconnected"
-        if len(measurements) >= config.calibration_samples:
+        if len(samples) >= config.calibration_samples:
             break
         result = channels.vr_ring.read()
         if result is not None:
@@ -161,13 +145,13 @@ def calibrate_hand(retargeter, channels, stale_threshold_s: float, check_startup
                 except HandGeometryRejected as exc:
                     last_error = str(exc)
                 else:
-                    measurements.append(np.r_[palm.lengths[:, 1:].ravel(), palm.palm_width])
-                    if len(measurements) == config.calibration_samples:
+                    samples.append(palm)
+                    if len(samples) == config.calibration_samples:
                         continue  # 不再等待采样，先复核取消状态和连接 epoch。
         if time.monotonic_ns() >= deadline_ns:
             raise RuntimeError(
-                f"hand calibration timed out ({len(measurements)}/{config.calibration_samples}): {last_error}"
+                f"hand calibration timed out ({len(samples)}/{config.calibration_samples}): {last_error}"
             )
         time.sleep(0.005)
-    retargeter.calibrate(measurements)
-    logger.info("Hand morphology calibrated from %s distinct landmark packets", len(measurements))
+    retargeter.calibrate(samples)
+    logger.info("Hand morphology calibrated from %s distinct landmark packets", len(samples))

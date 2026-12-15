@@ -7,7 +7,6 @@ from typing import cast
 
 import numpy as np
 
-from dexmani_real.config.calibration import load_table_plane
 from dexmani_real.config.real import RealConfig
 from dexmani_real.data.reader import RawReader
 from dexmani_real.data.schema import TACTILE_FINGER_ORDER
@@ -175,12 +174,11 @@ def show_episode(
     elif point_cloud:
         config = runtime.pointcloud
         config.validate()
-        plane = load_table_plane(runtime.environment.table_plane_path) if config.remove_table else None
-        processor = PointCloudProcessor(camera, config, plane)
+        processor = PointCloudProcessor(camera, config, runtime.load_pointcloud_plane())
         logger.info(
             "Canonical point cloud enabled: N=%d table=%s",
             config.num_points,
-            "enabled" if plane is not None else "disabled",
+            "enabled" if config.remove_table else "disabled",
         )
     logger.info("Frames=%d", n)
     geometry = RobotFeatures(("fingertip_xyz", "hand_pointcloud"), runtime.hand_pointcloud.num_points)

@@ -50,7 +50,7 @@ class HandConfig:
     home_tolerance_deg: float = 5.0
 
     def validate(self) -> None:
-        rated = robot_model.XHAND_RATED_QPOS_MIN_RAD, robot_model.XHAND_RATED_QPOS_MAX_RAD
+        rated = robot_model.XHAND_RATED_LIMITS
         if not self.enabled:
             # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
             robot_model.validate_hand_target(self.home_qpos_rad, *rated)

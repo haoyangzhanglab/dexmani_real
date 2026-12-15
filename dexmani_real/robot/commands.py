@@ -37,7 +37,7 @@ class HandWrite:
 
 @dataclass
 class CommandSubmission:
-    """记录两台设备各自的提交边界，供 Raw、故障记录和时序诊断使用。"""
+    """记录两台设备各自的提交边界，供 Raw 与故障记录使用。"""
 
     attempt_ns: int
     expires_ns: int
@@ -45,7 +45,6 @@ class CommandSubmission:
     arm_expires_ns: int
     stage: str = "validation"
     arm_published_ns: int | None = None
-    arm_publication_uncertain: bool = False
     hand_feedback_timestamp_ns: int | None = None
     hand_deadline_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
@@ -57,28 +56,31 @@ class CommandSubmission:
         reply = self.hand_writes[-1].reply_ns if self.hand_confirmed and self.hand_writes else None
         return self.arm_published_ns or 0, reply or 0
 
+    def _arm_status(self, error: BaseException) -> str | None:
+        if self.arm_published_ns is not None:
+            return "published_to_mailbox"
+        # 中断可能发生在邮箱更新和返回时间戳之间，不能推断目标未发布。
+        if self.stage == "arm_publication" and not isinstance(error, Exception):
+            return None
+        if self.command.arm_qpos is not None or self.command.arm_hold:
+            return "not_submitted"
+        return "not_requested"
+
+    def _hand_status(self) -> str:
+        if self.command.hand_qpos is None:
+            return "not_requested"
+        if self.hand_confirmed:
+            return "sdk_reply_received"
+        if self.hand_writes:
+            return "write_attempted_unconfirmed"
+        if self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
+            return "rejected_before_write"
+        return "not_attempted"
+
     def failure_event(self, error: BaseException) -> dict:
         """按实际发生的邮箱发布和 SDK 写入判定提交结果。"""
-        if self.arm_publication_uncertain:
-            arm = None
-        elif self.arm_published_ns is not None:
-            arm = "published_to_mailbox"
-        elif self.command.arm_qpos is not None or self.command.arm_hold:
-            arm = "not_submitted"
-        else:
-            arm = "not_requested"
-
-        if self.command.hand_qpos is None:
-            hand = "not_requested"
-        elif self.hand_confirmed:
-            hand = "sdk_reply_received"
-        elif self.hand_writes:
-            hand = "write_attempted_unconfirmed"
-        elif self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
-            hand = "rejected_before_write"
-        else:
-            hand = "not_attempted"
-
+        arm = self._arm_status(error)
+        hand = self._hand_status()
         if arm is None or hand == "write_attempted_unconfirmed":
             outcome = "submission_unknown"
         elif arm != "not_submitted" and hand in {"sdk_reply_received", "not_requested"}:
@@ -88,26 +90,15 @@ class CommandSubmission:
         else:
             outcome = "rejected_before_any_submission"
 
-        def positions(target):
-            if target is None:
-                return None
-            # Preserve malformed shapes and non-finite inputs in strict JSON.
-            invalid = ~np.isfinite(target)
-            if not invalid.any():
-                return target.tolist()
-            values = target.astype(object)
-            values[invalid] = target[invalid].astype(str)
-            return values.tolist()
-
         return {
             "attempt_ns": self.attempt_ns,
             "expires_ns": int(self.expires_ns),
             "arm_joint_names": XARM7_JOINT_NAMES,
             "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
-            "requested_arm_rad": positions(self.command.arm_qpos),
+            "requested_arm_rad": _json_positions(self.command.arm_qpos),
             "arm_hold": bool(self.command.arm_hold),
-            "requested_hand_rad": positions(self.command.hand_qpos),
+            "requested_hand_rad": _json_positions(self.command.hand_qpos),
             "arm_status": arm,
             "arm_published_ns": self.arm_published_ns,
             "hand_status": hand,
@@ -119,6 +110,18 @@ class CommandSubmission:
             "exception_type": type(error).__name__,
             "message": str(error),
         }
+
+
+def _json_positions(target: np.ndarray | None):
+    """畸形输入也保留形状，NaN 和无穷值用字符串写入严格 JSON。"""
+    if target is None:
+        return None
+    invalid = ~np.isfinite(target)
+    if not invalid.any():
+        return target.tolist()
+    values = target.astype(object)
+    values[invalid] = target[invalid].astype(str)
+    return values.tolist()
 
 
 class OperationCancelled(RuntimeError):

@@ -7,20 +7,8 @@ from typing import Literal, cast
 import numpy as np
 
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features, init_undistort_maps, pinhole_rgb
-from dexmani_real.perception.features import FK_INPUTS, TACTILE_CHANNEL_BY_FIELD, RobotFeatures
-from dexmani_real.runtime.observation import RAW_RECORDING_NEEDS, Observation, ObservationNeeds, read_observation
-from dexmani_real.sensors.streams import read_camera_frame
-
-OBSERVATION_FIELDS = {
-    "object_pointcloud",
-    "joint_state",
-    *FK_INPUTS,
-    *TACTILE_CHANNEL_BY_FIELD,
-    "point_cloud",
-    "rgb",
-    "camera_intrinsic",
-    "camera_extrinsic",
-}
+from dexmani_real.perception.features import OBSERVATION_FIELDS, RobotFeatures
+from dexmani_real.sensors.observation import RAW_RECORDING_NEEDS, Observation, ObservationNeeds, read_observation
 
 
 class PolicyInputs:
@@ -30,12 +18,12 @@ class PolicyInputs:
         unknown = set(fields) - OBSERVATION_FIELDS
         if unknown:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
-        self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in fields}
+        self.features = RobotFeatures(fields, runtime.hand_pointcloud.num_points)
         self.needs = ObservationNeeds(
             # 部署预检已排除两种点云混用。
             cloud_field=next((name for name in ("object_pointcloud", "point_cloud") if name in fields), None),
             camera_fields=("rgb",) if "rgb" in fields else (),
-            required_tactile=tuple(self.tactile_fields.values()),
+            required_tactile=tuple(self.features.tactile_fields.values()),
         )
         self.record_raw = record_raw
         self.record_needs = replace(self.needs, camera_fields=RAW_RECORDING_NEEDS.camera_fields)
@@ -46,7 +34,6 @@ class PolicyInputs:
         if self.needs.cloud_field or "camera_extrinsic" in fields:
             self.extrinsics = "required"
         self.camera_parameters: dict[str, np.ndarray] = {}
-        self.geometry = RobotFeatures(fields, runtime.hand_pointcloud.num_points)
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         fields = self.info.observation_fields
@@ -73,7 +60,7 @@ class PolicyInputs:
 
         # 场景点云使用配套 RGB。仅录制需要相机时，待命期间也检查相机来源时间。
         fields = RAW_RECORDING_NEEDS.camera_fields if payload == "record" else ()
-        camera = read_camera_frame(channels, fields=fields)
+        camera = channels.read_camera(fields=fields)
         raw = replace(row, camera=camera, cloud=None, observation_timestamp_ns=time.monotonic_ns())
         return row, raw
 
@@ -81,11 +68,11 @@ class PolicyInputs:
         """从已通过本拍时效检查的观测中保留模型输入，避免历史窗口持有整帧传感器数据。"""
         values: dict[str, np.ndarray] = {}
         hand = cast(np.ndarray, row.hand)  # 策略部署要求启用 XHand。
-        if "arm_qpos" in self.geometry.joint_inputs:
+        if "arm_qpos" in self.features.joint_inputs:
             values["arm_qpos"] = row.arm["qpos"][0].copy()
-        if "hand_qpos" in self.geometry.joint_inputs:
+        if "hand_qpos" in self.features.joint_inputs:
             values["hand_qpos"] = hand["qpos"][0].copy()
-        for name, channel in self.tactile_fields.items():
+        for name, channel in self.features.tactile_fields.items():
             # 独立复制，避免聚合视图持有稠密载荷。
             values[name] = hand[f"tactile_{channel}"][0].copy()
         if field := self.needs.cloud_field:
@@ -103,17 +90,16 @@ class PolicyInputs:
 
     def stack_history(self, rows) -> dict[str, np.ndarray]:
         # 只对实际观测做 FK，预热、首拍和断段恢复都沿用首帧特征补齐历史。
-        joint_inputs = self.geometry.joint_inputs
-        joints = {name: np.stack([row[name] for row in rows]) for name in joint_inputs}
-        arrays = self.geometry.measured(joints)
-        indices = list(range(len(rows)))
+        joint_inputs = self.features.joint_inputs
+        joints = {name: np.array([row[name] for row in rows]) for name in joint_inputs}
+        arrays = self.features.measured(joints)
         missing = self.info.n_obs_steps - len(rows)
+        indices = [0] * missing + list(range(len(rows)))
         if missing > 0:
-            indices = [0] * missing + indices
             arrays = {name: value[indices] for name, value in arrays.items()}
         # 大数组直接从原始帧拼接，避免先堆叠再补帧的二次复制。
         for name in rows[0].keys() - joint_inputs:
-            arrays[name] = np.stack([rows[i][name] for i in indices])
+            arrays[name] = np.array([rows[i][name] for i in indices])
         for name, value in self.camera_parameters.items():
             arrays[name] = np.repeat(value[None], len(indices), axis=0)
         return {name: arrays[name] for name in self.info.observation_fields}

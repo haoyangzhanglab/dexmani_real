@@ -23,11 +23,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class VRReceiveStatus:
-    lines_received: int = 0
-    parse_errors: int = 0
-    transport_message: str | None = None
+# 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
+VR_FIELDS: list[tuple] = [
+    ("wrist_pos", "<f8", (3,)),
+    ("wrist_quat_wxyz", "<f8", (4,)),
+    ("landmarks", "<f8", (21, 3)),
+    ("recv_ts_ns", "<u8"),
+    ("wrist_recv_ts_ns", "<u8"),
+    ("landmarks_recv_ts_ns", "<u8"),
+    ("wrist_sequence_id", "<u8"),
+    ("landmarks_sequence_id", "<u8"),
+]
+VR_DTYPE = np.dtype([*VR_FIELDS, ("connection_epoch", "<u8")], align=True)
 
 
 @dataclass(frozen=True)
@@ -42,12 +49,10 @@ class VRSample:
     @property
     def recv_ts_ns(self) -> int:
         """较早分量决定组合观测的新鲜度。"""
-        if self.landmarks is None:
-            return self.pose_recv_ts_ns
-        return min(self.pose_recv_ts_ns, self.landmarks_recv_ts_ns)
+        return self.pose_recv_ts_ns if self.landmarks is None else min(self.pose_recv_ts_ns, self.landmarks_recv_ts_ns)
 
     def to_flu(self) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        from hand_tracking_sdk import unity_left_to_flu_position
+        from hand_tracking_sdk import BASIS_UNITY_LEFT_TO_FLU, unity_left_to_flu_position
 
         # SDK 解析时已限定浮点数个数，仍需排除文本中的 NaN、Inf。
         pose = self.pose
@@ -56,9 +61,10 @@ class VRSample:
             raise ValueError("non-finite VR position")
         landmarks = None
         if self.landmarks is not None:
-            landmarks = np.array([unity_left_to_flu_position(*point) for point in self.landmarks.points])
-            if not np.isfinite(landmarks).all():
+            points = np.asarray(self.landmarks.points)
+            if not np.isfinite(points).all():
                 raise ValueError("non-finite VR landmarks")
+            landmarks = points @ np.asarray(BASIS_UNITY_LEFT_TO_FLU).T
         return position, rotation_to_flu(pose), landmarks
 
 
@@ -118,90 +124,83 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
     logger.info("VR receiver exited")
 
 
-def _receive_packets(receiver, client_config, running, status: VRReceiveStatus):
+def _receiver(config: VRConfig):
+    """使用逐行接收器以保留断连事件和原始接收时间。"""
+    import hand_tracking_sdk as hts
+
+    address = config.host, config.port
+    mode = hts.TransportMode(config.transport)
+    if mode == hts.TransportMode.UDP:
+        return hts.UDPLineReceiver(hts.UDPReceiverConfig(*address, timeout_s=1.0)), None
+    if mode == hts.TransportMode.TCP_SERVER:
+        server = hts.TCPServerConfig(*address, accept_timeout_s=1.0, read_timeout_s=1.0)
+        return hts.TCPServerLineReceiver(server), None
+    client = hts.TCPClientConfig(*address, connect_timeout_s=1.0, read_timeout_s=1.0)
+    return hts.TCPClientLineReceiver(client), client.reconnect_delay_s
+
+
+def _reconnect(receiver, delay, running):
+    """只有 TCP 客户端需要重连，每次阻塞前后检查退出。"""
+    while running():
+        time.sleep(delay)
+        if not running():
+            return
+        try:
+            receiver.open()
+            return
+        except OSError as exc:
+            if not _connection_lost(exc):
+                raise
+            yield None
+
+
+def _receive_packets(receiver, reconnect_delay_s: float | None, running):
     """一次读操作产生一个包、断连通知或空事件，重连前先让控制端撤销旧连接。"""
     import hand_tracking_sdk as hts
 
-    reconnect = False
     while running():
-        if reconnect:
-            time.sleep(client_config.reconnect_delay_s)
-            if not running():
-                return
-            try:
-                receiver.open()
-                reconnect = False
-            except OSError as exc:
-                if not _connection_lost(exc):
-                    raise
-                status.transport_message = str(exc)
-                yield None
-            continue  # open 也可能阻塞，下一次读取前先检查退出。
         try:
             line = receiver.recv_line()
-        except UnicodeDecodeError:
-            line = ""  # 与其他无法解析的行统一计数。
-        except hts.TransportTimeoutError as exc:
-            status.transport_message = str(exc)
+        except (UnicodeDecodeError, hts.TransportTimeoutError):
             yield None
             continue
         except (hts.TransportDisconnectedError, OSError) as exc:
-            if isinstance(exc, OSError) and (client_config is None or not _connection_lost(exc)):
+            if isinstance(exc, OSError) and (reconnect_delay_s is None or not _connection_lost(exc)):
                 raise
-            status.transport_message = str(exc)
             yield exc if isinstance(exc, hts.TransportDisconnectedError) else hts.TransportDisconnectedError(str(exc))
-            if client_config is not None:
+            if reconnect_delay_s is not None:
                 receiver.close()
-                reconnect = True
+                yield from _reconnect(receiver, reconnect_delay_s, running)
             continue
         if not running():
             return
-        status.lines_received += 1
-        status.transport_message = None
         try:
             packet = hts.parse_line(line)
         except hts.ParseError:
-            status.parse_errors += 1
             packet = None
         yield packet
 
 
 def iter_vr_events(
-    config: VRConfig,
-    *,
-    source: Literal["hand", "wrist", "head"],
-    running: Callable[[], bool],
-    status: VRReceiveStatus | None = None,
+    config: VRConfig, *, source: Literal["hand", "wrist", "head"], running: Callable[[], bool]
 ) -> Generator[VRSample | hts.TransportDisconnectedError | None, None, None]:
     """逐行返回采样、断开或 None，保留 SDK 的接收时刻。"""
     import hand_tracking_sdk as hts
 
-    client_config = None
-    address = config.host, config.port
-    receiver: hts.UDPLineReceiver | hts.TCPServerLineReceiver | hts.TCPClientLineReceiver
-    mode = hts.TransportMode(config.transport)
-    if mode == hts.TransportMode.UDP:
-        receiver = hts.UDPLineReceiver(hts.UDPReceiverConfig(*address, timeout_s=1.0))
-    elif mode == hts.TransportMode.TCP_SERVER:
-        receiver = hts.TCPServerLineReceiver(hts.TCPServerConfig(*address, accept_timeout_s=1.0, read_timeout_s=1.0))
-    else:
-        client_config = hts.TCPClientConfig(*address, connect_timeout_s=1.0, read_timeout_s=1.0)
-        receiver = hts.TCPClientLineReceiver(client_config)
+    receiver, reconnect_delay_s = _receiver(config)
     if not running():
         return
 
     wrist = landmarks = None
     wrist_id = landmarks_id = wrist_ns = landmarks_ns = 0
     with receiver:
-        logger.info("VR receiver opened: %s %s:%d", mode.value, *address)
-        for packet in _receive_packets(receiver, client_config, running, status or VRReceiveStatus()):
-            if isinstance(packet, hts.TransportDisconnectedError):
-                wrist = landmarks = None
-                wrist_ns = landmarks_ns = 0
+        logger.info("VR receiver opened: %s %s:%d", config.transport, config.host, config.port)
+        for packet in _receive_packets(receiver, reconnect_delay_s, running):
+            if packet is None or isinstance(packet, hts.TransportDisconnectedError):
+                if packet is not None:
+                    wrist = landmarks = None
+                    wrist_ns = landmarks_ns = 0
                 yield packet
-                continue
-            if packet is None:
-                yield None
                 continue
             stamp = receiver.last_recv_ts_ns
             if source == "head":

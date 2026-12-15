@@ -34,9 +34,9 @@ class RobotState:
                 issues.append("hand_timestamp_ns_unavailable_or_stale")
         return issues
 
-    def require_feedback(self, arm: ArmConfig, hand: HandConfig) -> None:
+    def require_feedback(self, arm: ArmConfig, hand: HandConfig, *, stage="device feedback") -> None:
         if issues := self.feedback_issues(arm, hand):
-            raise FeedbackUnavailable("device feedback: " + "; ".join(issues))
+            raise FeedbackUnavailable(f"{stage}: " + "; ".join(issues))
 
     def sampled_since(self, after_ns: int | None, *, hand_enabled: bool) -> bool:
         return after_ns is None or (

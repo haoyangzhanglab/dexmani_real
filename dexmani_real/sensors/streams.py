@@ -11,38 +11,19 @@ from typing import Literal, cast
 import numpy as np
 
 from dexmani_real.config.perception import HOI_NUM_POINTS
-from dexmani_real.config.sensor import CameraConfig, VRConfig
+from dexmani_real.config.sensor import CameraConfig
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import RobotError
+from dexmani_real.sensors.vr import VR_DTYPE
 from dexmani_real.utils.ipc import SPAWN, SharedRing, start_worker
 from dexmani_real.utils.log import raise_cleanup_errors
 
 logger = logging.getLogger(__name__)
 
-CAMERA_READY_TIMEOUT_S = 15.0
-POINTCLOUD_READY_TIMEOUT_S = 30.0
-HOI_READY_TIMEOUT_S = 120.0
-VR_READY_TIMEOUT_S = 120.0
 # L515 RGB-only 在首帧后立即关闭时，SDK stop 实测约 3.2 s；此预算独立于来源 TTL 和录制收尾。
 SENSOR_SHUTDOWN_TIMEOUT_S = 5.0
 WORKER_STOP_TIMEOUT_S = 1.0
-
-# 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
-VR_DTYPE = np.dtype(
-    [
-        ("wrist_pos", "<f8", (3,)),
-        ("wrist_quat_wxyz", "<f8", (4,)),
-        ("landmarks", "<f8", (21, 3)),
-        ("recv_ts_ns", "<u8"),
-        ("wrist_recv_ts_ns", "<u8"),
-        ("landmarks_recv_ts_ns", "<u8"),
-        ("wrist_sequence_id", "<u8"),
-        ("landmarks_sequence_id", "<u8"),
-        ("connection_epoch", "<u8"),
-    ],
-    align=True,
-)
 
 
 class SensorChannels:
@@ -96,16 +77,42 @@ class SensorChannels:
 
         self.is_running = SPAWN.RawValue("b", True)
 
+    def request_hoi(self, episode_id: int) -> None:
+        """只接收请求之后拍摄的帧。编号 0 结束跟踪。"""
+        assert self.hoi_request is not None and self.camera_ring is not None
+        self.hoi_request.write(
+            episode_id=episode_id, after_ns=time.monotonic_ns(), after_sequence=self.camera_ring.latest_sequence
+        )
 
-def read_camera_frame(channels: SensorChannels, *, fields: tuple[str, ...]) -> dict | None:
-    """读取已分配的相机通道，空字段只取来源时间和序列号。"""
-    result = cast(SharedRing, channels.camera_ring).read(fields=("timestamp_ns", *fields))
-    if result is None:
-        return None
-    data, sequence = result
-    data["ring_sequence"] = sequence
-    data["timestamp_ns"] = int(data["timestamp_ns"])
-    return data
+    def read_camera(self, *, fields: tuple[str, ...]) -> dict | None:
+        """空字段只读取相机来源时间和序号。"""
+        result = cast(SharedRing, self.camera_ring).read(fields=("timestamp_ns", *fields))
+        if result is None:
+            return None
+        data, sequence = result
+        data["ring_sequence"] = sequence
+        data["timestamp_ns"] = int(data["timestamp_ns"])
+        return data
+
+    def read_hoi(self, *, include_points: bool = False) -> dict | None:
+        """只返回当前请求发出后的相机帧。状态轮询无需复制点云。"""
+        assert self.hoi_request is not None and self.hoi_ring is not None
+        request = self.hoi_request.read()
+        if request is None or not request[0]["episode_id"]:
+            return None
+        fields = None if include_points else ("episode_id", "timestamp_ns", "source_camera_sequence")
+        result = self.hoi_ring.read(fields=fields)
+        if result is None:
+            return None
+        data, _ = result
+        command, _ = request
+        if (
+            data["episode_id"] != command["episode_id"]
+            or data["timestamp_ns"] <= command["after_ns"]
+            or data["source_camera_sequence"] <= command["after_sequence"]
+        ):
+            return None
+        return data
 
 
 class SensorWorkers:
@@ -125,41 +132,28 @@ class SensorWorkers:
         from dexmani_real.config.calibration import load_camera_extrinsics
         from dexmani_real.sensors.realsense import run_camera
 
-        channels = self.channels
         # 相机参数只传一次。首帧就绪时子进程已发完参数并关闭写端。
         reader, writer = SPAWN.Pipe(duplex=False)
         with reader:
             with writer:
-                self.start(
-                    "camera",
-                    run_camera,
-                    config,
-                    writer,
-                    ready=lambda: channels.camera_ring.latest_sequence,
-                    timeout_s=CAMERA_READY_TIMEOUT_S,
-                )
+                self.start("camera", run_camera, config, writer)
             serial, color, scale = reader.recv()
         transform = None
         if extrinsics is not None:
             transform = load_camera_extrinsics(serial, calibration_path, optional=extrinsics == "optional")
         return CameraSnapshot(serial, color, scale, transform)
 
-    def start_vr(self, config: VRConfig, *, hand_enabled: bool) -> None:
-        from dexmani_real.sensors.vr import run_vr
-
-        self.start(
-            "vr",
-            run_vr,
-            config,
-            hand_enabled=hand_enabled,
-            ready=lambda: self.channels.vr_ring.latest_sequence,
-            timeout_s=VR_READY_TIMEOUT_S,
-        )
-
-    def start(self, name, target, *args, ready, timeout_s: float, **kwargs) -> None:
-        """等待就绪。会话的 check_startup 同时检查设备、本组进程和操作取消。"""
+    def start(self, name: Literal["camera", "pointcloud", "hoi", "vr"], target, *args, **kwargs) -> None:
+        """相机、点云和 VR 等首帧。HOI 必须先等模型就绪，开始试次后才会有帧。"""
+        channels = self.channels
+        timeout_s, ready = {
+            "camera": (15.0, lambda: channels.camera_ring.latest_sequence),
+            "pointcloud": (30.0, lambda: channels.pointcloud_ring.latest_sequence),
+            "hoi": (120.0, lambda: channels.hoi_ready.value),
+            "vr": (120.0, lambda: channels.vr_ring.latest_sequence),
+        }[name]
         self.check_startup()
-        process = SPAWN.Process(name=name, target=target, args=(self.channels, *args), kwargs=kwargs)
+        process = SPAWN.Process(name=name, target=target, args=(channels, *args), kwargs=kwargs)
         self.processes.append(process)
         start_worker(process)
         deadline = time.monotonic() + timeout_s

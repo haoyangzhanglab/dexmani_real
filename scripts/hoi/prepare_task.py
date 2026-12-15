@@ -3,6 +3,7 @@
 import argparse
 import gc
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,19 @@ import numpy as np
 from dexmani_real import PROJECT_DIR
 from dexmani_real.perception.hoi import METRIC_MESH_PATH, TRACKING_MESH_NAME, task_objects
 from dexmani_real.utils.io import atomic_file
+
+
+@dataclass(frozen=True)
+class ImageReconstruction:
+    """同一物体的分割输入、重建参数和输出路径，供两阶段按相同顺序消费。"""
+
+    image: Path
+    prompt: str
+    instance: int | None
+    output: Path
+    metric_mesh: Path
+    scaling: dict
+    parameters: dict
 
 
 def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
@@ -37,49 +51,55 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     print(f"已准备跟踪网格：{target}")
 
 
-def prepare_task(task):
-    """已有米制 CAD 直接生成跟踪网格。缺少 CAD 时先核对整批重建输入，再加载模型。"""
+def _prepare_object(directory: Path, obj: dict) -> ImageReconstruction | None:
+    """已有 CAD 直接准备跟踪网格，其余物体先核对输入，稍后统一加载模型。"""
     from cordvip_geometry.mesh import validate_scale
 
+    mesh = directory / METRIC_MESH_PATH
+    existing = mesh.exists()
+    scaling = {key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if obj.get(key) is not None}
+    if not existing or scaling:
+        validate_scale(**scaling)
+    if existing:
+        prepare_tracking_mesh(mesh, scaling)
+        return None
+
+    image = obj.get("image", "reference.jpg")
+    if not isinstance(image, str) or not image:
+        raise ValueError("image 必须为非空路径字符串")
+    image_path = directory / image
+    if not image_path.is_file():
+        raise FileNotFoundError(f"{obj['name']}: 参考图不存在或不是文件：{image_path}")
+    instance = obj.get("instance")
+    if instance is not None and (type(instance) is not int or instance < 0):
+        raise ValueError("instance 必须为非负整数")
+    from cordvip_geometry.reconstruction import validate_reconstruction_parameters
+
+    parameters = {key: obj[key] for key in ("seed", "steps", "octree_resolution", "num_chunks") if key in obj}
+    validate_reconstruction_parameters(**parameters)
+    return ImageReconstruction(
+        image_path,
+        obj["prompt"],
+        instance,
+        output=directory / "reconstruction",
+        metric_mesh=mesh,
+        scaling=scaling,
+        parameters=parameters,
+    )
+
+
+def prepare_task(task):
     task = Path(task).expanduser().resolve()
-    images, meshes = [], []
+    jobs = []
     for obj in task_objects(task):
         name = obj["name"]
-        directory = task / name
-        mesh_path = directory / METRIC_MESH_PATH
-        existing = mesh_path.exists()
-        scaling = {key: obj[key] for key in ("scale_to_meters", "size_axis", "size_meters") if obj.get(key) is not None}
-        if not existing or scaling:
-            try:
-                validate_scale(**scaling)
-            except ValueError as error:
-                raise ValueError(f"{name}: {error}") from error
-        if existing:
-            prepare_tracking_mesh(mesh_path, scaling)
-            continue
-
-        image = obj.get("image", "reference.jpg")
-        if not isinstance(image, str) or not image:
-            raise ValueError(f"{name}: image 必须为非空路径字符串")
-        image_path = directory / image
-        if not image_path.is_file():
-            raise FileNotFoundError(f"{name}: 参考图不存在或不是文件：{image_path}")
-        instance = obj.get("instance")
-        if instance is not None and (type(instance) is not int or instance < 0):
-            raise ValueError(f"{name}: instance 必须为非负整数")
-        from cordvip_geometry.reconstruction import validate_reconstruction_parameters
-
-        parameters = {key: obj[key] for key in ("seed", "steps", "octree_resolution", "num_chunks") if key in obj}
         try:
-            validate_reconstruction_parameters(**parameters)
+            if job := _prepare_object(task / name, obj):
+                jobs.append(job)
         except ValueError as error:
             raise ValueError(f"{name}: {error}") from error
 
-        output = directory / "reconstruction"
-        images.append((image_path, obj["prompt"], instance, output))
-        meshes.append((output, mesh_path, scaling, parameters))
-
-    if not images:
+    if not jobs:
         print(f"已由现有米制网格准备跟踪资产：{task}")
         return
 
@@ -87,44 +107,44 @@ def prepare_task(task):
     from cordvip_geometry.weights import DEFAULT_MODELS_DIR
 
     models_dir = PROJECT_DIR / DEFAULT_MODELS_DIR
-    _segment_images(images, models_dir)
+    _segment_images(jobs, models_dir)
     # 分割模型已离开作用域，加载重建模型前释放显存。
     gc.collect()
     torch.cuda.empty_cache()
-    _reconstruct_meshes(meshes, models_dir)
+    _reconstruct_meshes(jobs, models_dir)
 
 
-def _segment_images(images, models_dir):
+def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry.segmentation import SAM2Segmenter
     from cordvip_geometry.visualization import choose, load_rgb_image, save_selection
     from cordvip_geometry.weights import resolve_sam_model
 
     checkpoint, config = resolve_sam_model(models_dir)
     segmenter = SAM2Segmenter(PROJECT_DIR, checkpoint, config, models_dir)
-    for image_path, prompt, instance, output in images:
-        rgb = load_rgb_image(image_path)
-        candidates = segmenter.predict(rgb, prompt)
-        index = choose(rgb, candidates, instance, headless=True)
-        output.mkdir(parents=True, exist_ok=True)
-        save_selection(output, rgb, candidates, index)
+    for job in jobs:
+        rgb = load_rgb_image(job.image)
+        candidates = segmenter.predict(rgb, job.prompt)
+        index = choose(rgb, candidates, job.instance, headless=True)
+        job.output.mkdir(parents=True, exist_ok=True)
+        save_selection(job.output, rgb, candidates, index)
 
 
-def _reconstruct_meshes(meshes, models_dir):
+def _reconstruct_meshes(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry.mesh import scale_mesh
     from cordvip_geometry.reconstruction import load_shape_model, reconstruct_mesh
     from PIL import Image
 
     model = load_shape_model(PROJECT_DIR, models_dir)
-    for output, mesh_path, scaling, parameters in meshes:
-        with Image.open(output / "foreground_rgba.png") as image:
-            mesh = reconstruct_mesh(model, image, **parameters)
-        mesh.export(output / "mesh_unscaled.obj")
-        metric_mesh = scale_mesh(mesh, **scaling)
-        mesh_path.parent.mkdir(exist_ok=True)
-        with atomic_file(mesh_path, "wb", overwrite=False) as stream:
+    for job in jobs:
+        with Image.open(job.output / "foreground_rgba.png") as image:
+            mesh = reconstruct_mesh(model, image, **job.parameters)
+        mesh.export(job.output / "mesh_unscaled.obj")
+        metric_mesh = scale_mesh(mesh, **job.scaling)
+        job.metric_mesh.parent.mkdir(exist_ok=True)
+        with atomic_file(job.metric_mesh, "wb", overwrite=False) as stream:
             metric_mesh.export(stream, file_type="obj")
-        prepare_tracking_mesh(mesh_path, scaling)
-        print(f"已保存米制 Mesh：{mesh_path}")
+        prepare_tracking_mesh(job.metric_mesh, job.scaling)
+        print(f"已保存米制 Mesh：{job.metric_mesh}")
 
 
 def main(argv=None):

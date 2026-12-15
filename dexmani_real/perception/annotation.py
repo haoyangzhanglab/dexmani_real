@@ -5,33 +5,70 @@ import numpy as np
 GAP_WINDOW_NS = 1_000_000_000
 
 
-def repair_gap(tracker, name, obj, gap, before, after, times, poses, valid, quality):
-    """在独立相机帧上从两端回补。遇到过期帧、已补帧或失败候选就停止。"""
+def _repair_gap(tracker, name, gap, times, poses, valid, quality):
+    """单物体的时间和标注切片包含两端锚点，gap 只保存中间帧。先回溯，再从左端补齐。"""
     repaired = []
-    for anchor, path in ((after, range(after - 1, before, -1)), (before, range(before + 1, after))):
-        seed, seed_ns = poses[anchor, obj], int(times[anchor])
-        for index in path:
-            frame = gap[index - before - 1]
-            if frame is None or valid[index, obj]:
+    last = len(gap) + 1
+    for anchor, path in ((last, range(last - 1, 0, -1)), (0, range(1, last))):
+        seed, seed_ns = poses[anchor], int(times[anchor])
+        for i in path:
+            frame = gap[i - 1]
+            if frame is None or valid[i]:
                 break
             result = tracker.refine_from_pose(name, frame, seed, seed_ns)
             if result is None:
                 break
             candidate, metrics = result
             # 深度可能无法区分朝向，接回相邻有效帧时拒绝超过 90° 的翻转。
-            turns = (
-                np.trace(poses[neighbor, obj, :3, :3].T @ candidate[:3, :3])
-                for neighbor in (index - 1, index + 1)
-                if valid[neighbor, obj]
-            )
+            turns = (np.trace(poses[j, :3, :3].T @ candidate[:3, :3]) for j in (i - 1, i + 1) if valid[j])
             if any(turn < 1 for turn in turns):
                 break
-            poses[index, obj] = candidate
-            valid[index, obj] = True
-            quality[index][obj] = metrics
+            poses[i], quality[i], valid[i] = candidate, metrics, True
             repaired.append(int(frame.source_sequence))
-            seed, seed_ns = candidate, int(times[index])
+            seed, seed_ns = candidate, int(times[i])
     return repaired
+
+
+def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
+    """相机来源只跟踪一次。仅为有直接观测的物体保留一秒内的缺帧，各物体共享帧引用。"""
+    poses = np.full((len(times), len(prompts), 4, 4), np.nan, np.float32)
+    direct = np.zeros(poses.shape[:2], bool)
+    valid = np.zeros_like(direct)
+    quality = np.empty(direct.shape, object)
+    pending: dict[str, tuple[int, list]] = {}
+    repaired: dict[str, list[int]] = {}
+    index = -1
+    for frame, new_segment, is_fresh in zip(frames, starts, fresh, strict=True):
+        if new_segment:
+            pending.clear()  # 段首复用上一段的相机帧时也要清空锚点。
+        if frame is None:
+            continue
+        index += 1
+        scene = tracker.initialize(frame, prompts) if index == 0 else tracker.track(frame)
+        for obj, name in enumerate(prompts):
+            quality[index, obj] = scene.quality[name]
+            if name in scene.poses:
+                poses[index, obj] = scene.poses[name]
+                direct[index, obj] = True
+                valid[index, obj] = is_fresh
+            if not repair_gaps:
+                continue
+            if name in pending:
+                before, gap = pending[name]
+                if times[index] - times[before] > GAP_WINDOW_NS:
+                    del pending[name]
+                elif not valid[index, obj]:
+                    gap.append(frame if is_fresh else None)
+                elif gap:
+                    span = slice(before, index + 1)
+                    fixed = _repair_gap(
+                        tracker, name, gap, times[span], poses[span, obj], valid[span, obj], quality[span, obj]
+                    )
+                    if fixed:
+                        repaired.setdefault(name, []).extend(fixed)
+            if valid[index, obj]:
+                pending[name] = (index, [])
+    return poses, quality, direct, valid, repaired
 
 
 def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_max_age_s, repair_gaps):
@@ -41,52 +78,15 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
     fresh = timing["observation_ns"] - timing["camera_ns"] < max_age_ns
     first = np.r_[True, sequence[1:] != sequence[:-1]]
     source = np.cumsum(first) - 1
-    times = timing["camera_ns"][first]
-    names = list(prompts)
-    poses = np.full((len(times), len(names), 4, 4), np.nan, np.float32)
-    direct = np.zeros(poses.shape[:2], bool)
-    valid = np.zeros_like(direct)
-    quality = []
-    repaired: dict[str, list[int]] = {}
     starts = np.zeros(len(timing), dtype=bool)
     starts[list(segment_starts)] = True
-
-    for row, frame in enumerate(frames):
-        if repair_gaps and starts[row]:
-            # Raw 以第 0 行开段。即使段首复用上一段的相机帧，也先清空锚点。
-            anchors = [-1] * len(names)
-            gaps: list[list] = [[] for _ in names]
-        if frame is None:
-            continue
-        index = int(source[row])
-        scene = tracker.initialize(frame, prompts) if index == 0 else tracker.track(frame)
-        quality.append([scene.quality[name] for name in names])
-        for obj, name in enumerate(names):
-            if name in scene.poses:
-                poses[index, obj] = scene.poses[name]
-                direct[index, obj] = True
-                valid[index, obj] = fresh[row]
-            if not repair_gaps:
-                continue
-            # 仅缓存同段、同物体距上个实测锚点一秒以内的缺帧。各物体共享帧引用。
-            before, gap = anchors[obj], gaps[obj]
-            if before >= 0 and times[index] - times[before] > GAP_WINDOW_NS:
-                gap.clear()
-                anchors[obj] = before = -1
-            if not valid[index, obj]:
-                if before >= 0:
-                    gap.append(frame if fresh[row] else None)
-                continue
-            if gap:
-                fixed = repair_gap(tracker, name, obj, gap, before, index, times, poses, valid, quality)
-                if fixed:
-                    repaired.setdefault(name, []).extend(fixed)
-                gap.clear()
-            anchors[obj] = index
+    poses, quality, direct, valid, repaired = _track_sources(
+        frames, tracker, prompts, timing["camera_ns"][first], starts, fresh, repair_gaps
+    )
 
     # 先选择每行实际使用的来源，再展开位姿。回补与段首重复帧都不能成为保持锚点。
     observed = direct.all(axis=1)[source]
-    accepted = dict(zip(names, direct[source].sum(axis=0).tolist(), strict=True))
+    accepted = dict(zip(prompts, direct[source].sum(axis=0).tolist(), strict=True))
     print(f"直接接受 {observed.sum()}/{len(timing)} 行完整场景，逐物体 {accepted}")
     complete = first & observed & fresh
     missing = fresh & ~valid.all(axis=1)[source]
@@ -97,7 +97,7 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
     source[held] = source[anchor[held]]
     held_rows = dict(zip(np.flatnonzero(held).tolist(), sequence[anchor[held]].tolist(), strict=True))
     valid = valid[source] & fresh[:, None]
-    no_quality: tuple[dict, ...] = tuple({} for _ in names)
+    no_quality: tuple[dict, ...] = tuple({} for _ in prompts)
     row_quality = [
         tuple(quality[index]) if fresh[row] and not held[row] else no_quality for row, index in enumerate(source)
     ]

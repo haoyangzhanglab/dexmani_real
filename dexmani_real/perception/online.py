@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -18,8 +17,6 @@ from dexmani_real.perception.pointcloud import PointCloudProcessor
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
-
-logger = logging.getLogger(__name__)
 
 
 def run_pointcloud_worker(
@@ -77,21 +74,19 @@ def run_hoi_worker(
             active_request = request_sequence
             initialize = True
             last_sequence = int(command["after_sequence"])
-        camera_result = shared.camera_ring.read(minimum_sequence=last_sequence + 1)
-        if camera_result is None:
+        result = shared.camera_ring.read(minimum_sequence=last_sequence + 1)
+        if result is None:
             time.sleep(0.001)
             continue
-        data, sequence = camera_result
-        last_sequence = sequence
+        data, last_sequence = result
         if int(data["timestamp_ns"]) <= int(command["after_ns"]):
             continue
         # 共享快照只读。跟踪器用 torch.as_tensor 接管 RGB，需要独立可写的数组。
         data["rgb"] = data["rgb"].copy()
-        frame = RGBDFrame.from_camera(camera, data, source_sequence=sequence)
+        frame = RGBDFrame.from_camera(camera, data, source_sequence=last_sequence)
         scene = tracker.initialize(frame, prompts) if initialize else tracker.track(frame)
         initialize = False
         if len(scene.poses) != len(names):
-            logger.debug("HOI Episode %d 当前帧无效：%s；继续处理后续帧。", command["episode_id"], scene.failures)
             # 保留同一请求的有效发布，由读取端按其原始时间戳判断时效。
             continue
         poses = [scene.poses[name] for name in names]
@@ -100,6 +95,6 @@ def run_hoi_worker(
         shared.hoi_ring.write(
             episode_id=command["episode_id"],
             timestamp_ns=data["timestamp_ns"],
-            source_camera_sequence=sequence,
+            source_camera_sequence=last_sequence,
             object_pointcloud=points,
         )

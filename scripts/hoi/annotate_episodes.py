@@ -88,12 +88,7 @@ def annotate_episodes(
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
-        "input_root",
-        metavar="INPUT_ROOT",
-        type=Path,
-        help="一个 Episode，或直接包含 episode_* 子目录的数据目录；相对 cwd，支持 ~",
-    )
+    parser.add_argument("input_root", metavar="INPUT_ROOT", type=Path, help="单条示教或包含 episode_* 的目录，支持 ~")
     parser.add_argument("--task-dir", type=Path, required=True, help="任务资产目录；相对 cwd，支持 ~")
     parser.add_argument("--config", type=Path, help="导出 CONFIG: RealConfig 的可信 Python 配置")
     parser.add_argument("--overwrite", action="store_true", help="显式重算并原子替换已有 hoi.h5")

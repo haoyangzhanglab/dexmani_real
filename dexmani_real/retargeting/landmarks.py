@@ -1,12 +1,10 @@
 """HTS 右手掌系、骨长标定与 XHand 几何目标。"""
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.teleop import HandRetargetingConfig
 from dexmani_real.geometry.kinematics import HandFK
 from dexmani_real.geometry.robot_model import HAND_DOF, XHAND_SDK_JOINT_NAMES
 
@@ -28,7 +26,7 @@ class PalmLandmarks:
             raise HandGeometryRejected("right-hand landmarks must be finite with shape (21, 3)")
         bones = points[FINGER_CHAINS] - points[BONE_PARENTS]
         self.lengths = np.linalg.norm(bones, axis=2)
-        if np.any(self.lengths < 0.002) or np.any(self.lengths > 0.18):
+        if not ((self.lengths >= 0.002) & (self.lengths <= 0.18)).all():
             raise HandGeometryRejected("hand bone lengths must be between 2 and 180 mm")
 
         forward = bones[2, 0] / self.lengths[2, 0]
@@ -84,14 +82,15 @@ class HandGeometry:
         sdk = {model.getJointId(name): i for i, name in enumerate(XHAND_SDK_JOINT_NAMES)}
         flex = [(model.frames[a].parent, model.frames[b].parent) for a, b, _ in frames]
         self.flex_indices = np.array([(sdk[a], sdk[b]) for a, b in flex])
-        self.flex_axes = axes[self.flex_indices]
-        normals, distal = self.flex_axes[:, 0], self.flex_axes[:, 1]
+        flex_axes = axes[self.flex_indices]
+        normals, distal = flex_axes[:, 0], flex_axes[:, 1]
         if not np.allclose(np.cross(normals, distal), 0, atol=1e-9):
             raise ValueError("XHand flexion axes must be parallel")
         if np.any(lengths <= 0) or not np.allclose(np.sum(segments * normals[:, None], axis=2), 0, atol=1e-9):
             raise ValueError("XHand target segments must lie in their flexion planes")
         self.flex_coupling = np.sum(normals * distal, axis=1)
         self.neutral_directions = segments / lengths
+        self.flex_tangents = np.cross(flex_axes, self.neutral_directions)
         self.limit_centers = limits.mean(axis=1)
 
         self.base_indices = np.array([sdk[model.parents[jid]] for jid, _ in flex[:2]])
@@ -99,42 +98,27 @@ class HandGeometry:
         thumb = positions[0, 0] - origins[self.base_indices[0]]
         vectors = np.array([thumb, segments[1, 0]])
         vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-        self.base_directions = project_direction(vectors, self.base_axes)
-        self.index_tangent = np.cross(self.base_axes[1], self.base_directions[1])
+        base = vectors - np.sum(vectors * self.base_axes, axis=1, keepdims=True) * self.base_axes
+        lengths = np.linalg.norm(base, axis=1, keepdims=True)
+        if np.any(lengths < 1e-6):
+            raise ValueError("XHand base direction projection is degenerate")
+        self.base_directions = base / lengths
+        self.base_tangents = np.cross(self.base_axes, self.base_directions)
 
 
-def project_direction(vectors: np.ndarray, normals: np.ndarray) -> np.ndarray:
-    """输入为单位方向或骨长加权平均方向；退化不产生任意替代方向。"""
-    projected = vectors - np.sum(vectors * normals, axis=-1, keepdims=True) * normals
-    norms = np.linalg.norm(projected, axis=-1, keepdims=True)
-    if np.any(norms < 1e-6):
+def _projected_angle(vectors, neutral, tangent):
+    """在关节平面的正交基上取有符号角。atan2 抵消投影长度，只需排除退化方向。"""
+    x = np.einsum("...i,...i->...", vectors, neutral)
+    y = np.einsum("...i,...i->...", vectors, tangent)
+    if np.any(np.hypot(x, y) < 1e-6):
         raise HandGeometryRejected("hand direction projection is degenerate")
-    return projected / norms
-
-
-def signed_angle(initial: np.ndarray, target: np.ndarray, axis: np.ndarray) -> np.ndarray:
-    return np.arctan2(np.sum(axis * np.cross(initial, target), axis=-1), np.sum(initial * target, axis=-1))
+    return np.arctan2(y, x)
 
 
 @dataclass(frozen=True)
 class HandCalibration:
     bone_lengths: np.ndarray
     palm_width: float
-
-    @classmethod
-    def from_measurements(
-        cls, measurements: Sequence[np.ndarray] | np.ndarray, config: HandRetargetingConfig
-    ) -> "HandCalibration":
-        values = np.asarray(measurements, dtype=np.float64)
-        if values.ndim != 2 or values.shape[1] != 16 or not np.isfinite(values).all() or np.any(values <= 0):
-            raise HandGeometryRejected("hand calibration samples require sixteen finite positive lengths")
-        if len(values) < config.calibration_samples:
-            raise ValueError(f"hand calibration requires {config.calibration_samples} frames")
-        median = np.median(values, axis=0)
-        relative_mad = np.median(np.abs(values - median), axis=0) / median
-        if np.max(relative_mad) > config.calibration_max_relative_mad:
-            raise ValueError("hand calibration bone lengths are unstable")
-        return cls(median[:15].reshape(5, 3), float(median[15]))
 
     def _finger_directions(self, unit_bones: np.ndarray) -> np.ndarray:
         """拇指使用最后两段，其余手指合并远端两段。"""
@@ -157,13 +141,12 @@ class HandCalibration:
     def project_qpos(self, unit_bones: np.ndarray, geometry: HandGeometry) -> np.ndarray:
         """将 HTS 骨段方向投影为 SDK 顺序的 XHand 关节角。"""
         directions = self._finger_directions(unit_bones)
-        base = project_direction(unit_bones[0, 0], geometry.base_axes[0])
         angles = np.empty(2)
-        angles[0] = signed_angle(geometry.base_directions[0], base, geometry.base_axes[0])
+        angles[0] = _projected_angle(unit_bones[0, 0], geometry.base_directions[0], geometry.base_tangents[0])
         # 两段共同确定无向屈曲平面，避免近端跨 90° 时方位翻转。
         index = directions[1]
         c = index @ geometry.base_directions[1]
-        s = index @ geometry.index_tangent
+        s = index @ geometry.base_tangents[1]
         x = float(np.sum(c * c - s * s))
         y = float(2 * np.sum(c * s))
         if np.hypot(x, y) < 1e-12:
@@ -171,13 +154,13 @@ class HandCalibration:
         angles[1] = 0.5 * np.arctan2(y, x)
         # 骨段按行存放，右乘 R 即撤销拇指、食指各自的基部旋转。
         directions[:2] = directions[:2] @ Rotation.from_rotvec(angles[:, None] * geometry.base_axes).as_matrix()
-        directions = project_direction(directions, geometry.flex_axes[:, :1])
         # 平行轴使远段绝对角可直接减去近端旋转；保留反向轴符号。
-        flex = signed_angle(geometry.neutral_directions, directions, geometry.flex_axes)
+        flex = _projected_angle(directions, geometry.neutral_directions, geometry.flex_tangents)
         flex[:, 1] -= geometry.flex_coupling * flex[:, 0]
-        requested_q = np.empty_like(geometry.limit_centers)
+        center = geometry.limit_centers
+        requested_q = np.empty_like(center)
         requested_q[geometry.base_indices] = angles
         requested_q[geometry.flex_indices] = flex
         # 选择离操作区间最近的 2π 分支；保留越限请求的任务空间信息。
-        center = geometry.limit_centers
-        return center + np.arctan2(np.sin(requested_q - center), np.cos(requested_q - center))
+        delta = requested_q - center
+        return center + np.arctan2(np.sin(delta), np.cos(delta))

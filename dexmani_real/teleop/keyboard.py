@@ -14,8 +14,6 @@ logger = logging.getLogger(__name__)
 
 LISTENER_START_TIMEOUT_S = 2.0
 LISTENER_STOP_TIMEOUT_S = 0.25
-JOG_KEY_PAIRS = (("w", "s"), ("d", "a"), ("up", "down"), ("left", "right"), ("i", "k"), ("j", "l"))
-JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
 OPERATION_KEYS = frozenset({"b", "h", "r", "t", "space", "enter", "backspace", "x"})
 
 
@@ -36,7 +34,7 @@ def restore_terminal_echo(saved):
 
 
 class Keyboard:
-    def __init__(self, motion: MotionAuthority, *, bindings=None, timing=None):
+    def __init__(self, motion: MotionAuthority, *, bindings=None):
         self.events: list[str] = []
         self.accepting_starts = False
         self.held_keys: set[str] = set()
@@ -47,7 +45,6 @@ class Keyboard:
         self.motion = motion
         self.bindings = dict(bindings or {})
         self.saved_termios = None
-        self.timing = timing
 
     def latch_emergency_stop(self):
         with self.condition:
@@ -67,8 +64,6 @@ class Keyboard:
         with self.condition:
             if not self.active or pressed == (name in self.held_keys):
                 return
-            if self.timing is not None and name in JOG_MOTION_KEYS:
-                self.timing.add("key", key=name, pressed=pressed)
             if not pressed:
                 self.held_keys.remove(name)
                 return
@@ -124,48 +119,8 @@ class Keyboard:
             raise RuntimeError("keyboard instances are single-use")
         from pynput import keyboard
 
-        listener_type = keyboard.Listener
-        is_xorg = listener_type.__module__ == "pynput.keyboard._xorg"
-        if is_xorg:
-            owner = self
-
-            class XorgListener(keyboard.Listener):
-                _record_ready = False
-
-                def _mark_ready(self):
-                    # 关闭请求可能早于监听线程设置运行标志。
-                    with self._condition:
-                        if not owner.active:
-                            raise self.StopException()
-                        super()._mark_ready()
-
-                def _handler(self, events):
-                    super()._handler(events)
-                    if not self._record_ready:
-                        # _ready 表示控制连接可用，首个 RECORD 应答才表示开始接收事件。
-                        with self._condition:
-                            if owner.active and self.running:
-                                self._record_ready = True
-                                self._condition.notify()
-
-                @property
-                def running(self):
-                    with self._condition:
-                        return super().running
-
-                def stop(self):
-                    # 先发完停止请求，再让监听线程看到 running=False 并关闭连接。
-                    with self._condition:
-                        super().stop()
-
-                def _stop_platform(self):
-                    if self._ready and self.is_alive():
-                        # RECORD 数据连接被 EnableContext 占用，复用独立的控制连接。
-                        self._display_stop.record_disable_context(self._context)
-                        self._display_stop.flush()
-
-            listener_type = XorgListener
-
+        is_xorg = keyboard.Listener.__module__ == "pynput.keyboard._xorg"
+        listener_type = _xorg_listener_type(keyboard, self) if is_xorg else keyboard.Listener
         self.saved_termios = suppress_terminal_echo()
         self.active = True
         # 监听器启动到一半时也由会话的 close_runtime 统一停止并恢复终端。
@@ -224,3 +179,44 @@ class Keyboard:
     def snapshot(self) -> frozenset[str]:
         with self.condition:
             return frozenset(self.held_keys)
+
+
+def _xorg_listener_type(keyboard, owner: Keyboard):
+    """延后导入 pynput。Xorg 须等首个 RECORD 应答，并通过控制连接停止监听。"""
+
+    class XorgListener(keyboard.Listener):
+        _record_ready = False
+
+        def _mark_ready(self):
+            # 关闭请求可能早于监听线程设置运行标志。
+            with self._condition:
+                if not owner.active:
+                    raise self.StopException()
+                super()._mark_ready()
+
+        def _handler(self, events):
+            super()._handler(events)
+            if not self._record_ready:
+                # _ready 表示控制连接可用，首个 RECORD 应答才表示开始接收事件。
+                with self._condition:
+                    if owner.active and self.running:
+                        self._record_ready = True
+                        self._condition.notify()
+
+        @property
+        def running(self):
+            with self._condition:
+                return super().running
+
+        def stop(self):
+            # 先发完停止请求，再让监听线程看到 running=False 并关闭连接。
+            with self._condition:
+                super().stop()
+
+        def _stop_platform(self):
+            if self._ready and self.is_alive():
+                # RECORD 数据连接被 EnableContext 占用，复用独立的控制连接。
+                self._display_stop.record_disable_context(self._context)
+                self._display_stop.flush()
+
+    return XorgListener

@@ -45,7 +45,6 @@ class XArm7:
         self.cfg = cfg
         self.api: Any = None
         self._motion_configured = False
-        self._last_prepare_status: tuple[int, int, int] | None = None
 
     def connect(self, *, check_abort) -> None:
         check_abort()
@@ -54,7 +53,6 @@ class XArm7:
         # SDK 的启停提示使用独立 logger；保留控制器告警和错误。
         logging.getLogger("origin.print").setLevel(logging.WARNING)
         self._motion_configured = False
-        self._last_prepare_status = None
         self.api = XArmAPI(self.cfg.ip.strip(), is_radian=True, report_type="real")
         check_abort()
         self.api.set_timeout(SDK_TIMEOUT_S)
@@ -91,44 +89,29 @@ class XArm7:
             raise RuntimeError("get_joint_states returned invalid qpos/qvel shape or non-finite values")
         return qpos, qvel
 
-    def servo(
-        self,
-        qpos: np.ndarray,
-        *,
-        check_submission: Callable[[], int],
-        record: Callable[[int, int, bool], None] | None = None,
-    ) -> int:
+    def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int]) -> int:
         """写入前由 owner 检查本次运动，返回通过检查的主机单调时刻。"""
         angles = qpos.tolist()
         self.api.set_timeout(SDK_STREAM_TIMEOUT_S)
-        started_ns = None
-        code = None
         try:
             state, mode = self.api.state, self.api.mode
             admitted_ns = check_submission()
             if state not in STREAMING_STATES or mode != 1:
-                raise RuntimeError(f"xArm is not in streaming state ({self._stream_status(state, mode)})")
-            started_ns = admitted_ns
+                raise RuntimeError(f"xArm is not in streaming state (cached state={state}, mode={mode})")
             code = self.api.set_servo_angle_j(angles=angles, is_radian=True)
         finally:
-            finished_ns = time.monotonic_ns() if record is not None else 0
             self.api.set_timeout(SDK_TIMEOUT_S)
-            if record is not None and started_ns is not None:
-                record(started_ns, finished_ns, code == 0)
         if code != 0:
-            status = self._stream_status(self.api.state, self.api.mode)
-            raise RuntimeError(f"servo failed with SDK code {code!r} ({status})")
-        return started_ns
-
-    def _stream_status(self, state, mode) -> str:
-        return f"cached state={state}, mode={mode}, last prepare query (state, error, warn)={self._last_prepare_status}"
+            raise RuntimeError(
+                f"servo failed with SDK code {code!r} (cached state={self.api.state}, mode={self.api.mode})"
+            )
+        return admitted_ns
 
     def prepare_motion(self, *, check_abort, deadline_ns):
         def configure(command, *args, **kwargs):
             check_abort()
             check_sdk_return_code(command(*args, **kwargs), command.__name__)
 
-        self._last_prepare_status = None
         check_abort()
         self.check_controller_error()
         configure(self.api.motion_enable, True)
@@ -156,8 +139,9 @@ class XArm7:
             check_abort()
             remaining_ns = deadline_ns - time.monotonic_ns()
             if remaining_ns <= 0:
-                status = self._stream_status(self.api.state, self.api.mode)
-                raise TimeoutError(f"xArm streaming readiness timed out ({status})")
+                raise TimeoutError(
+                    f"xArm streaming readiness timed out (cached state={self.api.state}, mode={self.api.mode})"
+                )
             return remaining_ns / 1e9
 
         while True:
@@ -166,20 +150,18 @@ class XArm7:
                 code, state = self.api.get_state()
                 check_sdk_return_code(code, "get_state during motion preparation")
                 self.api.set_timeout(min(SDK_STREAM_TIMEOUT_S, remaining_s()))
-                error, warn = self.check_controller_error()
+                self.check_controller_error()
             finally:
                 self.api.set_timeout(SDK_TIMEOUT_S)
-            self._last_prepare_status = (state, error, warn)
             wait_s = min(MOTION_READY_POLL_S, remaining_s())
             # 同步查询更新 SDK 缓存后，异步上报可能再次覆盖状态。
             if state in STREAMING_STATES and self.api.state in STREAMING_STATES and self.api.mode == 1:
                 return
             time.sleep(wait_s)
 
-    def check_controller_error(self) -> tuple[int, int]:
+    def check_controller_error(self) -> None:
         code, codes = self.api.get_err_warn_code()
         check_sdk_return_code(code, "get_err_warn_code")
         error, warn = codes
         if error != 0:
             raise RuntimeError(f"xArm controller error C{error} (warn={warn}): {describe_controller_error(error)}")
-        return error, warn

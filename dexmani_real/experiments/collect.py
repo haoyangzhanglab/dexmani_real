@@ -2,7 +2,6 @@
 
 import logging
 from collections.abc import Sequence
-from dataclasses import asdict
 from pathlib import Path
 
 from dexmani_real.config import positive_seconds
@@ -10,18 +9,17 @@ from dexmani_real.config.calibration import load_vr_transform
 from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
 from dexmani_real.config.teleop import DEFAULT_TASK_NAME
 from dexmani_real.control.homing import home_hand
-from dexmani_real.data.schema import robot_recording_parameters, validate_task_label
+from dexmani_real.data.schema import validate_task_label
+from dexmani_real.experiments.lifecycle import check_background_shutdown
+from dexmani_real.experiments.results import CommandTiming, format_recording_result
+from dexmani_real.experiments.session import ExperimentSession, terminal_action
+from dexmani_real.experiments.teleop import TeleopEpisode
 from dexmani_real.robot.commands import OperationCancelled
 from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
-from dexmani_real.runtime.lifecycle import check_background_shutdown
-from dexmani_real.runtime.recorder import format_recording_result
-from dexmani_real.runtime.session import ExperimentSession, terminal_action
-from dexmani_real.runtime.trace import ControlTrace
 from dexmani_real.sensors.streams import SensorChannels, SensorWorkers
 from dexmani_real.teleop.audio import AudioFeedback, play_wav
-from dexmani_real.teleop.controller import VRController
-from dexmani_real.teleop.episode import TeleopEpisode
-from dexmani_real.teleop.tracking import calibrate_hand
+from dexmani_real.teleop.tracking import start_vr
+from dexmani_real.teleop.vr import VRTeleoperator
 
 logger = logging.getLogger(__name__)
 
@@ -56,29 +54,17 @@ class TeleopSession(ExperimentSession):
             if not runtime.hand.enabled:
                 raise ValueError("hand-disabled operation cannot record episodes")
         vr_to_robot_rotation = load_vr_transform(vr_transform_path)
-        timing = None
+        super().__init__(runtime, on_quit=self.handle_quit_key)
+        self.timing = None
         if timing_output is not None:
-            timing = ControlTrace(
-                timing_output, mode="vr", control_hz=runtime.teleop.control_hz, arm=runtime.arm, motion=runtime.motion
-            )
-            timing.metadata.update(
-                record=record,
-                hand_enabled=runtime.hand.enabled,
-                hand_retargeting=asdict(runtime.hand_retargeting) if runtime.hand.enabled else None,
-                **asdict(runtime.teleop),
-            )
-        super().__init__(runtime, on_quit=self.handle_quit_key, timing=timing)
+            self.timing = CommandTiming(timing_output, mode="vr", control_hz=runtime.teleop.control_hz)
         self.audio = AudioFeedback()
         self.quit_presses = 0
-        self.errors: list[tuple[str, BaseException]] = []
         self.episode_index = 0
         self.task_name, self.recording_dir = task_name, recording_dir
         self.max_duration_s = max_duration_s if record else None
         self.camera_calibration_path = camera_calibration_path
-        self.timing = timing
-        self.controller = VRController(
-            runtime, vr_to_robot_rotation, timing=timing, on_secondary_interrupt=self.motion.request_emergency_stop
-        )
+        self.teleoperator = VRTeleoperator(runtime, vr_to_robot_rotation)
 
     def start(self):
         """连接、回位和标定沿用同一次启动授权。"""
@@ -110,33 +96,18 @@ class TeleopSession(ExperimentSession):
             self.camera_snapshot = sensors.start_camera(
                 runtime.camera, self.camera_calibration_path, extrinsics="optional"
             )
-        sensors.start_vr(runtime.vr, hand_enabled=runtime.hand.enabled)
-        calibrate_hand(self.controller.hand_retargeter, channels, runtime.teleop.vr_stale_threshold_s, check_startup)
+        start_vr(sensors, self.teleoperator, runtime.vr)
         if record:
-            self.effective_parameters = {
-                **self.controller.recording_parameters(),
-                **robot_recording_parameters(runtime, action_mode="eef"),
-                "max_duration_s": self.max_duration_s,
-                "camera_config": asdict(runtime.camera),
-                "vr": asdict(runtime.vr),
-            }
+            self.effective_parameters = self.recording_parameters("eef")
         check_startup()
-        print(
-            "就绪：B 空闲时开始新段 | S/C 保存结束本段 | D 丢弃本段 | "
-            "Q 第一次提示，第二次保存并退出 | Esc 急停 | "
-            + (
-                "H 空闲时先手后臂回位 | T 空闲且确认五指无接触时校准触觉。"
-                if runtime.hand.enabled
-                else "H 空闲时机械臂回位。"
-            ),
-            flush=True,
-        )
+        home = "H 先手后臂回位 | T 无接触校准触觉" if runtime.hand.enabled else "H 机械臂回位"
+        print(f"就绪：B 开始 | S/C 保存 | D 丢弃 | 连按两次 Q 保存退出 | Esc 急停 | {home}", flush=True)
 
-    def collect(self):
+    def run_episodes(self):
         while (epoch := self.wait_for_start(poll_operator=self.poll_operator, audio=self.audio)) is not None:
             episode = TeleopEpisode(self, epoch)
             with self.keyboard.condition:  # 与按键线程中的 Q 确认串行。
-                if not self.begin_trial(episode):
+                if not self.begin_episode(episode):
                     continue
                 self.quit_presses = 0
             self.episode_index += 1
@@ -148,12 +119,15 @@ class TeleopSession(ExperimentSession):
             if self.motion.accepts_operations:
                 logger.info("停止流程已完成；遥操作控制锚点已清空。检查上方结束原因及录制结果后按 B 开始新段。")
 
-    def report_episode(self, episode: TeleopEpisode):
+    def report_episode(self, episode: TeleopEpisode, *, failed=False):
         """写盘收尾后统一报告。故障和急停时不播放保存或丢弃提示。"""
         recorder = episode.recorder
         level, text = format_recording_result(recorder.result() if recorder is not None else None)
-        logger.log(level, "Teleop 本段结束\nEnd reason: %s\nDetails: %s\n%s", episode.reason, episode.details, text)
-        if recorder is None or self.errors or self.motion.estop_request:
+        details = episode.submission_failures + episode.details
+        logger.log(
+            level, "第 %03d 段遥操作结束，原因 %s，详情 %s\n%s", self.episode_index, episode.reason, details, text
+        )
+        if recorder is None or failed or self.motion.estop_request:
             return
         completion = recorder.completion
         if completion is None or completion.reason not in {"operator", "quit", "duration_complete"}:
@@ -203,10 +177,10 @@ class TeleopSession(ExperimentSession):
             devices_closed = self.close_session(errors)
         finally:
             trial, session = self.split_errors(errors)
-            errors = self.errors = trial + session
+            errors = trial + session
             if episode is not None:
                 with motion.cleanup_stage(errors, "reporting"):
-                    self.report_episode(episode)
+                    self.report_episode(episode, failed=bool(errors))
             if motion.estop_request or errors:
                 with motion.cleanup_stage(errors, "audio_feedback"):
                     audio.play("emergency")

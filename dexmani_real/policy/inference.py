@@ -9,6 +9,8 @@ if TYPE_CHECKING:
     import numpy as np
     from dexmani_policy.deployment import PolicyRuntime
 
+    from dexmani_real.policy.scheduler import PredictionRequest
+
 POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
@@ -18,24 +20,25 @@ class PolicyWorker:
         self.warmed_up = False
         self.model = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
-        self.future: Future | None = None
+        self._future: Future | None = None
+        self.inflight: PredictionRequest | None = None  # 模型仍在执行的请求，可能已由控制侧作废。
         self.close_future: Future | None = None
 
     def _submit(self, function):
-        if self.close_future is not None or self.future is not None:
+        if self.close_future is not None or self._future is not None:
             raise RuntimeError("Policy worker already has an unreclaimed task or is closing")
-        self.future = self.executor.submit(function)
+        self._future = self.executor.submit(function)
 
     def wait_for_task(self, stage: str, service: Callable[[], bool | None], *, timeout_s=POLICY_STARTUP_TIMEOUT_S):
         """准备或段间等候唯一的在途任务。退出时保留任务，由 close 回收结果和错误。"""
         deadline = time.monotonic() + timeout_s
         message = f"{stage} timed out after {timeout_s:g}s"
-        while self.future is not None and service() is not False:
+        while self._future is not None and service() is not False:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(message)
             if (future := self.poll()) is None:
-                wait((self.future,), timeout=min(0.005, remaining))
+                wait((self._future,), timeout=min(0.005, remaining))
                 continue
             result = future.result()
             service()
@@ -61,47 +64,43 @@ class PolicyWorker:
     def warmup(self, inputs, row, *, execution, service):
         def warmup_model():
             model = cast("PolicyRuntime", self.model)
-            observation = inputs.stack_history((row,))
-            if execution.mode == "rtc":
-                model.warmup(
-                    observation, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap
-                )
-            else:
-                model.warmup(observation)
+            cap = execution.rtc_guidance_cap if execution.mode == "rtc" else None
+            model.warmup(inputs.stack_history((row,)), rtc_delay=execution.prefetch_steps, rtc_guidance_cap=cap)
             self.warmed_up = True
 
         self._submit(warmup_model)
         self.wait_for_task("policy warmup", service)
 
-    def predict(self, inputs, rows, request, *, execution, reset_episode: bool, durations_ns: list[int]) -> None:
-        prefix, delay = request.prefix, request.delay_steps
+    def predict(self, inputs, rows, request: "PredictionRequest", *, durations_ns: list[int]) -> None:
+        """控制线程冻结历史帧。工作线程仅使用这一次请求的重置标志和 RTC 参数。"""
 
         def predict_window() -> tuple["np.ndarray", int]:
             started_ns = time.monotonic_ns()
             try:
                 observation = inputs.stack_history(rows)
                 model = cast("PolicyRuntime", self.model)
-                if reset_episode:
+                if request.reset_episode:
                     model.reset_episode()
                 # PolicyRuntime.predict 已验证完整窗口并返回有限的 float32 物理动作。
-                if prefix is None:
-                    actions = model.predict(observation)
-                else:
-                    actions = model.predict(
-                        observation, rtc_prefix=prefix, delay_steps=delay, rtc_guidance_cap=execution.rtc_guidance_cap
-                    )
+                actions = model.predict(
+                    observation,
+                    rtc_prefix=request.prefix,
+                    delay_steps=request.delay_steps,
+                    rtc_guidance_cap=request.rtc_guidance_cap,
+                )
             finally:
                 finished_ns = time.monotonic_ns()
                 durations_ns.append(finished_ns - started_ns)
             return actions, finished_ns
 
         self._submit(predict_window)
+        self.inflight = request
 
     def poll(self) -> Future | None:
-        if self.future is None or not self.future.done():
+        if self._future is None or not self._future.done():
             return None
-        future = self.future
-        self.future = None
+        future, self._future = self._future, None
+        self.inflight = None
         return future
 
     def _close_model(self):

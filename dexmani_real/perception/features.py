@@ -6,14 +6,22 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real import ASSET_DIR
-from dexmani_real.geometry.kinematics import ArmFK, HandFK, eef_poses
+from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.pose import encode_eef_pose
+from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 
 HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
 FK_INPUTS = {"eef_pose": ("arm_qpos",), "fingertip_xyz": JOINT_INPUTS, "hand_pointcloud": JOINT_INPUTS}
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
+ACTION_FIELDS = ("action", "action_ee")
+# 需要解码 RGB 或读取深度的字段。物体点云直接读取 HOI 标注。
+RGBD_FIELDS = {"rgb", "depth", "point_cloud"}
+# 导出按此顺序写入。在线模型沿用检查点中的顺序，不直接接收深度或动作。
+VISUAL_FIELDS = ("rgb", "depth", "camera_intrinsic", "camera_extrinsic", "point_cloud", "object_pointcloud")
+FEATURE_FIELDS = ("joint_state", *ACTION_FIELDS, *FK_INPUTS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
+OBSERVATION_FIELDS = set(FEATURE_FIELDS) - {"depth", *ACTION_FIELDS}
 
 
 def hand_template_path(num_points: int, directory: Path = HAND_TEMPLATE_DIR) -> Path:
@@ -39,6 +47,8 @@ class RobotFeatures:
 
     def __init__(self, fields: Collection[str], hand_num_points: int):
         self.fields = fields
+        self.has_actions = any(name in fields for name in ACTION_FIELDS)
+        self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in fields}
         self.fk_inputs = tuple(dict.fromkeys(joint for name in fields for joint in FK_INPUTS.get(name, ())))
         self.joint_inputs = JOINT_INPUTS if "joint_state" in fields else self.fk_inputs
         # action_ee 用已提交目标单独做 FK，不要求测量关节列。
@@ -53,12 +63,24 @@ class RobotFeatures:
                 self.points, self.offsets, links = load_hand_template(self.hand_fk, hand_num_points)
                 self.frame_ids += links
 
+    def actions(self, targets: np.ndarray) -> dict[str, np.ndarray]:
+        """将完整提交的臂手关节目标转换为绝对动作。实测状态不参与动作 FK。"""
+        result = {}
+        if "action" in self.fields:
+            result["action"] = targets.astype(np.float32)
+        if "action_ee" in self.fields:
+            poses = self.arm_fk.forward_batch(targets[:, :ARM_DOF])
+            result["action_ee"] = np.concatenate(
+                (encode_eef_pose(poses), targets[:, ARM_DOF:]), axis=1, dtype=np.float32
+            )
+        return result
+
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         result = {}
         if "joint_state" in self.fields:
             result["joint_state"] = np.concatenate((joints["arm_qpos"], joints["hand_qpos"]), axis=1, dtype=np.float32)
         if self.fk_inputs:
-            poses = eef_poses(joints["arm_qpos"], arm_fk=self.arm_fk)
+            poses = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in self.fields:
                 result["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
             if "hand_qpos" in self.fk_inputs:
@@ -67,7 +89,7 @@ class RobotFeatures:
 
     def hand_geometry(self, poses: np.ndarray, hand_qpos: np.ndarray) -> dict[str, np.ndarray]:
         """指尖和表面点共享一次手部 FK，保持模板点序和 SDK 手指顺序。"""
-        placements = np.stack([self.hand_fk.forward(q, self.frame_ids) for q in hand_qpos])
+        placements = np.array([self.hand_fk.forward(q, self.frame_ids) for q in hand_qpos])
         base_from_hand = poses @ self.arm_fk.eef_from_handbase
         links = base_from_hand[:, None] @ placements
         result = {}

@@ -10,12 +10,7 @@ from typing import Any
 import numpy as np
 
 from dexmani_real.config.xhand import HandConfig
-from dexmani_real.geometry.robot_model import (
-    HAND_DOF,
-    XHAND_RATED_QPOS_MAX_RAD,
-    XHAND_RATED_QPOS_MIN_RAD,
-    validate_hand_target,
-)
+from dexmani_real.geometry.robot_model import HAND_DOF, XHAND_RATED_LIMITS, validate_hand_target
 from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
@@ -23,14 +18,7 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotError,
 )
-from dexmani_real.robot.xhand.feedback import (
-    OVERCURRENT_WARNING_CODE,
-    TACTILE_CHANNELS,
-    TACTILE_ERRORS,
-    XHandState,
-    parse_joints,
-    tactile_samples,
-)
+from dexmani_real.robot.xhand import feedback
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
@@ -45,7 +33,7 @@ POSITION_MODE = 3
 
 
 def _within_tactile_limits(channels, limits):
-    return all(np.max(np.linalg.norm(values, axis=-1)) <= limit for values, limit in zip(channels, limits))
+    return all(np.max(np.linalg.norm(values, axis=-1)) <= limit for values, limit in zip(channels, limits, strict=True))
 
 
 class XHandError(RobotError):
@@ -90,7 +78,7 @@ class XHand:
         self._tactile_bias_applied = False
         self._tactile_calibration_issue: str | None = "not calibrated"
 
-    def connect(self, *, cancel_requested) -> XHandState:
+    def connect(self, *, cancel_requested) -> feedback.XHandState:
         """设备发现与首帧读取共用期限；命令与上层缓存使用同一份实测状态。"""
         if self.control is not None:
             raise RuntimeError("XHand still owns a device handle; disconnect the old connection before reconnecting")
@@ -108,9 +96,7 @@ class XHand:
                 raise OperationCancelled("XHand connection cancelled")
             # SDK 的串口读取线程异步发现设备；这里只查询已发现的 ID。
             hand_ids = self.control.list_hands_id()
-            sample = None
-            if self.cfg.device_id in hand_ids:
-                sample = self.get_state(deadline_ns=deadline_ns)
+            sample = self.get_state(deadline_ns=deadline_ns) if self.cfg.device_id in hand_ids else None
             if cancel_requested():
                 raise OperationCancelled("XHand connection cancelled")
             remaining_ns = deadline_ns - time.monotonic_ns()
@@ -119,20 +105,12 @@ class XHand:
             if sample is not None:
                 self.command = self._make_command(xhand_control, sample.qpos)
                 logger.info(
-                    "XHand connected via %s on %s; device_id=%d, discovered=%s",
-                    self.cfg.comm_type,
-                    device_name,
-                    self.cfg.device_id,
-                    hand_ids,
+                    "XHand device_id=%d connected on %s, discovered=%s", self.cfg.device_id, device_name, hand_ids
                 )
                 return sample
             time.sleep(min(CONNECT_POLL_INTERVAL_S, remaining_ns / 1e9))
-        raise XHandError(
-            "connect",
-            -1,
-            f"timed out waiting for device_id={self.cfg.device_id} and initial feedback on {device_name}; "
-            f"discovered={hand_ids}",
-        )
+        detail = f"no feedback for device_id={self.cfg.device_id} on {device_name}, discovered={hand_ids}"
+        raise XHandError("connect", -1, detail)
 
     def open_device(self) -> str:
         device_name = self.cfg.device_name
@@ -153,7 +131,7 @@ class XHand:
             error = self.control.open_serial(device_name, self.cfg.baudrate)
         else:
             error = self.control.open_ethercat(device_name)
-        if error.error_code == OVERCURRENT_WARNING_CODE:
+        if error.error_code == feedback.OVERCURRENT_WARNING_CODE:
             self.warn_overcurrent("connect", error.error_message)
         elif error.error_code != 0:
             raise XHandError("connect", error.error_code, f"{device_name}: {error.error_message}")
@@ -195,19 +173,14 @@ class XHand:
                     "hand_tactile_reset_result": results,
                 }
             reply = self.control.reset_sensor(self.cfg.device_id, sensor_id)
-            code = int(reply.error_code)
-            results[sensor_id] = code
-            if code == OVERCURRENT_WARNING_CODE:
-                self.warn_overcurrent(f"tactile reset sensor=0x{sensor_id:02x}", reply.error_message)
-            elif code == COMMUNICATION_CRC_ERROR_CODE or code in TACTILE_ERRORS:
-                logger.warning(
-                    "XHand tactile reset sensor=0x%02x unconfirmed/unavailable: code=%d msg=%s",
-                    sensor_id,
-                    code,
-                    reply.error_message,
-                )
+            code = results[sensor_id] = int(reply.error_code)
+            operation = f"tactile reset sensor=0x{sensor_id:02x}"
+            if code == feedback.OVERCURRENT_WARNING_CODE:
+                self.warn_overcurrent(operation, reply.error_message)
+            elif code == COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
+                logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
             elif code != 0:
-                raise XHandError(f"tactile reset sensor=0x{sensor_id:02x}", code, reply.error_message)
+                raise XHandError(operation, code, reply.error_message)
         logger.info("五指触觉复位请求结果：%s；未确认物理零点效果。", results)
         return results
 
@@ -219,16 +192,14 @@ class XHand:
             "issue": self._tactile_calibration_issue,
             "bias_applied": self._tactile_bias_applied,
             "bias_time_ns": self._tactile_bias_time_ns,
-            "bias_sdk": None
-            if bias is None
-            else {name: values.tolist() for name, values in zip(TACTILE_CHANNELS, bias)},
+            "bias_sdk": dict(zip(feedback.TACTILE_CHANNELS, [x.tolist() for x in bias], strict=True)) if bias else None,
         }
 
     def _calibration_sample(self, deadline_ns, cancel_requested):
         while time.monotonic_ns() < deadline_ns:
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
-            state = self.get_state(deadline_ns=deadline_ns, tactile_channels=TACTILE_CHANNELS)
+            state = self.get_state(deadline_ns=deadline_ns, tactile_channels=feedback.TACTILE_CHANNELS)
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
             now_ns = time.monotonic_ns()
@@ -236,8 +207,8 @@ class XHand:
                 break
             if state is not None and sample_is_fresh(state.timestamp_ns, self.cfg.tactile_max_age_s, now_ns):
                 tactile = state.tactile
-                if all(name in tactile and tactile[name].valid.all() for name in TACTILE_CHANNELS):
-                    return tuple(tactile[name].values for name in TACTILE_CHANNELS)
+                if all(name in tactile and tactile[name].valid.all() for name in feedback.TACTILE_CHANNELS):
+                    return tuple(tactile[name].values for name in feedback.TACTILE_CHANNELS)
             time.sleep(min(TACTILE_CALIBRATION_INTERVAL_NS, deadline_ns - now_ns) / 1e9)
         return None
 
@@ -279,12 +250,11 @@ class XHand:
                 return fail("post-reset contact limit exceeded")
             samples.append(sample)
 
-        bias = tuple(np.mean(values, axis=0, dtype=np.float64).astype(np.float32) for values in zip(*samples[:-1]))
-        for sample in samples:
-            if not _within_tactile_limits(
-                (values - offset for values, offset in zip(sample, bias)), self.cfg.tactile_residual_limits
-            ):
-                return fail("calibration residual limit exceeded")
+        channels = [np.stack(values) for values in zip(*samples, strict=True)]
+        bias = tuple(x[:-1].mean(axis=0, dtype=np.float64).astype(np.float32) for x in channels)
+        residuals = (x - offset for x, offset in zip(channels, bias, strict=True))
+        if not _within_tactile_limits(residuals, self.cfg.tactile_residual_limits):
+            return fail("calibration residual limit exceeded")
         self._tactile_bias = bias
         self._tactile_bias_time_ns = time.time_ns()
         self._tactile_bias_applied = True
@@ -292,9 +262,36 @@ class XHand:
         logger.info("XHand tactile calibration accepted (%d fit samples)", len(samples) - 1)
         return True
 
+    def _wait_crc_retry(self, deadline_ns: int) -> bool:
+        """读写重试共用原请求期限，等待后由调用点核对实际进入 SDK 的时间。"""
+        delay = self.cfg.crc_retry_interval_s
+        if time.monotonic_ns() + round(delay * 1e9) >= deadline_ns:
+            return False
+        time.sleep(delay)
+        return True
+
+    def _query(self, deadline_ns: int, *, retry_crc: bool):
+        """CRC 错误时丢弃整帧。只返回有效载荷及其本次查询时间。"""
+        retries = self.cfg.crc_retries if retry_crc else 0
+        for attempt in range(retries + 1):
+            if attempt and not self._wait_crc_retry(deadline_ns):
+                return None
+            # SDK 1.5.2 无硬件采样时间，使用实际发起本次查询的时刻。
+            started_ns = time.monotonic_ns()
+            if started_ns >= deadline_ns:
+                return None
+            error, payload = self.control.read_state(self.cfg.device_id, True)
+            if int(error.error_code) != COMMUNICATION_CRC_ERROR_CODE:
+                return started_ns, error, payload
+            self.crc.last_read_crc_ns = started_ns
+            self.crc.consecutive_read_crc += 1
+            self.crc.read_errors += 1
+            self.warn_limited("read_crc", "XHand read CRC; payload discarded")
+        return None
+
     def get_state(
         self, *, deadline_ns: int | None = None, retry_crc: bool = True, tactile_channels: tuple[str, ...] | None = None
-    ) -> XHandState | None:
+    ) -> feedback.XHandState | None:
         """首帧与周期反馈共用一次查询。触觉标定始终读取两种通道。"""
         if self.control is None:
             raise RobotError("XHand is not connected")
@@ -303,34 +300,18 @@ class XHand:
         retry_deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
         if deadline_ns is not None:
             retry_deadline_ns = min(retry_deadline_ns, deadline_ns)
-        interval_s = self.cfg.crc_retry_interval_s
-        retries = self.cfg.crc_retries if retry_crc else 0
-        for attempt in range(retries + 1):
-            if attempt:
-                if time.monotonic_ns() + round(interval_s * 1e9) >= retry_deadline_ns:
-                    return None
-                time.sleep(interval_s)
-            # SDK 1.5.2 无硬件采样时间，记录实际发起每次主动查询的时刻。
-            query_started_ns = time.monotonic_ns()
-            if query_started_ns >= retry_deadline_ns:
-                return None
-            error, raw_state = self.control.read_state(self.cfg.device_id, True)
-            code = int(error.error_code)
-            if code != COMMUNICATION_CRC_ERROR_CODE:
-                break
-            self.crc.last_read_crc_ns = query_started_ns
-            self.crc.consecutive_read_crc += 1
-            self.crc.read_errors += 1
-            self.warn_limited("read_crc", "XHand read CRC; payload discarded")
-        else:
+        response = self._query(retry_deadline_ns, retry_crc=retry_crc)
+        if response is None:
             return None
-        if code not in (0, OVERCURRENT_WARNING_CODE) and code not in TACTILE_ERRORS:
+        query_started_ns, error, raw_state = response
+        code = int(error.error_code)
+        if code not in (0, feedback.OVERCURRENT_WARNING_CODE) and code not in feedback.TACTILE_ERRORS:
             raise XHandError("read", code, error.error_message)
         if raw_state is None:
             raise XHandError("read", code, "missing state payload")
 
         try:
-            qpos, joints, overcurrent_joint_mask = parse_joints(raw_state)
+            qpos, joints, overcurrent_joint_mask = feedback.parse_joints(raw_state)
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             raise XHandError("read", code, f"invalid joint payload: {exc}") from exc
         if time.monotonic_ns() >= retry_deadline_ns:
@@ -339,26 +320,21 @@ class XHand:
             self.crc.read_recoveries += 1
             self.crc.consecutive_read_crc = 0
 
-        warned = code == OVERCURRENT_WARNING_CODE or bool(overcurrent_joint_mask.any())
+        warned = code == feedback.OVERCURRENT_WARNING_CODE or bool(overcurrent_joint_mask.any())
         if warned:
             overcurrent_joints = np.flatnonzero(overcurrent_joint_mask).tolist()
             self.warn_overcurrent("read", f"{error.error_message}; joints={overcurrent_joints}")
 
-        state = XHandState(qpos, query_started_ns, warned, overcurrent_joint_mask)
+        state = feedback.XHandState(qpos, query_started_ns, warned, overcurrent_joint_mask)
         if not tactile_channels:
             return state
 
         # 复校前检查使用当前偏置。首次复位请求前停用旧偏置，随后拟合与验证读原值。
         bias = self._tactile_bias if self._tactile_bias_applied else None
-        for name, sample in tactile_samples(raw_state, joints, code, tactile_channels, bias):
+        for name, sample in feedback.tactile_samples(raw_state, joints, code, tactile_channels, bias):
             if not sample.valid.all():
-                self.warn_limited(
-                    name,
-                    "XHand tactile %s unavailable for finger indices %s (SDK code=%s)",
-                    name,
-                    np.flatnonzero(~sample.valid).tolist(),
-                    code,
-                )
+                fingers = np.flatnonzero(~sample.valid).tolist()
+                self.warn_limited(name, "XHand tactile %s unavailable on fingers %s (code=%s)", name, fingers, code)
             if sample.valid.any():
                 state.tactile[name] = sample
         return state
@@ -372,19 +348,17 @@ class XHand:
         if feedback_timestamp_ns <= self.crc.last_read_crc_ns:
             raise FeedbackUnavailable("XHand write requires feedback newer than the last read CRC")
         # 普通目标已校验操作限位，实测位置保持使用额定限位。
-        target = validate_hand_target(target, XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD)
+        target = validate_hand_target(target, *XHAND_RATED_LIMITS)
         for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
             joint.tor_max = int(limit)
             joint.mode = POSITION_MODE
             joint.position = float(value)
 
-        interval_s = self.cfg.crc_retry_interval_s
         for index, write in enumerate(self.write_slots):
             if index:
                 check_abort()
-                if time.monotonic_ns() + round(interval_s * 1e9) >= deadline_ns:
+                if not self._wait_crc_retry(deadline_ns):
                     break
-                time.sleep(interval_s)
 
             # 先发布写入边界，再检查撤销和期限。父进程撤销后未见的写入无法进入 SDK。
             write.reply_ns = 0
@@ -415,7 +389,7 @@ class XHand:
         code = int(error.error_code)
         write.return_code = code
         write.reply_ns = reply_ns
-        if code not in (0, OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
+        if code not in (0, feedback.OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         if code == COMMUNICATION_CRC_ERROR_CODE:
             self._write_crc_pending = True
@@ -425,7 +399,7 @@ class XHand:
             if self._write_crc_pending:
                 self.crc.write_recoveries += 1
                 self._write_crc_pending = False
-            if code == OVERCURRENT_WARNING_CODE:
+            if code == feedback.OVERCURRENT_WARNING_CODE:
                 self.warn_overcurrent("send", error.error_message)
         return code
 
@@ -437,7 +411,7 @@ class XHand:
 
     def warn_overcurrent(self, operation: str, message: str) -> None:
         if not self._overcurrent_warned:
-            logger.warning("XHand 过流告警：%s code=%d msg=%s", operation, OVERCURRENT_WARNING_CODE, message)
+            logger.warning("XHand 过流告警：%s code=%d msg=%s", operation, feedback.OVERCURRENT_WARNING_CODE, message)
             self._overcurrent_warned = True
 
     def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
@@ -454,8 +428,5 @@ class XHand:
             joint.kd = self.cfg.kd
             joint.tor_max = self.cfg.tor_max[index]
             joint.mode = POSITION_MODE
-            joint.res0 = 0
-            joint.res1 = 0
-            joint.res2 = 0
-            joint.res3 = 0
+            joint.res0 = joint.res1 = joint.res2 = joint.res3 = 0
         return command

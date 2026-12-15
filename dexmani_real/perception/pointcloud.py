@@ -27,17 +27,22 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
 
     near, far = DEPTH_RANGE_M
     valid = (depth_m >= near) & (depth_m <= far)
+
+    def masked_depth(mask, fill):
+        # OpenCV 以单字节非零值作掩码。使用独立的连续输出，保留输入深度的精度。
+        return cv2.copyTo(depth_m, mask.view(np.uint8), np.full_like(depth_m, fill, order="C"))
+
     # 用量程两端填充无效像素，取 3×3 邻域内有效深度的极值。
-    local_min = cv2.erode(np.where(valid, depth_m, far), NEIGHBORHOOD_KERNEL)
-    local_max = cv2.dilate(np.where(valid, depth_m, near), NEIGHBORHOOD_KERNEL)
+    local_min: np.ndarray = cv2.erode(masked_depth(valid, far), NEIGHBORHOOD_KERNEL)
+    local_max: np.ndarray = cv2.dilate(masked_depth(valid, near), NEIGHBORHOOD_KERNEL)
     # 断层中远离前后表面的中间值视为飞点。稀疏邻域由下方的支持数筛除。
-    edge = np.subtract(local_max, local_min) > EDGE_JUMP_M
+    edge = (local_max - local_min) > EDGE_JUMP_M
     trusted = valid & (
         ~edge | (depth_m - local_min <= EDGE_SURFACE_BAND_M) | (local_max - depth_m <= EDGE_SURFACE_BAND_M)
     )
 
     # NaN 不支持任何邻点。每对像素只比较一次，分别累加到两端。
-    depth = np.where(trusted, depth_m, np.nan)
+    depth = masked_depth(trusted, np.nan)
     support_count = np.zeros(depth_m.shape, dtype=np.uint8)
     cardinal_count = np.zeros(depth_m.shape, dtype=np.uint8)
     for first, second, counts in (
@@ -48,7 +53,7 @@ def filter_depth(depth_m: np.ndarray) -> np.ndarray:
     ):
         if not depth[first].size:
             continue
-        same_surface = np.less_equal(cv2.absdiff(depth[first], depth[second]), EDGE_SURFACE_BAND_M)
+        same_surface = cv2.absdiff(depth[first], depth[second]) <= EDGE_SURFACE_BAND_M
         counts[first] += same_surface
         counts[second] += same_surface
     support_count += cardinal_count
@@ -72,7 +77,7 @@ def voxel_downsample(points: np.ndarray, colors: np.ndarray):
 
 
 def radius_inliers(points: np.ndarray) -> np.ndarray:
-    from scipy.sparse import coo_matrix
+    from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
     from scipy.spatial import cKDTree
 
@@ -83,13 +88,10 @@ def radius_inliers(points: np.ndarray) -> np.ndarray:
     # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
     source, target = pairs.T
     keep = density_keep[source] & density_keep[target]
-    graph = coo_matrix(
-        (np.ones(np.count_nonzero(keep), dtype=np.uint8), (source[keep], target[keep])),
-        shape=(len(points), len(points)),
-    )
-    _, labels = connected_components(graph, directed=False, return_labels=True)
-    component_sizes = np.bincount(labels)
-    return component_sizes[labels] >= OUTLIER_MIN_COMPONENT_POINTS
+    edges = (source[keep], target[keep])
+    graph = csr_matrix((np.ones(len(edges[0]), np.uint8), edges), shape=(len(points), len(points)))
+    _, labels = connected_components(graph, directed=False)
+    return np.bincount(labels)[labels] >= OUTLIER_MIN_COMPONENT_POINTS
 
 
 class PointCloudProcessor:
@@ -108,8 +110,10 @@ class PointCloudProcessor:
         self.depth_scale = np.float32(camera.depth_scale_m)
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
         rays = depth_rays(camera.color)
-        self.rays_base = (rays @ transform[:3, :3].T).astype(np.float32)
-        self.translation = transform[:3, 3].astype(np.float32)
+        # [3, H, W] 让各轴在内存中连续，裁剪和取点共用同一次投影。
+        rotated = rays @ transform[:3, :3].T
+        self.rays_base = np.ascontiguousarray(np.moveaxis(rotated, -1, 0), dtype=np.float32)
+        self.translation = transform[:3, 3, None, None].astype(np.float32)
         if config.remove_table:
             if table_plane_abcd is None:
                 raise ValueError("remove_table=True requires a calibrated table plane")
@@ -118,26 +122,22 @@ class PointCloudProcessor:
             self.table_offset = plane_color[3]
 
     def process(self, depth_raw: np.ndarray, color: np.ndarray) -> np.ndarray:
-        depth_m = depth_raw.astype(np.float32)
-        depth_m *= self.depth_scale
+        depth_m = np.multiply(depth_raw, self.depth_scale, dtype=np.float32)
         valid = filter_depth(depth_m)
         if self.config.remove_table:
-            # 先沿射线裁掉桌面，避免为桌面像素分配三维点。
+            # 桌面沿标定射线判断，保留平面距离的计算精度。
             height = depth_m * self.table_height_per_depth
             height += self.table_offset
             valid &= height > self.config.table_margin_m
-        for axis in range(3):
-            coordinate = self.rays_base[..., axis] * depth_m
-            coordinate += self.translation[axis]
-            valid &= (coordinate >= self.lower[axis]) & (coordinate <= self.upper[axis])
+        xyz = self.rays_base * depth_m
+        xyz += self.translation
+        for axis, lower, upper in zip(xyz, self.lower, self.upper):
+            valid &= (axis >= lower) & (axis <= upper)
         pixels = np.flatnonzero(valid)
         if not len(pixels):
             return np.empty((0, 6), dtype=np.float32)
-        points = self.rays_base.reshape(-1, 3).take(pixels, axis=0)
-        points *= depth_m.take(pixels)[:, None]
-        points += self.translation
-        colors = color.reshape(-1, 3).take(pixels, axis=0).astype(np.float32)
-        colors /= 255.0
+        points = xyz.reshape(3, -1).take(pixels, axis=1).T
+        colors = np.divide(color.reshape(-1, 3).take(pixels, axis=0), 255.0, dtype=np.float32)
         points, colors = voxel_downsample(points, colors)
         # 点序由 XYZ 决定，颜色只需按最终索引取一次。点数不足时按原顺序循环补齐。
         indices = np.flatnonzero(radius_inliers(points))

@@ -41,17 +41,13 @@ def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("episode", type=Path, help="含 data.h5 与 rgb.mp4 的 Raw 目录")
-    parser.add_argument("--max-frames", type=int, help="最多显示的帧数")
-    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
-    parser.add_argument("--info", action="store_true", help="只打印连续段与数据结构，不启动 Rerun")
-    parser.add_argument(
-        "--point-cloud",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="显示相机点云，关闭后仍显示基于正向运动学的手部点云",
-    )
-    parser.add_argument("--no-hoi", action="store_true", help="跳过 HOI 标注")
+    add = parser.add_argument
+    add("episode", type=Path, help="含 data.h5 与 rgb.mp4 的 Raw 目录")
+    add("--max-frames", type=int, help="最多显示的帧数")
+    add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
+    add("--info", action="store_true", help="只打印连续段与数据结构，不启动 Rerun")
+    add("--point-cloud", action=argparse.BooleanOptionalAction, default=True, help="显示相机点云，关闭后仍显示手部点云")
+    add("--no-hoi", action="store_true", help="跳过 HOI 标注")
     args = parser.parse_args(argv)
     episode_path = args.episode.expanduser()
     if not episode_path.is_dir():

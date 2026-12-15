@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import cast
 
 from dexmani_real.control.ik import IKReferenceError
+from dexmani_real.experiments.episode import EndReason, Episode
 from dexmani_real.robot.commands import (
     CommandExpired,
     FeedbackUnavailable,
@@ -13,18 +14,10 @@ from dexmani_real.robot.commands import (
     OperationCancelled,
     RobotCommand,
 )
-from dexmani_real.runtime.observation import (
-    VR_NEEDS,
-    VR_RECORDING_NEEDS,
-    Observation,
-    check_observation,
-    initial_joint_issue,
-    read_observation,
-)
-from dexmani_real.runtime.session import EndReason, Episode
-from dexmani_real.teleop.controller import StartPoseRejected
+from dexmani_real.sensors import observation as obs
 from dexmani_real.teleop.tracking import VR_RECOVERY_SAMPLES, VRMotionTracker, VRUpdate
-from dexmani_real.utils.timing import next_tick_ns, record_optional_timing
+from dexmani_real.teleop.vr import StartPoseRejected
+from dexmani_real.utils.timing import next_tick_ns
 
 logger = logging.getLogger(__name__)
 TICK_REJECTIONS = (StartPoseRejected, IKReferenceError, FeedbackUnavailable, CommandExpired, HandCommandUnconfirmed)
@@ -37,7 +30,7 @@ class TrackingPause:
     confirmed_ns: int | None = None
     stable_samples: int = 0
 
-    def ready(self, row: Observation, motion: VRUpdate | None, runtime) -> bool:
+    def ready(self, row: obs.Observation, motion: VRUpdate | None, runtime) -> bool:
         # 保持确认后，VR 必须更新，关节反馈允许与确认同刻。
         since = self.confirmed_ns
         stable = (
@@ -62,14 +55,10 @@ class TeleopEpisode(Episode):
     def __init__(self, session, epoch: int):
         super().__init__(session, epoch)
         self.channels = session.sensors.channels
-        self.timing = session.timing
         self.vr_epoch = self.channels.vr_connection_epoch.value
-        self.needs = VR_RECORDING_NEEDS if session.recording_dir is not None else VR_NEEDS
+        self.needs = obs.VR_RECORDING_NEEDS if session.recording_dir is not None else obs.VR_NEEDS
         self.tracking = VRMotionTracker(
-            self.controller.config,
-            control_dt_ns=self.controller.period_ns,
-            hand_enabled=self.runtime.hand.enabled,
-            timing=self.timing,
+            self.teleoperator.config, control_dt_ns=self.teleoperator.period_ns, hand_enabled=self.runtime.hand.enabled
         )
         self.pause: TrackingPause | None = None
         self.last_command: RobotCommand | None = None
@@ -90,7 +79,7 @@ class TeleopEpisode(Episode):
                 continue
             planned_ns = now_ns if next_control_ns is None else next_control_ns
             if now_ns >= planned_ns:
-                next_control_ns = next_tick_ns(planned_ns, self.controller.period_ns, now_ns)
+                next_control_ns = next_tick_ns(planned_ns, self.teleoperator.period_ns, now_ns)
             try:
                 self.run_control_tick(now_ns, planned_ns)
             except TICK_REJECTIONS as exc:
@@ -115,9 +104,7 @@ class TeleopEpisode(Episode):
                 control_hz=self.runtime.teleop.control_hz,
                 poll_operator=self.preparation_interrupted,
             )
-            if started is not None:
-                logger.info("Teleop active")
-            elif not self.finished and not self.preparation_interrupted():
+            if started is None and not self.finished and not self.preparation_interrupted():
                 self.stop("begin_unavailable")
         except OperationCancelled as exc:
             if self.preparation_interrupted():
@@ -141,20 +128,18 @@ class TeleopEpisode(Episode):
                 self.send_hold(self.command_deadline(row.control_timestamp_ns))
                 return
         elif motion is None or (self.target_deadline_ns is None and not motion.new_wrist):
-            if self.target_deadline_ns is not None:
-                if self.recorder is not None:
-                    self.recorder.mark_gap()
-                self.record_skip(now_ns, planned_ns, "vr_no_new_observation")
+            if self.target_deadline_ns is not None and self.recorder is not None:
+                self.recorder.mark_gap()
             return
         self.track(row)
 
-    def track(self, row: Observation):
+    def track(self, row: obs.Observation):
         """从新 VR 观测求解目标，计算结束后复核来源。只有完整的跟踪提交写入 Raw。"""
         compute_start_ns = time.monotonic_ns()
-        if self.controller.wrist is None:
+        if self.teleoperator.wrist is None:
             hand_target = self.last_command.hand_qpos if self.last_command is not None else None
-            self.controller.reset(row, hand_target=hand_target)
-        target = self.controller.compute_target(row, control_ns=compute_start_ns)
+            self.teleoperator.reset(row, hand_target=hand_target)
+        target = self.teleoperator.get_action(row, control_ns=compute_start_ns)
         if self.recorder is not None:
             self.recorder.check_error()
         if issues := self.observation_issues(row):
@@ -172,21 +157,17 @@ class TeleopEpisode(Episode):
         if command is None and self.pause is None and previous_deadline is not None:
             command, deadline = self.last_command, previous_deadline
         if command is None:
-            self.controller.clear()
+            self.teleoperator.clear()
             if previous_deadline is not None:
                 self.send_hold(deadline)
             return
         submission = self.submit(command, deadline)
-        # 先保存提交事实。更新映射或语音提示失败也不会漏掉已提交的目标。
-        if not self.record_frame(row, submission):
+        if not self.commit_teleop_action(row, submission, target):
             return
-        self.controller.commit(submission, target)
         self.last_command = submission.command
         if self.pause is not None:
             self.pause = None
             logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
-            if self.timing is not None:
-                self.timing.add("vr_resumed", vr_sequence_id=cast(dict, row.vr)["sequence_id"])
         elif previous_deadline is None:
             logger.info("Teleop first target submitted")
             self.session.audio.play("begin")
@@ -201,6 +182,8 @@ class TeleopEpisode(Episode):
             on_failure=self.record_submission_failure,
         )
         self.target_deadline_ns = deadline_ns
+        if self.session.timing is not None:
+            self.session.timing.record(submission)
         return submission
 
     def send_hold(self, deadline_ns: int | None, *, brake: bool = False):
@@ -224,8 +207,7 @@ class TeleopEpisode(Episode):
 
     def command_deadline(self, control_ns: int) -> int | None:
         """跟踪和保持在提交前都要检查取消、连接和新旧目标的时限。"""
-        motion = self.motion
-        if not motion.operation_current(self.epoch) or motion.stop_signal.is_set():
+        if not self.motion.streaming_allowed(self.epoch):
             raise OperationCancelled("teleop cancelled before submission")
         now = time.monotonic_ns()
         if self.duration_expired(now) or not self.check_vr_connection():
@@ -236,43 +218,41 @@ class TeleopEpisode(Episode):
             return None
         return deadline
 
-    def _tracking_observation(self, now_ns: int, planned_ns: int) -> tuple[Observation, VRUpdate | None] | None:
+    def _tracking_observation(self, now_ns: int, planned_ns: int) -> tuple[obs.Observation, VRUpdate | None] | None:
         """拍间只处理新的手部中断。到拍后即使 VR 未更新，仍可用本拍观测处理保持。"""
         pending = self.robot.hand_feedback_pending
         waiting = self.pause is not None and self.pause.confirmed_ns is None
         if now_ns < planned_ns and (not pending or waiting):
             return None
-        if now_ns >= planned_ns + self.controller.period_ns:
-            self._missed_tick(now_ns, planned_ns, pending)
+        if now_ns >= planned_ns + self.teleoperator.period_ns:
+            if self.pause is not None:
+                self.pause.stable_samples = 0
+            elif self.recorder is not None and not pending:
+                self.recorder.mark_gap()
         if self.target_deadline_ns is not None and now_ns >= self.target_deadline_ns:
-            self.record_skip(now_ns, planned_ns, "target_expired")
             self.stop("target_expired")
             return None
         if pending:
             if not waiting:
                 self.pause_tracking(hand_feedback_lost=True)
-            self.record_skip(now_ns, planned_ns, "hand_feedback_pending")
             if self.target_deadline_ns is not None:
                 self.send_hold(self.command_deadline(now_ns))
             return None
 
-        row = read_observation(self.channels, self.robot, needs=self.needs)
+        row = obs.read_observation(self.channels, self.robot, needs=self.needs)
         issues = self.observation_issues(row)
-        if self.timing is not None:
-            self.timing.record_vr_tick(row, planned_ns, issues)
         # 读取快照期间可能已断线，更新腕部基准前复核连接。
         if not self.check_vr_connection():
             return None
         if issues and (self.pause is None or issues not in (["vr_stale"], ["vr_unavailable"])):
             self.stop("control_sources: " + "; ".join(issues))
             return None
-        if waiting or issues:
-            return row, None
-        return row, self.tracking.update(row, active=self.pause is None)
+        motion = None if waiting or issues else self.tracking.update(row, active=self.pause is None)
+        return row, motion
 
     def pause_tracking(self, *, hand_feedback_lost: bool):
         if self.pause is None:
-            self.controller.clear()
+            self.teleoperator.clear()
             if self.recorder is not None:
                 self.recorder.mark_gap()
             self.pause = TrackingPause()
@@ -283,10 +263,10 @@ class TeleopEpisode(Episode):
             self.tracking.reset()
             self.pause.confirmed_ns = None
 
-    def observation_issues(self, row: Observation) -> list[str]:
+    def observation_issues(self, row: obs.Observation) -> list[str]:
         now = time.monotonic_ns()
         issues = row.feedback_issues(self.runtime.arm, self.runtime.hand, now_ns=now)
-        issues.extend(check_observation(row, self.runtime, self.needs, now_ns=now))
+        issues.extend(obs.check_observation(row, self.runtime, self.needs, now_ns=now))
         if row.vr is not None and row.vr["connection_epoch"] != self.vr_epoch:
             issues.append("vr_waiting_for_current_connection")
         return issues
@@ -307,13 +287,15 @@ class TeleopEpisode(Episode):
     def initial_observation(self, after_ns, *, include_payloads):
         if self.preparation_interrupted():
             return None
-        row = read_observation(self.channels, self.robot, needs=self.needs, include_visual_payloads=include_payloads)
+        row = obs.read_observation(
+            self.channels, self.robot, needs=self.needs, include_visual_payloads=include_payloads
+        )
         self.robot.service_feedback(row)
         issues = self.observation_issues(row)
         issue = (
             "initial_observation_unavailable: " + "; ".join(issues)
             if issues
-            else initial_joint_issue(row, self.robot, after_ns)
+            else obs.initial_joint_issue(row, self.robot, after_ns)
         )
         return None if self.preparation_interrupted() else (row, issue)
 
@@ -351,27 +333,6 @@ class TeleopEpisode(Episode):
         else:
             self.check_vr_connection()
 
-    def _missed_tick(self, now_ns: int, planned_ns: int, pending: bool):
-        if self.pause is not None:
-            self.pause.stable_samples = 0
-        elif self.recorder is not None and not pending:
-            self.recorder.mark_gap()
-        if self.timing is not None:
-            missed = (now_ns - planned_ns) // self.controller.period_ns
-            self.timing.add("control_miss", timestamp_ns=now_ns, scheduled_ns=planned_ns, slots=missed)
-
-    def record_skip(self, now_ns: int, planned_ns: int, reason: str):
-        if self.timing is not None:
-            self.timing.add("control_skip", timestamp_ns=now_ns, scheduled_ns=planned_ns, reason=reason)
-
-    def record_submission_failure(self, event: dict) -> None:
-        recorder = self.recorder
-        if recorder is not None:
-            recorder.submission_failures.append(event)
-        else:
-            self.details.append(event)
-            logger.error("遥操作试次 %d 提交故障：%s", self.session.episode_index, event)
-
     def stop(self, detail: str, *, reason: EndReason = "cancelled"):
         """立即停止。已有的结束原因仅在后续发生错误时升级为失败。"""
         self.motion.stop_signal.set()
@@ -379,12 +340,4 @@ class TeleopEpisode(Episode):
             return
         self.reason = reason
         self.details.append({"stage": "termination", "reason": detail})
-        if self.timing is not None:
-            record_optional_timing(
-                self.timing,
-                "episode_end",
-                outcome=reason,
-                reason=detail,
-                on_secondary_interrupt=self.motion.request_emergency_stop if reason == "failed" else None,
-            )
         logger.info("请求结束本段：%s（%s）。", reason, detail)

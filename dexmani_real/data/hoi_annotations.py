@@ -45,19 +45,19 @@ def write_hoi(
         raise ValueError("HOI quality shape does not match poses/template")
     with atomic_file(Path(path), "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
         data.attrs["tracking_config"] = json.dumps(tracking_config)
-        data.create_dataset("object_pose_camera", data=poses)
-        data.create_dataset("object_valid", data=object_valid)
-        data.create_dataset("base_from_camera", data=base_from_camera)
-        data.create_dataset("camera_timing", data=camera_timing)
+        data["object_pose_camera"] = poses
+        data["object_valid"] = object_valid
+        data["base_from_camera"] = base_from_camera
+        data["camera_timing"] = camera_timing
         saved_template = data.create_group("template")
         for key, value in template.items():
             if value.dtype.kind == "U":
                 value = value.astype(h5py.string_dtype("utf-8"))
-            saved_template.create_dataset(key, data=value)
+            saved_template[key] = value
         quality_group = data.create_group("quality")
         for key in sorted({key for row in quality for obj in row for key in obj}):
             values = np.array([[obj.get(key, np.nan) for obj in row] for row in quality], dtype=float)
-            quality_group.create_dataset(key, data=values)
+            quality_group[key] = values
         cloud = data.create_dataset(
             "object_pointcloud", (frames, HOI_NUM_POINTS, 3), dtype="f4", chunks=(1, HOI_NUM_POINTS, 3)
         )

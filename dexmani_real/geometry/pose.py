@@ -38,11 +38,11 @@ def validate_rigid_transform(value, *, label="transform"):
 
 def normalize_quat_wxyz(value):
     quat = np.asarray(value, dtype=np.float64)
-    if quat.shape != (4,) or not np.isfinite(quat).all():
-        raise ValueError("quaternion must be a finite (4,) WXYZ quaternion")
+    if quat.shape != (4,):
+        raise ValueError("expected a (4,) WXYZ quaternion")
     norm = float(np.linalg.norm(quat))
-    if not np.isfinite(norm) or norm <= QUAT_NORM_EPS:
-        raise ValueError("quaternion norm is invalid")
+    if not QUAT_NORM_EPS < norm < np.inf:
+        raise ValueError("quaternion norm must be finite and nonzero")
     return quat / norm
 
 
@@ -63,7 +63,7 @@ class Pose:
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     from scipy.spatial.transform import Rotation
 
-    return Rotation.from_matrix(rot6d_to_rotmat(r6)).as_quat()[XYZW_TO_WXYZ]
+    return Rotation.from_matrix(rot6d_to_rotmat(r6)).as_quat()[..., XYZW_TO_WXYZ]
 
 
 def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
@@ -74,20 +74,18 @@ def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
 def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
     """Gram-Schmidt 将 (...,6) 列序 rot6d 还原为 (...,3,3) 旋转矩阵。"""
     values = np.asarray(r6, dtype=np.float64)
-    if values.ndim == 0 or values.shape[-1] != 6 or not np.isfinite(values).all():
+    if values.shape[-1:] != (6,) or not np.isfinite(values).all():
         raise ValueError("rot6d must have finite shape (...,6)")
-    first, second = values[..., :3], values[..., 3:]
-    first_norm = np.linalg.norm(first, axis=-1, keepdims=True)
-    second_norm = np.linalg.norm(second, axis=-1, keepdims=True)
-    if not np.isfinite([first_norm, second_norm]).all() or np.any(
-        np.minimum(first_norm, second_norm) < ROT6D_MIN_BASIS_NORM
-    ):
+    basis = values.reshape(*values.shape[:-1], 2, 3)
+    norms = np.linalg.norm(basis, axis=-1)
+    if not np.isfinite(norms).all() or (norms < ROT6D_MIN_BASIS_NORM).any():
         raise DegenerateRotationError("rot6d contains a zero or unrepresentable basis")
 
-    unit_first = first / first_norm
+    unit_first = basis[..., 0, :] / norms[..., :1]
+    second = basis[..., 1, :]
     orthogonal_second = second - np.sum(second * unit_first, axis=-1, keepdims=True) * unit_first
     orthogonal_norm = np.linalg.norm(orthogonal_second, axis=-1, keepdims=True)
-    if not np.isfinite(orthogonal_norm).all() or np.any(orthogonal_norm / second_norm < ROT6D_MIN_ORTHOGONAL_RATIO):
+    if not np.isfinite(orthogonal_norm).all() or (orthogonal_norm / norms[..., 1:] < ROT6D_MIN_ORTHOGONAL_RATIO).any():
         raise DegenerateRotationError("rot6d contains a near-collinear basis")
     unit_second = orthogonal_second / orthogonal_norm
     return np.stack((unit_first, unit_second, np.cross(unit_first, unit_second)), axis=-1)

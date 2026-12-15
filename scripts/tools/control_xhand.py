@@ -101,9 +101,9 @@ class XHandDiagnostic(XHandProcess):
         state = self.read_fresh_state(action_deadline_ns=deadline_ns)
         stamp = int(state["timestamp_ns"])
         feedback_deadline_ns = stamp + int(self.cfg.feedback_max_age_s * 1e9)
-        code = self.send_position(
+        code = self.submit(
             target,
-            tor_max=self.cfg.tor_max,
+            mode="direct",
             feedback_timestamp_ns=stamp,
             deadline_ns=min(deadline_ns, feedback_deadline_ns),
             check_abort=self.check_active,
@@ -214,11 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="可信 Python 实验配置，仅使用 CONFIG.hand")
     parser.add_argument(
-        "--finger-id",
-        type=int,
-        choices=range(HAND_DOF),
-        default=5,
-        help="显示指定关节的触觉，带传感器的 SDK 编号为 2、5、7、9、11",
+        "--finger-id", type=int, choices=range(HAND_DOF), default=5, help="触觉关节 SDK 编号（2、5、7、9、11）"
     )
     parser.add_argument("--read-only", action="store_true", help="只读取设备信息和反馈，跳过诊断动作")
     parser.add_argument("--print-config", action="store_true", help="只打印手部配置，不连接设备")

@@ -10,28 +10,21 @@ from typing import cast
 import cv2
 import numpy as np
 
-from dexmani_real.calibration.camera.aruco import (
-    ARUCO_DICT_NAME,
-    MARKER_ID,
-    MARKER_SIZE_M,
-    ArucoSampler,
-    SampleRejected,
-)
+from dexmani_real.calibration.camera import aruco
 from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, solve_hand_eye
 from dexmani_real.config.calibration import save_camera_calibration
 from dexmani_real.config.real import RealConfig
 from dexmani_real.control.collision import CollisionModel
+from dexmani_real.experiments.jog import JOG_MOTION_KEYS, KeyboardJog
 from dexmani_real.robot.commands import FeedbackUnavailable, OperationCancelled
-from dexmani_real.runtime.keyboard import JOG_MOTION_KEYS
 from dexmani_real.sensors.realsense import RealSenseCamera
-from dexmani_real.teleop.jog import KeyboardJog
 from dexmani_real.utils.timing import sample_is_fresh
 from dexmani_real.visualization.image import ImageViewer
 
 WINDOW_POLL_NS = 16_000_000
 
 
-def _marker_preview(rgb: np.ndarray, sampler: ArucoSampler) -> tuple[np.ndarray, str]:
+def _marker_preview(rgb: np.ndarray, sampler: aruco.ArucoSampler) -> tuple[np.ndarray, str]:
     preview = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     corners, pose = sampler.detect(rgb)
     if corners is None:
@@ -41,7 +34,7 @@ def _marker_preview(rgb: np.ndarray, sampler: ArucoSampler) -> tuple[np.ndarray,
     if pose is None:
         return preview, "POSE REJECTED"
     rvec, tvec = pose
-    cv2.drawFrameAxes(preview, sampler.intrinsics, sampler.distortion, rvec, tvec, MARKER_SIZE_M / 2)
+    cv2.drawFrameAxes(preview, sampler.intrinsics, sampler.distortion, rvec, tvec, aruco.MARKER_SIZE_M / 2)
     return preview, "OK"
 
 
@@ -49,7 +42,7 @@ class CameraCalibrator(KeyboardJog):
     def __init__(self, runtime: RealConfig, *, output_path: str | Path):
         super().__init__(replace(runtime, hand=replace(runtime.hand, enabled=False)))
         self.output_path = Path(output_path).expanduser().resolve()
-        self.camera = RealSenseCamera(self.runtime.camera, depth_enabled=False, auto_exposure_priority=None)
+        self.camera = RealSenseCamera(self.runtime.camera, depth_enabled=False, prioritize_fps=False)
         self.samples: list[tuple[np.ndarray, np.ndarray]] = []
         self.worst_sample: int | None = None
         self.calibration_saved = False
@@ -75,12 +68,12 @@ class CameraCalibrator(KeyboardJog):
         hand_qpos = self.runtime.hand.home_qpos_rad
         collision = CollisionModel(static_boxes=self.runtime.environment.static_boxes, margin_m=0.0)
         self.target_rejection = lambda qpos: collision.rejection(qpos, hand_qpos)
-        print(f"ArUco {ARUCO_DICT_NAME}, ID={MARKER_ID}, 边长 {MARKER_SIZE_M * 1000:.1f} mm")
+        print(f"ArUco {aruco.ARUCO_DICT_NAME}, ID={aruco.MARKER_ID}, 边长 {aruco.MARKER_SIZE_M * 1000:.1f} mm")
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")
         print("Space 停稳采样，Enter 求解，Backspace 撤销，X 剔除最差样本。")
         print(f"标定合格后更新外参文件：{self.output_path}")
         self.resources.enter_context(self.camera.stream())
-        self.sampler = ArucoSampler(self.camera.color_intrinsics)
+        self.sampler = aruco.ArucoSampler(self.camera.color_intrinsics)
         self.preview = np.zeros((*self.runtime.camera.image_shape, 3), dtype=np.uint8)
         self.viewer = ImageViewer("ArUco Camera Calibration")
         self.resources.callback(self.viewer.close)
@@ -149,40 +142,40 @@ class CameraCalibrator(KeyboardJog):
             return super().handle_operation(events)
 
         for key in events:
-            if key in {"space", "enter"}:
-                if self.motion.stop_signal.is_set():
-                    continue
-                if key == "enter" and len(self.samples) < MIN_SAMPLES:
-                    self.status = f"Need at least {MIN_SAMPLES} valid samples."
-                    print(f"至少需要 {MIN_SAMPLES} 组有效样本，当前 {len(self.samples)} 组。", flush=True)
-                    continue
-                cancel_epoch = self.keys.accept_operation()
-                if cancel_epoch is not None:
-                    self.robot.check_motion_allowed()
-                    self.robot.stop()
-                    self.check_operation(cancel_epoch)
-                    if key == "space":
-                        self.capture_sample(cancel_epoch)
-                    else:
-                        self.solve_and_save(cancel_epoch)
-                    self.prepare_jog(cancel_epoch)
+            if key in {"backspace", "x"}:
+                self._remove_sample(worst=key == "x")
+                continue
+            if key not in {"space", "enter"} or self.motion.stop_signal.is_set():
+                continue
+            if key == "enter" and len(self.samples) < MIN_SAMPLES:
+                self.status = f"Need at least {MIN_SAMPLES} valid samples."
+                print(f"至少需要 {MIN_SAMPLES} 组有效样本，当前 {len(self.samples)} 组。", flush=True)
+                continue
+            cancel_epoch = self.keys.accept_operation()
+            if cancel_epoch is None:
                 return True
-            if key == "backspace" and self.samples:
-                self.samples.pop()
-                self.worst_sample = None
-                self.status = "Last sample removed. Enter to recompute."
-                print(f"已撤销末次采样，还剩 {len(self.samples)} 组。")
-            elif key == "x":
-                if self.worst_sample is None:
-                    self.status = "Enter to solve before removing the worst sample."
-                else:
-                    worst = self.worst_sample
-                    self.samples.pop(worst)
-                    self.worst_sample = None
-                    self.status = f"Removed sample #{worst + 1}. Enter to recompute."
-                    print(f"已移除样本 #{worst + 1}，按 Enter 重算。")
+            self.robot.check_motion_allowed()
+            self.robot.stop()
+            self.check_operation(cancel_epoch)
+            if key == "space":
+                self.capture_sample(cancel_epoch)
+            else:
+                self.solve_and_save(cancel_epoch)
+            self.prepare_jog(cancel_epoch)
+            return True
         self.show_preview("Jog stopped. Press R for HOME." if self.motion.stop_signal.is_set() else None)
         return False
+
+    def _remove_sample(self, *, worst: bool) -> None:
+        index = self.worst_sample if worst else len(self.samples) - 1
+        if index is None:
+            self.status = "Enter to solve before removing the worst sample."
+            return
+        if self.samples:
+            self.samples.pop(index)
+            self.worst_sample = None
+            self.status = f"Removed sample #{index + 1}. Enter to recompute."
+            print(f"已移除样本 #{index + 1}，还剩 {len(self.samples)} 组。按 Enter 重算。")
 
     def capture_sample(self, cancel_epoch: int) -> None:
         def read_arm() -> np.void:
@@ -197,7 +190,7 @@ class CameraCalibrator(KeyboardJog):
             qpos, marker_pose = self.sampler.capture(
                 self.camera.read, read_arm, camera_config=self.runtime.camera, arm_config=self.runtime.arm
             )
-        except SampleRejected as exc:
+        except aruco.SampleRejected as exc:
             print(f"采样拒绝：{exc}", flush=True)
             self.status = "Sample rejected. See terminal."
             return
