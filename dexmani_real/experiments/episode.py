@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from typing import Literal
 
 from dexmani_real.data.recorder import CollectionSource, EpisodeRecorder
+from dexmani_real.robot.commands import CommandSubmission, RobotCommand, TargetDeadline
 from dexmani_real.sensors.observation import Observation
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
 
@@ -31,6 +32,7 @@ class Episode(ABC):
         self.submission_failures: list[dict] = []
         self.reason: str | None = None
         self.deadline_ns: int | None = None
+        self.target_deadline = TargetDeadline()
 
     @property
     def finished(self) -> bool:
@@ -121,6 +123,27 @@ class Episode(ABC):
         self.stop(self.duration_detail, reason="duration_complete")
         return True
 
+    def vr_deadline(self, control_ns: int) -> int | None:
+        """示教和接管都从原控制拍起算，求解和读取反馈消耗同一份时间。"""
+        expires_ns = control_ns + int(self.teleoperator.config.target_max_age_s * 1e9)
+        if time.monotonic_ns() >= self.target_deadline.limit(expires_ns):
+            self.stop("target_expired")
+            return None
+        return expires_ns
+
+    def submit_target(
+        self, command: RobotCommand, expires_ns: int, *, submit_by_ns: int | None = None
+    ) -> CommandSubmission:
+        """策略、VR 和保持共享同一个提交边界。部分提交只记故障，不推进目标期限。"""
+        deadline = self.target_deadline.limit(expires_ns)
+        if submit_by_ns is not None:
+            deadline = min(deadline, submit_by_ns)
+        submission = self.robot.send_action(
+            command, expires_ns=deadline, arm_expires_ns=expires_ns, on_failure=self.record_submission_failure
+        )
+        self.target_deadline.expires_ns = submission.arm_expires_ns
+        return submission
+
     def record_submission_failure(self, event: dict) -> None:
         """未确认的请求只能进入故障记录。启用录制时交给录制器持久化。"""
         if self.recorder is not None:
@@ -152,27 +175,34 @@ class Episode(ABC):
             self.robot.service_feedback()
         return self.motion.accepts_operations
 
-    def decide_recording(self, save=True) -> bool:
-        """在 motion.lock 内调用，冻结这一轮的去留。"""
+    def decide_recording(self, *, save: bool) -> bool:
+        """在 motion.lock 内调用。D 可以早于录制器创建，收尾开始后不能改判。"""
         if self.save_recording is None:
             self.save_recording = save
         return self.save_recording
 
-    def finish_recording(self) -> bool:
-        """首次请求收尾时冻结保存决定，等待写盘期间仍可中止会话。"""
-        if not self.service_between_episodes():
-            return False
+    def _request_recording_finish(self, *, closing: bool) -> bool:
+        """退出可打断段间等待。重入时只继续原来的请求，不更新原因、CRC 或期限。"""
         with self.motion.lock:
-            if not self.motion.accepts_operations:
+            if not closing and not self.motion.accepts_operations:
                 return False
-            save = self.decide_recording()
+            save = self.decide_recording(save=True)
+        if self.recorder is not None and not self.recorder.finish_requested:
+            self.recorder.request_finish(save=save, reason=self.reason)
+        return True
+
+    def finish_recording(self) -> bool:
+        """段间轮询仍服务按键和反馈。退出或急停时让会话先关闭设备。"""
+        if not self.service_between_episodes() or not self._request_recording_finish(closing=False):
+            return False
         if self.recorder is None:
             return True
-        while (result := self.recorder.finish(save=save, reason=self.reason, wait=False)) is None:
+        while (result := self.recorder.poll_finish()) is None:
             time.sleep(0.005)
             if not self.service_between_episodes():
                 return False
         if result.error is not None:
+            self.fail("recording_finalize", result.error)
             raise result.error
         return True
 
@@ -181,17 +211,16 @@ class Episode(ABC):
         recorder = self.recorder
         if recorder is None:
             return
-        while recorder.completion is None:
+        while True:
             try:
-                with self.motion.lock:
-                    save = self.decide_recording()
-                recorder.finish(save=save, reason=self.reason)
+                self._request_recording_finish(closing=True)
+                result = recorder.wait_finish()
+                break
             except KeyboardInterrupt as exc:
                 self.motion.record_error(errors, "recording_wait", exc)
             except BaseException as exc:  # noqa: BLE001 — 收尾失败归属最后一轮。
                 self.fail("recording_finalize", exc)
                 return
-        result = recorder.completion
         if result.error is not None:
             self.fail("recording_finalize", result.error)
         for stage, error in result.secondary_errors:

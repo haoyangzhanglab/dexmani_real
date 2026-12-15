@@ -63,6 +63,14 @@ TIMING_ROW_DTYPE = np.dtype([(name, "<i8") for name in TIMING_FIELDS])
 CAMERA_TIMING_DTYPE = np.dtype([(name, TIMING_ROW_DTYPE[name]) for name in CAMERA_TIMING_FIELDS])
 
 
+def validate_segment_starts(starts: np.ndarray, num_frames: int, path: str | Path) -> None:
+    """Raw 和跟踪标注使用相同的连续段起点，首段从第 0 行开始。"""
+    if starts.ndim != 1 or starts.dtype != np.int64:
+        raise RawDataError(f"{path}: expected 1-D int64 segment_starts")
+    if not starts.size or starts[0] != 0 or np.any(starts[1:] <= starts[:-1]) or starts[-1] >= num_frames:
+        raise RawDataError(f"{path}: invalid segment_starts")
+
+
 def termination_reason(reason: object, path: Path) -> str:
     if not isinstance(reason, str) or not reason or reason == "recording_incomplete":
         raise RawDataError(f"Raw {path}: invalid termination_reason {reason!r}")

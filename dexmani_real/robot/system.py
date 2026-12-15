@@ -12,6 +12,7 @@ from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import (
     CommandSubmission,
     FeedbackUnavailable,
+    HoldResult,
     HomeTimeout,
     OperationCancelled,
     RobotCommand,
@@ -50,7 +51,6 @@ class Robot:
         self.arm: ArmProcess | None = None
         self.hand: XHandProcess | None = None
         self.connected = False
-        self.hand_hold_overcurrent = False
         self.home_collision_model = None  # 配置在会话内固定；仅 HOME 按需构造。
 
     def check_health(self) -> None:
@@ -95,7 +95,6 @@ class Robot:
             )
             self.hand.hold_tor_max = self.hand_config.tor_max
             self.hand.connect(cancel_requested=cancelled)
-            self.hand_hold_overcurrent = False
         self.connected = True
         self._wait_initial_feedback(cancelled)
 
@@ -293,15 +292,11 @@ class Robot:
         )
         return code == OVERCURRENT_WARNING_CODE
 
-    def hold_hand(self, *, deadline_ns: int | None = None, check_abort=None) -> bool:
-        """返回 SDK 是否确认保持。仅无告警的回执可开始停稳观测。"""
+    def hold_hand(self, *, deadline_ns: int | None, check_abort: Callable[[], None]) -> HoldResult:
+        """控制期间的手部保持始终服从取消和急停。停机收尾另走设备的 hold 请求。"""
         if self.hand is None:
-            return False
-        code = self.hand.hold(deadline_ns=deadline_ns, check_abort=check_abort)
-        if code is None:
-            return False
-        self.hand_hold_overcurrent = code == OVERCURRENT_WARNING_CODE
-        return True
+            return HoldResult()
+        return self.hand.hold(mode="stream", deadline_ns=deadline_ns, check_abort=check_abort)
 
     @staticmethod
     def _raise_stop_errors(errors: list[tuple[str, BaseException]]) -> None:
@@ -315,7 +310,7 @@ class Robot:
         errors: list[tuple[str, BaseException]] = []
         if mode != "home" and self.hand is not None and self.hand.hold_tor_max is not None:
             with self.motion.cleanup_stage(errors, "hand_hold"):
-                if (mode != "close" or self.hand.is_connected) and not self.hold_hand():
+                if (mode != "close" or self.hand.is_connected) and self.hand.hold(mode="hold").status == "unconfirmed":
                     raise FeedbackUnavailable("XHand position hold not confirmed")
 
         def service_hand():

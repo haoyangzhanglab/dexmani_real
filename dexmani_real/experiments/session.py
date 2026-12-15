@@ -171,7 +171,7 @@ class ExperimentSession(ABC):
         episode = self.episode
         if episode is None:
             self.motion.record_error(errors, stage, exc)
-        elif not episode.errors or episode.errors[0][1] is not exc:
+        else:
             episode.fail("episode_finalize", exc)
 
     def check_services(self) -> None:

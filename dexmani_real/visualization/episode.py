@@ -13,6 +13,7 @@ from dexmani_real.data.schema import TACTILE_FINGER_ORDER
 from dexmani_real.geometry.camera import CameraIntrinsics, init_undistort_maps, pinhole_depth, pinhole_rgb
 from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.perception.features import RobotFeatures
+from dexmani_real.perception.hoi import transform_task_points
 from dexmani_real.perception.pointcloud import PointCloudProcessor
 
 logger = logging.getLogger(__name__)
@@ -153,14 +154,13 @@ def show_episode(
     """低维曲线按列发送，图像和点云只保留当前帧。"""
     if max_frames is not None and max_frames <= 0:
         raise ValueError("max_frames must be positive")
-    timing = reader.read_timing(stop=max_frames, source_clocks=("camera_ns",))
+    # HOI 与整份 Raw 对齐，预览时仅截取已核对的时间表。
+    show_hoi = hoi and (reader.path / "hoi.h5").is_file()
+    timing = reader.read_timing(stop=None if show_hoi else max_frames, source_clocks=("camera_ns",))
+    annotations = reader.read_hoi(timing=timing) if show_hoi else None
+    timing = timing[:max_frames]
     n = len(timing)
     elapsed_ns = timing["observation_ns"] - timing["observation_ns"][0]
-    objects = None
-    if hoi and (reader.path / "hoi.h5").is_file():
-        annotations, _ = reader.read_hoi(timing=timing)
-        objects = annotations["object_pointcloud"]
-        valid = annotations["object_valid"][:n].all(axis=1)
     if not reader.rgb_path.is_file():
         raise FileNotFoundError(reader.rgb_path)
     depth = reader["depth"]
@@ -208,10 +208,12 @@ def show_episode(
                 if processor is not None:
                     log_points("pcd", processor.process(raw, rgb))
             log_hand(geometry, arm[step], hand[step])
-            if objects is not None:
-                points = objects[step] if valid[step] else None
-                if points is not None and not np.isfinite(points).all():
-                    raise ValueError(f"object_pointcloud contains nonfinite coordinates at row {step}")
+            if annotations is not None:
+                points = None
+                if annotations.valid[step].all():
+                    points = transform_task_points(
+                        annotations.template, annotations.poses[step], reader.camera_extrinsic
+                    )
                 log_points("object_pointcloud", points, colors=[255, 170, 0])
     finally:
         rr.disconnect()

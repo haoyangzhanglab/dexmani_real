@@ -10,20 +10,20 @@ from dexmani_real.config.calibration_data import CAMERAS_PATH
 from dexmani_real.config.deployment import DEFAULT_MAX_DURATION_S, DEFAULT_NUM_EPISODES, resolve_budget
 from dexmani_real.config.real import RealConfig
 from dexmani_real.control.ik import IKSolver
+from dexmani_real.data.hoi_annotations import template_metadata
 from dexmani_real.data.schema import camera_metadata, validate_task_label
 from dexmani_real.experiments.lifecycle import check_background_shutdown
 from dexmani_real.experiments.results import SessionResult, session_directory
 from dexmani_real.experiments.rollout import PolicyRollout
 from dexmani_real.experiments.session import ExperimentSession, terminal_action
-from dexmani_real.perception.hoi import load_hoi_task, prepare_tracking_config
+from dexmani_real.perception.hoi import check_tracker_inputs, load_hoi_task, resolve_tracking_config
 from dexmani_real.perception.online import run_hoi_worker, run_pointcloud_worker
 from dexmani_real.perception.pointcloud import pointcloud_metadata
 from dexmani_real.policy.inference import MODEL_SHUTDOWN_TIMEOUT_S, PolicyWorker
 from dexmani_real.policy.inputs import PolicyInputs
 from dexmani_real.policy.preflight import processing_notes, resolve_deployment_config
 from dexmani_real.robot.commands import OperationCancelled
-from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
-from dexmani_real.sensors.streams import SensorChannels, SensorWorkers
+from dexmani_real.sensors.streams import SensorWorkers
 from dexmani_real.teleop.tracking import start_vr
 from dexmani_real.teleop.vr import VRTeleoperator
 from dexmani_real.utils.io import write_yaml
@@ -122,8 +122,6 @@ class PolicySession(ExperimentSession):
             validate_task_label(info.task_name)
         self.runtime = resolve_deployment_config(info, self.runtime)
         self.inputs = PolicyInputs(info, self.runtime, record_raw=self.record_raw)
-        if self.inputs.needs_camera:
-            self.runtime.camera.validate()
         self.solver = IKSolver(self.runtime) if info.action_mode == "eef" else None
 
     def start(self) -> None:
@@ -133,29 +131,36 @@ class PolicySession(ExperimentSession):
         self.check_startup()
         declared_execution = self.runtime.execution
         self._load_policy()
-        runtime, info, needs = self.runtime, self.inputs.info, self.inputs.needs
+        runtime, info = self.runtime, self.inputs.info
 
-        task_dir = hoi_args = hoi_tracking = None
-        table_plane = None
-        if needs.hoi:
+        table_plane = runtime.load_pointcloud_plane() if self.inputs.scene_cloud is not None else None
+        actual_processing = pointcloud_metadata(
+            info.observation_fields, runtime.pointcloud, runtime.hand_pointcloud, table_plane
+        )
+        task_dir = hoi_args = None
+        if self.inputs.needs.hoi:
             if self.task_dir is None:
                 raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
             task_dir = Path(self.task_dir).expanduser().resolve()
             template, meshes, prompts = load_hoi_task(task_dir)
-            hoi_tracking = prepare_tracking_config(runtime.hoi_tracking, prompts)
+            hoi_tracking = resolve_tracking_config(runtime.hoi_tracking)
+            actual_processing["object_pointcloud"].update(
+                **template_metadata(template),
+                tracking_config=asdict(hoi_tracking),
+                hold_max_age_s=runtime.execution.hoi_max_age_s,
+                repair_gaps=False,
+            )
             hoi_args = (template, meshes, prompts, hoi_tracking)
-        elif needs.cloud_field:
-            table_plane = runtime.load_pointcloud_plane()
-        actual_processing = pointcloud_metadata(
-            info.observation_fields, runtime.pointcloud, runtime.hand_pointcloud, table_plane
-        )
         notes = processing_notes(info, actual_processing)
         for note in notes:
             logger.warning("%s", note)
+        if hoi_args is not None:
+            check_tracker_inputs(hoi_tracking, prompts)
 
         if self.output_root is not None:
             self.output_dir = session_directory(self.output_root)
-        self.print_experiment(info)
+        parameters = self._policy_parameters(info)
+        self.print_experiment(parameters)
 
         self.start_devices(table_plane=table_plane, hoi_args=hoi_args)
         if self.teleoperator is not None:
@@ -163,7 +168,8 @@ class PolicySession(ExperimentSession):
 
         self.recording_dir = self.output_dir if self.record_raw else None
         if self.output_dir is not None:
-            parameters = self._policy_parameters(info, hoi_tracking)
+            # 实际相机、手形标定在设备启动后才可用。
+            parameters.update(self.recording_parameters(info.action_mode))
             self.effective_parameters = {**parameters, "actual_processing": actual_processing}
             payload = {
                 "declared_execution": asdict(declared_execution),
@@ -187,7 +193,7 @@ class PolicySession(ExperimentSession):
 
     def start_devices(self, *, table_plane, hoi_args):
         inputs = self.inputs
-        runtime, needs = self.runtime, inputs.needs
+        runtime = self.runtime
         if self.dagger_vr_transform is not None:
             self.teleoperator = VRTeleoperator(
                 runtime,
@@ -195,19 +201,11 @@ class PolicySession(ExperimentSession):
                 control_hz=1 / cast(float, runtime.execution.control_dt_s),
                 solver=self.solver,
             )
-        if inputs.needs_camera:
-            scene_cloud = needs.cloud_field == "point_cloud"
-            channels = SensorChannels(
-                camera=runtime.camera,
-                vr=self.teleoperator is not None,
-                hoi=needs.hoi,
-                depth_enabled=self.record_raw or needs.cloud_field is not None,
-                pointcloud_num_points=runtime.pointcloud.num_points if scene_cloud else None,
-                include_derived_rgb=scene_cloud and "rgb" in needs.camera_fields,
-            )
+        if inputs.camera_config is not None:
+            channels = inputs.make_channels(vr=self.teleoperator is not None)
             self.sensors = SensorWorkers(channels, self.check_startup)
         self.check_startup()
-        self.robot.connect(tactile_channels=TACTILE_CHANNELS if self.record_raw else needs.required_tactile)
+        self.robot.connect(tactile_channels=inputs.tactile_channels)
         # 后续初始化可能阻塞超过反馈 TTL；保持停止，由有界观测等待接纳新帧。
         self.robot.stop()
 
@@ -225,8 +223,8 @@ class PolicySession(ExperimentSession):
             return
         if hoi_args is not None:
             sensors.start("hoi", run_hoi_worker, camera, *hoi_args)
-        elif needs.cloud_field:
-            sensors.start("pointcloud", run_pointcloud_worker, runtime.pointcloud, camera, table_plane)
+        elif inputs.scene_cloud is not None:
+            sensors.start("pointcloud", run_pointcloud_worker, inputs.scene_cloud, camera, table_plane)
         if self.teleoperator is not None:
             start_vr(sensors, self.teleoperator, runtime.vr)
 
@@ -252,43 +250,43 @@ class PolicySession(ExperimentSession):
             ),
         }
 
-    def _policy_parameters(self, info, hoi_tracking):
-        """只归档当前调度模式中生效的选项。"""
+    def _policy_parameters(self, info):
+        """终端、运行配置和 Raw 共用同一份已解析的策略参数。"""
         execution = self.runtime.execution
         used = asdict(execution)
         if execution.mode == "sync":
             used.pop("prefetch_steps")
         if execution.mode != "rtc":
             used.pop("rtc_guidance_cap")
-        params = self.recording_parameters(info.action_mode)
-        if hoi_tracking is None:
+        if not self.inputs.needs.hoi:
             used.pop("hoi_max_age_s")
-        else:
-            params["hoi_tracking"] = asdict(hoi_tracking)
-        params.update(
-            policy={key: value for key, value in vars(info).items() if key != "data_processing"},
-            execution=used,
-            seed=self.model_options["seed"],
-            device=self.model_options["device"],
-        )
-        return params
+        return {
+            "policy": {key: value for key, value in vars(info).items() if key != "data_processing"},
+            "execution": used,
+            "seed": self.model_options["seed"],
+            "device": self.model_options["device"],
+        }
 
-    def print_experiment(self, info):
-        execution = self.runtime.execution
-        hz = 1 / cast(float, execution.control_dt_s)
-        print(f"模型：{info.checkpoint_path} ({info.weights}) | {info.action_mode} | 推理步数 {info.inference_steps}")
+    def print_experiment(self, parameters):
+        policy, execution = parameters["policy"], parameters["execution"]
         print(
-            f"执行：{execution.mode} | {hz:g} Hz | 动作步数 {execution.action_steps} | 输入 {', '.join(info.observation_fields)}"
+            f"模型：{policy['checkpoint_path']} ({policy['weights']}) | {policy['action_mode']} | "
+            f"推理步数 {policy['inference_steps']} | {parameters['device']} | 种子 {parameters['seed']}"
         )
-        if execution.mode != "sync":
-            print(f"预取步数：{execution.prefetch_steps}")
+        print(
+            f"执行：{execution['mode']} | {1 / execution['control_dt_s']:g} Hz | 动作步数 {execution['action_steps']} | "
+            f"输入 {', '.join(policy['observation_fields'])}"
+        )
+        for key, label in (
+            ("prefetch_steps", "预取步数"),
+            ("rtc_guidance_cap", "RTC 引导上限"),
+            ("hoi_max_age_s", "HOI 最大年龄 (s)"),
+        ):
+            if key in execution:
+                print(f"{label}：{execution[key]}")
         print(
             f"评估：{self.num_episodes or '不限'} 轮 | 每轮 {self.max_duration_s or '不限'} s | 输出 {self.output_dir or '仅终端'}"
         )
-        for field in ("point_cloud", "hand_pointcloud"):
-            if field in info.observation_fields:
-                config = self.runtime.pointcloud if field == "point_cloud" else self.runtime.hand_pointcloud
-                print(f"{field} (RealConfig): {asdict(config)}")
 
     def close(self, errors):
         motion = self.motion

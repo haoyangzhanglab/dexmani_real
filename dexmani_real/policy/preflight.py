@@ -80,20 +80,25 @@ def processing_notes(info: PolicyInfo, actual: dict) -> list[str]:
     training = info.data_processing or {}
     notes = []
     if "object_pointcloud" in actual:
-        notes.append(
-            f"object_pointcloud: 训练记录={training.get('object_pointcloud')}，现场为实时跟踪的基座系 "
-            f"{actual['object_pointcloud']['num_points']} 点，配当前关节快照"
-        )
-    if "hand_pointcloud" in actual:
-        notes.append(
-            f"hand_pointcloud: 训练记录={training.get('hand_pointcloud')}，现场={actual['hand_pointcloud']}，"
-            "模板点序和 FK 模型需单独核对"
-        )
+        live = actual["object_pointcloud"]
+        expected = training.get("object_pointcloud")
+        if not isinstance(expected, dict):
+            raise ValueError("HOI 检查点缺少 data_processing.object_pointcloud")
+        for key in ("template_sha256", "object_names", "num_points"):
+            if expected.get(key) != live[key]:
+                raise ValueError(f"object_pointcloud.{key} 缺失或与训练模板不符，请核对检查点和 --task-dir")
+        if expected.get("repair_gaps"):
+            notes.append("object_pointcloud: 训练启用了离线回补，现场只使用当前及历史观测")
+        for key in ("hold_max_age_s", "tracking_config"):
+            if live.get(key) != expected.get(key):
+                notes.append(f"object_pointcloud.{key}: 训练={expected.get(key)}，现场={live.get(key)}")
+    if "hand_pointcloud" in actual and training.get("hand_pointcloud") != actual["hand_pointcloud"]:
+        notes.append(f"hand_pointcloud: 训练记录={training.get('hand_pointcloud')}，现场={actual['hand_pointcloud']}")
     if "point_cloud" not in actual:
         return notes
 
     used, recorded = actual["point_cloud"], training["point_cloud"]
-    # 旧检查点未必记录每项滤波参数。预检要求的 config 和米制单位仍须存在。
+    # 只有两端都移除桌面时，平面参数才可比较。
     compare_table = used["config"]["remove_table"] and recorded["config"].get("remove_table")
     for current, expected in ((used["config"], recorded["config"]), (used, recorded)):
         for key, value in current.items():

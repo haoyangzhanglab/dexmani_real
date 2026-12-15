@@ -9,7 +9,6 @@ from scipy.spatial.transform import Rotation
 
 from dexmani_real.control.ik import IKReference, IKReferenceError, IKSolver
 from dexmani_real.experiments.lifecycle import close_runtime
-from dexmani_real.experiments.results import CommandTiming
 from dexmani_real.experiments.session import operator_home
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW, XYZW_TO_WXYZ, Pose
 from dexmani_real.robot.authority import MotionAuthority
@@ -28,9 +27,8 @@ JOG_CONTROL_KEYS = JOG_MOTION_KEYS | JOG_OVERRIDE_KEYS
 
 
 class KeyboardJog:
-    def __init__(self, runtime, *, timing_output=None):
+    def __init__(self, runtime):
         self.runtime = runtime
-        self.timing_output = timing_output
 
     def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
         configure_logging()
@@ -48,9 +46,6 @@ class KeyboardJog:
         self.target_rejection: Callable[[np.ndarray], str | None] | None = None
         self.ik_reference: IKReference | None = None
         self.rejection_reason: str | None = None
-        self.timing = None
-        if self.timing_output is not None:
-            self.timing = CommandTiming(self.timing_output, mode="jog", control_hz=config.control_hz)
         self.motion = MotionAuthority(termination_requested=termination_requested)
         self.robot = Robot(self.runtime.arm, self.runtime.hand, motion=self.motion, check_services=self.check_services)
 
@@ -67,7 +62,7 @@ class KeyboardJog:
             self.motion.request_emergency_stop()
             raise
         finally:
-            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys, timing=self.timing)
+            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
             for stage, error in close_errors:
                 logger.error("%s failed", stage, exc_info=error)
         return int(not clean or bool(close_errors) or self.motion.estop_request)
@@ -127,10 +122,7 @@ class KeyboardJog:
 
     def send_target(self, target: np.ndarray | None):
         command = RobotCommand(arm_qpos=target, arm_hold=target is None)
-        submission = self.robot.send_action(command, expires_ns=time.monotonic_ns() + self.target_max_age_ns)
-        if self.timing is not None:
-            self.timing.record(submission)
-        return submission
+        return self.robot.send_action(command, expires_ns=time.monotonic_ns() + self.target_max_age_ns)
 
     def step(self) -> None:
         """仅在目标提交后推进 IK 参考，松键或拒解时减速保持。"""

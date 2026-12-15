@@ -1,51 +1,17 @@
-"""控制提交时间、录制摘要与策略评测结果。"""
+"""录制摘要与策略评测结果。"""
 
 import logging
 import time
-from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
-from math import ceil
 from pathlib import Path
 
 import numpy as np
 
-from dexmani_real.robot.commands import CommandSubmission
 from dexmani_real.utils.io import write_json
 from dexmani_real.utils.log import error_detail
 
 logger = logging.getLogger(__name__)
-
-
-class CommandTiming:
-    """可选的提交时间表。只读已有回执，保留约两分钟的控制拍。"""
-
-    def __init__(self, path: str | Path, *, mode: str, control_hz: float):
-        self.path = Path(path).expanduser().absolute()
-        if self.path.exists() or self.path.is_symlink():
-            raise FileExistsError(self.path)
-        self.metadata = {"mode": mode, "clock": "monotonic_ns", "control_hz": float(control_hz)}
-        self.samples: deque[dict] = deque(maxlen=ceil(120 * control_hz))
-        self.count = 0
-        self.failure: dict = {}
-
-    def record(self, submission: CommandSubmission, *, raw_row: int | None = None) -> None:
-        self.samples.append(
-            {
-                "attempt_ns": submission.attempt_ns,
-                "arm_published_ns": submission.arm_published_ns,
-                "hand_sdk_reply_ns": submission.action_timing[1] or None,
-                "hold": submission.command.arm_hold,
-                "raw_row": raw_row,
-            }
-        )
-        self.count += 1
-
-    def write(self) -> Path:
-        control = {"samples": list(self.samples), "dropped": self.count - len(self.samples)}
-        if self.failure:
-            control["submission_failure"] = self.failure
-        return write_json({"metadata": self.metadata, "control": control}, self.path, overwrite=False)
 
 
 def format_recording_result(raw: dict | None) -> tuple[int, str]:
@@ -57,6 +23,8 @@ def format_recording_result(raw: dict | None) -> tuple[int, str]:
     warning = status == "pending" or raw["recording_truncated_reason"] is not None
     level = logging.ERROR if failed else logging.WARNING if warning else logging.INFO
     lines = [f"Raw：{status}，{raw['row_count']} 帧"]
+    if lengths := raw.get("segment_lengths"):
+        lines.append(f"连续段长度（帧）：{lengths}")
     for key, label in (
         ("path", "路径"),
         ("staging_path", "暂存目录"),
@@ -101,21 +69,48 @@ class RolloutResult:
     tactile_calibration: dict[str, bool | None] | None = None
     submission_failures: list[dict] = field(default_factory=list)
     skipped_slots: int = 0
+    prediction_wait_slots: int = 0
+    prediction_requests: int = 0
+    discarded_predictions: int = 0
+    expired_predictions: int = 0
+    policy_selections: int = 0
+    policy_submissions: int = 0
+    hold_s: float = 0.0
+    takeover_requests: int = 0
+    expert_entries: int = 0
+    expert_submissions: int = 0
+    vr_rejections: int = 0
+    vr_reanchors: int = 0
+    policy_returns: int = 0
     inference_ms: dict[str, int | float | None] = field(default_factory=dict)
+    observation_to_submission_ms: dict[str, float | None] = field(default_factory=dict)
     discard_requested: bool = False
 
-    def summarize_inference(self, durations_ns: list[int]) -> None:
+    def summarize_timing(self, durations_ns: list[int], ages_ns: list[int]) -> None:
         # 关闭超时后模型线程仍可能追加耗时，计数与分位数使用同一份快照。
         values = np.asarray(durations_ns, dtype=np.float64) / 1e6
         keys = ("p50", "p95", "p99", "max")
         stats = np.percentile(values, [50, 95, 99, 100]).tolist() if values.size else [None] * len(keys)
         self.inference_ms = {"count": len(values), **dict(zip(keys, stats, strict=True))}
 
+        ages = np.asarray(ages_ns, dtype=np.float64) / 1e6
+        p50, p95 = np.percentile(ages, [50, 95]).tolist() if ages.size else (None, None)
+        self.observation_to_submission_ms = {"p50": p50, "p95": p95}
+
     def log(self) -> None:
         logger.info(
             f"第 {self.index:03d} 段控制结束，时长 {self.duration_s:.1f} s，跳过 {self.skipped_slots} 拍\n"
+            f"策略请求 {self.prediction_requests}，选中 {self.policy_selections}，提交 {self.policy_submissions}，"
+            f"等待预测 {self.prediction_wait_slots} 拍，失效回收 {self.discarded_predictions}，超时完成 {self.expired_predictions}\n"
+            f"保持 {self.hold_s:.2f} s，观测组装至提交 (ms) {self.observation_to_submission_ms}\n"
             f"结束原因 {self.termination_reason}，详情 {self.termination_details}\n推理耗时 (ms) {self.inference_ms}"
         )
+        if self.takeover_requests:
+            logger.info(
+                f"接管请求 {self.takeover_requests} 次，进入人工控制 {self.expert_entries} 次，"
+                f"人工提交 {self.expert_submissions}，交还策略 {self.policy_returns} 次，"
+                f"VR 拒解 {self.vr_rejections} 次，重新锚定 {self.vr_reanchors} 次"
+            )
         level, text = format_recording_result(self.raw)
         logger.log(level, "%s", text)
 

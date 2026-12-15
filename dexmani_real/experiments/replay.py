@@ -4,7 +4,6 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -13,13 +12,13 @@ from dexmani_real.config.real import RealConfig
 from dexmani_real.control.homing import home_robot
 from dexmani_real.data.reader import RawReader
 from dexmani_real.experiments.lifecycle import close_runtime
-from dexmani_real.experiments.results import CommandTiming
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.robot.authority import MotionAuthority
 from dexmani_real.robot.commands import COMMAND_LEASE_NS, OperationCancelled, RobotCommand, RobotError
 from dexmani_real.robot.state import RobotState
 from dexmani_real.robot.system import Robot
 from dexmani_real.teleop.keyboard import Keyboard
+from dexmani_real.utils.timing import sampling_clock_ns
 
 logger = logging.getLogger(__name__)
 ENDPOINT_DWELL_NS = 500_000_000
@@ -76,13 +75,10 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
 class Replay:
     """回放单个连续段。准备、逐行提交、末行驻留和可选回位共享同一次授权。"""
 
-    def __init__(self, runtime: RealConfig, episode: str | Path, *, segment=None, timing_output=None):
+    def __init__(self, runtime: RealConfig, episode: str | Path, *, segment=None):
         self.runtime = runtime
         self.trajectory = load_trajectory(episode, runtime, segment=segment)
         self.sent_count = 0
-        self.timing = None
-        if timing_output is not None:
-            self.timing = CommandTiming(timing_output, mode="replay", control_hz=self.trajectory.control_hz)
 
     def run(self, termination_requested: Callable[[], bool] | None = None) -> None:
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
@@ -105,9 +101,6 @@ class Replay:
                 robot.prepare_streaming(self.epoch)
                 self.play()
                 robot.stop()
-                if self.timing is not None:
-                    timing, self.timing = self.timing, None
-                    timing.write()
                 self.wait_for_home()
             except OperationCancelled:
                 robot.check_health()
@@ -118,7 +111,7 @@ class Replay:
             motion.request_emergency_stop()
             raise
         finally:
-            failures = close_runtime(motion, robot, keyboard=keyboard, timing=self.timing)
+            failures = close_runtime(motion, robot, keyboard=keyboard)
             logger.info("回放已提交 %d/%d 行", self.sent_count, len(self.trajectory.targets))
             for stage, error in failures:
                 logger.error("%s failed", stage, exc_info=error)
@@ -151,29 +144,30 @@ class Replay:
             time.sleep(min(0.005, remaining_ns / 1e9))
 
     def play(self) -> None:
-        trajectory, timing = self.trajectory, self.timing
-        period_ns = round(1e9 / trajectory.control_hz)
+        trajectory = self.trajectory
+
+        def log_failure(event: dict) -> None:
+            logger.error("回放 Raw 行 %d 提交失败，%s", trajectory.raw_start_row + self.sent_count, event)
+
+        period_ns = sampling_clock_ns(trajectory.control_hz)
         current = self.wait_for_feedback()
         trajectory.check_start(current)
         arm_max_age_ns = int(self.runtime.arm.feedback_max_age_s * 1e9)
         for i, target in enumerate(trajectory.targets):
-            raw_row = trajectory.raw_start_row + i
             last_row = i == len(trajectory.targets) - 1
             row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
             # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
             lease_end = row_deadline_ns + COMMAND_LEASE_NS
-            submission = self.robot.send_action(
+            self.robot.send_action(
                 RobotCommand(target[:ARM_DOF], target[ARM_DOF:]),
                 expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
                 arm_expires_ns=lease_end,
-                on_failure=partial(timing.failure.update, raw_row=raw_row) if timing is not None else None,
+                on_failure=log_failure,
             )
             self.sent_count += 1
             # 末行完整提交后只驻留一次，等待期间持续检查输入和反馈。
             if last_row:
                 row_deadline_ns = time.monotonic_ns() + ENDPOINT_DWELL_NS
-            if timing is not None:
-                timing.record(submission, raw_row=raw_row)
             current = self.wait_for_feedback(row_deadline_ns)
 
     def wait_for_home(self) -> None:

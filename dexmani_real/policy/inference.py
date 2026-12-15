@@ -22,6 +22,7 @@ class PolicyWorker:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._future: Future | None = None
         self.inflight: PredictionRequest | None = None  # 模型仍在执行的请求，可能已由控制侧作废。
+        self._on_prediction: Callable[[PredictionRequest, Future], None] | None = None
         self.close_future: Future | None = None
 
     def _submit(self, function):
@@ -37,10 +38,10 @@ class PolicyWorker:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(message)
-            if (future := self.poll()) is None:
+            if not self._future.done():
                 wait((self._future,), timeout=min(0.005, remaining))
                 continue
-            result = future.result()
+            result = self._take_result()
             service()
             if time.monotonic() >= deadline:
                 raise TimeoutError(message)
@@ -71,7 +72,15 @@ class PolicyWorker:
         self._submit(warmup_model)
         self.wait_for_task("policy warmup", service)
 
-    def predict(self, inputs, rows, request: "PredictionRequest", *, durations_ns: list[int]) -> None:
+    def predict(
+        self,
+        inputs,
+        rows,
+        request: "PredictionRequest",
+        *,
+        durations_ns: list[int],
+        on_prediction: Callable[["PredictionRequest", Future], None],
+    ) -> None:
         """控制线程冻结历史帧。工作线程仅使用这一次请求的重置标志和 RTC 参数。"""
 
         def predict_window() -> tuple["np.ndarray", int]:
@@ -94,14 +103,24 @@ class PolicyWorker:
             return actions, finished_ns
 
         self._submit(predict_window)
-        self.inflight = request
+        self.inflight, self._on_prediction = request, on_prediction
 
-    def poll(self) -> Future | None:
-        if self._future is None or not self._future.done():
-            return None
+    def poll_prediction(self) -> bool:
+        """非阻塞回收，返回模型是否空闲。"""
+        if self._future is not None and self._future.done():
+            self._take_result()
+        return self._future is None
+
+    def _take_result(self):
+        """仅在主线程消费一次。运行、段间等待与关闭共用同一个预测接收方。"""
         future, self._future = self._future, None
-        self.inflight = None
-        return future
+        assert future is not None
+        if self.inflight is None:  # 加载或预热
+            return future.result()
+        request, self.inflight = self.inflight, None
+        receive, self._on_prediction = self._on_prediction, None
+        assert receive is not None
+        receive(request, future)
 
     def _close_model(self):
         if self.model is not None:
@@ -126,10 +145,13 @@ class PolicyWorker:
                 on_interrupt(exc)
         # 关闭可能阻塞在模型释放上。即使限时已到，仍回收已完成的预测或预热错误。
         closed = self.close_future.done()
-        if (pending := self.poll()) is not None and (error := pending.exception()) is not None:
-            if on_task_error is None:
-                raise error
-            on_task_error(error)
+        if self._future is not None and self._future.done():
+            try:
+                self._take_result()
+            except BaseException as error:
+                if on_task_error is None:
+                    raise
+                on_task_error(error)
         if not closed:
             raise TimeoutError(f"model close still pending after {MODEL_SHUTDOWN_TIMEOUT_S:g}s")
         self.close_future.result()

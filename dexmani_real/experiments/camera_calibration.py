@@ -1,4 +1,4 @@
-"""在同一窗口点动机械臂、预览 ArUco 并采样标定相机。"""
+"""相机标定会话。在同一窗口点动机械臂、预览 ArUco 并采样。"""
 
 import time
 from contextlib import ExitStack

@@ -16,7 +16,7 @@ JOINT_INPUTS = ("arm_qpos", "hand_qpos")
 FK_INPUTS = {"eef_pose": ("arm_qpos",), "fingertip_xyz": JOINT_INPUTS, "hand_pointcloud": JOINT_INPUTS}
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
 ACTION_FIELDS = ("action", "action_ee")
-# 需要解码 RGB 或读取深度的字段。物体点云直接读取 HOI 标注。
+# 需要解码 RGB 或读取深度的字段。物体点云由 HOI 位姿和模板重建。
 RGBD_FIELDS = {"rgb", "depth", "point_cloud"}
 # 导出按此顺序写入。在线模型沿用检查点中的顺序，不直接接收深度或动作。
 VISUAL_FIELDS = ("rgb", "depth", "camera_intrinsic", "camera_extrinsic", "point_cloud", "object_pointcloud")

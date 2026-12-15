@@ -8,7 +8,9 @@ import numpy as np
 
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features, init_undistort_maps, pinhole_rgb
 from dexmani_real.perception.features import OBSERVATION_FIELDS, RobotFeatures
+from dexmani_real.robot.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.sensors.observation import RAW_RECORDING_NEEDS, Observation, ObservationNeeds, read_observation
+from dexmani_real.sensors.streams import SensorChannels
 
 
 class PolicyInputs:
@@ -25,15 +27,34 @@ class PolicyInputs:
             camera_fields=("rgb",) if "rgb" in fields else (),
             required_tactile=tuple(self.features.tactile_fields.values()),
         )
+        # 场景点云和配套 RGB 共用派生帧，录制的原始 RGB-D 始终从相机另取。
+        self.scene_cloud = runtime.pointcloud if self.needs.cloud_field == "point_cloud" else None
         self.record_raw = record_raw
-        self.record_needs = replace(self.needs, camera_fields=RAW_RECORDING_NEEDS.camera_fields)
+        self.record_needs = self.needs
+        if record_raw and self.scene_cloud is None:
+            self.record_needs = replace(self.needs, camera_fields=RAW_RECORDING_NEEDS.camera_fields)
+        self.tactile_channels = TACTILE_CHANNELS if record_raw else self.needs.required_tactile
         # 仅需固定内外参且不录制时，启动后即可关闭相机。
         self.stream_camera = record_raw or bool(self.needs.camera_fields or self.needs.cloud_field)
-        self.needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
+        needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
+        self.camera_config = runtime.camera if needs_camera else None
+        if self.camera_config is not None:
+            self.camera_config.validate()
         self.extrinsics: Literal["required", "optional"] | None = "optional" if record_raw else None
         if self.needs.cloud_field or "camera_extrinsic" in fields:
             self.extrinsics = "required"
         self.camera_parameters: dict[str, np.ndarray] = {}
+
+    def make_channels(self, *, vr: bool) -> SensorChannels:
+        """设备启动时再分配共享内存。录制增加的载荷不改变模型输入。"""
+        return SensorChannels(
+            camera=self.camera_config,
+            vr=vr,
+            hoi=self.needs.hoi,
+            depth_enabled=self.record_raw or self.needs.cloud_field is not None,
+            pointcloud_num_points=self.scene_cloud.num_points if self.scene_cloud is not None else None,
+            include_derived_rgb=self.scene_cloud is not None and "rgb" in self.needs.camera_fields,
+        )
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         fields = self.info.observation_fields
@@ -49,12 +70,11 @@ class PolicyInputs:
     def read(self, channels, robot, payload: Literal["metadata", "model", "record"]) -> tuple[Observation, Observation]:
         """一次关节采样。就绪检查只读时间，预热和策略只取模型输入，录制时再取完整 RGB-D。"""
         # Raw 和直接使用 RGB 的模型共用相机帧。HOI 短时保持只影响物体点云。
-        direct_rgb = self.needs.cloud_field != "point_cloud"
-        needs = self.record_needs if payload == "record" and direct_rgb else self.needs
+        needs = self.record_needs if payload == "record" else self.needs
         row = read_observation(channels, robot, needs=needs, include_visual_payloads=payload != "metadata")
         if not self.record_raw:
             return row, row
-        if direct_rgb and needs.camera_fields:
+        if self.scene_cloud is None and needs.camera_fields:
             # 写盘队列不持有派生载荷。
             return row, replace(row, cloud=None) if row.cloud is not None else row
 

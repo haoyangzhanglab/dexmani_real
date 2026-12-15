@@ -12,9 +12,14 @@ from dexmani_real.config.perception import HOITrackingConfig
 from dexmani_real.config.real import load_config
 from dexmani_real.data.hoi_annotations import write_hoi
 from dexmani_real.data.reader import RawReader, discover_episode_dirs
-from dexmani_real.data.schema import CAMERA_TIMING_DTYPE, CAMERA_TIMING_FIELDS, RawDataError
+from dexmani_real.data.schema import RawDataError
 from dexmani_real.perception.annotation import annotate_episode
-from dexmani_real.perception.hoi import load_task_template, load_tracking_inputs, prepare_tracking_config
+from dexmani_real.perception.hoi import (
+    check_tracker_inputs,
+    load_task_template,
+    load_tracking_inputs,
+    resolve_tracking_config,
+)
 
 
 def _rgbd_frames(reader, timing, camera, depth):
@@ -44,13 +49,27 @@ def annotate_episodes(
     positive_seconds("hoi_max_age_s", hoi_max_age_s)
     task = Path(task).expanduser().resolve()
     template = load_task_template(task)
+    config = resolve_tracking_config(tracking_config)
+    settings = asdict(config)
     tracker = None
 
     for episode in episodes:
         with RawReader(episode) as reader:
             output = reader.path / "hoi.h5"
             if output.exists() and not overwrite:
-                reader.read_hoi(expected_template=template)
+                saved = reader.read_hoi(expected_template=template).tracking
+                previous = saved["tracking_config"]
+                changes = sorted(
+                    key
+                    for key in previous.keys() | settings.keys()
+                    if key not in previous or key not in settings or previous[key] != settings[key]
+                )
+                if saved["hold_max_age_s"] != hoi_max_age_s:
+                    changes.append("hold_max_age_s")
+                if saved["repair_gaps"] != repair_gaps:
+                    changes.append("repair_gaps")
+                if changes:
+                    raise RawDataError(f"{output}: HOI 设置不一致 {', '.join(changes)}，确认重算后使用 --overwrite")
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
             timing = reader.read_timing(source_clocks=("camera_ns",))
@@ -64,11 +83,11 @@ def annotate_episodes(
                 mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
                 from cordvip_geometry import SceneTracker
 
-                config = prepare_tracking_config(tracking_config, prompts)
+                check_tracker_inputs(config, prompts)
                 tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
             print(f"标注 {reader.path}")
             frames = _rgbd_frames(reader, timing, camera, depth)
-            poses, quality, valid, provenance = annotate_episode(
+            poses, valid, provenance = annotate_episode(
                 frames, tracker, prompts, timing, segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps
             )
 
@@ -77,13 +96,13 @@ def annotate_episodes(
             template,
             poses,
             base_from_camera,
-            camera_timing=timing[list(CAMERA_TIMING_FIELDS)].astype(CAMERA_TIMING_DTYPE),
-            quality=quality,
+            timing=timing,
+            segment_starts=segment_starts,
             object_valid=valid,
-            tracking_config=asdict(config) | provenance,
+            tracking_config=settings | provenance,
             overwrite=overwrite,
         )
-        print(f"{output} 已写入 {len(poses)} 帧")
+        print(f"{output} 已写入 {len(poses)} 帧，完整场景 {valid.all(axis=1).sum()} 帧")
 
 
 def main(argv=None):

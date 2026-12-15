@@ -17,11 +17,12 @@ from dexmani_real.robot.commands import (
     FeedbackUnavailable,
     HandCommandUnconfirmed,
     HandWrite,
+    HoldResult,
     OperationCancelled,
     RobotError,
 )
 from dexmani_real.robot.xhand.driver import CONNECT_TIMEOUT_S, SDKWrite, XHandCRC
-from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE, TACTILE_CHANNELS
+from dexmani_real.robot.xhand.feedback import HAND_STATE_DTYPE, OVERCURRENT_WARNING_CODE, TACTILE_CHANNELS
 from dexmani_real.robot.xhand.worker import POSITION_COMMANDS, run_hand
 from dexmani_real.utils.ipc import SPAWN, SharedRing, start_worker, try_lock
 from dexmani_real.utils.log import raise_cleanup_errors
@@ -164,8 +165,12 @@ class XHandProcess:
             feedback_timestamp_ns=feedback_timestamp_ns,
         )
 
-    def hold(self, *, deadline_ns: int | None = None, check_abort=None, after_ns: int = 0) -> int | None:
-        """按实测姿态保持。补读、写入和回执共用提交期限，停机保持只受反馈时效限制。"""
+    def hold(
+        self, *, mode: Literal["stream", "hold"], deadline_ns: int | None = None, check_abort=None, after_ns: int = 0
+    ) -> HoldResult:
+        """流式保持服从臂停止信号。停机时明确使用 hold，允许在臂停止后单独保持手部。"""
+        if mode not in ("stream", "hold") or (mode == "stream" and check_abort is None):
+            raise ValueError("expected stream with cancellation checks or a shutdown hold")
         tor_max = self.hold_tor_max or self.cfg.tor_max
         self.hold_tor_max = tor_max
         age = min(self.cfg.feedback_max_age_s, HOLD_FEEDBACK_MAX_AGE_S)
@@ -181,26 +186,29 @@ class XHandProcess:
         if stamp <= after_ns or not sample_is_fresh(stamp, age, now):
             frame = self.get_state(deadline_ns=deadline(now), check_abort=check_abort)
             if frame is None:
-                return None
+                return HoldResult()
             sample = frame[0]
             stamp = int(sample["timestamp_ns"])
             if stamp <= after_ns or not sample_is_fresh(stamp, age, time.monotonic_ns()):
-                return None
+                return HoldResult()
         measured = sample["qpos"]
         if not np.isfinite(measured).all():  # clip 会把无穷值变成有效的限位目标。
-            return None
+            return HoldResult()
         target = np.clip(measured, *XHAND_RATED_LIMITS)
-        # 流式保持仍服从臂的停止信号，停机收尾时允许单独保持手部。
+        writes: list[HandWrite] = []
         code = self.submit(
             target,
-            mode="stream" if check_abort is not None else "hold",
+            mode=mode,
             tor_max=tor_max,
             feedback_timestamp_ns=stamp,
             deadline_ns=deadline(stamp),
             check_abort=check_abort,
+            writes=writes,
         )
         self.hold_tor_max = None
-        return code
+        if code == OVERCURRENT_WARNING_CODE:
+            return HoldResult("overcurrent", writes[-1].reply_ns)
+        return HoldResult("acknowledged", writes[-1].reply_ns, time.monotonic_ns())
 
     def calibrate_tactile(self, *, cancel_requested) -> bool:
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
@@ -243,29 +251,37 @@ class XHandProcess:
             # 单次请求有界，避免 owner 阻塞在 SDK 时父进程又阻塞在发送上。
             if len(packet) + 4 > PIPE_BUF:
                 raise ValueError("XHand request exceeds fixed-size command payload")
-            # 回执与共享写入槽属于同一请求。在释放锁前记下真实写入，包括未确认的尝试。
-            motion = op in POSITION_COMMANDS
-            if motion:
-                ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
-            result = None
-            try:
-                result = self._exchange(op, packet, deadline_ns, check_abort)
-                return result
-            finally:
-                if motion and self.send_started_ns:
-                    self._record_writes(args["tor_max"], result, writes)
+            if op not in POSITION_COMMANDS:
+                return self._exchange(op, packet, deadline_ns, check_abort)
 
-    def _record_writes(self, tor_max, code: int | None, writes: list[HandWrite] | None):
+            # 在同一请求锁内核对进程返回值和末次 SDK 回执。异常退出也保留实际写入。
+            ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
+            code = None
+            try:
+                code = self._exchange(op, packet, deadline_ns, check_abort)
+            finally:
+                confirmed = self._record_writes(args["tor_max"], code, writes)
+            if not confirmed:
+                raise HandCommandUnconfirmed(f"XHand {op} missing matching SDK reply")
+            return code
+
+    def _record_writes(self, tor_max, code: int | None, writes: list[HandWrite] | None) -> bool:
+        if not self.send_started_ns and code is None:
+            return False  # 写入前取消或失败，不计为未确认写入。
         self.hold_tor_max = tor_max
-        if code is None:
-            self._unconfirmed_writes += 1
-            self._unconfirmed_ns = time.monotonic_ns()
+        last = None
         for slot in self.io.writes:
             if not slot.started_ns:
                 break
+            last = slot
             self._last_reply_ns = slot.reply_ns
             if writes is not None:
                 writes.append(HandWrite(slot.reply_ns or None, slot.return_code if slot.reply_ns else None))
+        if last is not None and last.reply_ns and last.return_code == code:
+            return True
+        self._unconfirmed_writes += 1
+        self._unconfirmed_ns = time.monotonic_ns()
+        return False
 
     def _wait_for_reply(self, op, deadline_ns, check_abort):
         """取消时通知子进程，仍在剩余时间内回收回执，避免误判已写入的动作。"""

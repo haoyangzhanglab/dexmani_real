@@ -19,8 +19,9 @@ def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
     with RawReader(episode_path) as reader:
         print(f"Episode: {episode_path} -> {reader.path}")
         print(f"RGB file exists: {reader.rgb_path.is_file()}")
-        timing = reader["timing/rows"][:]
-        paired = (timing["action_arm_publish_ns"] > 0) & (timing["action_hand_sdk_reply_ns"] > 0)
+        show_hoi = hoi and (reader.path / "hoi.h5").is_file()
+        timing = reader.read_timing(source_clocks=("camera_ns",) if show_hoi else ())
+        paired = timing["action_arm_publish_ns"] > 0
         for index, (start, stop) in enumerate(reader.segments):
             print(
                 f"Segment {index}: rows [{start}, {stop}), arm+hand timestamps {paired[start:stop].sum()}/{stop - start}"
@@ -33,10 +34,10 @@ def print_episode_info(episode_path: Path, *, hoi: bool = True) -> None:
                 print(f"  {name}: shape={obj.shape}, dtype={obj.dtype}")
 
         reader.data_file.visititems(describe)
-        if hoi and (reader.path / "hoi.h5").is_file():
-            print("HOI: hoi.h5")
-            annotations, _ = reader.read_hoi()
-            annotations.visititems(describe)
+        if show_hoi:
+            annotations = reader.read_hoi(timing=timing)
+            names = ", ".join(annotations.template["object_names"])
+            print(f"HOI: {names}, complete scenes {annotations.valid.all(axis=1).sum()}/{len(timing)}")
 
 
 def main(argv: list[str] | None = None) -> int:

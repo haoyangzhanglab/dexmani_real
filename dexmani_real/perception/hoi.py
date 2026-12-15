@@ -94,10 +94,14 @@ def transform_task_points(template, poses_camera, base_from_camera):
     return points
 
 
-def prepare_tracking_config(config: HOITrackingConfig, prompts: dict[str, str]) -> TrackingConfig:
-    """转换实验配置并检查所选跟踪器的本地输入。"""
-    from cordvip_geometry.tracking import TrackingConfig, check_tracking_resources
+def resolve_tracking_config(config: HOITrackingConfig) -> TrackingConfig:
+    """包含后端默认阈值。已有标注比对无需检查权重或创建跟踪器。"""
+    from cordvip_geometry import TrackingConfig
 
-    effective = TrackingConfig(**asdict(config))
-    check_tracking_resources(PROJECT_DIR, effective, prompts)
-    return effective
+    return TrackingConfig(**asdict(config))
+
+
+def check_tracker_inputs(config: TrackingConfig, prompts: dict[str, str]) -> None:
+    from cordvip_geometry.tracking import check_tracking_resources
+
+    check_tracking_resources(PROJECT_DIR, config, prompts)

@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 
 from dexmani_real.data import schema
-from dexmani_real.data.hoi_annotations import open_hoi_file
+from dexmani_real.data.hoi_annotations import HOIAnnotations, load_hoi
 from dexmani_real.data.schema import RawDataError, rgb_pts, tactile_calibration_flags, termination_reason
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot, parse_camera_matrix
 from dexmani_real.geometry.pose import validate_rigid_transform
@@ -78,20 +78,22 @@ class RawReader:
         return hz
 
     def read_timing(self, stop: int | None = None, *, source_clocks: Iterable[str] = ()) -> np.ndarray:
-        """读取所选时间行，校验指定来源。请求相机时间时同时校验来源序列。"""
+        """正式 Raw 始终校验联合提交回执，包括未选择动作字段的导出。"""
         rows = self["timing/rows"][:stop]
+        path = self.data_file.filename
         control, observation = rows["control_ns"], rows["observation_ns"]
-        arm_publish, hand_reply = rows["action_arm_publish_ns"], rows["action_hand_sdk_reply_ns"]
+        arm, hand = rows["action_arm_publish_ns"], rows["action_hand_sdk_reply_ns"]
         for bad, detail, offset in (
-            ((arm_publish == 0) != (hand_reply == 0), "incomplete_action_timing", 0),
-            ((arm_publish != 0) & (arm_publish < observation), "action_before_observation", 0),
-            (hand_reply < arm_publish, "hand_reply_before_arm_publication", 0),
             ((control < 0) | (observation < control), "invalid_control_or_observation_clock", 0),
             (control[1:] <= control[:-1], "control_clock_not_increasing", 1),
             (observation[1:] <= observation[:-1], "observation_clock_not_increasing", 1),
+            ((arm == 0) != (hand == 0), "incomplete_action_timing", 0),
+            ((arm != 0) & (arm < observation), "action_before_observation", 0),
+            (hand < arm, "hand_reply_before_arm_publication", 0),
+            (control[1:] < np.maximum(observation[:-1], hand[:-1]), "overlapping_control_rows", 1),
         ):
             if bad.any():
-                raise RawDataError(f"Raw {self.path}: {detail} at row {bad.argmax() + offset}")
+                raise RawDataError(f"{path}: {detail} at row {bad.argmax() + offset}")
         for key in source_clocks:
             stamps = rows[key]
             invalid = (stamps <= 0) | (stamps > observation)
@@ -104,7 +106,7 @@ class RawReader:
                 )
             if invalid.any():
                 source = "camera sequence or timestamp" if key == "camera_ns" else f"source timestamp: {key}"
-                raise RawDataError(f"Raw {self.path}: invalid {source} at row {invalid.argmax()}")
+                raise RawDataError(f"{path}: invalid {source} at row {invalid.argmax()}")
         return rows
 
     def read_actions(
@@ -121,17 +123,12 @@ class RawReader:
 
     @cached_property
     def segment_starts(self) -> np.ndarray:
-        starts = np.asarray(self["timing/segment_starts"][()])
-        if (
-            starts.ndim != 1
-            or starts.dtype != np.int64
-            or not starts.size
-            or starts[0] != 0
-            or np.any(starts[1:] <= starts[:-1])
-            or starts[-1] >= self.num_frames
-        ):
-            raise RawDataError(f"Raw {self.path}: invalid timing/segment_starts")
-        return starts
+        starts = self.data_file["timing/segment_starts"]
+        if not isinstance(starts, h5py.Dataset) or starts.ndim != 1 or len(starts) > self.num_frames:
+            raise RawDataError(f"{self.data_file.filename}: invalid timing/segment_starts dataset")
+        values = starts[:]
+        schema.validate_segment_starts(values, self.num_frames, self.data_file.filename)
+        return values
 
     @cached_property
     def segments(self) -> tuple[tuple[int, int], ...]:
@@ -144,9 +141,6 @@ class RawReader:
         array = self.data_file[name]
         if not isinstance(array, h5py.Dataset):
             raise RawDataError(f"Raw {name}: expected a dataset")
-        if name == "timing/segment_starts":
-            return array  # 按段而非按行存储，由 segment_starts 核对边界。
-
         self._check_column_metadata(name)
         dtype = np.dtype((np.uint16, self.image_shape)) if name == "depth" else ROW_SPECS[name]
         expected = (self.num_frames, *dtype.shape)
@@ -183,7 +177,11 @@ class RawReader:
 
     @cached_property
     def image_shape(self) -> tuple[int, int]:
-        return np.asarray(self.meta["camera_color_height"]).item(), np.asarray(self.meta["camera_color_width"]).item()
+        height = np.asarray(self.meta["camera_color_height"]).item()
+        width = np.asarray(self.meta["camera_color_width"]).item()
+        if any(type(size) is not int or size <= 0 for size in (height, width)):
+            raise RawDataError("Raw camera dimensions must be positive integers")
+        return height, width
 
     @cached_property
     def camera_matrix(self) -> np.ndarray:
@@ -193,26 +191,6 @@ class RawReader:
     def camera_extrinsic(self) -> np.ndarray:
         key = "camera_T_xarm_base_from_color"
         return validate_rigid_transform(np.asarray(self.meta[key]).reshape(4, 4), label=key)
-
-    def read_hoi(
-        self, *, timing: np.ndarray | None = None, expected_template: dict[str, np.ndarray] | None = None
-    ) -> tuple[h5py.File, dict[str, np.ndarray]]:
-        """导出复用本段已校验的时间表。仅浏览标注时只读相机时间列。"""
-        camera_timing = (
-            timing[list(schema.CAMERA_TIMING_FIELDS)]
-            if timing is not None and len(timing) == self.num_frames
-            else self["timing/rows"].fields(schema.CAMERA_TIMING_FIELDS)[:]
-        )
-        annotations, template = self._files.enter_context(
-            open_hoi_file(self.path / "hoi.h5", camera_timing, self.camera_extrinsic)
-        )
-        if expected_template is not None:
-            for name, values in template.items():
-                if not np.array_equal(values, expected_template[name]):
-                    raise RawDataError(
-                        f"{self.path / 'hoi.h5'}: HOI template/{name} does not match the expected template"
-                    )
-        return annotations, template
 
     def read_camera(self, *, include_depth: bool = True, include_extrinsics: bool = True) -> CameraSnapshot:
         meta = self.meta
@@ -232,6 +210,20 @@ class RawReader:
                 raise RawDataError(f"Raw camera_payload_mode must be depth_to_color_aligned_rgbd, got {mode!r}")
             scale = numeric_metadata_scalar(meta, "depth_scale")
         return CameraSnapshot(meta["camera_serial"], color, scale, transform)
+
+    def read_hoi(
+        self, *, timing: np.ndarray | None = None, expected_template: dict[str, np.ndarray] | None = None
+    ) -> HOIAnnotations:
+        """标注覆盖整份 Raw。导出可复用已校验的完整时间表。"""
+        if timing is None or len(timing) != self.num_frames:
+            timing = self.read_timing(source_clocks=("camera_ns",))
+        path = self.path / "hoi.h5"
+        annotations = load_hoi(path, timing, self.segment_starts, self.camera_extrinsic)
+        if expected_template is not None:
+            for name, values in annotations.template.items():
+                if not np.array_equal(values, expected_template[name]):
+                    raise RawDataError(f"{path}: HOI template/{name} does not match the expected template")
+        return annotations
 
     def read_tactile_calibration(self) -> dict[str, bool | None]:
         try:

@@ -16,7 +16,7 @@ from dexmani_real.config.real import load_config
 from dexmani_real.config.xhand import HandConfig
 from dexmani_real.geometry.robot_model import HAND_DOF, validate_hand_target
 from dexmani_real.robot.commands import FeedbackUnavailable, OperationCancelled
-from dexmani_real.robot.xhand.feedback import TACTILE_JOINT_IDS
+from dexmani_real.robot.xhand.feedback import OVERCURRENT_WARNING_CODE, TACTILE_JOINT_IDS
 from dexmani_real.robot.xhand.process import XHandProcess
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import sample_is_fresh
@@ -140,11 +140,13 @@ class XHandDiagnostic(XHandProcess):
     def stop_action(self) -> None:
         if self.hold_tor_max is None:
             return
-        code = self.hold(after_ns=time.monotonic_ns())
-        if code is None:
+        result = self.hold(mode="hold", after_ns=time.monotonic_ns())
+        if result.status == "unconfirmed":
             raise FeedbackUnavailable("XHand diagnostic position hold not confirmed")
-        if code:
-            logger.warning("XHand diagnostic hold acknowledged with overcurrent warning (SDK code=%d)", code)
+        if result.status == "overcurrent":
+            logger.warning(
+                "XHand diagnostic hold acknowledged with overcurrent warning (SDK code=%d)", OVERCURRENT_WARNING_CODE
+            )
         else:
             print("  Position hold acknowledged by SDK")
 

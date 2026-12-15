@@ -19,7 +19,6 @@ EDGE_MIN_SUPPORT = 5
 VOXEL_SIZE_M = 0.005
 OUTLIER_RADIUS_M = 0.012
 OUTLIER_MIN_NEIGHBORS = 6
-OUTLIER_MIN_COMPONENT_POINTS = 10
 
 
 def filter_depth(depth_m: np.ndarray) -> np.ndarray:
@@ -76,22 +75,27 @@ def voxel_downsample(points: np.ndarray, colors: np.ndarray):
     return mean(points), mean(colors)
 
 
-def radius_inliers(points: np.ndarray) -> np.ndarray:
-    from scipy.sparse import csr_matrix
-    from scipy.sparse.csgraph import connected_components
+def radius_inliers(points: np.ndarray, min_component_points: int | None) -> np.ndarray:
+    """先看每点邻居数，可选地去掉稠密点中仍然孤立的小连通分量。"""
     from scipy.spatial import cKDTree
 
     pairs = cKDTree(points, compact_nodes=False, balanced_tree=False).query_pairs(
         OUTLIER_RADIUS_M, output_type="ndarray"
     )
     density_keep = np.bincount(pairs.ravel(), minlength=len(points)) >= OUTLIER_MIN_NEIGHBORS
+    if min_component_points is None:
+        return density_keep
+
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import connected_components
+
     # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
     source, target = pairs.T
     keep = density_keep[source] & density_keep[target]
     edges = (source[keep], target[keep])
     graph = csr_matrix((np.ones(len(edges[0]), np.uint8), edges), shape=(len(points), len(points)))
     _, labels = connected_components(graph, directed=False)
-    return np.bincount(labels)[labels] >= OUTLIER_MIN_COMPONENT_POINTS
+    return np.bincount(labels)[labels] >= min_component_points
 
 
 class PointCloudProcessor:
@@ -122,6 +126,7 @@ class PointCloudProcessor:
             self.table_offset = plane_color[3]
 
     def process(self, depth_raw: np.ndarray, color: np.ndarray) -> np.ndarray:
+        """由对齐的 RGB-D 生成基座系 XYZRGB，点数不足时按原顺序循环补齐。"""
         depth_m = np.multiply(depth_raw, self.depth_scale, dtype=np.float32)
         valid = filter_depth(depth_m)
         if self.config.remove_table:
@@ -139,8 +144,9 @@ class PointCloudProcessor:
         points = xyz.reshape(3, -1).take(pixels, axis=1).T
         colors = np.divide(color.reshape(-1, 3).take(pixels, axis=0), 255.0, dtype=np.float32)
         points, colors = voxel_downsample(points, colors)
-        # 点序由 XYZ 决定，颜色只需按最终索引取一次。点数不足时按原顺序循环补齐。
-        indices = np.flatnonzero(radius_inliers(points))
+        indices = np.flatnonzero(radius_inliers(points, self.config.min_component_points))
+
+        # 点序由 XYZ 决定，颜色只需按最终索引取一次。
         num_points = self.config.num_points
         if len(indices) > num_points:
             selected = farthest_point_indices(points.take(indices, axis=0), num_points)
@@ -164,9 +170,11 @@ def pointcloud_metadata(
         metadata["hand_pointcloud"] = {"num_points": hand.num_points}
     if "point_cloud" not in fields:
         return metadata
+    config = asdict(scene)
+    config["workspace"] = list(scene.workspace)
     metadata["point_cloud"] = {
         "xyz_unit": "m",
-        "config": {**asdict(scene), "workspace": list(scene.workspace)},
+        "config": config,
         "depth_range_m": list(DEPTH_RANGE_M),
         "edge_jump_m": EDGE_JUMP_M,
         "edge_surface_band_m": EDGE_SURFACE_BAND_M,
@@ -175,7 +183,6 @@ def pointcloud_metadata(
         "voxel_size_m": VOXEL_SIZE_M,
         "outlier_radius_m": OUTLIER_RADIUS_M,
         "outlier_min_neighbors": OUTLIER_MIN_NEIGHBORS,
-        "outlier_min_component_points": OUTLIER_MIN_COMPONENT_POINTS,
     }
     if scene.remove_table:
         if table_plane_abcd is None:

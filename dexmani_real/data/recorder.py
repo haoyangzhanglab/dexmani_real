@@ -88,7 +88,7 @@ class EpisodeRecorder:
         self._errors: list[tuple[str, BaseException]] = []
         self.recording_truncated_reason: str | None = None
         self.pending_segment_start = True
-        self.finish_request: _FinishRequest | None = None
+        self._finish_request: _FinishRequest | None = None
         self.completion: RecordingCompletion | None = None
         self.staging_path: Path | None = None
         self.published_path: Path | None = None
@@ -106,6 +106,10 @@ class EpisodeRecorder:
     @property
     def error(self) -> BaseException | None:
         return self._errors[0][1] if self._errors else None
+
+    @property
+    def finish_requested(self) -> bool:
+        return self._finish_request is not None
 
     def check_error(self):
         if (error := self.error) is not None:
@@ -138,8 +142,10 @@ class EpisodeRecorder:
             "row_count": self.writer.frame_count,
             "error": (str(error) or type(error).__name__) if error is not None else None,
             "recording_truncated_reason": self.recording_truncated_reason,
-            "xhand_crc_counts": self.finish_request.xhand_crc_counts if self.finish_request else {},
+            "xhand_crc_counts": self._finish_request.xhand_crc_counts if self._finish_request else {},
         }
+        if self.published_path is not None:
+            raw["segment_lengths"] = self.writer.segment_lengths
         if self.submission_failures and self.submission_failure_path is None:
             raw["submission_failures"] = self.submission_failures.copy()
         return raw
@@ -188,6 +194,8 @@ class EpisodeRecorder:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         with self._condition:
             self.check_error()
+            if self.finish_requested:
+                raise RuntimeError("cannot append after recording finish was requested")
             if submission is None:
                 if self.pending_segment_start:
                     return None
@@ -224,19 +232,34 @@ class EpisodeRecorder:
             self.submission_persistence_error["path"] = str(path)
             logger.exception("Could not persist submission failures in %s: %s", path, self.submission_failures)
 
-    def finish(self, *, save: bool, reason: str | None, wait: bool = True) -> RecordingCompletion | None:
-        """首次请求冻结处置决定和期限。非阻塞轮询只跳过等待，仍同步完成文件处置。"""
+    def request_finish(self, *, save: bool, reason: str | None) -> None:
+        """控制线程只提交一次。写盘线程排空要保存的帧，丢弃时直接关闭。"""
+        if self.finish_requested:
+            raise RuntimeError("recording finish already requested")
+        counts = self.hand.crc_counts if self.initial_xhand_crc else {}
+        delta = {key: counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
+        request = _FinishRequest(save, reason, time.monotonic() + RECORDER_STOP_TIMEOUT_S, delta)
+        with self._condition:
+            # writer 取得锁后才能读请求。先唤醒，避免中断重试时留下未通知的请求。
+            self._condition.notify()
+            self._finish_request = request
+
+    def poll_finish(self) -> RecordingCompletion | None:
+        """段间不等待 writer。故障旁路记录和最终文件处置仍由控制线程同步完成。"""
+        return self._complete(wait=False)
+
+    def wait_finish(self) -> RecordingCompletion:
+        """退出时沿用首次请求的截止时间，重复等待返回同一结果。"""
+        result = self._complete(wait=True)
+        assert result is not None
+        return result
+
+    def _complete(self, *, wait: bool) -> RecordingCompletion | None:
         if self.completion is not None:
             return self.completion
-        request = self.finish_request
+        request = self._finish_request
         if request is None:
-            counts = self.hand.crc_counts if self.initial_xhand_crc else {}
-            delta = {key: counts[key] - initial for key, initial in self.initial_xhand_crc.items()}
-            request = _FinishRequest(save, reason, time.monotonic() + RECORDER_STOP_TIMEOUT_S, delta)
-            with self._condition:
-                # writer 取得锁后才能读请求。先唤醒，避免中断重试时留下未通知的请求。
-                self._condition.notify()
-                self.finish_request = request
+            raise RuntimeError("request_finish must precede polling or waiting")
         self._persist_submission_failures()
         with self._condition:
             remaining = request.deadline - time.monotonic()
@@ -283,8 +306,8 @@ class EpisodeRecorder:
             ready.set()
             while True:
                 with self._condition:
-                    self._condition.wait_for(lambda: self._pending or self.finish_request is not None)
-                    finish = self.finish_request
+                    self._condition.wait_for(lambda: self._pending or self.finish_requested)
+                    finish = self._finish_request
                     if finish is not None and not finish.save:
                         return
                     if finish is not None and not self._pending:

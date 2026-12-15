@@ -20,7 +20,6 @@ def main(argv: list[str] | None = None) -> int:
     add("--print-config", action="store_true", help="只打印配置，不加载标定或硬件")
     add("--vr-transform", dest="vr_transform_path", type=Path, default=VR_TRANSFORM_PATH, help="VR 朝向标定 JSON")
     add("--camera-calibration", dest="camera_calibration_path", type=Path, help="外参 JSON，须含当前相机序列号")
-    add("--timing-output", type=Path, metavar="PATH", help="将控制提交时间写入新的 JSON 文件")
     options = vars(parser.parse_args(argv))
     try:
         runtime = load_config(options.pop("config"))

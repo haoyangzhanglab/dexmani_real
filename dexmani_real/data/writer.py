@@ -20,6 +20,7 @@ class RawWriter:
         self.first_control_ns = None
         self.last_rgb_pts: int | None = None
         self.frame_count = 0
+        self.segment_lengths: list[int] = []
         self.buffered = 0
 
     def open(self, path: Path, metadata):
@@ -140,6 +141,8 @@ class RawWriter:
     def finish(self, reason: str | None, *, recording_truncated_reason=None, xhand_crc_counts: dict[str, int]):
         reason = termination_reason(reason, self.path)
         self.flush()
+        # 只在写完后由实际落盘边界计算，重复断段或未入队的行不产生空段。
+        self.segment_lengths = np.diff(self.segment_starts[:], append=self.frame_count).tolist()
         if recording_truncated_reason is not None:
             self.meta.attrs["recording_truncated_reason"] = recording_truncated_reason
         if xhand_crc_counts:

@@ -62,8 +62,8 @@ class TeleopEpisode(Episode):
         )
         self.pause: TrackingPause | None = None
         self.last_command: RobotCommand | None = None
-        self.target_deadline_ns: int | None = None
         self.hold_reason: str | None = None
+        self.vr_rejections = self.vr_reanchors = self.vr_resubmissions = 0
         self.details: list[dict] = []
 
     def run_control(self):
@@ -127,8 +127,8 @@ class TeleopEpisode(Episode):
             if not self.pause.ready(row, motion, self.runtime):
                 self.send_hold(self.command_deadline(row.control_timestamp_ns))
                 return
-        elif motion is None or (self.target_deadline_ns is None and not motion.new_wrist):
-            if self.target_deadline_ns is not None and self.recorder is not None:
+        elif motion is None or (self.target_deadline.expires_ns is None and not motion.new_wrist):
+            if self.target_deadline.expires_ns is not None and self.recorder is not None:
                 self.recorder.mark_gap()
             return
         self.track(row)
@@ -152,16 +152,19 @@ class TeleopEpisode(Episode):
         if target.reason != self.hold_reason:
             logger.info("Teleop %s", f"保持/等待：{target.reason}" if command is None else "恢复有效目标")
             self.hold_reason = target.reason
-        previous_deadline = self.target_deadline_ns
-        # 仅普通跟踪拒解时可重新提交旧目标，仍然沿用原租期。
-        if command is None and self.pause is None and previous_deadline is not None:
-            command, deadline = self.last_command, previous_deadline
+        previous_deadline = self.target_deadline.expires_ns
         if command is None:
-            self.teleoperator.clear()
-            if previous_deadline is not None:
-                self.send_hold(deadline)
-            return
-        submission = self.submit(command, deadline)
+            self.vr_rejections += 1
+            # 仅普通跟踪拒解时可重新提交旧目标，仍然沿用原租期。
+            if self.pause is not None or previous_deadline is None or self.last_command is None:
+                self.teleoperator.clear()
+                if previous_deadline is not None:
+                    self.send_hold(deadline)
+                return
+            command, deadline = self.last_command, previous_deadline
+        submission = self.submit_target(command, deadline)
+        if target.command is None:
+            self.vr_resubmissions += 1
         if not self.commit_teleop_action(row, submission, target):
             return
         self.last_command = submission.command
@@ -172,28 +175,14 @@ class TeleopEpisode(Episode):
             logger.info("Teleop first target submitted")
             self.session.audio.play("begin")
 
-    def submit(self, command: RobotCommand, deadline_ns: int):
-        # 等待邮箱、SDK 写入和回执也占用旧目标的剩余时间。新目标单独计时。
-        previous = self.target_deadline_ns
-        submission = self.robot.send_action(
-            command,
-            expires_ns=min(previous, deadline_ns) if previous is not None else deadline_ns,
-            arm_expires_ns=deadline_ns,
-            on_failure=self.record_submission_failure,
-        )
-        self.target_deadline_ns = deadline_ns
-        if self.session.timing is not None:
-            self.session.timing.record(submission)
-        return submission
-
     def send_hold(self, deadline_ns: int | None, *, brake: bool = False):
         if deadline_ns is None:
             return
         # 首次腕姿跳变立即制动。仅手部反馈中断时，不为尚未跟随的臂发布目标。
-        hand_deadline_ns = self.target_deadline_ns
-        if brake or hand_deadline_ns is not None:
+        hand_deadline_ns = deadline_ns
+        if brake or self.target_deadline.expires_ns is not None:
             # 臂已发布新目标，配对的手部保持仍须在本次提交的原期限内确认。
-            hand_deadline_ns = self.submit(RobotCommand(arm_hold=True), deadline_ns).expires_ns
+            hand_deadline_ns = self.submit_target(RobotCommand(arm_hold=True), deadline_ns).expires_ns
         # 机械臂持续续租；手部只在没有可沿用的指令时确认一次位置保持。
         assert self.pause is not None
         if self.pause.confirmed_ns is not None:
@@ -201,9 +190,15 @@ class TeleopEpisode(Episode):
         if self.runtime.hand.enabled and self.last_command is None:
             if self.robot.hand_feedback_pending:
                 return
-            if not self.robot.hold_hand(deadline_ns=hand_deadline_ns, check_abort=self.robot.check_motion_allowed):
+            result = self.robot.hold_hand(deadline_ns=hand_deadline_ns, check_abort=self.robot.check_motion_allowed)
+            if result.status == "unconfirmed":
                 raise FeedbackUnavailable("XHand position hold not confirmed")
-        self.pause.confirmed_ns = time.monotonic_ns()
+            if result.status == "overcurrent":
+                self.stop("hand_hold_overcurrent")
+                return
+            self.pause.confirmed_ns = result.confirmed_ns
+        else:
+            self.pause.confirmed_ns = time.monotonic_ns()
 
     def command_deadline(self, control_ns: int) -> int | None:
         """跟踪和保持在提交前都要检查取消、连接和新旧目标的时限。"""
@@ -212,11 +207,7 @@ class TeleopEpisode(Episode):
         now = time.monotonic_ns()
         if self.duration_expired(now) or not self.check_vr_connection():
             return None
-        deadline = control_ns + int(self.runtime.teleop.target_max_age_s * 1e9)
-        if now >= deadline or (self.target_deadline_ns is not None and now >= self.target_deadline_ns):
-            self.stop("target_expired")
-            return None
-        return deadline
+        return self.vr_deadline(control_ns)
 
     def _tracking_observation(self, now_ns: int, planned_ns: int) -> tuple[obs.Observation, VRUpdate | None] | None:
         """拍间只处理新的手部中断。到拍后即使 VR 未更新，仍可用本拍观测处理保持。"""
@@ -229,13 +220,13 @@ class TeleopEpisode(Episode):
                 self.pause.stable_samples = 0
             elif self.recorder is not None and not pending:
                 self.recorder.mark_gap()
-        if self.target_deadline_ns is not None and now_ns >= self.target_deadline_ns:
+        if self.target_deadline.expired(now_ns):
             self.stop("target_expired")
             return None
         if pending:
             if not waiting:
                 self.pause_tracking(hand_feedback_lost=True)
-            if self.target_deadline_ns is not None:
+            if self.target_deadline.expires_ns is not None:
                 self.send_hold(self.command_deadline(now_ns))
             return None
 
@@ -252,6 +243,8 @@ class TeleopEpisode(Episode):
 
     def pause_tracking(self, *, hand_feedback_lost: bool):
         if self.pause is None:
+            if self.last_command is not None:
+                self.vr_reanchors += 1
             self.teleoperator.clear()
             if self.recorder is not None:
                 self.recorder.mark_gap()

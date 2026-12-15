@@ -31,6 +31,11 @@ def _smoothstep(value: np.ndarray) -> np.ndarray:
     return value * value * (3.0 - 2.0 * value)
 
 
+def thumb_competition(thumb_gaps: np.ndarray) -> np.ndarray:
+    """拇指到食、中、无名、小指的距离。比无名指近 5 mm 才保留全部额外增益。"""
+    return _smoothstep((thumb_gaps[..., 2:3] - thumb_gaps) / 0.005)
+
+
 def _segment_directions(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     segments = (positions[:, 1:] - positions[:, :-1]).reshape(-1, 3)
     lengths = np.linalg.norm(segments, axis=1, keepdims=True)
@@ -58,9 +63,7 @@ def _pinch_targets(points, fingertips, config: HandRetargetingConfig):
     start = config.pinch_start_m
     gains = _smoothstep((start - gaps) / (start - full))
     thumb_gaps = gaps[:4]
-    thumb_gains = gains[:4]
-    # 留给无名指主导动作的空间随领先幅度连续变化。
-    thumb_gains *= _smoothstep((thumb_gaps[2] - thumb_gaps) / 0.005)
+    thumb_gains = gains[:4] * thumb_competition(thumb_gaps)
     pair_gains = np.minimum(gains[4:], np.minimum(thumb_gains[PAIR_I[4:] - 1], thumb_gains[PAIR_J[4:] - 1]))
     target_thumb_vectors = target_vectors[:4]
     projected_gaps = np.linalg.norm(target_thumb_vectors, axis=1)
@@ -83,6 +86,8 @@ class HandRetargeter:
         self.clear()
         self.fk = HandFK()
         self.geometry = HandGeometry(self.fk, self.limits)
+        # 关闭方向项时每次优化只计算五个指尖的位姿与雅可比。
+        self._frame_ids = self.geometry.frame_ids if self._direction_weight else self.fk.fingertip_frame_ids
         self.optimizer = nlopt.opt(nlopt.LD_SLSQP, robot_model.HAND_DOF)
         self.optimizer.set_maxeval(config.max_evaluations)
         self.optimizer.set_maxtime(config.max_solve_time_s)
@@ -219,8 +224,7 @@ class HandRetargeter:
         self, points: np.ndarray, requested_q: np.ndarray, q_prev: np.ndarray, dt_s: float
     ) -> Callable[[np.ndarray, np.ndarray], float]:
         # NLopt 持有回调。只捕获 FK 和目标数据，避免回调反向持有求解器。
-        fk, direction_weight = self.fk, self._direction_weight
-        frame_ids = self.geometry.frame_ids if direction_weight else fk.fingertip_frame_ids
+        fk, frame_ids, direction_weight = self.fk, self._frame_ids, self._direction_weight
         positions, _ = fk.positions(requested_q, frame_ids)
         fingers = positions.reshape(5, -1, 3)
         target_directions = _segment_directions(fingers)[0] if direction_weight else None

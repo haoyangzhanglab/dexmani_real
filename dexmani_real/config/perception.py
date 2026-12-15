@@ -32,10 +32,14 @@ class PointCloudConfig:
     num_points: int = 1024
     table_margin_m: float = 0.010
     workspace: tuple[float, ...] = (0.15, -0.50, 0.0, 0.85, 0.50, 0.80)
+    # None 仅做半径密度筛选，跳过连通图。
+    min_component_points: int | None = 10
 
     def validate(self) -> np.ndarray:
         """启用点云时校验一次，返回工作空间的 XYZ 下界和上界。"""
         require_integers(self, "num_points", minimum=1)
+        if self.min_component_points is not None:
+            require_integers(self, "min_component_points", minimum=2)
         if type(self.remove_table) is not bool:
             raise TypeError("remove_table must be bool")
         if self.remove_table and (not np.isfinite(self.table_margin_m) or self.table_margin_m < 0):

@@ -11,7 +11,7 @@ from dexmani_real.config.teleop import DEFAULT_TASK_NAME
 from dexmani_real.control.homing import home_hand
 from dexmani_real.data.schema import validate_task_label
 from dexmani_real.experiments.lifecycle import check_background_shutdown
-from dexmani_real.experiments.results import CommandTiming, format_recording_result
+from dexmani_real.experiments.results import format_recording_result
 from dexmani_real.experiments.session import ExperimentSession, terminal_action
 from dexmani_real.experiments.teleop import TeleopEpisode
 from dexmani_real.robot.commands import OperationCancelled
@@ -38,7 +38,6 @@ class TeleopSession(ExperimentSession):
         task_name=DEFAULT_TASK_NAME,
         vr_transform_path=VR_TRANSFORM_PATH,
         camera_calibration_path=None,
-        timing_output: str | Path | None = None,
     ):
         runtime.validate_robot(hand_target_hz=runtime.teleop.control_hz)
         recording_dir = None
@@ -55,9 +54,6 @@ class TeleopSession(ExperimentSession):
                 raise ValueError("hand-disabled operation cannot record episodes")
         vr_to_robot_rotation = load_vr_transform(vr_transform_path)
         super().__init__(runtime, on_quit=self.handle_quit_key)
-        self.timing = None
-        if timing_output is not None:
-            self.timing = CommandTiming(timing_output, mode="vr", control_hz=runtime.teleop.control_hz)
         self.audio = AudioFeedback()
         self.quit_presses = 0
         self.episode_index = 0
@@ -125,7 +121,15 @@ class TeleopSession(ExperimentSession):
         level, text = format_recording_result(recorder.result() if recorder is not None else None)
         details = episode.submission_failures + episode.details
         logger.log(
-            level, "第 %03d 段遥操作结束，原因 %s，详情 %s\n%s", self.episode_index, episode.reason, details, text
+            level,
+            "第 %03d 段遥操作结束，原因 %s，详情 %s\nVR 拒解 %d 次，重发 %d 次，重新锚定 %d 次\n%s",
+            self.episode_index,
+            episode.reason,
+            details,
+            episode.vr_rejections,
+            episode.vr_resubmissions,
+            episode.vr_reanchors,
+            text,
         )
         if recorder is None or failed or self.motion.estop_request:
             return
@@ -166,7 +170,7 @@ class TeleopSession(ExperimentSession):
         return True
 
     def close(self, errors) -> int:
-        """先停设备和录制，再关闭语音、保存时序并报告错误。"""
+        """先停设备和录制，再关闭语音并报告错误。"""
         motion, audio = self.motion, self.audio
         episode = self.episode
         if motion.estop_request or errors or (episode is not None and episode.errors):
@@ -189,9 +193,6 @@ class TeleopSession(ExperimentSession):
         if not errors and self.quit_presses == 2 and not motion.estop_request:
             with motion.cleanup_stage(errors, "audio_feedback"):
                 play_wav("操作结束.wav")
-        if self.timing is not None:
-            with motion.cleanup_stage(errors, "timing_output"):
-                self.timing.write()
         with motion.cleanup_stage(errors, "reporting"):
             for stage, error in errors:
                 level = logging.WARNING if stage == "audio_close" and isinstance(error, Exception) else logging.ERROR

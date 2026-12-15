@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field
+from typing import Literal
 
 import numpy as np
 
@@ -6,6 +7,20 @@ from dexmani_real.geometry.robot_model import XARM7_JOINT_NAMES, XHAND_SDK_JOINT
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
+
+
+@dataclass(slots=True)
+class TargetDeadline:
+    """本轮最近一次完整提交的目标期限。只有提交方写入，调度和恢复流程只读。"""
+
+    expires_ns: int | None = None
+
+    def limit(self, deadline_ns: int) -> int:
+        """新请求必须在旧目标到期前完成，不能用新目标的有效期延长提交时间。"""
+        return deadline_ns if self.expires_ns is None else min(self.expires_ns, deadline_ns)
+
+    def expired(self, now_ns: int) -> bool:
+        return self.expires_ns is not None and now_ns >= self.expires_ns
 
 
 @dataclass(frozen=True)
@@ -33,6 +48,15 @@ class HandWrite:
 
     reply_ns: int | None = None
     return_code: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HoldResult:
+    """手部保持的单次回执。仅正常回执以父进程确认时刻作为恢复下限。"""
+
+    status: Literal["unconfirmed", "overcurrent", "acknowledged"] = "unconfirmed"
+    sdk_reply_ns: int | None = None
+    confirmed_ns: int | None = None
 
 
 @dataclass
@@ -66,13 +90,15 @@ class CommandSubmission:
             return "not_submitted"
         return "not_requested"
 
-    def _hand_status(self) -> str:
+    def _hand_status(self, error: BaseException) -> str | None:
         if self.command.hand_qpos is None:
             return "not_requested"
         if self.hand_confirmed:
             return "sdk_reply_received"
         if self.hand_writes:
             return "write_attempted_unconfirmed"
+        if self.stage == "hand_submission" and isinstance(error, HandCommandUnconfirmed):
+            return None  # 进程称已提交，但本次 SDK 写入记录缺失。
         if self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
             return "rejected_before_write"
         return "not_attempted"
@@ -80,8 +106,8 @@ class CommandSubmission:
     def failure_event(self, error: BaseException) -> dict:
         """按实际发生的邮箱发布和 SDK 写入判定提交结果。"""
         arm = self._arm_status(error)
-        hand = self._hand_status()
-        if arm is None or hand == "write_attempted_unconfirmed":
+        hand = self._hand_status(error)
+        if arm is None or hand in (None, "write_attempted_unconfirmed"):
             outcome = "submission_unknown"
         elif arm != "not_submitted" and hand in {"sdk_reply_received", "not_requested"}:
             outcome = "complete_submission"
@@ -141,7 +167,7 @@ class CommandExpired(OperationCancelled):
 
 
 class HandCommandUnconfirmed(OperationCancelled):
-    """XHand 已尝试提交命令，未在期限内得到确认。"""
+    """XHand 写入未在期限内确认，或进程返回值与本次 SDK 回执不符。"""
 
 
 class RobotError(RuntimeError):
