@@ -1,166 +1,100 @@
-"""HTS 右手掌系、骨长标定与 XHand 几何目标。"""
-
-from dataclasses import dataclass
+"""从 HTS 右手 21 点提取手形，在 XHand 掌系中构造五条腕尖向量。"""
 
 import numpy as np
-from scipy.spatial.transform import Rotation
 
-from dexmani_real.geometry.kinematics import HandFK
-from dexmani_real.geometry.robot_model import HAND_DOF, XHAND_SDK_JOINT_NAMES
+from dexmani_real.geometry.robot_model import HandTargetRejected
 
-FINGER_CHAINS = np.arange(1, 21).reshape(5, 4)
-BONE_PARENTS = FINGER_CHAINS - 1
-BONE_PARENTS[:, 0] = 0
-
-
-class HandGeometryRejected(ValueError):
-    """当前输入无法定义可用的手部几何。"""
-
-
-class PalmLandmarks:
-    """一帧掌系关键点。每指四段依次为腕到指根、三段指骨，长度单位为米。"""
-
-    def __init__(self, landmarks: np.ndarray):
-        points = np.asarray(landmarks, dtype=np.float64)
-        if points.shape != (21, 3) or not np.isfinite(points).all():
-            raise HandGeometryRejected("right-hand landmarks must be finite with shape (21, 3)")
-        bones = points[FINGER_CHAINS] - points[BONE_PARENTS]
-        self.lengths = np.linalg.norm(bones, axis=2)
-        if not ((self.lengths >= 0.002) & (self.lengths <= 0.18)).all():
-            raise HandGeometryRejected("hand bone lengths must be between 2 and 180 mm")
-
-        forward = bones[2, 0] / self.lengths[2, 0]
-        side = points[5] - points[17]
-        self.palm_width = np.linalg.norm(side)
-        side -= np.dot(side, forward) * forward
-        span = np.linalg.norm(side)
-        if span < 0.01:
-            raise HandGeometryRejected("degenerate palm: projected MCP span is below 10 mm")
-        side /= span
-        rotation = np.column_stack((np.cross(side, forward), side, forward))
-        self.points = (points - points[0]) @ rotation
-        self.directions = (bones @ rotation) / self.lengths[..., None]
+FINGERS = np.arange(1, 21).reshape(5, 4)
+PARENTS = FINGERS - 1
+PARENTS[:, 0] = 0
+TIP_INDICES = FINGERS[:, -1]
+PINCH_FULL_M = 0.05
+PINCH_RELEASE_M = 0.08
+PINCH_MIN_M = 0.008
+PINCH_FLEXION_RAD = np.deg2rad(60.0)
+PINCH_SOFTNESS_M = 0.003
+# 掌系中从对指指尖指向拇指的方向。+X 朝掌面，-Z 朝腕部。
+OPPOSITION = np.array([1.0, 0.0, -1.0]) / np.sqrt(2)
 
 
-@dataclass(frozen=True, slots=True)
-class HandAnchor:
-    """相对映射的起点。人手估计和实测手姿都用 XHand 关节角表示。"""
+def palm_vectors(landmarks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """五指原始腕尖向量 (m) 和按各自运动链长度归一化的向量。"""
+    points = np.asarray(landmarks, dtype=np.float64)
+    if points.shape != (21, 3) or not np.isfinite(points).all():
+        raise HandTargetRejected("right-hand landmarks must be finite with shape (21, 3)")
+    bones = points[FINGERS] - points[PARENTS]
+    lengths = np.linalg.norm(bones, axis=2)
+    if not ((lengths >= 0.002) & (lengths <= 0.18)).all():
+        raise HandTargetRejected("hand bone lengths must be between 2 and 180 mm")
 
-    robot_qpos: np.ndarray
-    human_qpos: np.ndarray
-    palm_points: np.ndarray
-
-
-FINGER_FRAME_NAMES = (
-    ("right_hand_thumb_rota_link1", "right_hand_thumb_rota_link2"),
-    ("right_hand_index_rota_link1", "right_hand_index_rota_link2"),
-    ("right_hand_mid_link1", "right_hand_mid_link2"),
-    ("right_hand_ring_link1", "right_hand_ring_link2"),
-    ("right_hand_pinky_link1", "right_hand_pinky_link2"),
-)
-
-
-class HandGeometry:
-    """从 XHand 中立位提取屈曲平面。只有拇指和食指额外包含基部关节。"""
-
-    def __init__(self, fk: HandFK, limits: np.ndarray):
-        model = fk.model
-        frames = [
-            (model.getFrameId(proximal), model.getFrameId(distal), tip)
-            for (proximal, distal), tip in zip(FINGER_FRAME_NAMES, fk.fingertip_frame_ids, strict=True)
-        ]
-        self.frame_ids = tuple(fid for finger in frames for fid in finger)
-        if max(self.frame_ids) >= model.nframes:
-            raise ValueError("XHand retargeting frames are missing from the URDF")
-        points, _ = fk.positions(np.zeros(HAND_DOF), self.frame_ids)
-        positions = points.reshape(5, 3, 3)
-        segments = np.diff(positions, axis=1)
-        lengths = np.linalg.norm(segments, axis=2, keepdims=True)
-        origins, axes = fk.neutral_joint_geometry()
-
-        # 连杆所属关节即屈曲关节，再向上一级是基部关节。
-        sdk = {model.getJointId(name): i for i, name in enumerate(XHAND_SDK_JOINT_NAMES)}
-        flex = [(model.frames[a].parent, model.frames[b].parent) for a, b, _ in frames]
-        self.flex_indices = np.array([(sdk[a], sdk[b]) for a, b in flex])
-        flex_axes = axes[self.flex_indices]
-        normals, distal = flex_axes[:, 0], flex_axes[:, 1]
-        if not np.allclose(np.cross(normals, distal), 0, atol=1e-9):
-            raise ValueError("XHand flexion axes must be parallel")
-        if np.any(lengths <= 0) or not np.allclose(np.sum(segments * normals[:, None], axis=2), 0, atol=1e-9):
-            raise ValueError("XHand target segments must lie in their flexion planes")
-        self.flex_coupling = np.sum(normals * distal, axis=1)
-        self.neutral_directions = segments / lengths
-        self.flex_tangents = np.cross(flex_axes, self.neutral_directions)
-        self.limit_centers = limits.mean(axis=1)
-
-        self.base_indices = np.array([sdk[model.parents[jid]] for jid, _ in flex[:2]])
-        self.base_axes = axes[self.base_indices]
-        thumb = positions[0, 0] - origins[self.base_indices[0]]
-        vectors = np.array([thumb, segments[1, 0]])
-        vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
-        base = vectors - np.sum(vectors * self.base_axes, axis=1, keepdims=True) * self.base_axes
-        lengths = np.linalg.norm(base, axis=1, keepdims=True)
-        if np.any(lengths < 1e-6):
-            raise ValueError("XHand base direction projection is degenerate")
-        self.base_directions = base / lengths
-        self.base_tangents = np.cross(self.base_axes, self.base_directions)
+    # HTS 已给出局部关键点。中指根方向对应掌系 +Z，小指根指向食指根对应 +Y。
+    forward = bones[2, 0] / lengths[2, 0]
+    side = points[5] - points[17]
+    side -= np.dot(side, forward) * forward
+    span = np.linalg.norm(side)
+    if span < 0.01:
+        raise HandTargetRejected("degenerate palm: projected MCP span is below 10 mm")
+    side /= span
+    basis = np.column_stack((np.cross(side, forward), side, forward))
+    tips = (points[TIP_INDICES] - points[0]) @ basis
+    # 拇指从腕根起算，其他四指从 MCP 屈伸轴起算。
+    fingers = tips.copy()
+    fingers[1:] -= (points[FINGERS[1:, 0]] - points[0]) @ basis
+    lengths[1:, 0] = 0
+    return tips, fingers / lengths.sum(axis=1, keepdims=True)
 
 
-def _projected_angle(vectors, neutral, tangent):
-    """在关节平面的正交基上取有符号角。atan2 抵消投影长度，只需排除退化方向。"""
-    x = np.einsum("...i,...i->...", vectors, neutral)
-    y = np.einsum("...i,...i->...", vectors, tangent)
-    if np.any(np.hypot(x, y) < 1e-6):
-        raise HandGeometryRejected("hand direction projection is degenerate")
-    return np.arctan2(y, x)
+class XHandGeometry:
+    """本机掌系中的五指几何，按拇指到小指排列。"""
 
+    def __init__(self, joints: np.ndarray, tips: np.ndarray, limits: np.ndarray):
+        # 零位四指伸直，拇指从腕根经过三根转轴到指尖。
+        self.roots = np.vstack((np.zeros(3), joints[4::2]))
+        self.lengths = np.linalg.norm(tips - self.roots, axis=1, keepdims=True)
+        thumb = np.vstack((self.roots[0], joints[:3], tips[0]))
+        self.lengths[0] = np.linalg.norm(np.diff(thumb, axis=0), axis=1).sum()
 
-@dataclass(frozen=True)
-class HandCalibration:
-    bone_lengths: np.ndarray
-    palm_width: float
+        # 从长指两节长度和参考屈曲角估计对捏时的前伸量。
+        hinge = joints[5::2]
+        a = np.linalg.norm(hinge - self.roots[1:], axis=1)
+        b = np.linalg.norm(tips[1:] - hinge, axis=1)
+        flexion = np.clip(PINCH_FLEXION_RAD, *limits[5::2].T)
+        self.pinch_reach = np.sqrt(a * a + b * b + 2 * a * b * np.cos(flexion))
+        self.index_axis_z = joints[3, 2]
+        self.index_slope = np.tan(limits[3, 1])
 
-    def _finger_directions(self, unit_bones: np.ndarray) -> np.ndarray:
-        """拇指使用最后两段，其余手指合并远端两段。"""
-        directions = unit_bones[:, [0, 2]]
-        directions[0] = unit_bones[0, 1:]
-        distal_lengths = self.bone_lengths[1:, 1:]
-        # 按标定骨长加权并保持无量纲，便于统一判断投影退化。
-        directions[1:, 1] = (
-            np.sum(distal_lengths[:, :, None] * unit_bones[1:, 1:], axis=1) / distal_lengths.sum(axis=1)[:, None]
+    def vectors(self, landmarks: np.ndarray) -> np.ndarray:
+        """从 HTS 21 点构造五条米制腕尖目标，供固定版 VECTOR 求解。"""
+        human, fingers = palm_vectors(landmarks)
+        # 中、无名、小指没有外展轴。转入屈伸平面时保留根尖弦长，避免把侧向展开解释成弯曲。
+        planar = fingers[2:]
+        angle = np.arctan2(planar[:, 0], planar[:, 2])
+        planar[:] = np.linalg.norm(planar, axis=1, keepdims=True) * np.column_stack(
+            (np.sin(angle), np.zeros(3), np.cos(angle))
         )
-        return directions
+        target = self.roots + self.lengths * fingers
 
-    def check_lengths(self, palm: PalmLandmarks, tolerance: float) -> None:
-        if (
-            np.any(np.abs(palm.lengths[:, 1:] / self.bone_lengths - 1) > tolerance)
-            or abs(palm.palm_width / self.palm_width - 1) > tolerance
-        ):
-            raise HandGeometryRejected("hand bone lengths changed beyond the calibrated tolerance")
+        # 外展轴沿 -X。食指尖低于转轴时，继续追逐 +Y 位移会使指根向中指内收。
+        y = self.roots[1, 1]
+        span = max(0.0, target[1, 2] - self.index_axis_z) * self.index_slope
+        target[1, 1] = np.clip(target[1, 1], y, y + span)
 
-    def project_qpos(self, unit_bones: np.ndarray, geometry: HandGeometry) -> np.ndarray:
-        """将 HTS 骨段方向投影为 SDK 顺序的 XHand 关节角。"""
-        directions = self._finger_directions(unit_bones)
-        angles = np.empty(2)
-        angles[0] = _projected_angle(unit_bones[0, 0], geometry.base_directions[0], geometry.base_tangents[0])
-        # 两段共同确定无向屈曲平面，避免近端跨 90° 时方位翻转。
-        index = directions[1]
-        c = index @ geometry.base_directions[1]
-        s = index @ geometry.base_tangents[1]
-        x = float(np.sum(c * c - s * s))
-        y = float(2 * np.sum(c * s))
-        if np.hypot(x, y) < 1e-12:
-            raise HandGeometryRejected("index flexion plane is degenerate")
-        angles[1] = 0.5 * np.arctan2(y, x)
-        # 骨段按行存放，右乘 R 即撤销拇指、食指各自的基部旋转。
-        directions[:2] = directions[:2] @ Rotation.from_rotvec(angles[:, None] * geometry.base_axes).as_matrix()
-        # 平行轴使远段绝对角可直接减去近端旋转；保留反向轴符号。
-        flex = _projected_angle(directions, geometry.neutral_directions, geometry.flex_tangents)
-        flex[:, 1] -= geometry.flex_coupling * flex[:, 0]
-        center = geometry.limit_centers
-        requested_q = np.empty_like(center)
-        requested_q[geometry.base_indices] = angles
-        requested_q[geometry.flex_indices] = flex
-        # 选择离操作区间最近的 2π 分支；保留越限请求的任务空间信息。
-        delta = requested_q - center
-        return center + np.arctan2(np.sin(delta), np.cos(delta))
+        gaps = np.linalg.norm(human[0] - human[1:], axis=1)
+        nearest = gaps.min()
+        if nearest >= PINCH_RELEASE_M:
+            return target
+
+        # 长指保持稳定的前伸量，拇指跟随开度。两指中点最高到长指指根。
+        offset = np.maximum(gaps[:, None], PINCH_MIN_M) * OPPOSITION
+        contact = target[1:].copy()
+        contact[:, 0] = self.roots[1:, 0] + self.pinch_reach
+        center_z = (target[0, 2] + target[1:, 2]) / 2
+        contact[:, 2] = np.minimum(center_z, self.roots[1:, 2]) - offset[:, 2] / 2
+
+        # 多指同时靠近时，只有共用的拇指需要归一化权重。每根长指按自身距离参与。
+        t = min(1.0, (PINCH_RELEASE_M - nearest) / (PINCH_RELEASE_M - PINCH_FULL_M))
+        strength = t * t * (3 - 2 * t)
+        weights = np.exp((nearest - gaps) / PINCH_SOFTNESS_M)
+        target[0] += (strength / weights.sum()) * (weights @ (contact + offset - target[0]))
+        target[1:] += (strength * weights)[:, None] * (contact - target[1:])
+        return target

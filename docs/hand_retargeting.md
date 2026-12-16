@@ -18,7 +18,7 @@ python scripts/calibrate_vr_heading.py
 
 启用右腕和右手关键点追踪。默认录制还需要 RealSense。计划训练场景或物体点云策略时，采集前确认本机的相机外参有效。
 
-**启动采集时 XHand 会先回位。** 先清空手指的运动空间。随后保持右手清晰可见，程序会估计指骨长度和掌宽，无需一直伸直手指。
+**启动采集时 XHand 会先回位。** 先清空手指的运动空间。启动不采集手形标定帧，按 B 前让右手清晰可见。
 
 ```bash
 python scripts/collect_teleop.py pick_apple
@@ -42,11 +42,26 @@ python scripts/collect_teleop.py pick_apple
 | 输入 | 映射过程 | 输出 |
 | --- | --- | --- |
 | 右腕位姿 | 开始跟随时，以当前腕姿和实测末端位姿为起点。将相对位移和旋转映射到基座系，缩放位移，限制工作空间并平滑目标，再做[逆运动学](../dexmani_real/control/ik.py) | 7 个臂关节目标角 |
-| 右手关键点 | 转到[掌坐标系](../dexmani_real/teleop/retargeting/landmarks.py)以分离手形与腕部运动。在关节角度和速度约束下拟合指尖相对位置、掌指向量和指节方向 | 12 个手关节目标角 |
+| 右手关键点 | 转到[掌坐标系](../dexmani_real/teleop/retargeting/landmarks.py)，拟合五条腕根到指尖的向量。滤波后按实测起点或已确认目标限速 | SDK 顺序的 12 个手关节目标角，单位 rad |
 
-[手形求解器](../dexmani_real/teleop/retargeting/solver.py)采用 [DexPilot](https://arxiv.org/abs/1910.03135) 的变体，用 SLSQP 求解。捏合时，指尖间距会影响不同指对的权重。普通示教跟随求解得到的手形，[DAgger 接管](dagger.md#接管与交还)则把手形变化量叠加到接管时的实测手姿上。
+腕部位移比例 `teleop.vr_pos_scale` 默认为 0.7。臂侧的 [J-PARSE 跟随与边界检查](../dexmani_real/control/ik.py)也用于键盘点动、末端策略和人工接管。关节策略直接提交关节目标，真机回放沿用 Raw 中的动作。
 
-调整[遥操作配置](../dexmani_real/configs/teleop.py)时，`teleop.vr_pos_scale` 控制腕部位移比例，默认 0.7。`hand_retargeting.landmark_filter` 默认是 `"none"`，设为 `"one_euro"` 可启用关键点滤波。Raw 保留滤波前的关键点，便于比较滤波效果。
+### XHand 的 DexRoam 映射
+
+重定向、指尖观测、手部点云模板和跨指碰撞共用 [XHand URDF](../assets/robots/xhand/xhand_right.urdf)。机械臂 FK 和整机碰撞使用[臂手组合模型](../assets/robots/xhand/xarm7_xhand_right.urdf)。更换手部模型时同步更新两份 URDF，并核对各连杆在掌坐标系中的位姿是否一致。
+
+1. HTS 给出 21 个右手关键点，单位 m。以腕根 0 为原点，中指根方向为 +Z，小指根指向食指根的正交投影为 +Y。按拇、食、中、无名、小指取 `[4, 8, 12, 16, 20]`，对应 [DexRoam 25 点定义](https://github.com/zhourui9813/DexRoam/blob/e539387a847ac3f70285bfd9ceb35cfff98db614/human_robot_alignment/configs/xhand_right.yml)的 `[4, 9, 14, 19, 24]`。腕姿只控制机械臂。
+2. 从模型读取零位转轴和指尖。用单帧骨长将人手动作换算到机器人的指长。拇指从腕根起算，其余四指从掌指关节起算。中、无名、小指缺少外展轴，映射到屈伸平面时保留指根到指尖的直线距离，避免把张指误解为弯曲。食指的外展范围随指尖相对转轴的高度收窄，深屈时回到中立侧向位置。
+3. 用拇指与其余四指的原始距离控制捏合。最近距离从 80 降到 50 mm 时平滑接入，50 mm 内完全接入。其余手指每远 3 mm，参与权重衰减到 $1/e$。多指同时靠近时，拇指跟随加权平均目标，每根长指各自参与。
+4. 长指的前伸距离由两节指长和 60° 参考屈曲角计算，参考角受对应关节限位约束。对指的中点沿掌长方向最高到长指指根，拇指在掌系中沿 $(1,0,-1)/\sqrt{2}$ 与长指相对。目标开度取人手距离与 8 mm 中的较大值。8 mm 只用于构造目标，实际距离受可达性、滤波和限速影响。
+5. [求解器](../dexmani_real/teleop/retargeting/solver.py)使用 `dex-retargeting==0.4.6` 的 `VectorOptimizer` 目标函数。普通示教把米制目标除以标称 1.2，再由 VECTOR 乘 `scaling_factor`，默认恢复机器人尺度。每段从操作区间中点开始，后续用上次完整提交对应的原始解热启动。指数低通按上游 `LPFilter` 的运算顺序计算，系数为 0.5，限位舍入修正和限速不写回低通历史。Smooth L1 转折点为 0.02 m。`normal_delta=0.008` 只进入梯度。
+6. SLSQP 使用本机 [HandConfig](../dexmani_real/configs/xhand.py) 的操作限位。拇指两根旋转轴上限为 1.745 rad，与 DexRoam 的 1.57 rad 有差异。[默认配置](../dexmani_real/configs/teleop.py)给每帧 300 次评估和 25 ms，达到预算或求解失败时拒绝该帧。按 SDK 顺序以 4 rad/s 限速，首拍从映射起点算起，后续按上次手部写入回执计时，最多积累一个控制周期。
+
+[DAgger 接管](dagger.md#接管与交还)将映射后的指尖位移加到机器人实测指尖上，从实测抓握独立求解，关闭时间正则，限速后检查跨指网格相交。普通示教不执行跨指相交检查。两种模式都不提供接触力控制。
+
+每个新关键点包检查形状、有限值、各段长度 2–180 mm 和投影掌宽至少 10 mm。腕姿与关键点中较早的接收时间决定时效。取消启动骨长标定后，在有效范围内的跨帧骨长突变可能通过检查。出现遮挡或跳变应暂停，恢复稳定后再开始。
+
+腕包单独更新时复用已接受的手形估计，限速目标可以继续接近该估计。只有臂手完整提交后才推进优化和低通历史。Raw 保留输入关键点与实际提交的命令。`effective_parameters` 记录配置和模型哈希，其中 `dex_retargeting_version` 是实际安装的包版本，`dexroam_commit` 标识数值对照所用的参考实现。
 
 ## 暂停与恢复
 

@@ -1,11 +1,79 @@
-"""组合 URDF 的自碰撞与静态环境碰撞。"""
+"""XHand 跨指网格检查与组合 URDF 的自碰撞、环境碰撞。"""
 
+from functools import cache
 from itertools import combinations
 
 import numpy as np
 
 from dexmani_real.geometry import robot_model
-from dexmani_real.geometry.kinematics import load_xhand_model
+from dexmani_real.geometry.kinematics import HandFK, xhand_joint_indices
+
+
+@cache
+def _mesh_loader():
+    """同一进程复用只读网格，各模型独立持有碰撞对、查询参数和运算缓冲。"""
+    from hppfcl.hppfcl import CachedMeshLoader
+
+    return CachedMeshLoader()
+
+
+def _collision_geometry(model, urdf):
+    import pinocchio as pin
+
+    return pin.buildGeomFromUrdf(
+        model,
+        str(urdf),
+        pin.GeometryType.COLLISION,
+        package_dirs=[str(robot_model.XHAND_MODEL_DIR)],
+        mesh_loader=_mesh_loader(),
+    )
+
+
+class FingerCollisions:
+    """XHand 不同手指间的 URDF 网格相交，输入为 SDK 顺序的关节角。"""
+
+    def __init__(self, fk: HandFK):
+        self.fk = fk
+        model = fk.model
+        self.geometry = _collision_geometry(model, robot_model.XHAND_RIGHT_URDF_PATH)
+        # supports 从根关节开始，第一条活动关节标识手指。掌部与同指网格不参与。
+        fingers = {
+            i: model.supports[body.parentJoint][1]
+            for i, body in enumerate(self.geometry.geometryObjects)
+            if body.parentJoint
+        }
+        for i, j in combinations(fingers, 2):
+            if fingers[i] != fingers[j]:
+                self.geometry.addCollisionPair(fk.pin.CollisionPair(i, j))
+        self.geometry_data = self.geometry.createData()
+        # 只判相交，包围体已经分离时无需继续细分。碰撞裕量保持为零。
+        for request in self.geometry_data.collisionRequests:
+            request.break_distance = 0.0
+
+    def intersects(self, qpos: np.ndarray) -> bool:
+        fk = self.fk
+        return fk.pin.computeCollisions(
+            fk.model, fk.data, self.geometry, self.geometry_data, qpos[fk.sdk_to_urdf], True
+        )
+
+    def limit_step(self, previous: np.ndarray, target: np.ndarray, index_upper: float) -> np.ndarray:
+        """在限速范围内优先保留屈伸。以无相交姿态为起点，二分逼近原目标。"""
+        if not self.intersects(target):
+            return target
+        clear = previous
+        if target[3] < 0:
+            # 食指内收时，单独让出侧向间隙可避免食指和中指互锁。
+            spread = target.copy()
+            spread[3] = min(0.0, index_upper)
+            if not self.intersects(spread):
+                clear = spread
+        for _ in range(3):
+            mid = (clear + target) / 2
+            if self.intersects(mid):
+                target = mid
+            else:
+                clear = mid
+        return clear.copy()
 
 
 class CollisionModel:
@@ -14,19 +82,17 @@ class CollisionModel:
         from hppfcl.hppfcl import Box
 
         self.pin = pin
-        urdf = str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH)
-        self.model, self.sdk_q_indices = load_xhand_model(with_arm=True)
+        self.model = pin.buildModelFromUrdf(str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH))
+        self.sdk_q_indices = xhand_joint_indices(self.model, with_arm=True)
         self.data = self.model.createData()
-        self.geometry = pin.buildGeomFromUrdf(
-            self.model, urdf, pin.GeometryType.COLLISION, package_dirs=[str(robot_model.XHAND_MODEL_DIR)]
-        )
+        self.geometry = _collision_geometry(self.model, robot_model.XARM7_XHAND_RIGHT_URDF_PATH)
         robot_count = self.geometry.ngeoms
         hand_geometry_ids = {
             index
             for index, geometry in enumerate(self.geometry.geometryObjects)
             if self.model.frames[geometry.parentFrame].name.startswith("right_hand_")
         }
-        # 手内网格尚未验证，统一跳过；其余对保留同 parent joint 检查，再由 SRDF 排除。
+        # 整机检查跳过手内几何。相对接管的跨指检查由 FingerCollisions 单独处理。
         for first, second in combinations(range(robot_count), 2):
             if first in hand_geometry_ids and second in hand_geometry_ids:
                 continue

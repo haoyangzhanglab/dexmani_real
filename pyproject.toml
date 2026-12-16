@@ -20,7 +20,8 @@ dependencies = [
 
 [project.optional-dependencies]
 interactive = ["pynput>=1.7.7"]
-control = ["ruckig==0.17.3", "nlopt==2.7.1", "pin==2.7.0"]
+control = ["ruckig==0.17.3", "pin==2.7.0", "hpp-fcl==2.4.4", "daqp==0.8.7"]
+retargeting = ["dex-retargeting==0.4.6", "torch>=2.0", "nlopt==2.7.1", "pin==2.7.0", "hpp-fcl==2.4.4"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
     "open3d==0.19.0",
@@ -33,11 +34,25 @@ include-package-data = true
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["dexmani_real*"]
-namespaces = false
+# Keep the same relative model paths in editable installs and wheels.
+include = ["dexmani_real*", "assets.robots.*", "assets.pointcloud_template.hand", "assets.audio"]
 
 [tool.setuptools.package-data]
 "dexmani_real.configs" = ["calibration/*.json"]
+"assets.robots.xarm7.meshes.collision" = ["*.obj"]
+"assets.robots.xarm7.meshes.visual" = ["*.glb"]
+"assets.robots.xhand" = ["*.urdf", "*.srdf"]
+"assets.robots.xhand.meshes" = ["*.STL"]
+"assets.pointcloud_template.hand" = ["hand_*.npz"]
+"assets.audio" = ["*.wav"]
+
+[tool.mypy]
+explicit_package_bases = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = "dex_retargeting.*"
+follow_untyped_imports = true
 
 [tool.ruff]
 line-length = 120

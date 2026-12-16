@@ -1,14 +1,10 @@
-"""VR 输入的形态标定和相邻腕包检查，供遥操作和人工干预共用。"""
+"""VR 接收启动和相邻腕包检查，供遥操作和人工干预共用。"""
 
 import logging
-import time
 from math import acos, degrees
 from typing import NamedTuple
 
 import numpy as np
-
-from dexmani_real.teleop.retargeting.landmarks import HandGeometryRejected, PalmLandmarks
-from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
 
@@ -18,21 +14,17 @@ VR_RECOVERY_SAMPLES = 3
 class VRUpdate(NamedTuple):
     new_wrist: bool
     new_landmarks: bool
-    pose_repeated: bool
-    jumped: bool
-
-    @property
-    def advances_recovery(self) -> bool:
-        """恢复只累计有变化、未跳变的新腕包。仅关键点更新不能推进。"""
-        return self.new_wrist and not self.pose_repeated and not self.jumped
+    jumped: bool = False
+    advances_recovery: bool = False
 
 
 class VRMotionTracker:
     """仅比较连续的 VR 观测。腕包和关键点独立更新，腕部限速沿用上次新腕包的控制时刻。"""
 
-    def __init__(self, config, *, control_dt_ns: int, hand_enabled: bool):
-        self.control_dt_ns = control_dt_ns
-        self.config, self.hand_enabled = config, hand_enabled
+    def __init__(self, teleoperator):
+        self.config = teleoperator.config
+        self.period_ns = teleoperator.period_ns
+        self.hand_enabled = teleoperator.hand_retargeter is not None
         self.reset()
 
     def reset(self):
@@ -56,22 +48,24 @@ class VRMotionTracker:
         self._previous = vr
         new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
         new_landmarks = self.hand_enabled and vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]
+        if not new_wrist:
+            return VRUpdate(False, new_landmarks)
+
         q, prev_q = vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"]
         same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
             np.array_equal(q, prev_q) or np.array_equal(q, -prev_q)
         )
-        jumped = new_wrist and not same_wrist and self._wrist_pose_jumped(previous, row)
-        if new_wrist:
-            self.wrist_control_ns = control_ns
-        pose_repeated = same_wrist and (not self.hand_enabled or np.array_equal(vr["landmarks"], previous["landmarks"]))
-        return VRUpdate(new_wrist, new_landmarks, pose_repeated, jumped)
+        jumped = not same_wrist and self._wrist_pose_jumped(previous, row)
+        self.wrist_control_ns = control_ns
+        changed = not same_wrist or (new_landmarks and not np.array_equal(vr["landmarks"], previous["landmarks"]))
+        return VRUpdate(True, new_landmarks, jumped=jumped, advances_recovery=changed and not jumped)
 
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr
         control_interval_ns = row.control_timestamp_ns - self.wrist_control_ns
         wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
         # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
-        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * self.control_dt_ns) / 1e9
+        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * self.period_ns) / 1e9
         displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
         dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
         rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
@@ -80,66 +74,12 @@ class VRMotionTracker:
             and rotation_deg <= self.config.vr_max_wrist_angular_speed_deg_s * budget_s
         ):
             return False
-        logger.warning(
-            f"VR 腕姿突变，暂停跟随，序号 {vr['sequence_id']}，位移 {displacement_m * 1e3:.1f} mm，转角 {rotation_deg:.1f}°，"
-            f"新腕包控制间隔 {control_interval_ns / 1e6:.1f} ms，接收间隔 {wrist_interval_ns / 1e6:.1f} ms"
-            f"（限值使用 {budget_s * 1e3:.1f} ms）"
-        )
+        logger.warning("VR 腕姿突变，暂停跟随。位移 %.1f mm，转角 %.1f°", displacement_m * 1e3, rotation_deg)
         return True
 
 
 def start_vr(sensors, teleoperator, vr_config) -> None:
-    """示教与接管共用 VR 启动。手形标定只统计同一次连接中新鲜的独立关键点包。"""
+    """示教与接管共用 VR 启动。控制端按连接代次和来源时间检查每帧。"""
     from dexmani_real.devices.vr.streamer import run_vr
 
-    retargeter = teleoperator.hand_retargeter
-    sensors.start("vr", run_vr, vr_config, hand_enabled=retargeter is not None)
-    channels = sensors.channels
-    stale_threshold_s = teleoperator.config.vr_stale_threshold_s
-    if retargeter is None:
-        return
-    config = retargeter.config
-    print("正在标定手部骨长：请保持右手清晰可见；无需保持伸直。S 或 Esc 可取消。", flush=True)
-    deadline_ns = time.monotonic_ns() + int(config.calibration_timeout_s * 1e9)
-    samples: list[PalmLandmarks] = []
-    connection_epoch = channels.vr_connection_epoch.value
-    last_sequence = 0
-    last_error = "no fresh hand frames"
-    while True:
-        sensors.check_startup()
-        current_epoch = channels.vr_connection_epoch.value
-        if current_epoch != connection_epoch:
-            connection_epoch = current_epoch
-            samples.clear()
-            last_sequence = 0
-            last_error = "VR transport disconnected"
-        if len(samples) >= config.calibration_samples:
-            break
-        result = channels.vr.read()
-        if result is not None:
-            frame, _ = result
-            sequence = int(frame["landmarks_sequence_id"])
-            stamp = int(frame["landmarks_recv_ts_ns"])
-            now_ns = time.monotonic_ns()
-            if (
-                int(frame["connection_epoch"]) == connection_epoch
-                and sequence > last_sequence
-                and stamp < deadline_ns
-                and sample_is_fresh(stamp, stale_threshold_s, now_ns)
-            ):
-                last_sequence = sequence
-                try:
-                    palm = PalmLandmarks(frame["landmarks"])
-                except HandGeometryRejected as exc:
-                    last_error = str(exc)
-                else:
-                    samples.append(palm)
-                    if len(samples) == config.calibration_samples:
-                        continue  # 不再等待采样，先复核取消状态和连接 epoch。
-        if time.monotonic_ns() >= deadline_ns:
-            raise RuntimeError(
-                f"hand calibration timed out ({len(samples)}/{config.calibration_samples}): {last_error}"
-            )
-        time.sleep(0.005)
-    retargeter.calibrate(samples)
-    logger.info("Hand morphology calibrated from %s distinct landmark packets", len(samples))
+    sensors.start("vr", run_vr, vr_config, hand_enabled=teleoperator.hand_retargeter is not None)

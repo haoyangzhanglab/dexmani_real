@@ -6,6 +6,8 @@ from math import inf, isfinite
 from dexmani_real.configs.validation import require_integers, require_positive
 from dexmani_real.utils.timing import sampling_clock_ns
 
+DEXROAM_SCALE = 1.2
+
 
 def _control_period_ns(control_hz: float, target_max_age_s: float) -> int:
     period_ns = sampling_clock_ns(control_hz)
@@ -56,44 +58,21 @@ class JogConfig:
 
 @dataclass(frozen=True)
 class HandRetargetingConfig:
-    """XHand DexPilot 的标定和求解参数，单位为米、弧度、秒。"""
+    """DexRoam 右手向量重定向与真机目标预算。"""
 
-    calibration_samples: int = 25
-    calibration_timeout_s: float = 5.0
-    calibration_max_relative_mad: float = 0.10
-    bone_length_tolerance: float = 0.35
+    scaling_factor: float = DEXROAM_SCALE
+    normal_delta: float = 0.008
     huber_delta_m: float = 0.02
-    pinch_start_m: float = 0.03
-    pinch_full_m: float = 0.015
-    # 正则系数按 1/dt 缩放，形成离散阻尼。
-    damping_s: float = 0.002
-    smoothing_tau_s: float = 0.030
+    low_pass_alpha: float = 0.5
     max_joint_speed_rad_s: float = 4.0
-    max_evaluations: int = 50
+    max_evaluations: int = 300
     max_solve_time_s: float = 0.025
-    use_geometry_seed: bool = True
-    direction_scale_m: float = 0.005
-    landmark_filter: str = "none"
-    landmark_filter_min_cutoff_hz: float = 1.0
-    landmark_filter_beta: float = 0.05
-    landmark_filter_derivative_cutoff_hz: float = 1.0
 
     def validate(self) -> None:
-        if type(self.use_geometry_seed) is not bool:
-            raise ValueError("hand_retargeting.use_geometry_seed must be a boolean")
-        if self.landmark_filter not in ("none", "one_euro"):
-            raise ValueError("hand_retargeting.landmark_filter must be 'none' or 'one_euro'")
-        require_integers(self, "calibration_samples", "max_evaluations", minimum=2)
-        if not (0 < self.calibration_max_relative_mad < 1 and 0 < self.bone_length_tolerance < 1):
-            raise ValueError("calibration_max_relative_mad and bone_length_tolerance must be in (0, 1)")
-        require_positive(self, "calibration_timeout_s", "huber_delta_m", "max_joint_speed_rad_s", "max_solve_time_s")
-        if not 0 < self.pinch_full_m < self.pinch_start_m < inf:
-            raise ValueError("pinch distances must satisfy 0 < full < start")
-        # 关闭滤波时这些参数也会随实验配置写入 Raw。
-        require_positive(self, "landmark_filter_min_cutoff_hz", "landmark_filter_derivative_cutoff_hz")
-        for name in ("damping_s", "smoothing_tau_s", "direction_scale_m", "landmark_filter_beta"):
-            if not 0 <= getattr(self, name) < inf:
-                raise ValueError(f"hand_retargeting.{name} must be finite and non-negative")
+        require_integers(self, "max_evaluations", minimum=2)
+        require_positive(self, "scaling_factor", "huber_delta_m", "max_joint_speed_rad_s", "max_solve_time_s")
+        if not 0 <= self.normal_delta < inf or not 0 < self.low_pass_alpha <= 1:
+            raise ValueError("normal_delta must be finite and non-negative and low_pass_alpha in (0, 1]")
 
 
 DEFAULT_TASK_NAME = "test"

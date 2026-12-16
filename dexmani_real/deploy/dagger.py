@@ -12,31 +12,36 @@ import numpy as np
 from dexmani_real.devices.arm.standstill import ArmStandstillTracker
 from dexmani_real.devices.commands import RobotCommand
 from dexmani_real.devices.hand.standstill import HandStandstillTracker
+from dexmani_real.geometry.robot_model import HandTargetRejected
 from dexmani_real.runtime import observation as obs
 from dexmani_real.teleop.teleoperator import TeleopAction
 from dexmani_real.teleop.tracker import VR_RECOVERY_SAMPLES, VRMotionTracker, VRUpdate
 
 logger = logging.getLogger(__name__)
-ANCHOR_STABILITY_RAD = 0.001
-ANCHOR_STABLE_SAMPLES = 3
+ANCHOR_STABILITY_M = 0.002
+ANCHOR_STABLE_INTERVALS = 3
 VRPause = Literal["wait", "repeat", "reanchor"]
 
 
 class VRIntervention:
     """只处理反馈和 VR 输入。控制权、保持、录制和提交由本轮实验管理。"""
 
-    def __init__(self, runtime, robot, teleoperator, channels, *, control_dt_ns: int):
+    def __init__(self, runtime, robot, teleoperator, channels):
         self.runtime, self.robot = runtime, robot
         self.teleoperator, self.channels = teleoperator, channels
         self.arm_standstill = ArmStandstillTracker(runtime.arm)
         self.hand_standstill = HandStandstillTracker(runtime.hand)
-        self.tracking = VRMotionTracker(teleoperator.config, control_dt_ns=control_dt_ns, hand_enabled=True)
+        self.tracking = VRMotionTracker(teleoperator)
         self._standstill_after_ns: int | None = None
         self.recovery_wrist_times: deque[int] | None = None
 
     def begin(self, *, recovering: bool) -> None:
+        """每次接管都重建 VR 基准，跟踪中断后还要累计连续的新腕包。"""
         self.recovery_wrist_times = deque(maxlen=VR_RECOVERY_SAMPLES) if recovering else None
-        self._reset_tracking()
+        self.tracking.reset()
+        self.vr_epoch = self.channels.vr_connection_epoch.value
+        self._reset_anchor()
+        logger.info("等待臂手停稳和 VR 锚定。请保持右手可见、手形稳定，提示接管成功后再动作。")
 
     def before_tick(self, *, active: bool) -> Literal["wait", "reanchor"] | None:
         """拍间也累计停稳。反馈中断时，跟踪中的手要重新锚定，等待中的手清空估计。"""
@@ -61,10 +66,10 @@ class VRIntervention:
 
     def target(self, row, *, active: bool, skipped: int) -> TeleopAction | VRPause:
         """首个目标必须经过停稳和相对锚定。重复帧不产生新目标。"""
-        if skipped and not active:
-            self._reset_anchor()
         if issue := self._source_issue(row, active=active):
             return issue
+        if skipped and not active:
+            self._reset_anchor()
         motion = self.tracking.update(row)
         if motion is None:
             if active:
@@ -74,11 +79,12 @@ class VRIntervention:
             return "wait"
         if motion.jumped:
             return "reanchor"
-        if not active and not self._anchor_ready(row, motion):
-            return "wait"
-        return self.teleoperator.get_action(
-            row, control_ns=time.monotonic_ns(), relative_hand_reference=None if active else self.anchor_estimate
-        )
+        anchor = None
+        if not active:
+            anchor = self._stable_hand(row, motion)
+            if anchor is None:
+                return "wait"
+        return self.teleoperator.get_action(row, control_ns=time.monotonic_ns(), relative_hand_vectors=anchor)
 
     def checked_command(self, row, target: TeleopAction, *, active: bool) -> RobotCommand | Literal["wait", "reanchor"]:
         """求解期间可能断连或移动。新锚点失稳只需原地重试，拒解则重新接管。"""
@@ -89,21 +95,14 @@ class VRIntervention:
             logger.warning("VR 目标被拒绝，重新锚定：%s", target.reason)
             return "reanchor"
         if not settled:
-            self._reset_tracking()
+            self.begin(recovering=self.recovery_wrist_times is not None)
             return "wait"
         return target.command
 
-    def _reset_tracking(self) -> None:
-        """原地重试保留本次接管的恢复窗口。"""
-        self.tracking.reset()
-        self.vr_epoch = self.channels.vr_connection_epoch.value
-        self._reset_anchor()
-        logger.info("等待臂手停稳和 VR 锚定。请保持右手可见、手形稳定，提示接管成功后再动作。")
-
     def _reset_anchor(self) -> None:
         self.teleoperator.clear()
-        self.anchor_estimate = None
-        self.stable_samples = 0
+        self.window_start: np.ndarray | None = None
+        self.stable_intervals = 0
         if self.recovery_wrist_times is not None:
             self.recovery_wrist_times.clear()
 
@@ -112,6 +111,7 @@ class VRIntervention:
         self._standstill_after_ns = time.monotonic_ns() if confirmed else None
         self.arm_standstill.reset()
         self.hand_standstill.reset()
+        self._reset_anchor()
 
     def observe_standstill(self, row=None) -> bool:
         """复用刚核对过的观测，计算或阻塞之后改读新快照。重复反馈不能延长停稳窗口。"""
@@ -129,34 +129,37 @@ class VRIntervention:
         )
         return arm_settled and hand_settled
 
-    def _anchor_ready(self, row, motion: VRUpdate) -> bool:
-        """恢复时先累计新腕包。只有新关键点才推进手形估计。"""
+    def _stable_hand(self, row, motion: VRUpdate) -> np.ndarray | None:
+        """保持确认后的新关键点推进稳定窗口。以通过检查的当前帧作为接管零点。"""
+        after = self._standstill_after_ns
+        if after is None or row.vr["recv_ts_ns"] <= after:
+            return None
         if self.recovery_wrist_times is not None:
             if not motion.advances_recovery:
                 self._reset_anchor()
-                return False
+                return None
             self.recovery_wrist_times.append(row.vr["wrist_recv_ts_ns"])
         if not motion.new_landmarks:
-            return False
-        previous = self.anchor_estimate
-        estimate = self.teleoperator.hand_retargeter.anchor_step(
-            row.vr["landmarks"],
-            previous,
-            self.runtime.execution.control_dt_s,
-            landmarks_ns=int(row.vr["landmarks_recv_ts_ns"]),
-        )
-        if estimate is None:
+            return None
+        try:
+            vectors = self.teleoperator.hand_retargeter.target_vectors(row.vr["landmarks"])
+        except HandTargetRejected:
             self._reset_anchor()
-            return False
-        self.anchor_estimate = estimate
-        stable = previous is not None and np.max(np.abs(previous - estimate)) <= ANCHOR_STABILITY_RAD
-        self.stable_samples = self.stable_samples + 1 if stable else 0
-        # 人手估计可与机械臂减速同时进行；只在两个参考都就绪时锁定锚点。
-        after = self._standstill_after_ns
-        if self.stable_samples < ANCHOR_STABLE_SAMPLES or after is None or row.vr["recv_ts_ns"] <= after:
-            return False
-        row.require_feedback(self.runtime.arm, self.runtime.hand)  # 人手估计可能耗尽本拍的反馈时限。
-        if not self.observe_standstill(row):
-            return False
+            return None
+        # 以窗口起点检查手形稳定性，避免优化器收敛速度影响接管。
+        if (
+            self.window_start is None
+            or np.max(np.linalg.norm(vectors - self.window_start, axis=1)) > ANCHOR_STABILITY_M
+        ):
+            self.window_start = vectors
+            self.stable_intervals = 0
+            return None
+        self.stable_intervals += 1
+        if self.stable_intervals < ANCHOR_STABLE_INTERVALS or not self.observe_standstill(row):
+            return None
         window = self.recovery_wrist_times
-        return window is None or (len(window) == VR_RECOVERY_SAMPLES and self.arm_standstill.stable_since(window[0]))
+        if window is not None and (
+            len(window) < VR_RECOVERY_SAMPLES or not self.arm_standstill.stable_since(window[0])
+        ):
+            return None
+        return vectors

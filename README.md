@@ -53,11 +53,13 @@ flowchart LR
 
 ```bash
 python -m pip install --config-settings=minimum-version=0.9 ruckig==0.17.3
-python -m pip install -e '.[control,geometry,interactive,visualization]'
+python -m pip install -e '.[control,retargeting,geometry,interactive,visualization]'
 ```
 
-按实验需要补齐依赖。
+可编辑安装便于修改实验代码。wheel 包含机器人模型、碰撞与可视化网格、手部点云模板和提示音。命令行脚本和文档见仓库中的 [scripts/](scripts/) 和 [docs/](docs/)。
 
+- **机械臂 IK**　`control` 包含 Pinocchio、Ruckig 和 DAQP 0.8.7。整机碰撞与手部跨指检查共用 hpp-fcl 2.4.4。
+- **手部重定向**　带 XHand 的 VR 示教和 DAgger 接管需要 `control` 和 `retargeting`。后者安装 `dex-retargeting==0.4.6`，PyTorch 使用 CPU 版即可。
 - **真机**　安装 xArm Python SDK、XHand `xhand_controller`，使用相机或 VR 时分别安装 `pyrealsense2` 和 [Hand Tracking SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。
 - **训练与推理**　按 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 准备相应模型的依赖。两个仓库并列时，可在需要加载策略的环境中运行 `python -m pip install -e ../dexmani_policy`。
 - **物体重建与跟踪**　按 [cordvip_geometry](third_party/cordvip_geometry/README.md#安装) 选择网格处理、RGB-D 跟踪或单图重建依赖。场景点云和手部点云可独立生成。
@@ -84,5 +86,7 @@ python scripts/run_policy.py --print-config
 **Esc 请求软件急停。** 停止时要核对机械臂是否停稳、手部保持是否得到确认。SDK 写入回执不能证明手指已停稳。出现过流、通信故障或停机未确认时，先检查设备和现场，再开始下一轮。
 
 ## 参考实现
+
+xArm7 的微分逆运动学参考 [J-PARSE](https://jparse-manip.github.io/)，XHand 的向量重定向参考 [DexRoam 的右手配置](https://github.com/zhourui9813/DexRoam/blob/e539387a847ac3f70285bfd9ceb35cfff98db614/human_robot_alignment/configs/xhand_right.yml)。本机映射见[从人手运动到臂手目标](docs/hand_retargeting.md#从人手运动到臂手目标)。
 
 实验目录和策略部署参考 [Dexora](https://github.com/dexoravla/Dexora/tree/6f2869d61483774aa75cda4cd2260dc6a5faa783)，设备与模型接口参考 [EgoSteer](https://github.com/egosteer/robot-stack/tree/5af0c63f313db576612b94eb8010cf4cc73c7321/src)，臂手遥操作与录制参考 [LeFranX](https://github.com/wengmister/LeFranX/tree/a39906e6629f39490950fe8bd20f4f992ed74fd7)、[DexRoam](https://github.com/zhourui9813/DexRoam/tree/e539387a847ac3f70285bfd9ceb35cfff98db614/ego_wholebody_mocap)、[ManiUniCon](https://github.com/Universal-Control/ManiUniCon) 和 [LeRobot](https://github.com/huggingface/lerobot)。人工干预流程还参考了 [PF-DAG](https://github.com/XiaohanLei/PF-DAG)。

@@ -142,14 +142,17 @@ class ExperimentSession(ABC):
         return exit_code
 
     def recording_parameters(self, action_mode: str) -> dict:
-        # VR 接管与遥操作都用 IK。关节策略接管时也要记录末端工作空间和手形标定。
+        # 关节策略在 VR 接管时同样会使用 IK 和手形重定向。
         runtime = self.runtime
         hand = asdict(runtime.hand)
         if runtime.hand.comm_type != "serial":
             hand.pop("baudrate")
         parameters: dict = {"arm": asdict(runtime.arm), "hand": hand, "max_duration_s": self.max_duration_s}
         if action_mode == "eef" or self.teleoperator is not None:
+            from dexmani_real.control.ik import ik_recording_parameters
+
             parameters["motion"] = asdict(runtime.motion)
+            parameters["ik_solver"] = ik_recording_parameters()
             parameters["environment"] = {
                 "workspace": asdict(runtime.environment.workspace),
                 "eef_workspace_tolerance_m": runtime.environment.eef_workspace_tolerance_m,

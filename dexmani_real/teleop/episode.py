@@ -57,9 +57,7 @@ class TeleopEpisode(Episode):
         self.channels = session.sensors.channels
         self.vr_epoch = self.channels.vr_connection_epoch.value
         self.needs = obs.VR_RECORDING_NEEDS if session.recording_dir is not None else obs.VR_NEEDS
-        self.tracking = VRMotionTracker(
-            self.teleoperator.config, control_dt_ns=self.teleoperator.period_ns, hand_enabled=self.runtime.hand.enabled
-        )
+        self.tracking = VRMotionTracker(self.teleoperator)
         self.pause: TrackingPause | None = None
         self.last_command: RobotCommand | None = None
         self.hold_reason: str | None = None

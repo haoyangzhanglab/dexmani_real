@@ -62,9 +62,7 @@ class PolicyRollout(Episode):
         self.submission_ages_ns: list[int] = []
         self.intervention = None
         if self.teleoperator is not None:
-            self.intervention = VRIntervention(
-                self.runtime, self.robot, self.teleoperator, self.channels, control_dt_ns=self.scheduler.dt_ns
-            )
+            self.intervention = VRIntervention(self.runtime, self.robot, self.teleoperator, self.channels)
         self.collection_source = "dagger_intervention" if self.intervention is not None else "policy_rollout"
         self.ik_reference: IKReference | None = None
         self.phase: ControlPhase = "RUNNING"
@@ -233,15 +231,12 @@ class PolicyRollout(Episode):
         if decision.window_end is not None:
             self._finish_expired_window(decision.window_end)
             return None
-        if decision.selected is not None:
-            self.result.policy_selections += 1
         if request := decision.request:
             if not self._model_input_valid(row, before="prediction"):
                 return None
             self.check_motion()
             if time.monotonic_ns() < request.deadline_ns:
                 self._inflight = PredictionTask(request, self.model.predict(self.inputs, tuple(self.history), request))
-                self.result.prediction_requests += 1
             elif decision.selected is None:
                 self.stop("prediction_expired")
                 return None
@@ -310,11 +305,9 @@ class PolicyRollout(Episode):
                 self.stop("prediction_expired")
             return False
         self._inflight = None
-        self.result.discarded_predictions += int(not self.scheduler.expects(request))
         actions, finished_ns, duration_ns = future.result()
         self.inference_ns.append(duration_ns)
         if not self.scheduler.resolve(request, actions, finished_ns=finished_ns):
-            self.result.expired_predictions += 1
             self.stop("prediction_expired")
         return not self.finished
 
@@ -406,7 +399,6 @@ class PolicyRollout(Episode):
             self.result.takeover_requests += 1
             self._take_over(vr)
         elif self.phase == "EXPERT" and not self._expert_expired():
-            self.teleoperator.clear()
             self._begin_hold("RETURN_PENDING")
             logger.info("交还策略，保持至首条新预测提交。")
 

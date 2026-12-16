@@ -61,7 +61,7 @@ class TeleopSession(ExperimentSession):
         self.teleoperator = VRTeleoperator(runtime, vr_to_robot_rotation)
 
     def start(self):
-        """连接、回位和标定沿用同一次启动授权。"""
+        """连接与回位沿用同一次启动授权。"""
         robot, runtime = self.robot, self.runtime
         motion, cancel_epoch = self.motion, self.startup_epoch
         record = self.recording_dir is not None

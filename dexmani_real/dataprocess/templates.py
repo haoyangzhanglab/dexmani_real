@@ -1,13 +1,13 @@
 """从 XHand 连杆和任务网格生成固定点序的手物点云模板。"""
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.configs.perception import HOI_MAX_OBJECTS, HOI_MIN_POINTS_PER_OBJECT, HOI_NUM_POINTS
-from dexmani_real.geometry.kinematics import xhand_urdf
-from dexmani_real.geometry.robot_model import XARM7_XHAND_RIGHT_URDF_PATH
+from dexmani_real.geometry.robot_model import XHAND_RIGHT_URDF_PATH
 from dexmani_real.geometry.sampling import sample_mesh_surfaces
 from dexmani_real.perception.features import HAND_TEMPLATE_DIR, hand_template_path
 from dexmani_real.perception.hoi import load_hoi_task, task_objects, tracking_mesh_path
@@ -21,12 +21,12 @@ def generate_hand_template(num_points: int, *, output_dir: Path = HAND_TEMPLATE_
     if path.exists() and not overwrite:
         raise FileExistsError(f"Hand template already exists: {path}; use --overwrite to regenerate")
     meshes, names = [], []
-    for link in xhand_urdf().findall("link[visual]"):
+    for link in ET.parse(XHAND_RIGHT_URDF_PATH).findall("link[visual]"):
         (visual,) = link.findall("visual")
         mesh_tag = visual.find("geometry/mesh")
         if mesh_tag is None:
             raise ValueError(f"Hand visual requires a mesh: {link.attrib['name']}")
-        mesh = trimesh.load_mesh(XARM7_XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"], process=False)
+        mesh = trimesh.load_mesh(XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"], process=False)
         mesh.apply_scale(np.fromstring(mesh_tag.get("scale", "1 1 1"), sep=" "))
         origin = visual.find("origin")
         if origin is not None:
@@ -44,7 +44,7 @@ def generate_hand_template(num_points: int, *, output_dir: Path = HAND_TEMPLATE_
         meshes.append(mesh)
         names.append(link.attrib["name"])
     if not meshes:
-        raise ValueError(f"No hand visual surfaces in {XARM7_XHAND_RIGHT_URDF_PATH}")
+        raise ValueError(f"No hand visual surfaces in {XHAND_RIGHT_URDF_PATH}")
 
     points, offsets = sample_mesh_surfaces(meshes, num_points, seeds=range(len(meshes)))
     path.parent.mkdir(parents=True, exist_ok=True)

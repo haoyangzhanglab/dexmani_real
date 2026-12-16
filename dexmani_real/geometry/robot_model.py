@@ -72,9 +72,9 @@ def validate_joint_limits(name: str, bounds, rated) -> None:
     if limits.shape != (2, dof) or limits.dtype.kind not in "iuf" or not np.isfinite(limits).all():
         raise ValueError(f"{name} must each contain {dof} finite values")
     lower, upper = limits
-    if np.any(lower >= upper):
+    if (lower >= upper).any():
         raise ValueError(f"{name} must have lower < upper")
-    if np.any(lower < rated[0]) or np.any(upper > rated[1]):
+    if ((lower < rated[0]) | (upper > rated[1])).any():
         raise ValueError(f"{name} exceed the rated device envelope")
 
 
@@ -82,9 +82,9 @@ def validate_arm_target(qpos, lower, upper) -> np.ndarray:
     target = np.asarray(qpos, dtype=np.float64)
     if target.shape != ARM_JOINT_SHAPE:
         raise ValueError("arm target must have shape (7,)")
-    if not np.all(np.isfinite(target)):
+    if not np.isfinite(target).all():
         raise ValueError("arm target must be finite")
-    if np.any(target < lower) or np.any(target > upper):
+    if ((target < lower) | (target > upper)).any():
         raise PositionLimitError("arm target violates joint limits")
     return target
 
@@ -105,7 +105,6 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
         target = validate_hand_qpos(qpos)
     except (TypeError, ValueError) as exc:
         raise HandTargetRejected(str(exc)) from exc
-    lower, upper = np.asarray(lower), np.asarray(upper)
     outside = (target < lower) | (target > upper)
     if outside.any():
         joints = ", ".join(

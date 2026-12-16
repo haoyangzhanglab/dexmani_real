@@ -44,10 +44,6 @@ class RolloutResult:
     submission_failures: list[dict] = field(default_factory=list)
     skipped_slots: int = 0
     handoff_misses: int = 0
-    prediction_requests: int = 0
-    discarded_predictions: int = 0
-    expired_predictions: int = 0
-    policy_selections: int = 0
     policy_submissions: int = 0
     takeover_requests: int = 0
     expert_entries: int = 0

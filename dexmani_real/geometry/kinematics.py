@@ -1,6 +1,5 @@
 """xArm 基座系的机械臂 FK，以及手基座系的 XHand link FK。"""
 
-import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 
 import numpy as np
@@ -8,29 +7,12 @@ import numpy as np
 from dexmani_real.geometry import robot_model
 
 
-def xhand_urdf() -> ET.Element:
-    """手部 FK 和表面点模板共用同一子树，掌根不包含安装变换。"""
-    root = ET.parse(robot_model.XARM7_XHAND_RIGHT_URDF_PATH).getroot()
-    links = [link for link in root.findall("link") if link.attrib["name"].startswith("right_hand_")]
-    names = {link.attrib["name"] for link in links}
-    joints = [
-        joint for joint in root.findall("joint") for parent in joint.findall("parent") if parent.attrib["link"] in names
-    ]
-    root[:] = links + joints
-    return root
-
-
-def load_xhand_model(*, with_arm: bool):
-    """碰撞与重定向共用组合 URDF，返回模型及 SDK 顺序的 q 索引。"""
-    import pinocchio as pin
-
+def xhand_joint_indices(model, *, with_arm: bool = False) -> np.ndarray:
+    """将独立手或臂手模型的标量关节映射到 SDK 顺序，并核对手部额定限位。"""
     names = robot_model.XHAND_SDK_JOINT_NAMES
     if with_arm:
-        model = pin.buildModelFromUrdf(str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH))
         names = robot_model.XARM7_JOINT_NAMES + names
-    else:
-        model = pin.buildModelFromXML(ET.tostring(xhand_urdf(), encoding="unicode"))
-    if model.nq != len(names) or model.nv != len(names) or set(model.names[1:]) != set(names):
+    if not (model.nq == model.nv == model.njoints - 1 == len(names) and set(model.names[1:]) == set(names)):
         raise ValueError("loaded model joints do not match the SDK joint names and dimensions")
     indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
     hand = indices[-robot_model.HAND_DOF :]
@@ -39,7 +21,7 @@ def load_xhand_model(*, with_arm: bool):
         and np.array_equal(model.upperPositionLimit[hand], robot_model.XHAND_RATED_QPOS_MAX_RAD)
     ):
         raise ValueError("loaded XHand model limits differ from rated SDK limits")
-    return model, indices
+    return indices
 
 
 class ArmFK:
@@ -78,46 +60,25 @@ class ArmFK:
 
 
 class HandFK:
-    """独立 XHand 模型的关节输入和雅可比列均按 SDK 顺序。"""
+    """XHand 掌系 FK。重定向可复用 VECTOR 加载的手部模型。"""
 
-    def __init__(self):
+    def __init__(self, model=None):
         import pinocchio as pin
 
         self.pin = pin
-        self.model, self.sdk_q_indices = load_xhand_model(with_arm=False)
-        # FK 输入从 SDK 顺序转到模型顺序，雅可比列做反向排列。
-        self.sdk_to_urdf = np.argsort(self.sdk_q_indices)
+        self.model = pin.buildModelFromUrdf(str(robot_model.XHAND_RIGHT_URDF_PATH)) if model is None else model
+        self.sdk_indices = xhand_joint_indices(self.model)
+        self.sdk_to_urdf = np.argsort(self.sdk_indices)
         self.data = self.model.createData()
         # Pinocchio 原地更新 oMf，复用对应视图。每次对外返回独立的 NumPy 数组。
         self.frames = tuple(self.data.oMf)
-        self.translations = tuple(frame.translation for frame in self.frames)
         self.fingertip_frame_ids = tuple(self.model.getFrameId(n) for n in robot_model.XHAND_FINGERTIP_LINK_NAMES)
         if any(fid >= self.model.nframes for fid in self.fingertip_frame_ids):
             raise ValueError("fingertip frame is missing from the hand URDF")
 
-    def neutral_joint_geometry(self) -> tuple[np.ndarray, np.ndarray]:
-        """返回 SDK 顺序的中立轴心与手基座系转轴。"""
-        # 单自由度转动关节的世界系转轴就是整手雅可比的角速度列。
-        jacobian = self.pin.computeJointJacobians(self.model, self.data, np.zeros(self.model.nq))
-        origins = [self.data.oMi[self.model.getJointId(name)].translation for name in robot_model.XHAND_SDK_JOINT_NAMES]
-        return np.array(origins), jacobian[3:, self.sdk_q_indices].T
-
-    def positions(
-        self, qpos: np.ndarray, frame_ids: Sequence[int], *, with_jacobians: bool = False
-    ) -> tuple[np.ndarray, np.ndarray | None]:
-        """手基座系下的点位置和可选位置雅可比。所有指节共用一次运动学计算。"""
-        pin, model, data = self.pin, self.model, self.data
-        q = qpos[self.sdk_to_urdf]
-        if with_jacobians:
-            pin.computeJointJacobians(model, data, q)
-            pin.updateFramePlacements(model, data)
-        else:
-            pin.framesForwardKinematics(model, data, q)
-        points = np.array([self.translations[i] for i in frame_ids])
-        if not with_jacobians:
-            return points, None
-        jacobians = np.array([pin.getFrameJacobian(model, data, i, pin.LOCAL_WORLD_ALIGNED) for i in frame_ids])
-        return points, jacobians[:, :3, self.sdk_q_indices]
+    def fingertips(self, qpos: np.ndarray) -> np.ndarray:
+        """手基座系中的五个指尖位置，按拇指到小指排列。"""
+        return self.forward(qpos, self.fingertip_frame_ids)[:, :3, 3]
 
     def forward(self, qpos: np.ndarray, frame_ids: Sequence[int]) -> np.ndarray:
         """返回选定连杆在手基座系下的齐次变换，关节按 SDK 顺序排列。"""

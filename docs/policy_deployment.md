@@ -86,7 +86,7 @@ CONFIG = RealConfig(execution=ExecutionConfig(mode="async", prefetch_steps=2))
 | --- | --- |
 | `duration_s` | 从进入控制开始计时，包含等待、暂停和人工接管 |
 | `policy_submissions` | 策略目标的[完整提交](data.md#raw-录制)次数。除以非零的 `duration_s` 得到本轮平均提交频率 |
-| `inference_ms` | 从组装历史观测到预测成功返回，含后来被丢弃的预测，不含预热 |
+| `inference_ms` | 从组装历史观测到预测成功返回，含后来被丢弃的预测，不含预热。`count` 是成功返回的次数 |
 | `observation_to_submission_ms` | 从该预测最后一帧观测的主机采集时刻到手部 SDK 回执，含等待执行的时间。只统计完整提交的策略动作 |
 | `skipped_slots` / `handoff_misses` | 控制循环跳过的拍数 / 异步或 RTC 错过交接而进入保持的次数 |
 | `submission_failures` | 提交故障及已发生的臂目标发布和手部写入情况 |

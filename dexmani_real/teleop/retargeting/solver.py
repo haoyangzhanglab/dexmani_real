@@ -1,237 +1,201 @@
-"""结合 DexPilot 向量与指节方向目标的有界 XHand 重定向。"""
+"""DexRoam 向量重定向。手形估计、相对接管和已确认的设备目标分开保存。"""
 
-from collections.abc import Callable, Sequence
-from math import expm1
+from dataclasses import dataclass
+from hashlib import sha256
+from importlib.metadata import version
+from math import isfinite
 
 import nlopt
 import numpy as np
+import pinocchio as pin
+import torch
+from dex_retargeting.optimizer import VectorOptimizer
+from dex_retargeting.robot_wrapper import RobotWrapper
 
-from dexmani_real.configs.teleop import HandRetargetingConfig
+from dexmani_real.configs.teleop import DEXROAM_SCALE, HandRetargetingConfig
 from dexmani_real.configs.xhand import HandConfig
+from dexmani_real.control.collision import FingerCollisions
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.kinematics import HandFK
-from dexmani_real.teleop.retargeting.filtering import LandmarkFilterState, filter_landmarks
-from dexmani_real.teleop.retargeting.landmarks import (
-    FINGER_CHAINS,
-    HandAnchor,
-    HandCalibration,
-    HandGeometry,
-    HandGeometryRejected,
-    PalmLandmarks,
-)
+from dexmani_real.geometry.robot_model import HandTargetRejected
+from dexmani_real.teleop.retargeting import landmarks as geometry
 
-# 指尖依次为拇、食、中、无名、小指。前十行是两两差向量，后五行是手基座到指尖。
-PAIR_I, PAIR_J = np.triu_indices(5, k=1)
-_TIPS = np.eye(5)
-TIP_VECTORS = np.vstack((_TIPS[PAIR_I] - _TIPS[PAIR_J], _TIPS))
+DEXROAM_COMMIT = "e539387a847ac3f70285bfd9ceb35cfff98db614"
+# 上游将优化解转成 float32。XHand 所有关节 |q| < 2 rad。
+SOLUTION_ROUNDOFF_RAD = np.finfo(np.float32).eps
 
 
-def _smoothstep(value: np.ndarray) -> np.ndarray:
-    value = np.clip(value, 0.0, 1.0)
-    return value * value * (3.0 - 2.0 * value)
+@dataclass(frozen=True, slots=True)
+class HandEstimate:
+    """SDK 顺序的热启动解、低通历史和修正限位舍入后的候选目标。"""
+
+    sequence_id: int
+    raw_qpos: np.ndarray
+    filtered_qpos: np.ndarray
+    qpos: np.ndarray
 
 
-def thumb_competition(thumb_gaps: np.ndarray) -> np.ndarray:
-    """拇指到食、中、无名、小指的距离。比无名指近 5 mm 才保留全部额外增益。"""
-    return _smoothstep((thumb_gaps[..., 2:3] - thumb_gaps) / 0.005)
+@dataclass(frozen=True, slots=True)
+class RelativeAnchor:
+    """接管时的掌系向量、VECTOR 参考和实测关节角。"""
 
-
-def _segment_directions(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    segments = (positions[:, 1:] - positions[:, :-1]).reshape(-1, 3)
-    lengths = np.linalg.norm(segments, axis=1, keepdims=True)
-    return segments / lengths, lengths
-
-
-def _direction_loss(positions, jacobians, target_directions, direction_weight, gradient) -> float:
-    directions, lengths = _segment_directions(positions)
-    residual = directions - target_directions
-    weight = direction_weight / len(residual)
-    if jacobians is not None:
-        segment_jacobians = (jacobians[:, 1:] - jacobians[:, :-1]).reshape(-1, 3, robot_model.HAND_DOF)
-        # 将单位向量雅可比的切平面投影作用到残差上。
-        tangent_residual = residual - directions * (residual * directions).sum(axis=1, keepdims=True)
-        gradient += weight * np.einsum("si,sij->j", tangent_residual / lengths, segment_jacobians)
-    return 0.5 * weight * (residual**2).sum()
-
-
-def _pinch_targets(points, fingertips, config: HandRetargetingConfig):
-    """将人手间距映射到机器人指尖向量，返回 10 个指间和 5 个掌到指尖的目标及权重。"""
-    target_vectors = TIP_VECTORS @ fingertips
-    human_vectors = TIP_VECTORS[:10] @ points[FINGER_CHAINS[:, -1]]
-    gaps = np.linalg.norm(human_vectors, axis=1)
-    full = config.pinch_full_m
-    start = config.pinch_start_m
-    gains = _smoothstep((start - gaps) / (start - full))
-    thumb_gaps = gaps[:4]
-    thumb_gains = gains[:4] * thumb_competition(thumb_gaps)
-    pair_gains = np.minimum(gains[4:], np.minimum(thumb_gains[PAIR_I[4:] - 1], thumb_gains[PAIR_J[4:] - 1]))
-    target_thumb_vectors = target_vectors[:4]
-    projected_gaps = np.linalg.norm(target_thumb_vectors, axis=1)
-    shrink = np.minimum(1.0, np.maximum(thumb_gaps, full) / np.maximum(projected_gaps, 1e-9))
-    target_thumb_vectors *= (1.0 + thumb_gains * (shrink - 1.0))[:, None]
-    target_vectors[4:10] += pair_gains[:, None] * (human_vectors[4:] - target_vectors[4:10])
-    # 保持原 dex-retargeting 0.4.6 的目标精度和 15 行归一化，掌到指尖权重为 15。
-    target_vectors = target_vectors.astype(np.float32)
-    weights = np.concatenate((1 + 15 * thumb_gains, 1 + 5 * pair_gains, np.full(5, 15.0))) * (2 / 15)
-    return target_vectors, weights
+    vectors: np.ndarray
+    reference: np.ndarray
+    qpos: np.ndarray
 
 
 class HandRetargeter:
     def __init__(self, config: HandRetargetingConfig, hand_config: HandConfig):
         config.validate()
         self.config = config
-        self._direction_weight = config.direction_scale_m**2 / config.huber_delta_m
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
-        self.calibration: HandCalibration | None = None
+        robot_model.validate_joint_limits("XHand retargeting limits", self.limits.T, robot_model.XHAND_RATED_LIMITS)
+        robot = RobotWrapper(str(robot_model.XHAND_RIGHT_URDF_PATH))
+        self.fk = HandFK(robot.model)
+        self.fingers = FingerCollisions(self.fk)
+        joints = [robot.model.getFrameId(name) for name in robot_model.XHAND_SDK_JOINT_NAMES]
+        zero = self.fk.forward(robot.q0, [*joints, *self.fk.fingertip_frame_ids])[:, :3, 3]
+        self.geometry = geometry.XHandGeometry(zero[: len(joints)], zero[len(joints) :], self.limits)
+        tips = geometry.TIP_INDICES
+        self.vector = VectorOptimizer(
+            robot,
+            target_joint_names=robot.dof_joint_names,
+            target_origin_link_names=["right_hand_link"] * len(tips),
+            target_task_link_names=list(robot_model.XHAND_FINGERTIP_LINK_NAMES),
+            target_link_human_indices=np.stack((np.zeros_like(tips), tips)),
+            huber_delta=config.huber_delta_m,
+            norm_delta=config.normal_delta,
+            scaling=config.scaling_factor,
+        )
+        self.vector.set_joint_limit(self.limits[self.fk.sdk_to_urdf], epsilon=0)
+        # NLopt 持有引用 VECTOR 的回调。用独立实例执行求解，避免 VECTOR 经自身 opt 形成循环引用。
+        self.opt = nlopt.opt(self.vector.opt)
+        self.opt.set_maxeval(config.max_evaluations)
+        self.opt.set_maxtime(config.max_solve_time_s)
+        self.midpoint = self.limits.mean(axis=1).astype(np.float32)
+        self.relative: RelativeAnchor | None = None
         self.clear()
-        self.fk = HandFK()
-        self.geometry = HandGeometry(self.fk, self.limits)
-        # 关闭方向项时每次优化只计算五个指尖的位姿与雅可比。
-        self._frame_ids = self.geometry.frame_ids if self._direction_weight else self.fk.fingertip_frame_ids
-        self.optimizer = nlopt.opt(nlopt.LD_SLSQP, robot_model.HAND_DOF)
-        self.optimizer.set_maxeval(config.max_evaluations)
-        self.optimizer.set_maxtime(config.max_solve_time_s)
-        self.optimizer.set_ftol_abs(1e-7)
 
-    def calibrate(self, samples: Sequence[PalmLandmarks]) -> None:
-        """用同一连接内的有效掌系样本估计骨长和掌宽，失稳时保留原标定。"""
-        if len(samples) < self.config.calibration_samples:
-            raise ValueError(f"hand calibration requires {self.config.calibration_samples} frames")
-        lengths = np.array([p.lengths[:, 1:] for p in samples])
-        widths = np.array([p.palm_width for p in samples])
-        bones, width = np.median(lengths, axis=0), np.median(widths)
-        bone_mad = np.median(np.abs(lengths - bones), axis=0) / bones
-        width_mad = np.median(np.abs(widths - width)) / width
-        if max(bone_mad.max(), width_mad) > self.config.calibration_max_relative_mad:
-            raise ValueError("hand calibration bone lengths are unstable")
-        self.calibration = HandCalibration(bones, float(width))
-        self.clear()
+    def recording_parameters(self) -> dict:
+        path = robot_model.XHAND_RIGHT_URDF_PATH
+        return {
+            "name": "DexRoam XHand VECTOR",
+            "dexroam_commit": DEXROAM_COMMIT,
+            "dex_retargeting_version": version("dex-retargeting"),
+            "urdf": path.name,
+            "urdf_sha256": sha256(path.read_bytes()).hexdigest(),
+            "tip_indices": geometry.TIP_INDICES.tolist(),
+            "input_scale": DEXROAM_SCALE,
+            "pinch_flexion_rad": float(geometry.PINCH_FLEXION_RAD),
+            "pinch_reach_m": self.geometry.pinch_reach.tolist(),
+            "pinch_full_m": geometry.PINCH_FULL_M,
+            "pinch_release_m": geometry.PINCH_RELEASE_M,
+            "pinch_min_m": geometry.PINCH_MIN_M,
+            "pinch_softness_m": geometry.PINCH_SOFTNESS_M,
+            "opposition_axis": geometry.OPPOSITION.tolist(),
+            "ftol_abs": self.opt.get_ftol_abs(),
+            "relative_normal_delta": 0.0,
+            "hpp_fcl_version": version("hpp-fcl"),
+            "nlopt_version": nlopt.__version__,
+            "pinocchio_version": pin.__version__,
+            "torch_version": str(torch.__version__),
+        }
 
     def clear(self) -> None:
-        """更换标定或放弃锚点时，同时丢弃关节参考和滤波历史。"""
         self.reference: tuple[np.ndarray, int] | None = None
-        self._filter_state: LandmarkFilterState | None = None
+        self.previous: HandEstimate | None = None
+        if self.relative is not None:
+            self.relative = None
+            self.opt.set_lower_bounds(self.limits[self.fk.sdk_to_urdf, 0])
+            self.vector.norm_delta = self.config.normal_delta
 
-    def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int) -> None:
+    def reset(
+        self, initial_qpos: np.ndarray, *, timestamp_ns: int, anchor: tuple[int, np.ndarray] | None = None
+    ) -> None:
+        """普通示教跟随绝对手形。相对接管传入当前关键点包序号及其映射向量。"""
         if timestamp_ns <= 0:
             raise ValueError("hand reset timestamp must be positive")
+        self.clear()
         qpos = robot_model.hand_reference_from_feedback(initial_qpos, *self.limits.T)
+        if anchor is not None:
+            if self.fingers.intersects(qpos):
+                raise HandTargetRejected("XHand fingers intersect at takeover")
+            sequence_id, vectors = anchor
+            # 食指外展最多收回至中立位。已内收时允许原位接管和向外退回。
+            lower = self.limits[:, 0].copy()
+            lower[3] = max(lower[3], min(qpos[3], 0.0))
+            self.opt.set_lower_bounds(lower[self.fk.sdk_to_urdf])
+            self.vector.norm_delta = 0.0
+            # VECTOR 内部乘 scaling_factor。抵消它对实测起点的缩放，只缩放后续位移。
+            reference = self.fk.fingertips(qpos) / self.config.scaling_factor
+            self.relative = RelativeAnchor(vectors, reference, qpos)
+            self.previous = HandEstimate(sequence_id, qpos, qpos, qpos)
         self.reference = qpos, int(timestamp_ns)
-        self._filter_state = None
+
+    def target_vectors(self, landmarks: np.ndarray) -> np.ndarray:
+        return self.geometry.vectors(landmarks)
+
+    def _solve(self, ref: np.ndarray, seed: np.ndarray) -> np.ndarray:
+        """按 DexRoam 的 Pinocchio 顺序求解。高层 retarget 会在 RuntimeError 时返回上一解。"""
+        seed = seed[self.fk.sdk_to_urdf]
+        try:
+            objective = self.vector.get_objective_function(ref.astype(np.float32), np.empty(0), seed.astype(np.float32))
+            self.opt.set_min_objective(objective)
+            solution = self.opt.optimize(seed)
+        except (nlopt.RoundoffLimited, nlopt.ForcedStop, RuntimeError) as exc:
+            raise HandTargetRejected(f"XHand SLSQP failed: {exc}") from exc
+        status = self.opt.last_optimize_result()
+        if not nlopt.SUCCESS <= status <= nlopt.XTOL_REACHED or not isfinite(self.opt.last_optimum_value()):
+            raise HandTargetRejected(f"XHand SLSQP did not converge (status {status})")
+        return np.asarray(solution, dtype=np.float32)[self.fk.sdk_indices]
+
+    def estimate(self, landmarks: np.ndarray, sequence_id: int) -> HandEstimate:
+        """计算候选手形。腕包单独更新时不重复滤波，未提交的估计不推进历史。"""
+        previous = self.previous
+        if previous is not None:
+            if sequence_id < previous.sequence_id:
+                raise HandTargetRejected("hand landmark sequence moved backwards")
+            if sequence_id == previous.sequence_id:
+                return previous
+        vectors = self.target_vectors(landmarks)
+        anchor = self.relative
+        if anchor is None:
+            ref = vectors / DEXROAM_SCALE
+            seed = self.midpoint if previous is None else previous.raw_qpos
+            seed = np.clip(seed, *self.limits.T)
+        else:
+            ref = anchor.reference + (vectors - anchor.vectors) / DEXROAM_SCALE
+            seed = anchor.qpos
+        solution = self._solve(ref, seed)
+        # 沿用 DexRoam 的 EMA。限位舍入和设备限速都不写回滤波历史。
+        filtered = solution.astype(np.float64)
+        if previous is not None:
+            last = previous.filtered_qpos
+            filtered = last + self.config.low_pass_alpha * (filtered - last)
+        lo, hi = self.limits.T
+        robot_model.validate_hand_target(filtered, lo - SOLUTION_ROUNDOFF_RAD, hi + SOLUTION_ROUNDOFF_RAD)
+        return HandEstimate(sequence_id, solution, filtered, np.clip(filtered, lo, hi))
 
     def propose_target(
-        self, landmarks: np.ndarray, *, timestamp_ns: int, anchor: HandAnchor | None = None, landmarks_ns: int
-    ) -> tuple[np.ndarray | None, str | None, LandmarkFilterState | None]:
-        reference = self.reference
-        if reference is None:
+        self, landmarks: np.ndarray, sequence_id: int, *, timestamp_ns: int, period_s: float
+    ) -> tuple[np.ndarray, HandEstimate]:
+        if self.reference is None:
             raise RuntimeError("hand retargeting requires a reset pose")
-        q_prev, reference_ns = reference
+        q_prev, reference_ns = self.reference
         if timestamp_ns < reference_ns:
             raise ValueError("hand computation time moved backwards")
-        dt_s = (timestamp_ns - reference_ns) * 1e-9
-        return self._solve(landmarks, q_prev, dt_s, anchor=anchor, landmarks_ns=landmarks_ns)
+        estimate = self.estimate(landmarks, sequence_id)
+        # 首拍从实测或保持目标起算，后续以 SDK 确认的目标为准。丢帧不积攒速度预算。
+        step = self.config.max_joint_speed_rad_s * min(period_s, (timestamp_ns - reference_ns) * 1e-9)
+        target = np.clip(estimate.qpos, q_prev - step, q_prev + step)
+        if self.relative is not None:
+            target = self.fingers.limit_step(q_prev, target, min(self.limits[3, 1], q_prev[3] + step))
+        return target, estimate
 
-    def anchor_step(self, landmarks, previous, period_s, *, landmarks_ns: int):
-        """在保持期间细化人手估计；估计帧成功后提交滤波状态。"""
-        q, _, state = self._solve(landmarks, previous, period_s, landmarks_ns=landmarks_ns)
-        if state is not None:
-            self._filter_state = state
-        return q
-
-    def _solve(self, landmarks, q_prev, dt_s, *, anchor=None, landmarks_ns):
-        calibration = self.calibration
-        if calibration is None:
-            raise RuntimeError("hand retargeting requires calibration")
-        state = None
-        if dt_s == 0:
-            return q_prev.copy(), None, None
-        tau = self.config.smoothing_tau_s
-        alpha = 1.0 if tau == 0 else -expm1(-dt_s / tau)
-        try:
-            palm = PalmLandmarks(landmarks)
-            raw_points = palm.points
-            calibration.check_lengths(palm, self.config.bone_length_tolerance)
-            if self.config.landmark_filter == "one_euro":
-                palm, state = filter_landmarks(
-                    palm, calibration, self.config, self._filter_state, timestamp_ns=landmarks_ns
-                )
-            if anchor is not None and np.allclose(raw_points, anchor.palm_points, atol=1e-9, rtol=0):
-                # 同一掌系手形复用已求得的绝对锚点，回程仍遵守平滑和速度界。
-                step = self.config.max_joint_speed_rad_s * dt_s
-                delta = np.clip(alpha * (anchor.human_qpos - q_prev), -step, step)
-                return np.clip(q_prev + delta, *self.limits.T), None, state
-            requested_q = robot_model.validate_hand_qpos(
-                calibration.project_qpos(palm.directions[:, 1:], self.geometry)
-            )
-            solution = self._optimize(palm.points, requested_q, q_prev, dt_s, alpha)
-            return solution, None, state
-        except (nlopt.RoundoffLimited, HandGeometryRejected, robot_model.HandTargetRejected) as exc:
-            return None, str(exc) or type(exc).__name__, None
-
-    def _optimize(self, points, requested_q, q_prev, dt_s, alpha) -> np.ndarray:
-        """用上次提交或误差更小的几何种子启动 SLSQP，返回速度受限的平滑解。"""
-        if q_prev is None:
-            q_prev = np.clip(requested_q, *self.limits.T)
-        objective = self._objective(points, requested_q, q_prev, dt_s)
-        # 在滤波前放宽速度界，使滤波后的目标仍可达到配置的最大关节速度。
-        step = self.config.max_joint_speed_rad_s * dt_s / alpha
-        lower = np.maximum(self.limits[:, 0], q_prev - step)
-        upper = np.minimum(self.limits[:, 1], q_prev + step)
-        initial_q = q_prev
-        if self.config.use_geometry_seed:
-            geometry_seed = np.clip(requested_q, lower, upper)
-            no_gradient = np.empty(0)
-            if not np.array_equal(q_prev, geometry_seed) and (
-                objective(q_prev, no_gradient) > objective(geometry_seed, no_gradient)
-            ):
-                initial_q = geometry_seed
-        self.optimizer.set_lower_bounds(lower)
-        self.optimizer.set_upper_bounds(upper)
-        self.optimizer.set_min_objective(objective)
-        solution = self.optimizer.optimize(initial_q.copy())
-        if not np.isfinite(self.optimizer.last_optimum_value()):
-            raise ValueError("hand solver objective is non-finite")
-        solution = robot_model.validate_hand_target(solution, lower, upper)
-        if alpha != 1.0:
-            solution = q_prev + alpha * (solution - q_prev)
-        return solution
-
-    def commit(self, qpos: np.ndarray, *, timestamp_ns: int, filter_state: LandmarkFilterState | None = None) -> None:
-        # 控制线程在发送正常返回后更新最后提交参考；拒绝的目标不推进滤波状态。
+    def commit(self, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None) -> None:
         if self.reference is None or timestamp_ns < self.reference[1]:
             raise ValueError("committed hand time moved backwards or reset is missing")
-        if filter_state is not None:
-            self._filter_state = filter_state
+        # 拒解后重发只推进设备参考，沿用上次完整提交的优化和滤波状态。
         self.reference = qpos.copy(), int(timestamp_ns)
-
-    def _objective(
-        self, points: np.ndarray, requested_q: np.ndarray, q_prev: np.ndarray, dt_s: float
-    ) -> Callable[[np.ndarray, np.ndarray], float]:
-        # NLopt 持有回调。只捕获 FK 和目标数据，避免回调反向持有求解器。
-        fk, frame_ids, direction_weight = self.fk, self._frame_ids, self._direction_weight
-        positions, _ = fk.positions(requested_q, frame_ids)
-        fingers = positions.reshape(5, -1, 3)
-        target_directions = _segment_directions(fingers)[0] if direction_weight else None
-        target_vectors, weights = _pinch_targets(points, fingers[:, -1], self.config)
-        delta = self.config.huber_delta_m
-        damping = self.config.damping_s / dt_s
-
-        def objective(candidate: np.ndarray, gradient: np.ndarray) -> float:
-            points, jacobians = fk.positions(candidate, frame_ids, with_jacobians=gradient.size > 0)
-            fingers = points.reshape(5, -1, 3)
-            residual = TIP_VECTORS @ fingers[:, -1] - target_vectors
-            lengths = np.linalg.norm(residual, axis=1)
-            # 对向量范数使用 Smooth L1。导数在零残差时自然为零。
-            quadratic = np.minimum(lengths, delta)
-            value = np.dot(weights, quadratic * (lengths - 0.5 * quadratic)) / delta
-            difference = candidate - q_prev
-            value += 0.5 * damping * np.dot(difference, difference)
-            if jacobians is not None:
-                jacobians = jacobians.reshape(5, -1, 3, robot_model.HAND_DOF)
-                tip_grad = TIP_VECTORS.T @ (residual * (weights / np.maximum(lengths, delta))[:, None])
-                gradient[:] = np.einsum("ij,ijk->k", tip_grad, jacobians[:, -1]) + damping * difference
-            if target_directions is not None:
-                value += _direction_loss(fingers, jacobians, target_directions, direction_weight, gradient)
-            return value
-
-        return objective
+        if estimate is not None:
+            self.previous = estimate

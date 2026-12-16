@@ -9,6 +9,7 @@ from dexmani_real.configs.calibration_io import load_vr_transform, resolve_table
 from dexmani_real.configs.deploy import DEFAULT_MAX_DURATION_S, DEFAULT_NUM_EPISODES, resolve_budget
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKSolver
+from dexmani_real.deploy.dagger import ANCHOR_STABILITY_M, ANCHOR_STABLE_INTERVALS
 from dexmani_real.deploy.inputs import PolicyInputs
 from dexmani_real.deploy.model_interface import PolicyWorker
 from dexmani_real.deploy.preflight import VisionSetup, prepare_vision, resolve_deployment_config
@@ -140,7 +141,7 @@ class PolicySession(ExperimentSession):
 
         self.recording_dir = self.output_dir if self.record_raw else None
         if self.output_dir is not None:
-            # 实际相机、手形标定在设备启动后才可用。
+            # 实际相机参数在设备启动后才可用。
             self.effective_parameters = {
                 **parameters,
                 **self.recording_parameters(info.action_mode),
@@ -227,12 +228,18 @@ class PolicySession(ExperimentSession):
         used = {key: value for key, value in asdict(self.runtime.execution).items() if value is not None}
         if not self.inputs.needs.hoi:
             used.pop("hoi_max_age_s")
-        return {
+        parameters = {
             "policy": {key: value for key, value in vars(info).items() if key != "data_processing"},
             "execution": used,
             "seed": self.model_options["seed"],
             "device": self.model_options["device"],
         }
+        if self.dagger_vr_transform is not None:
+            parameters["dagger_hand_anchor"] = {
+                "max_tip_displacement_m": ANCHOR_STABILITY_M,
+                "stable_intervals": ANCHOR_STABLE_INTERVALS,
+            }
+        return parameters
 
     def print_experiment(self, parameters):
         policy, execution = parameters["policy"], parameters["execution"]
