@@ -2,11 +2,10 @@
 
 import argparse
 from pathlib import Path
-from pprint import pprint
 
-from dexmani_real.config.calibration_data import VR_TRANSFORM_PATH
-from dexmani_real.config.real import load_config
-from dexmani_real.config.teleop import DEFAULT_TASK_NAME
+from dexmani_real.configs.real import load_config, print_config
+from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
+from dexmani_real.paths import VR_TRANSFORM_PATH
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -24,16 +23,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         runtime = load_config(options.pop("config"))
         if options.pop("print_config"):
-            pprint({"runtime": runtime, "collection": {"enabled": options.pop("record"), **options}}, sort_dicts=False)
+            sections = ("teleop", "vr", "arm", "hand", "motion", "environment", "hand_retargeting")
+            print_config(runtime, options, sections + (("camera",) if options["record"] else ()))
             return 0
 
-        from dexmani_real.experiments.collect import TeleopSession
+        from dexmani_real.teleop.collect import TeleopSession
 
         session = TeleopSession(runtime, **options)
     except (OSError, SyntaxError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 
-    from dexmani_real.experiments.lifecycle import run_session_cli
+    from dexmani_real.runtime.lifecycle import run_session_cli
 
     return run_session_cli(session.run)
 

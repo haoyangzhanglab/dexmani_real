@@ -5,11 +5,13 @@ from pathlib import Path
 
 import numpy as np
 
-from dexmani_real import ASSET_DIR
+from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.robot_model import ARM_DOF
-from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
+from dexmani_real.geometry.sampling import template_digest, transform_point_segments, validate_point_segments
+from dexmani_real.paths import ASSET_DIR
+from dexmani_real.perception.pointcloud import scene_metadata
 
 HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
@@ -39,7 +41,7 @@ def load_hand_template(fk: HandFK, num_points: int):
     frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
     if max(frames) >= fk.model.nframes:
         raise ValueError(f"Hand template names a link missing from the FK model: {path}")
-    return points, offsets, frames
+    return points, offsets, frames, template_digest(points, names, offsets)
 
 
 class RobotFeatures:
@@ -60,8 +62,19 @@ class RobotFeatures:
             self.tip_count = len(tips)
             self.frame_ids = tips
             if "hand_pointcloud" in fields:
-                self.points, self.offsets, links = load_hand_template(self.hand_fk, hand_num_points)
+                self.points, self.offsets, links, self.hand_digest = load_hand_template(self.hand_fk, hand_num_points)
                 self.frame_ids += links
+
+    def pointcloud_metadata(self, scene, table_plane) -> dict[str, dict]:
+        """导出和部署都从实际加载的模板与场景配置生成特征说明。"""
+        metadata = {}
+        if "point_cloud" in self.fields:
+            metadata["point_cloud"] = scene_metadata(scene, table_plane)
+        if "hand_pointcloud" in self.fields:
+            metadata["hand_pointcloud"] = {"num_points": len(self.points), "template_sha256": self.hand_digest}
+        if "object_pointcloud" in self.fields:
+            metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS}
+        return metadata
 
     def actions(self, targets: np.ndarray) -> dict[str, np.ndarray]:
         """将完整提交的臂手关节目标转换为绝对动作。实测状态不参与动作 FK。"""

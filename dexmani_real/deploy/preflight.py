@@ -1,0 +1,139 @@
+"""模型加载后解析有效真机配置，在设备连接前校验。"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+from dexmani_real.configs.deploy import ExecutionConfig
+from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.deploy.vision import HOITrackingTask
+from dexmani_real.devices.commands import COMMAND_LEASE_NS
+from dexmani_real.geometry.pose import EEF_POSE_DIM
+from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
+from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.perception.hoi import load_hoi_task, template_metadata
+
+if TYPE_CHECKING:
+    from dexmani_policy.deployment import PolicyInfo
+
+    from dexmani_real.configs.real import RealConfig
+    from dexmani_real.deploy.inputs import PolicyInputs
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> ExecutionConfig:
+    mode, future = execution.mode, info.future_steps
+    if mode not in {"sync", "async", "rtc"}:
+        raise ValueError("execution.mode must be sync, async or rtc")
+    prefetch, cap = execution.prefetch_steps, execution.rtc_guidance_cap
+    if mode == "rtc":
+        if not info.supports_rtc:
+            raise NotImplementedError("Policy does not support RTC")
+        prefetch = 1 if prefetch is None else prefetch
+        cap = 10.0 if cap is None else cap
+        if type(cap) not in (int, float) or not 0 <= cap < math.inf:
+            raise ValueError("rtc_guidance_cap requires a finite nonnegative value")
+    elif cap is not None:
+        raise ValueError("execution.rtc_guidance_cap is only used in rtc mode")
+
+    dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
+    if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
+        raise ValueError(f"execution.control_dt_s must be finite and at least 1 ns, got {dt!r}")
+    # 同步模式在末步后的下一拍请求新预测，再下一拍才能提交首个动作。
+    periods = 2 if mode == "sync" else 1
+    if periods * round(dt * 1e9) >= COMMAND_LEASE_NS:
+        raise ValueError(f"{mode} requires {periods} × control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
+    steps = info.n_action_steps if execution.action_steps is None else execution.action_steps
+    if type(steps) is not int or not 1 <= steps <= future:
+        raise ValueError(f"execution.action_steps must be an integer in [1, {future}], got {steps!r}")
+    if mode == "sync":
+        if prefetch is not None:
+            raise ValueError("sync does not use execution.prefetch_steps")
+    else:
+        if future < 3:
+            raise ValueError(f"{mode} requires future_steps >= 3 for prediction, execution and handoff")
+        # 预取后至少留出一步动作和一拍交接，超出范围时不替实验者改值。
+        maximum = min(steps, future - 2)
+        if type(prefetch) is not int or not 1 <= prefetch <= maximum:
+            raise ValueError(f"{mode} requires execution.prefetch_steps in [1, {maximum}], got {prefetch!r}")
+    return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
+
+
+def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConfig:
+    control_dim = {"joint": ARM_DOF + HAND_DOF, "eef": EEF_POSE_DIM + HAND_DOF}.get(info.action_mode)
+    if control_dim is None:
+        raise ValueError(f"Real deployment does not support action_mode={info.action_mode!r}; use joint or eef")
+    if info.control_action_dim != control_dim:
+        raise ValueError(f"Real {info.action_mode} deployment requires control_action_dim={control_dim}")
+    execution = _resolve_execution(info, runtime.execution)
+    if not runtime.hand.enabled:
+        raise ValueError("Dexterous policy deployment requires hand.enabled=true")
+    fields = info.observation_fields
+    if "object_pointcloud" in fields:
+        if "point_cloud" in fields:
+            raise ValueError("HOI 与 point_cloud 不支持混合输入")
+        positive_seconds("hoi_max_age_s", execution.hoi_max_age_s)
+    elif "point_cloud" in fields:
+        cloud = (info.data_processing or {}).get("point_cloud")
+        if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
+            raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
+        runtime.pointcloud.validate()
+    runtime.validate_robot(hand_target_hz=1.0 / cast(float, execution.control_dt_s))
+    return replace(runtime, execution=execution)
+
+
+@dataclass(frozen=True)
+class VisionSetup:
+    """设备启动与实验归档共用同一份预检结果。"""
+
+    table_plane: tuple[float, float, float, float] | None
+    hoi: HOITrackingTask | None
+    processing: dict
+
+
+def prepare_vision(inputs: PolicyInputs, runtime: RealConfig, task_dir: str | Path | None) -> VisionSetup:
+    """只加载模型所需的标定与模板，先核对训练点序，再检查跟踪后端。"""
+    plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
+    processing = inputs.features.pointcloud_metadata(runtime.pointcloud, plane)
+    hoi = None
+    if inputs.needs.hoi:
+        if task_dir is None:
+            raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
+        from cordvip_geometry import TrackingConfig
+
+        directory = Path(task_dir).expanduser().resolve()
+        template, meshes, prompts = load_hoi_task(directory)
+        hoi = HOITrackingTask(directory, template, meshes, prompts, runtime.hoi_tracking or TrackingConfig())
+        processing["object_pointcloud"].update(
+            **template_metadata(template),
+            tracking_config=asdict(hoi.config),
+            hold_max_age_s=runtime.execution.hoi_max_age_s,
+            repair_gaps=False,
+        )
+    _check_processing(inputs.info.data_processing or {}, processing)
+    if hoi is not None:
+        from cordvip_geometry.tracking import check_tracking_resources
+
+        check_tracking_resources(PROJECT_DIR, hoi.config, hoi.prompts)
+    return VisionSetup(plane, hoi, processing)
+
+
+def _check_processing(training: dict, actual: dict) -> None:
+    """物体模板必须一致。其余差异提示字段，完整参数随实验归档。"""
+    for name, live in actual.items():
+        expected = training.get(name, {})
+        if not isinstance(expected, dict):
+            raise TypeError(f"invalid data_processing.{name}")
+        changed = [key for key, value in live.items() if value != expected.get(key)]
+        if name == "object_pointcloud":
+            for key in ("template_sha256", "object_names", "num_points"):
+                if key in changed:
+                    raise ValueError(f"object_pointcloud.{key} 缺失或与训练模板不符，请核对检查点和 --task-dir")
+        if changed:
+            detail = "。训练启用了离线回补，现场只使用当前及历史观测" if expected.get("repair_gaps") else ""
+            logger.warning("%s 训练与现场处理参数不同，请核对 %s%s", name, ", ".join(changed), detail)

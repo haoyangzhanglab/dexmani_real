@@ -1,12 +1,12 @@
-"""按连续段导出 Zarr。输入损坏时跳过整条 Raw，继续处理其余示教。"""
+"""按连续段导出 Zarr。拒收字段不合要求的 Raw，存储读写失败时终止导出。"""
 
 import argparse
 import os
 from collections.abc import Sequence
 from pathlib import Path
 
-from dexmani_real.config.real import load_config
-from dexmani_real.data.export import FIELD_PRESETS, export_zarr
+from dexmani_real.configs.real import load_config
+from dexmani_real.dataprocess.export_zarr import FIELD_PRESETS, export_zarr
 from dexmani_real.perception.features import FEATURE_FIELDS
 from dexmani_real.utils.log import configure_logging
 
@@ -39,7 +39,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     fields.add_argument(
         "--preset",
         choices=FIELD_PRESETS,
-        help="默认 dp3 关节策略。flowmatch 增加 RGB 和相机参数。all 要求全部字段，含 HOI 标注。",
+        help="默认 dp3。比较 DP3 和 FlowMatch 关节策略时共用一份 flowmatch 导出，含 RGB 和相机参数。all 还要求 HOI 标注和触觉。",
     )
     fields.add_argument(
         "--fields",
@@ -48,22 +48,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar="FIELD",
         help=f"自定义导出字段，可选 {', '.join(FEATURE_FIELDS)}。",
     )
-    add("--exclude", action="append", default=[], metavar="SOURCE_ID", help="按完整来源 ID 排除示教，可重复指定。")
-    args = parser.parse_args(argv)
-    if args.input_root is None and not args.sessions:
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--include",
+        action="append",
+        metavar="SOURCE_ID",
+        help="仅导出指定的完整来源 ID，可重复。任一来源不合格即中止。",
+    )
+    selection.add_argument(
+        "--exclude", action="append", default=[], metavar="SOURCE_ID", help="按完整来源 ID 排除示教，可重复指定。"
+    )
+    options = vars(parser.parse_args(argv))
+    root, sessions = options["input_root"], options["sessions"]
+    if root is None and not sessions:
         parser.error("需要基础示范目录或 --session NAME DIR")
     configure_logging()
-    output_path = args.output or default_output_path(args.input_root or Path(args.sessions[0][1]))
-    runtime = load_config(args.config)
-    export_zarr(
-        args.input_root,
-        output_path,
-        runtime,
-        fields=args.fields,
-        preset=args.preset,
-        exclude=args.exclude,
-        sessions=args.sessions,
-    )
+    output = options.pop("output") or default_output_path(root or Path(sessions[0][1]))
+    runtime = load_config(options.pop("config"))
+    export_zarr(output_path=output, runtime=runtime, **options)
     return 0
 
 

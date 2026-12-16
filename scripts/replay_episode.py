@@ -2,7 +2,7 @@
 
 import argparse
 
-from dexmani_real.config.real import load_config
+from dexmani_real.configs.real import load_config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -12,8 +12,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--segment", type=int, help="从 0 开始的连续段编号。多段时必填，段内每行都须有完整的臂手目标。")
     args = parser.parse_args(argv)
 
-    from dexmani_real.experiments.lifecycle import run_session_cli
-    from dexmani_real.experiments.replay import Replay
+    from dexmani_real.runtime.lifecycle import run_session_cli
+    from dexmani_real.teleop.replay import Replay
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()

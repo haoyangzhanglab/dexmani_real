@@ -12,12 +12,12 @@ SPAWN = get_context("spawn")
 
 
 def start_worker(process: BaseProcess) -> None:
-    """让 CLI 独自响应进程组 SIGTERM，子进程继续处理停机和断开请求。"""
+    """终端中断和退出信号由父进程处理，子进程继续服务停机与断开请求。"""
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        # Python 3.10 首次启动资源跟踪器时会解除 SIGTERM 屏蔽，须在设置继承掩码之前完成。
+        # Python 3.10 首次启动资源跟踪器会解除这两个信号的屏蔽。
         resource_tracker.ensure_running()
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous | {signal.SIGTERM})
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous | {signal.SIGINT, signal.SIGTERM})
         process.start()
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
@@ -34,66 +34,38 @@ def try_lock(lock, timeout_s: float = 0):
             lock.release()
 
 
-class SharedRing:
-    """Linux x86_64 上单写多读，以奇偶序列标记保护最新数据副本。"""
+class SharedSnapshot:
+    """Linux x86_64 单写多读三缓冲。写完后台帧再发布序号，读者只取最新快照。"""
 
-    def __init__(self, dtype: DTypeLike, capacity: int):
-        if type(capacity) is not int or capacity <= 0:
-            raise ValueError("ring capacity must be a positive integer")
+    SLOTS = 3
+
+    def __init__(self, dtype: DTypeLike):
         self.dtype: np.dtype = np.dtype(dtype)
-        self.capacity = capacity
-        self._last_snapshot: tuple[dict, int] | None = None
-        names = self.dtype.names
-        if names is None or self.dtype.hasobject:
+        if self.dtype.names is None or self.dtype.hasobject:
             raise ValueError("shared-memory payload requires fields without Python objects")
-        self.field_names = frozenset(names)
-        self.slot_dtype = np.dtype([("sequence", "<u8"), ("data", self.dtype)], align=True)
-        self.buffer = SPAWN.RawArray("b", capacity * self.slot_dtype.itemsize)
+        self.field_names = frozenset(self.dtype.names)
+        self.buffer = SPAWN.RawArray("b", self.SLOTS * self.dtype.itemsize)
         self._sequence = SPAWN.RawValue("Q", 0)
+        self._last_snapshot: tuple[dict, int] | None = None
 
     @property
     def latest_sequence(self) -> int:
         return self._sequence.value
 
-    @property
-    def slots(self):
-        # 各进程按需构造视图，避免 spawn 序列化 ndarray 时复制共享数据。
-        return np.frombuffer(self.buffer, dtype=self.slot_dtype, count=self.capacity)
-
     def write(self, **fields) -> int:
+        # 部分写入会混入上一次使用该槽时的值。
         if fields.keys() != self.field_names:
-            raise ValueError("ring fields do not match the payload dtype")
+            raise ValueError("incomplete or unknown shared snapshot fields")
         sequence = self.latest_sequence + 1
-        slot = self.slots[sequence % self.capacity]
-        slot["sequence"] = 2 * sequence - 1
-        payload = slot["data"]
+        payload = np.frombuffer(self.buffer, dtype=self.dtype)[sequence % self.SLOTS]
         for name, value in fields.items():
             payload[name] = value
-        slot["sequence"] = 2 * sequence
         self._sequence.value = sequence
         return sequence
 
-    def _copy_slot(self, sequence, names):
-        """仅复制所选字段。复制期间槽位被改写时丢弃整份结果。"""
-        slot = self.slots[sequence % self.capacity]
-        marker = 2 * sequence
-        if int(slot["sequence"]) != marker:
-            return None
-        payload = slot["data"]
-        data = {}
-        for name in names:
-            value = payload[name]
-            if isinstance(value, (np.ndarray, np.void)):
-                # 保留字段 dtype 的形状。私有 bytes 让缓存无法被改回可写。
-                value = np.ndarray(1, dtype=self.dtype[name], buffer=value.tobytes())[0]
-            data[name] = value
-        return data if int(slot["sequence"]) == marker else None
-
     def read(self, *, fields=None, minimum_sequence: int = 1) -> tuple[dict, int] | None:
-        """返回只读快照和来源序号。复制竞争时只允许回退到仍满足序号和字段要求的缓存。"""
+        """按需复制。发布与复制重叠时重读一次，只允许回退到字段和序号都符合要求的快照。"""
         names = self.field_names if fields is None else frozenset(fields)
-        if not names <= self.field_names:
-            raise ValueError(f"unknown ring fields: {sorted(names - self.field_names, key=repr)}")
         snapshot = self._last_snapshot
         if snapshot is not None and (snapshot[1] < minimum_sequence or not names <= snapshot[0].keys()):
             snapshot = None
@@ -103,7 +75,17 @@ class SharedRing:
                 return None
             if snapshot is not None and sequence == snapshot[1]:
                 break
-            if (data := self._copy_slot(sequence, names)) is not None:
+            # 在进程内建立视图，避免 spawn 序列化时复制共享区。
+            payload = np.frombuffer(self.buffer, dtype=self.dtype)[sequence % self.SLOTS]
+            data = {}
+            for name in names:
+                value = payload[name]
+                if isinstance(value, (np.ndarray, np.void)):
+                    # 独占的 bytes 保证发布下一帧后，历史与写盘队列仍能共享不可写的旧帧。
+                    value = np.frombuffer(value.tobytes(), self.dtype[name])[0]
+                data[name] = value
+            # 三个槽依次用于当前帧、新发布帧和下一次写入。跨两次发布才可能被覆盖。
+            if self.latest_sequence - sequence < self.SLOTS - 1:
                 self._last_snapshot = snapshot = (data, sequence)
                 break
         if snapshot is None:

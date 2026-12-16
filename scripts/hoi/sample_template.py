@@ -3,38 +3,7 @@
 import argparse
 from pathlib import Path
 
-import numpy as np
-
-from dexmani_real.config.perception import HOI_MAX_OBJECTS, HOI_MIN_POINTS_PER_OBJECT, HOI_NUM_POINTS
-from dexmani_real.geometry.sampling import sample_mesh_surfaces
-from dexmani_real.perception.hoi import load_hoi_task, task_objects, tracking_mesh_path
-from dexmani_real.utils.io import atomic_file
-
-
-def sample_template(task, *, overwrite=False):
-    task = Path(task).expanduser().resolve()
-    output = task / "hoi"
-    path = output / "template.npz"
-    if path.exists() and not overwrite:
-        load_hoi_task(task)
-        return output
-
-    names = [obj["name"] for obj in task_objects(task)]
-    if len(names) > HOI_MAX_OBJECTS:
-        raise ValueError(
-            f"{HOI_NUM_POINTS} 点、每物体至少 {HOI_MIN_POINTS_PER_OBJECT} 点，最多支持 {HOI_MAX_OBJECTS} 个物体"
-        )
-    from cordvip_geometry.mesh import load_mesh
-
-    meshes = [load_mesh(tracking_mesh_path(task, name)) for name in names]
-    points, offsets = sample_mesh_surfaces(
-        meshes, HOI_NUM_POINTS, minimum=HOI_MIN_POINTS_PER_OBJECT, seeds=[0] * len(meshes)
-    )
-    template = {"points_local": points, "object_names": np.asarray(names), "offsets": offsets}
-    output.mkdir(parents=True, exist_ok=True)
-    with atomic_file(path, "wb", overwrite=overwrite) as stream:
-        np.savez(stream, **template)
-    return output
+from dexmani_real.dataprocess.templates import sample_template
 
 
 def main(argv=None):

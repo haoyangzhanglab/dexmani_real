@@ -7,14 +7,14 @@ from math import ceil
 
 import numpy as np
 
-from dexmani_real.config.calibration import load_table_plane
+from dexmani_real.configs.calibration_io import load_table_plane
 from dexmani_real.control.collision import CollisionModel
+from dexmani_real.devices.arm.protocol import HOME_POSITION_TOLERANCE_RAD
+from dexmani_real.devices.commands import FeedbackUnavailable, HomeTimeout, OperationCancelled, RobotError
+from dexmani_real.devices.hand.feedback import OVERCURRENT_BOARD_CODE, OVERCURRENT_WARNING_CODE
+from dexmani_real.devices.hand.standstill import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
+from dexmani_real.devices.hand.xhand import XHandError
 from dexmani_real.geometry.robot_model import PositionLimitError, arm_reference_from_feedback
-from dexmani_real.robot.commands import FeedbackUnavailable, HomeTimeout, OperationCancelled, RobotError
-from dexmani_real.robot.xarm7.protocol import HOME_POSITION_TOLERANCE_RAD
-from dexmani_real.robot.xhand.driver import XHandError
-from dexmani_real.robot.xhand.feedback import OVERCURRENT_BOARD_CODE, OVERCURRENT_WARNING_CODE
-from dexmani_real.robot.xhand.standstill import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,7 @@ class HomePathRejected(ValueError):
 
 def _plan_home(cfg, q, v, hand_q, collision, check):
     """规划回零轨迹，并按位移上限沿同一曲线采样检查碰撞。"""
-    from dexmani_real.robot.xarm7.trajectory import calculate_home_trajectory, validate_extrema
+    from dexmani_real.devices.arm.trajectory import calculate_home_trajectory, validate_extrema
 
     check()
     max_speed = cfg.home_speed_rad_per_s

@@ -7,10 +7,10 @@ from typing import cast
 import numpy as np
 from scipy.optimize import least_squares
 
+from dexmani_real.devices.commands import CommandSubmission
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose
-from dexmani_real.robot.commands import CommandSubmission
 
 JOINT_SCALE = np.sqrt([4.0, 1.8, 1.2, 0.6, 0.6, 0.9, 0.35])
 POSITION_SCALE_M = 0.3
@@ -81,18 +81,14 @@ class IKSolver:
         if np.any(self.limits[:, 0] < lower - 1e-5) or np.any(self.limits[:, 1] > upper + 1e-5):
             raise ValueError("operational limits exceed model limits")
 
-    def measured_reference(self, qpos: np.ndarray) -> np.ndarray:
-        """有限但越限的实测终止本段；格式与数值错误继续传播。"""
-        try:
-            return robot_model.arm_reference_from_feedback(qpos, *self.limits.T)
-        except robot_model.PositionLimitError as exc:
-            raise IKReferenceError("measured arm outside operational limits") from exc
-
     def prepare_step(
         self, previous: IKReference | None, measured: np.ndarray, *, control_ns: int, period_s: float
     ) -> IKStep:
         """首拍在实测位置锚定。后续从上次提交计时，速度预算最多一个周期。"""
-        measured = self.measured_reference(measured)
+        try:
+            measured = robot_model.arm_reference_from_feedback(measured, *self.limits.T)
+        except robot_model.PositionLimitError as exc:
+            raise IKReferenceError("measured arm outside operational limits") from exc
         if previous is None:
             return IKStep(measured, measured, period_s)
         elapsed_s = (control_ns - previous.submitted_ns) * 1e-9

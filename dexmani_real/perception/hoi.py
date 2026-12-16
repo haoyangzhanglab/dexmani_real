@@ -4,19 +4,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real import PROJECT_DIR
-from dexmani_real.config.perception import HOI_NUM_POINTS, HOITrackingConfig
-from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
-
-if TYPE_CHECKING:
-    from cordvip_geometry import TrackingConfig
-
+from dexmani_real.configs.perception import HOI_NUM_POINTS
+from dexmani_real.geometry.sampling import template_digest, transform_point_segments, validate_point_segments
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
@@ -84,6 +77,14 @@ def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
     )
 
 
+def template_metadata(template) -> dict:
+    names = template["object_names"]
+    return {
+        "object_names": names.tolist(),
+        "template_sha256": template_digest(template["points_local"], names, template["offsets"]),
+    }
+
+
 def transform_task_points(template, poses_camera, base_from_camera):
     """将 [..., objects, 4, 4] 位姿变换为 [..., 1024, 3] 基座系点云。"""
     # 在线与离线采用相同位姿精度。
@@ -92,16 +93,3 @@ def transform_task_points(template, poses_camera, base_from_camera):
     if not np.isfinite(points).all():
         raise ValueError("HOI 变换产生非有限坐标")
     return points
-
-
-def resolve_tracking_config(config: HOITrackingConfig) -> TrackingConfig:
-    """包含后端默认阈值。已有标注比对无需检查权重或创建跟踪器。"""
-    from cordvip_geometry import TrackingConfig
-
-    return TrackingConfig(**asdict(config))
-
-
-def check_tracker_inputs(config: TrackingConfig, prompts: dict[str, str]) -> None:
-    from cordvip_geometry.tracking import check_tracking_resources
-
-    check_tracking_resources(PROJECT_DIR, config, prompts)

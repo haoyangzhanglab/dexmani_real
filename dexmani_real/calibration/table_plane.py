@@ -7,10 +7,12 @@ from pathlib import Path
 
 import numpy as np
 
+from dexmani_real.devices.camera import RealSenseCamera
 from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
 from dexmani_real.perception.pointcloud import filter_depth
 from dexmani_real.utils.io import write_json
 
+TABLE_CALIBRATION_FRAMES = 5
 INLIER_DISTANCE_M = 0.006
 MAX_TILT_DEG = 20.0
 MIN_INLIER_POINTS = 1000
@@ -21,11 +23,8 @@ MAX_POINTS_PER_FRAME = 30_000
 @dataclass(frozen=True)
 class TablePlaneFit:
     plane_abcd: tuple[float, float, float, float]
-    inlier_points: int
-    evaluated_points: int
     inlier_ratio: float
     rms_residual_m: float
-    max_abs_residual_m: float
     tilt_deg: float
 
 
@@ -90,19 +89,16 @@ def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
         inlier_count = int(np.count_nonzero(inlier))
         if inlier_count < MIN_INLIER_POINTS:
             raise ValueError("refined table plane lost required support")
-    if inlier_count / len(points) < MIN_INLIER_RATIO:
+    inlier_ratio = inlier_count / len(points)
+    if inlier_ratio < MIN_INLIER_RATIO:
         raise ValueError("final table plane has insufficient support")
-    inlier_residual = residual[inlier]
     tilt_deg = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
     if tilt_deg > MAX_TILT_DEG:
         raise ValueError("refined table plane exceeds maximum tilt")
     return TablePlaneFit(
         plane_abcd=(float(normal[0]), float(normal[1]), float(normal[2]), offset),
-        inlier_points=inlier_count,
-        evaluated_points=len(points),
-        inlier_ratio=inlier_count / len(points),
-        rms_residual_m=float(np.sqrt(np.mean(np.square(inlier_residual)))),
-        max_abs_residual_m=float(np.max(inlier_residual)),
+        inlier_ratio=inlier_ratio,
+        rms_residual_m=float(np.sqrt(np.mean(np.square(residual[inlier])))),
         tilt_deg=tilt_deg,
     )
 
@@ -135,3 +131,13 @@ def save_table_plane(path: str | Path, fit: TablePlaneFit) -> None:
         {"a": a, "b": b, "c": c, "d": d, "fit": stats, "calibrated_at_utc": datetime.now(timezone.utc).isoformat()},
         path,
     )
+
+
+def collect_table_plane(camera: RealSenseCamera, snapshot: CameraSnapshot, bounds: np.ndarray) -> TablePlaneFit:
+    """每个深度源帧只参与一次拟合，即使它与多张彩色图配对。"""
+    depth_frames: dict[int, np.ndarray] = {}
+    while len(depth_frames) < TABLE_CALIBRATION_FRAMES:
+        frame = camera.wait_for_frame()
+        assert frame.depth_frame_number is not None and frame.depth is not None
+        depth_frames.setdefault(frame.depth_frame_number, frame.depth)
+    return fit_table_from_depth(depth_frames.values(), snapshot, bounds)

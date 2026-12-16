@@ -7,10 +7,10 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from dexmani_real.config.sensor import CameraConfig
-from dexmani_real.config.xarm7 import ArmConfig
+from dexmani_real.configs.sensor import CameraConfig
+from dexmani_real.configs.xarm7 import ArmConfig
+from dexmani_real.devices.camera import CameraFrame
 from dexmani_real.geometry.camera import CameraIntrinsics
-from dexmani_real.sensors.realsense import CameraFrame
 from dexmani_real.utils.timing import sample_is_fresh
 
 ARUCO_DICT = cv2.aruco.DICT_7X7_50

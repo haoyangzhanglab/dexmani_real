@@ -5,7 +5,7 @@ from math import pi
 
 import numpy as np
 
-from dexmani_real import ASSET_DIR
+from dexmani_real.paths import ASSET_DIR
 
 ARM_DOF = 7
 HAND_DOF = 12

@@ -19,6 +19,13 @@ class DegenerateRotationError(ValueError):
     """有限的 rot6d 基向量无法确定旋转。"""
 
 
+def is_proper_rotation(rotation: np.ndarray, *, atol: float):
+    """逐个判断有限的 (..., 3, 3) 矩阵是否正交且行列式为 +1。"""
+    gram = rotation.swapaxes(-1, -2) @ rotation
+    orthogonal = (np.abs(gram - np.eye(3)) <= atol).all(axis=(-2, -1))
+    return orthogonal & (np.abs(np.linalg.det(rotation) - 1) <= atol)
+
+
 def validate_rigid_transform(value, *, label="transform"):
     matrix = np.asarray(value)
     if matrix.dtype.kind not in "fiu":
@@ -28,10 +35,7 @@ def validate_rigid_transform(value, *, label="transform"):
         raise ValueError(f"{label} must be a finite (4, 4) transform")
     if not np.allclose(matrix[3], (0, 0, 0, 1), atol=HOMOGENEOUS_ATOL, rtol=0):
         raise ValueError(f"{label} must have homogeneous final row")
-    rotation = matrix[:3, :3]
-    orthogonality_error = float(np.max(np.abs(rotation.T @ rotation - np.eye(3))))
-    determinant_error = abs(float(np.linalg.det(rotation)) - 1.0)
-    if orthogonality_error > ROTATION_ATOL or determinant_error > ROTATION_ATOL:
+    if not is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL):
         raise ValueError(f"{label} must have a proper SO(3) rotation")
     return matrix
 

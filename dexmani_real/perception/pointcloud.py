@@ -1,12 +1,11 @@
 """对齐 RGB-D 到 xArm 基座系的 float32[N,6] XYZRGB；无有效点时返回 (0,6)。"""
 
-from collections.abc import Collection
 from dataclasses import asdict
 from typing import Any
 
 import numpy as np
 
-from dexmani_real.config.perception import HOI_NUM_POINTS, HandCloudConfig, PointCloudConfig
+from dexmani_real.configs.perception import PointCloudConfig
 from dexmani_real.geometry.camera import CameraSnapshot, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 
@@ -156,23 +155,13 @@ class PointCloudProcessor:
         return np.column_stack((points[indices], colors[indices]))
 
 
-def pointcloud_metadata(
-    fields: Collection[str],
-    scene: PointCloudConfig,
-    hand: HandCloudConfig,
-    table_plane_abcd: tuple[float, float, float, float] | None,
-) -> dict[str, dict[str, Any]]:
-    """导出和部署共用的实际点云配置及固定滤波参数。"""
-    metadata: dict[str, dict[str, Any]] = {}
-    if "object_pointcloud" in fields:
-        metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS}
-    if "hand_pointcloud" in fields:
-        metadata["hand_pointcloud"] = {"num_points": hand.num_points}
-    if "point_cloud" not in fields:
-        return metadata
+def scene_metadata(
+    scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None
+) -> dict[str, Any]:
+    """记录场景点云实际使用的投影、裁剪、滤波和采样参数。"""
     config = asdict(scene)
     config["workspace"] = list(scene.workspace)
-    metadata["point_cloud"] = {
+    metadata: dict[str, Any] = {
         "xyz_unit": "m",
         "config": config,
         "depth_range_m": list(DEPTH_RANGE_M),
@@ -187,5 +176,5 @@ def pointcloud_metadata(
     if scene.remove_table:
         if table_plane_abcd is None:
             raise ValueError("remove_table requires a table plane")
-        metadata["point_cloud"]["table_plane_abcd"] = list(table_plane_abcd)
+        metadata["table_plane_abcd"] = list(table_plane_abcd)
     return metadata

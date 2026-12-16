@@ -37,7 +37,7 @@ include = ["dexmani_real*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"dexmani_real.config.calibration_data" = ["*.json"]
+"dexmani_real.configs" = ["calibration/*.json"]
 
 [tool.ruff]
 line-length = 120
