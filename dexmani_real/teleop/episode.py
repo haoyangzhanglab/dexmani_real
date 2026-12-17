@@ -56,7 +56,6 @@ class TeleopEpisode(Episode):
         super().__init__(session, epoch)
         self.channels = session.sensors.channels
         self.vr_epoch = self.channels.vr_connection_epoch.value
-        self.needs = obs.VR_RECORDING_NEEDS if session.recording_dir is not None else obs.VR_NEEDS
         self.tracking = VRMotionTracker(self.teleoperator)
         self.pause: TrackingPause | None = None
         self.last_command: RobotCommand | None = None
@@ -64,7 +63,6 @@ class TeleopEpisode(Episode):
 
     def run_control(self):
         """按控制频率采样，拍间继续处理停止和手部反馈中断。"""
-        logger.info("Teleop preparing")
         self.prepare()
         motion = self.motion
         next_control_ns = None
@@ -124,8 +122,8 @@ class TeleopEpisode(Episode):
                 self.send_hold(self.command_deadline(row.control_timestamp_ns))
                 return
         elif motion is None or (self.target_deadline.expires_ns is None and not motion.new_wrist):
-            if self.target_deadline.expires_ns is not None and self.recorder is not None:
-                self.recorder.mark_gap()
+            if self.target_deadline.expires_ns is not None:
+                self.mark_gap()
             return
         self.track(row)
 
@@ -133,8 +131,7 @@ class TeleopEpisode(Episode):
         """从新 VR 观测求解目标，计算结束后复核来源。只有完整的跟踪提交写入 Raw。"""
         hand_target = self.last_command.hand_qpos if self.last_command is not None else None
         target = self.teleoperator.get_action(row, control_ns=time.monotonic_ns(), hand_target=hand_target)
-        if self.recorder is not None:
-            self.recorder.check_error()
+        self.check_recording()
         if issue := self.observation_issue(row):
             raise FeedbackUnavailable(f"control_sources: {issue}")
         deadline = self.command_deadline(row.control_timestamp_ns)
@@ -162,7 +159,6 @@ class TeleopEpisode(Episode):
             self.pause = None
             logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
         elif previous_deadline is None:
-            logger.info("Teleop first target submitted")
             self.session.audio.play("begin")
 
     def send_hold(self, deadline_ns: int | None, *, brake: bool = False):
@@ -208,8 +204,8 @@ class TeleopEpisode(Episode):
         if now_ns >= planned_ns + self.teleoperator.period_ns:
             if self.pause is not None:
                 self.pause.stable_samples = 0
-            elif self.recorder is not None and not pending:
-                self.recorder.mark_gap()
+            elif not pending:
+                self.mark_gap()
         if self.target_deadline.expired(now_ns):
             self.stop("target_expired")
             return None
@@ -220,7 +216,7 @@ class TeleopEpisode(Episode):
                 self.send_hold(self.command_deadline(now_ns))
             return None
 
-        row = obs.read_observation(self.channels, self.robot, needs=self.needs)
+        row = obs.read_vr_observation(self.channels, self.robot)
         issue = self.observation_issue(row)
         # 读取快照期间可能已断线，更新腕部基准前复核连接。
         if not self.check_vr_connection():
@@ -234,8 +230,7 @@ class TeleopEpisode(Episode):
     def pause_tracking(self, *, hand_feedback_lost: bool):
         if self.pause is None:
             self.teleoperator.clear()
-            if self.recorder is not None:
-                self.recorder.mark_gap()
+            self.mark_gap()
             self.pause = TrackingPause()
         self.pause.stable_samples = 0
         if hand_feedback_lost:
@@ -245,7 +240,12 @@ class TeleopEpisode(Episode):
             self.pause.confirmed_ns = None
 
     def observation_issue(self, row: obs.Observation) -> str | None:
-        return obs.observation_issue(row, self.runtime, self.needs, vr_epoch=self.vr_epoch)
+        runtime = self.runtime
+        now = time.monotonic_ns()
+        issue = row.feedback_issue(runtime.arm, runtime.hand, now_ns=now)
+        if issue is None and self.channels.camera is not None:
+            issue = obs.camera_issue(row.camera, runtime.camera, now_ns=now)
+        return issue or obs.vr_issue(row, runtime, epoch=self.vr_epoch, now_ns=now)
 
     def check_vr_connection(self) -> bool:
         if self.channels.vr_connection_epoch.value == self.vr_epoch:
@@ -263,9 +263,7 @@ class TeleopEpisode(Episode):
     def initial_observation(self, after_ns, *, include_payloads):
         if self.preparation_interrupted():
             return None
-        row = obs.read_observation(
-            self.channels, self.robot, needs=self.needs, include_visual_payloads=include_payloads
-        )
+        row = obs.read_vr_observation(self.channels, self.robot, include_payloads=include_payloads)
         self.robot.service_feedback(row)
         if issue := self.observation_issue(row):
             issue = f"initial_observation_unavailable: {issue}"
@@ -287,8 +285,7 @@ class TeleopEpisode(Episode):
             self.stop("estop", reason="estop")
         if self.finished:
             return
-        if self.recorder is not None:
-            self.recorder.check_error()
+        self.check_recording()
 
         timeout = 0.0 if motion.stop_signal.is_set() else 0.005
         if next_control_ns is not None:

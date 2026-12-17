@@ -3,6 +3,7 @@
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from concurrent.futures import Future
 from dataclasses import asdict
 from typing import Any
 
@@ -13,7 +14,7 @@ from dexmani_real.devices.commands import FeedbackUnavailable, HomeTimeout, Oper
 from dexmani_real.devices.robot import Robot
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.runtime.episode import EndReason, Episode
-from dexmani_real.runtime.lifecycle import close_runtime
+from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout, close_runtime
 from dexmani_real.runtime.streams import SensorWorkers
 from dexmani_real.ui.keyboard import Keyboard
 from dexmani_real.utils.log import configure_logging
@@ -234,3 +235,19 @@ class ExperimentSession(ABC):
                 session.append((stage, exc))
                 seen.add(id(exc))
         return trial, session
+
+    def check_background_shutdown(self, devices_closed: bool, errors, *, model_close: Future | None = None) -> None:
+        """设备已关闭且录制完成或超时，才允许 CLI 放弃仍未退出的后台线程。"""
+        if not devices_closed:
+            return
+        pending = []
+        recorder = self.episode.recorder if self.episode is not None else None
+        if recorder is not None and recorder.writer.running:
+            # 每轮独占一次写盘。线程仍在运行时，只有等待超时才会产生收尾结果。
+            if recorder.completion is None:
+                return
+            pending.append("recording writer")
+        if model_close is not None and not model_close.done():
+            pending.append("policy model")
+        if pending:
+            raise BackgroundShutdownTimeout(f"still active: {', '.join(pending)}") from errors[0][1]

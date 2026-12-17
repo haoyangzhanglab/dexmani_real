@@ -49,7 +49,6 @@ class HandRetargeter:
         config.validate()
         self.config = config
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
-        robot_model.validate_joint_limits("XHand retargeting limits", self.limits.T, robot_model.XHAND_RATED_LIMITS)
         robot = RobotWrapper(str(robot_model.XHAND_RIGHT_URDF_PATH))
         self.fk = HandFK(robot.model)
         self.fingers = FingerCollisions(self.fk)
@@ -132,9 +131,6 @@ class HandRetargeter:
             self.previous = HandEstimate(sequence_id, qpos, qpos, qpos)
         self.reference = qpos, int(timestamp_ns)
 
-    def target_vectors(self, landmarks: np.ndarray) -> np.ndarray:
-        return self.geometry.vectors(landmarks)
-
     def _solve(self, ref: np.ndarray, seed: np.ndarray) -> np.ndarray:
         """按 DexRoam 的 Pinocchio 顺序求解。高层 retarget 会在 RuntimeError 时返回上一解。"""
         seed = seed[self.fk.sdk_to_urdf]
@@ -157,7 +153,7 @@ class HandRetargeter:
                 raise HandTargetRejected("hand landmark sequence moved backwards")
             if sequence_id == previous.sequence_id:
                 return previous
-        vectors = self.target_vectors(landmarks)
+        vectors = self.geometry.vectors(landmarks)
         anchor = self.relative
         if anchor is None:
             ref = vectors / DEXROAM_SCALE
@@ -196,6 +192,6 @@ class HandRetargeter:
         if self.reference is None or timestamp_ns < self.reference[1]:
             raise ValueError("committed hand time moved backwards or reset is missing")
         # 拒解后重发只推进设备参考，沿用上次完整提交的优化和滤波状态。
-        self.reference = qpos.copy(), int(timestamp_ns)
+        self.reference = qpos, timestamp_ns
         if estimate is not None:
             self.previous = estimate

@@ -11,7 +11,6 @@ from dexmani_real.control.homing import home_hand
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.paths import VR_TRANSFORM_PATH
-from dexmani_real.runtime.lifecycle import check_background_shutdown
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorChannels, SensorWorkers
 from dexmani_real.storage.schema import validate_task_label
@@ -110,7 +109,7 @@ class TeleopSession(ExperimentSession):
             self.play_recording_feedback(episode)
             self.episode = None
             if self.motion.accepts_operations:
-                logger.info("停止流程已完成；遥操作控制锚点已清空。检查上方结束原因及录制结果后按 B 开始新段。")
+                logger.info("B 新段 | H 回位 | 连按两次 Q 退出")
 
     def play_recording_feedback(self, episode: TeleopEpisode, *, failed=False):
         """仅在正常收尾后播放保存或丢弃提示。"""
@@ -160,7 +159,6 @@ class TeleopSession(ExperimentSession):
         if motion.estop_request or errors or (episode is not None and episode.errors):
             with motion.cleanup_stage(errors, "audio_feedback"):
                 audio.play("emergency")
-        recorder = episode.recorder if episode is not None else None
         try:
             devices_closed = self.close_session(errors)
         finally:
@@ -182,6 +180,6 @@ class TeleopSession(ExperimentSession):
                 level = logging.WARNING if stage == "audio_close" and isinstance(error, Exception) else logging.ERROR
                 logger.log(level, "teleop %s failed", stage, exc_info=error)
 
-        check_background_shutdown(devices_closed, recorder, errors)
+        self.check_background_shutdown(devices_closed, errors)
         failed = any(stage != "audio_close" or not isinstance(error, Exception) for stage, error in errors)
         return int(not motion.quit_requested or failed or motion.estop_request)

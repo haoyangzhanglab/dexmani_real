@@ -11,7 +11,7 @@ from dexmani_real.devices.commands import FeedbackUnavailable
 from dexmani_real.utils.timing import sample_is_fresh
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RobotState:
     """来自设备进程的臂手实测快照。保留各自的采样时间，禁用手部时 hand 为 None。"""
 

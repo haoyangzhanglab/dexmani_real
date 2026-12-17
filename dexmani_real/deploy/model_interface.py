@@ -1,9 +1,13 @@
 """加载、预热和整段推理共用一个模型线程。控制线程负责接收和取舍预测。"""
 
+from __future__ import annotations
+
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
+
+from dexmani_real.devices.commands import OperationCancelled
 
 if TYPE_CHECKING:
     import numpy as np
@@ -15,40 +19,57 @@ POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
 
-def wait_for_model(future: Future, stage: str, service: Callable[[], bool | None], timeout_s: float) -> bool:
-    """等待期间继续服务设备。退出时将未接收的任务留给会话收尾。"""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        # 完成之后再服务一次，避免模型加载期间收到的停止信号被下一阶段越过。
-        finished = future.done()
-        if service() is False:
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
-        if finished:
-            return True
-        wait((future,), timeout=min(0.005, remaining))
-
-
 class PolicyWorker:
+    """模型线程串行执行，控制线程独占任务的提交和回收。取消控制不会撤销在途计算。"""
+
     def __init__(self):
         self.warmed_up = False
-        self.model = None
+        self.model: PolicyRuntime | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
-        self._preparing: Future | None = None
+        self._task: Future | None = None
+        self.request: PredictionRequest | None = None  # 仅预测任务携带调度请求。
         self.close_future: Future | None = None
 
-    def finish_preparation(self, service=None, *, stage="policy preparation", timeout_s=POLICY_STARTUP_TIMEOUT_S):
-        """取消可能早于加载或试次准备结束。段间等待任务，关闭后只收取已完成的结果。"""
-        future = self._preparing
-        if future is None:
+    @property
+    def idle(self) -> bool:
+        return self._task is None
+
+    def _submit(self, work, request: PredictionRequest | None = None) -> None:
+        if not self.idle:
+            raise RuntimeError("previous policy task has not been collected")
+        self._task = self.executor.submit(work)
+        self.request = request
+
+    def _prepare(self, work, service, stage):
+        """加载和预热必须等到完成。取消时保留任务供段间或关闭时回收。"""
+        self._submit(work)
+        result = self.collect(service, stage=stage, timeout_s=POLICY_STARTUP_TIMEOUT_S)
+        if not self.idle:
+            raise OperationCancelled(f"{stage} cancelled")
+        return result
+
+    def collect(self, service=None, *, stage="policy preparation", timeout_s=MODEL_SHUTDOWN_TIMEOUT_S):
+        """默认不阻塞。准备和段间等待时持续服务设备，取消后留给关闭流程收回。"""
+        task = self._task
+        if task is None or (service is None and not task.done()):
             return None
-        ready = future.done() if service is None else wait_for_model(future, stage, service, timeout_s)
-        if not ready:
-            return None
-        self._preparing = None
-        return future.result()
+        if service is not None:
+            deadline = time.monotonic() + timeout_s
+            while True:
+                # 完成后再服务一次，避免越过计算期间收到的停止信号。
+                finished = task.done()
+                if service() is False:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self.request is not None:
+                        stage = "episode prediction"
+                    raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
+                if finished:
+                    break
+                wait((task,), timeout=min(0.005, remaining))
+        self._task = self.request = None
+        return task.result()
 
     def load(self, policy, *, service, **kwargs):
         def load_model():
@@ -61,15 +82,16 @@ class PolicyWorker:
                     raise ValueError(f"{field}: model requires {required} channels, Real supplies {available}")
             return self.model.info
 
-        self._preparing = self.executor.submit(load_model)
-        return self.finish_preparation(service, stage="policy model load")
+        return self._prepare(load_model, service, "policy model load")
 
-    def prepare_episode(self, inputs, row, *, execution, service):
+    def prepare_episode(self, inputs, row, *, service):
         """模型只预热一次。每轮从固定种子开始，轮内暂停和交还沿用随机序列。"""
 
         def prepare():
-            model = cast("PolicyRuntime", self.model)
+            model = self.model
+            assert model is not None
             if not self.warmed_up:
+                execution = inputs.runtime.execution
                 model.warmup(
                     inputs.stack_history((row,)),
                     rtc_delay=execution.prefetch_steps if execution.mode == "rtc" else 0,
@@ -78,16 +100,17 @@ class PolicyWorker:
                 self.warmed_up = True
             model.reset_episode()
 
-        self._preparing = self.executor.submit(prepare)
-        self.finish_preparation(service)
+        self._prepare(prepare, service, "policy preparation")
 
-    def predict(self, inputs, rows, request: "PredictionRequest") -> Future:
-        """每次只接收冻结的历史窗口。模型返回物理动作、完成时刻与推理耗时。"""
+    def predict(self, inputs, history, request: PredictionRequest) -> None:
+        """提交前冻结本窗的快照引用。组帧与推理都在模型线程完成。"""
+        rows = tuple(history)
 
-        def predict_window() -> tuple["np.ndarray", int, int]:
+        def predict_window() -> tuple[np.ndarray, int, int]:
             started_ns = time.monotonic_ns()
             observation = inputs.stack_history(rows)
-            model = cast("PolicyRuntime", self.model)
+            model = self.model
+            assert model is not None
             actions = model.predict(
                 observation,
                 rtc_prefix=request.prefix,
@@ -97,7 +120,7 @@ class PolicyWorker:
             finished_ns = time.monotonic_ns()
             return actions, finished_ns, finished_ns - started_ns
 
-        return self.executor.submit(predict_window)
+        self._submit(predict_window, request)
 
     def _close_model(self):
         if self.model is not None:

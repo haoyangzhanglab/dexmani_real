@@ -62,19 +62,24 @@ class ArmChannels:
         with try_lock(self.goal_lock, max(0, publish_by_ns - time.monotonic_ns()) / 1e9) as acquired:
             if not acquired:
                 raise CommandExpired("arm target publication expired waiting for mailbox")
-            if self.closing.is_set() or self.stop.is_set() or self.emergency.is_set():
-                raise OperationCancelled("arm target run cancelled")
-            # Owner 先取最新目标再检查时效。即使已取走上条目标，也不能覆盖已经发生的超时。
             slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)
-            previous = int(slot["expires_ns"][0])
-            if previous:
-                publish_by_ns = min(publish_by_ns, previous)
-            published_ns = time.monotonic_ns()
-            if published_ns >= publish_by_ns:
-                raise CommandExpired("arm target deadline expired")
-            qpos = command.arm_qpos if command.arm_qpos is not None else 0.0
-            slot[0] = (True, command.arm_hold, expires_ns, qpos)
-            return published_ns
+            previous = slot[0].copy()
+            # 即使 Owner 已取走旧目标，也不能越过它的有效期续租。
+            if previous["expires_ns"]:
+                publish_by_ns = min(publish_by_ns, int(previous["expires_ns"]))
+            # 持锁时新值对 Owner 不可见。写完才判定提交，失败时连同旧 pending 状态一起恢复。
+            try:
+                qpos = command.arm_qpos if command.arm_qpos is not None else 0.0
+                slot[0] = (True, command.arm_hold, expires_ns, qpos)
+                if self.closing.is_set() or self.stop.is_set() or self.emergency.is_set():
+                    raise OperationCancelled("arm target run cancelled")
+                published_ns = time.monotonic_ns()
+                if published_ns >= publish_by_ns:
+                    raise CommandExpired("arm target deadline expired")
+                return published_ns
+            except BaseException:
+                slot[0] = previous
+                raise
 
     def clear_goal(self, *, deadline_ns):
         """调用方已停止旧发布者；停止态持锁完成清空，不执行 SDK。"""

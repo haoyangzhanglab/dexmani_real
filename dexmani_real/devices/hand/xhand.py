@@ -345,7 +345,8 @@ class XHand:
                 write.started_ns = 0
                 break
             code = self._send_command(write)
-            if time.monotonic_ns() >= deadline_ns:
+            # SDK 回执与父进程确认分别计时，避免进程切换改写已发生的写入。
+            if write.reply_ns >= deadline_ns:
                 raise HandCommandUnconfirmed(
                     f"XHand submission confirmation missed deadline (code={code}, "
                     f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"

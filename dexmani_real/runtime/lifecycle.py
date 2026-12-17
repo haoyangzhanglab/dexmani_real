@@ -1,62 +1,36 @@
-"""命令行信号、设备和后台任务的关闭顺序。"""
-
-from __future__ import annotations
+"""命令行信号和设备的关闭顺序。"""
 
 import os
 import signal
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from contextlib import ExitStack
 
 from dexmani_real.devices.authority import MotionAuthority
-
-if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
-    from concurrent.futures import Future
-
-    from dexmani_real.runtime.record import EpisodeRecorder
 
 
 class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
 
 
-def check_background_shutdown(
-    devices_closed: bool,
-    recorder: EpisodeRecorder | None,
-    errors: Sequence[tuple[str, BaseException]],
-    *,
-    model_close: Future | None = None,
-) -> None:
-    """设备关闭且写盘已完成或已超时，才允许 CLI 放弃等待仍未退出的后台线程。"""
-    if not devices_closed:
-        return
-    pending = []
-    if recorder is not None and recorder.writer.running:
-        if recorder.completion is None or not recorder.completion.timed_out:
-            return
-        pending.append("recording writer")
-    if model_close is not None and not model_close.done():
-        pending.append("policy model")
-    if pending:
-        raise BackgroundShutdownTimeout(f"still active: {', '.join(pending)}") from errors[0][1]
+def run_session_cli(run: Callable[[Callable[[], bool]], int | None], *, defer_sigint: bool = False) -> int:
+    """信号只置标志，控制线程负责停机。独立手部检查还需等在途写入回执再响应 Ctrl+C。"""
+    interrupted = 0
 
+    def request_termination(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
 
-def run_session_cli(run: Callable[[Callable[[], bool]], int | None]) -> int:
-    """命令行独占 SIGTERM。信号处理器只置标志，设备和录制由控制线程依序关闭。"""
-    terminated = False
-
-    def request_termination(_signum, _frame):
-        nonlocal terminated
-        terminated = True
-
-    previous = signal.signal(signal.SIGTERM, request_termination)
-    try:
-        result = run(lambda: terminated) or 0
-    except BackgroundShutdownTimeout:
-        # 只有会话确认设备已关闭且后台线程超时后，才能跳过解释器的无限等待。
-        os._exit(1)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-    return 128 + signal.SIGTERM if terminated and result == 0 else result
+    signals = (signal.SIGINT, signal.SIGTERM) if defer_sigint else (signal.SIGTERM,)
+    with ExitStack() as cleanup:
+        for sig in signals:
+            previous = signal.signal(sig, request_termination)
+            cleanup.callback(signal.signal, sig, previous)
+        try:
+            result = run(lambda: bool(interrupted))
+        except BackgroundShutdownTimeout:
+            # 只有会话确认设备已关闭且后台线程超时后，才能跳过解释器的无限等待。
+            os._exit(1)
+    return result or (128 + interrupted if interrupted else 0)
 
 
 def close_runtime(

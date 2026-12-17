@@ -97,7 +97,7 @@ class CommandSubmission:
     def _hand_status(self, error: BaseException) -> str | None:
         if self.command.hand_qpos is None:
             return "not_requested"
-        if self.hand_confirmed:
+        if self.hand_confirmed or isinstance(error, HandReplyLate):
             return "sdk_reply_received"
         if self.hand_writes:
             return "write_attempted_unconfirmed"
@@ -168,6 +168,10 @@ class HomeTimeout(OperationCancelled):
 
 class CommandExpired(OperationCancelled):
     """命令未能在租约内提交；不代表设备 SDK 故障。"""
+
+
+class HandReplyLate(CommandExpired):
+    """SDK 按时写入成功，控制进程核实本次回执时已过提交期限。"""
 
 
 class HandCommandUnconfirmed(OperationCancelled):

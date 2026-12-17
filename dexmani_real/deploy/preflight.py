@@ -6,7 +6,7 @@ import logging
 import math
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from dexmani_real.configs.deploy import ExecutionConfig
 from dexmani_real.configs.validation import positive_seconds
@@ -83,7 +83,7 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
         if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
             raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
-    runtime.validate_robot(hand_target_hz=1.0 / cast(float, execution.control_dt_s))
+    runtime.validate_robot(hand_target_hz=execution.control_hz)
     return replace(runtime, execution=execution)
 
 
@@ -96,12 +96,13 @@ class VisionSetup:
     processing: dict
 
 
-def prepare_vision(inputs: PolicyInputs, runtime: RealConfig, task_dir: str | Path | None) -> VisionSetup:
+def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionSetup:
     """只加载模型所需的标定与模板，先核对训练点序，再检查跟踪后端。"""
+    runtime = inputs.runtime
     plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
     processing = inputs.features.pointcloud_metadata(runtime.pointcloud, plane)
     hoi = None
-    if inputs.needs.hoi:
+    if inputs.hoi:
         if task_dir is None:
             raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
         from cordvip_geometry import TrackingConfig

@@ -91,6 +91,22 @@ class SensorChannels:
         data["timestamp_ns"] = int(data["timestamp_ns"])
         return data
 
+    def read_scene(self, *, include_payloads: bool) -> tuple[dict | None, dict | None]:
+        """从同一份派生快照取得场景点云与可选 RGB。新帧无效时不能退回上一帧。"""
+        source = self.pointcloud
+        assert source is not None
+        fields = None if include_payloads else ("valid", "timestamp_ns", "source_camera_sequence")
+        result = source.read(fields=fields, minimum_sequence=source.latest_sequence)
+        if result is None:
+            return None, None
+        cloud, _ = result
+        camera = None
+        if "rgb" in source.field_names:
+            camera = {"timestamp_ns": int(cloud["timestamp_ns"]), "sequence_id": int(cloud["source_camera_sequence"])}
+            if include_payloads:
+                camera["rgb"] = cloud["rgb"]
+        return cloud, camera
+
     def read_hoi(self, *, include_points: bool = False) -> dict | None:
         """只返回当前请求发出后的相机帧。状态轮询无需复制点云。"""
         assert self.hoi_request is not None and self.hoi is not None

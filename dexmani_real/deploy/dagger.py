@@ -142,7 +142,7 @@ class VRIntervention:
         if not motion.new_landmarks:
             return None
         try:
-            vectors = self.teleoperator.hand_retargeter.target_vectors(row.vr["landmarks"])
+            vectors = self.teleoperator.hand_retargeter.geometry.vectors(row.vr["landmarks"])
         except HandTargetRejected:
             self._reset_anchor()
             return None

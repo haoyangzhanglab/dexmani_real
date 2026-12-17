@@ -31,3 +31,9 @@ class ExecutionConfig:
     rtc_guidance_cap: float | None = None
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25
+
+    @property
+    def control_hz(self) -> float:
+        """预检、录制和人工接管共用解析后的策略周期。"""
+        assert self.control_dt_s is not None
+        return 1 / self.control_dt_s

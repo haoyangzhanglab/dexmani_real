@@ -29,7 +29,6 @@ class WriterResult:
     row_count: int
     segment_lengths: tuple[int, ...]
     errors: tuple[tuple[str, BaseException], ...]
-    timed_out: bool
 
 
 class AsyncEpisodeWriter:
@@ -97,11 +96,10 @@ class AsyncEpisodeWriter:
                 remaining = deadline - time.monotonic()
                 if not self.running or remaining <= 0:
                     # 退出时先关设备，回来取结果可能已经过期。以写盘关闭时刻为准。
-                    timed_out = self.running or (self._closed_at is not None and self._closed_at >= deadline)
                     errors = tuple(self._errors)
-                    if timed_out:
+                    if self.running or (self._closed_at is not None and self._closed_at >= deadline):
                         errors += (("recording_stop_wait", TimeoutError("recording writer timed out")),)
-                    return WriterResult(self._raw.frame_count, tuple(self._raw.segment_lengths), errors, timed_out)
+                    return WriterResult(self._raw.frame_count, tuple(self._raw.segment_lengths), errors)
                 interval = remaining if service is None else min(remaining, 0.005)
                 if self._condition.wait_for(lambda: not self.running, interval):
                     continue

@@ -156,6 +156,15 @@ class Episode(ABC):
         if self.recorder is None:
             logger.error("%s 提交故障：%s", self.collection_source, event)
 
+    def check_recording(self) -> None:
+        if self.recorder is not None:
+            self.recorder.check_error()
+
+    def mark_gap(self) -> None:
+        """重复标记只会使下一次完整提交另起一段。"""
+        if self.recorder is not None:
+            self.recorder.mark_gap()
+
     def record_frame(self, row, submission) -> bool:
         """只入队一次。写盘队列满时保留已有数据并立即停止本轮。"""
         if self.recorder is not None and (issue := self.recorder.append(row, submission)):

@@ -15,6 +15,7 @@ from dexmani_real.devices.commands import (
     CommandExpired,
     FeedbackUnavailable,
     HandCommandUnconfirmed,
+    HandReplyLate,
     HandWrite,
     HoldResult,
     OperationCancelled,
@@ -115,7 +116,7 @@ class XHandProcess:
         start_worker(self.process)
         self.child_pipe.close()
         try:
-            sequence = self._rpc("connect", deadline, check_abort=_check_cancel(cancel_requested))
+            sequence = self._rpc("connect", deadline, check_abort=cancel_check(cancel_requested))
             initial = self.latest_feedback(minimum_sequence=sequence)
             self.io.ready.value = True
             return initial
@@ -206,7 +207,7 @@ class XHandProcess:
     def calibrate_tactile(self, *, cancel_requested) -> bool:
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
         deadline = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)
-        return self._rpc("calibrate", deadline, check_abort=_check_cancel(cancel_requested))
+        return self._rpc("calibrate", deadline, check_abort=cancel_check(cancel_requested))
 
     def _receive_reply(self, op: str | None = None):
         """统一消费回执。主动请求要求编号匹配；后台检查和退出排空时允许 EOF。"""
@@ -241,19 +242,7 @@ class XHandProcess:
             # 单次请求有界，避免 owner 阻塞在 SDK 时父进程又阻塞在发送上。
             if len(packet) + 4 > PIPE_BUF:
                 raise ValueError("XHand request exceeds fixed-size command payload")
-            if op not in POSITION_COMMANDS:
-                return self._exchange(op, packet, deadline_ns, check_abort)
-
-            # 在同一请求锁内核对进程返回值和末次 SDK 回执。异常退出也保留实际写入。
-            ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
-            code = None
-            try:
-                code = self._exchange(op, packet, deadline_ns, check_abort)
-            finally:
-                confirmed = self._record_writes(args["tor_max"], code, writes)
-            if not confirmed:
-                raise HandCommandUnconfirmed(f"XHand {op} missing matching SDK reply")
-            return code
+            return self._exchange(op, packet, deadline_ns, check_abort, tor_max=args.get("tor_max"), writes=writes)
 
     def _record_writes(self, tor_max, code: int | None, writes: list[HandWrite] | None) -> bool:
         if not self.send_started_ns and code is None:
@@ -269,13 +258,18 @@ class XHandProcess:
             self._last_reply_ns = slot.reply_ns
             if writes is not None:
                 writes.append(HandWrite(slot.reply_ns or None, slot.return_code if slot.reply_ns else None))
-        if last is not None and last.reply_ns and last.return_code == code:
+        if last is not None and 0 < last.started_ns <= last.reply_ns and last.return_code == code:
             return True
         self._unconfirmed_ns = time.monotonic_ns()
         return False
 
-    def _wait_for_reply(self, op, deadline_ns, check_abort):
+    def _send_and_wait(self, op, packet, deadline_ns, check_abort):
         """取消时通知子进程，仍在剩余时间内回收回执，避免误判已写入的动作。"""
+        self.io.cancel.value = False
+        try:
+            self.pipe.send_bytes(packet)
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise RobotError(f"XHand owner unavailable during {op}") from exc
         cancelled = None
         while True:
             remaining = (deadline_ns - time.monotonic_ns()) / 1e9
@@ -301,34 +295,49 @@ class XHandProcess:
             raise CommandExpired("XHand command expired before SDK submission")
         raise TimeoutError(f"XHand {op} acknowledgement timed out")
 
-    def _exchange(self, op, packet, deadline_ns, check_abort):
-        """发送后若无法确认对应回执，则关闭通道，避免下次消费旧回执。"""
-        self.io.cancel.value = False
+    def _exchange(self, op, packet, deadline_ns, check_abort, *, tor_max, writes):
+        """在请求锁内核对回包和 SDK 记录。命令过期与通道失去同步分别处理。"""
+        position = op in POSITION_COMMANDS
+        if position:
+            ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
         reply = None
         try:
             try:
-                self.pipe.send_bytes(packet)
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise RobotError(f"XHand owner unavailable during {op}") from exc
-            deadline_ns, cancelled = self._wait_for_reply(op, deadline_ns, check_abort)
-            reply = self._receive_reply(op)
+                deadline_ns, cancelled = self._send_and_wait(op, packet, deadline_ns, check_abort)
+                reply = self._receive_reply(op)
+            finally:
+                if reply is None:
+                    # 先阻止 Owner 开始下一次写入，再读取可能仍在变化的 SDK 记录。
+                    self.io.closing.value = True
+                if position:
+                    code = reply[0] if reply is not None and reply[1] is None else None
+                    confirmed = self._record_writes(tor_max, code, writes)
             result, error = reply
-            late = time.monotonic_ns() >= deadline_ns
+            now = time.monotonic_ns()
             if error is not None:
-                if late:
+                # Owner 明确因超时拒绝，且本次没有 SDK 写入，停机仍可保持实测位置。
+                rejected = op == "stream" and isinstance(error, CommandExpired) and not self.send_started_ns
+                if now >= deadline_ns and not rejected:
                     self.io.closing.value = True
                 raise error
-            if late:
+            if position and not confirmed:
+                self.io.closing.value = True
+                raise HandCommandUnconfirmed(f"XHand {op} missing matching SDK reply")
+            if now >= deadline_ns:
+                # 当前动作必须中止。只为已核实且按期成功的写入保留停机保持通道。
+                if op == "stream" and result == 0 and self._last_reply_ns < deadline_ns:
+                    raise HandReplyLate(
+                        f"XHand stream confirmation missed deadline (confirmed_ns={now}, deadline_ns={deadline_ns})"
+                    ) from cancelled
                 self._raise_timeout(op, cancelled)
             # 已确认的动作必须保留回执，调用方在记录提交后检查停止。
-            if op not in POSITION_COMMANDS and check_abort is not None:
+            if not position and check_abort is not None:
                 if cancelled is not None:
                     raise cancelled
                 check_abort()
             return result
         except BaseException as exc:
-            if reply is None or self.io.closing.value:
-                self.io.closing.value = True
+            if self.io.closing.value:
                 self._fault = RobotError(f"XHand owner retired during {op}: {exc}")
                 self._fault.__cause__ = exc
             if reply is None and op == "calibrate":
@@ -381,7 +390,7 @@ class XHandProcess:
         raise_cleanup_errors("XHand", errors)
 
 
-def _check_cancel(cancel_requested):
+def cancel_check(cancel_requested):
     def check():
         if cancel_requested():
             raise OperationCancelled("XHand operation cancelled")

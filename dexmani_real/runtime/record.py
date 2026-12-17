@@ -29,7 +29,6 @@ CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 class RecordingCompletion:
     raw: dict
     errors: tuple[tuple[str, BaseException], ...]
-    timed_out: bool
 
 
 class EpisodeRecorder:
@@ -90,7 +89,7 @@ class EpisodeRecorder:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         if submission is None:
             if self.pending_segment_start:
-                self.writer.check_accepting()
+                self.check_error()
                 return None
             command, timing = None, (0, 0)
         else:
@@ -149,7 +148,7 @@ class EpisodeRecorder:
         }
         if files.published is not None:
             raw.update(status="published", segment_lengths=list(written.segment_lengths))
-        self.completion = RecordingCompletion(raw, tuple(errors), written.timed_out)
+        self.completion = RecordingCompletion(raw, tuple(errors))
 
         if files.published is not None:
             logger.info("Raw 已保存 %s，连续段帧数 %s", files.published, raw["segment_lengths"])
