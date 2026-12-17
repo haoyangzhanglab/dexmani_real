@@ -39,6 +39,8 @@ flowchart LR
 
 [在线组帧](dexmani_real/deploy/inputs.py)和[离线导出](dexmani_real/dataprocess/conversion.py)共用[特征定义](dexmani_real/perception/features.py)与[几何变换](dexmani_real/geometry/)，使关节顺序、坐标系和单位一致。每轮最多保存一份 Raw，暂停或重新接管可能产生多个连续段。**训练窗口和回放以连续段为界，训练集与验证集按整份 Raw 划分。**
 
+[导出训练动作](docs/data.md#选择动作监督)默认选择人工示教和 DAgger 纠正中的新动作。自主轨迹使用 `--supervision policy`，保留等待、重发和告警行做诊断使用 `--supervision all`。遥操作和部署都用一次 **Q** 保存退出。收到 VR 跟踪暂停提示后，确认跟踪已恢复再按 **V**。
+
 ## 安装与配置
 
 除特别说明外，各指南的命令都从本仓库根目录运行。建议使用 Linux x86_64、Python 3.10 和 C++ 编译器。按 [pyproject.toml](pyproject.toml) 安装控制、几何、交互和可视化组件。

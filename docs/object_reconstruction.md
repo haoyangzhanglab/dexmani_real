@@ -51,7 +51,7 @@ episode=episodes/pick_apple/episode_20261209_100000
 python scripts/visualize_episode.py "$episode" --info
 ```
 
-[离线标注](../dexmani_real/dataprocess/annotation.py)只对新相机帧运行跟踪，将模板、逐行相机系位姿和有效标记写入 `hoi.h5`。**导出 `object_pointcloud` 要求每行的全部物体均有效。** 例如 `完整场景 32/35` 会导致整份 Raw 被拒收。完整覆盖后仍应抽看物体位置和朝向。
+[离线标注](../dexmani_real/dataprocess/annotation.py)只对新相机帧运行跟踪，将模板、逐行相机系位姿和有效标记写入 `hoi.h5`。**导出 `object_pointcloud` 要求入选行的全部物体均有效。** 例如 `完整场景 32/35` 时，若缺失的 3 行都已被[动作筛选](data.md#选择动作监督)剔除，仍可导出其余有效行。纯观测和 `--supervision all` 会检查全部 35 行。导出后仍应抽看物体位置和朝向。
 
 ```bash
 python scripts/export_zarr.py episodes/pick_apple \

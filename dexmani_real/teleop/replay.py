@@ -11,7 +11,14 @@ import numpy as np
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.homing import home_robot
 from dexmani_real.devices.authority import MotionAuthority
-from dexmani_real.devices.commands import COMMAND_LEASE_NS, OperationCancelled, RobotCommand, RobotError
+from dexmani_real.devices.commands import (
+    COMMAND_LEASE_NS,
+    OperationCancelled,
+    RobotCommand,
+    RobotError,
+    check_target_steps,
+    target_speeds,
+)
 from dexmani_real.devices.robot import Robot
 from dexmani_real.devices.state import RobotState
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
@@ -56,9 +63,14 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
             raise ValueError(f"select one continuous segment with --segment (zero-based): {choices}")
         start, end = segments[segment]
         targets, submitted = reader.read_actions(timing, start=start, stop=end)
+        events = reader.read_action_events(timing)
     missing = np.flatnonzero(~submitted)
     if missing.size:
         raise ValueError(f"replay requires a submitted target at row {start + missing[0]}")
+    # 只核对选中段，拒绝整段以免跨过问题行拼接轨迹。
+    for issue, mask in (("XHand overcurrent", events.overcurrent), ("arm goal not taken", events.arm_taken_ns == 0)):
+        if (selected := mask[start:end]).any():
+            raise ValueError(f"replay {issue} at row {start + selected.argmax()}")
     lower = np.r_[runtime.arm.joint_limit_lower, runtime.hand.qpos_min_rad]
     upper = np.r_[runtime.arm.joint_limit_upper, runtime.hand.qpos_max_rad]
     outside = (targets < lower) | (targets > upper)
@@ -69,6 +81,12 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
             f"replay target at row {start + row}: {name}={targets[row, joint]} outside "
             f"[{lower[joint]}, {upper[joint]}] rad"
         )
+    check_target_steps(
+        np.diff(targets, axis=0),
+        target_speeds(runtime.arm, runtime.hand),
+        dt_s=sampling_clock_ns(hz) * 1e-9,
+        first_row=start + 1,
+    )
     return Trajectory(hz, targets, start)
 
 
@@ -98,7 +116,7 @@ class Replay:
                 self.check_input()
                 robot.connect()
                 self.check_input()
-                robot.prepare_streaming(self.epoch)
+                robot.prepare_streaming(self.epoch, control_hz=self.trajectory.control_hz)
                 self.play()
                 robot.stop()
                 self.wait_for_home()
@@ -149,7 +167,7 @@ class Replay:
         def log_failure(event: dict) -> None:
             logger.error("回放 Raw 行 %d 提交失败，%s", trajectory.raw_start_row + self.sent_count, event)
 
-        period_ns = sampling_clock_ns(trajectory.control_hz)
+        period_ns = self.robot.targets.period_ns
         current = self.wait_for_feedback()
         trajectory.check_start(current)
         arm_max_age_ns = int(self.runtime.arm.feedback_max_age_s * 1e9)
@@ -158,16 +176,20 @@ class Replay:
             row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
             # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
             lease_end = row_deadline_ns + COMMAND_LEASE_NS
-            self.robot.send_action(
+            submission = self.robot.send_action(
                 RobotCommand(target[:ARM_DOF], target[ARM_DOF:]),
                 expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
                 arm_expires_ns=lease_end,
+                initial_state=current if i == 0 else None,
                 on_failure=log_failure,
             )
             self.sent_count += 1
             # 末行完整提交后只驻留一次，等待期间持续检查输入和反馈。
             if last_row:
                 row_deadline_ns = time.monotonic_ns() + ENDPOINT_DWELL_NS
+            else:
+                assert submission.arm_published_ns is not None
+                row_deadline_ns = submission.arm_published_ns + period_ns
             current = self.wait_for_feedback(row_deadline_ns)
 
     def wait_for_home(self) -> None:

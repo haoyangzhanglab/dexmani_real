@@ -34,14 +34,15 @@ class SensorChannels:
         depth_enabled: bool = True,
         vr: bool = False,
         pointcloud_num_points: int | None = None,
-        include_derived_rgb: bool = False,
+        derived_camera_fields: tuple[str, ...] = (),
         hoi: bool = False,
     ):
         self.camera = None
+        self.camera_clocks = ("timestamp_ns", "rgb_timestamp_ns") + (("depth_timestamp_ns",) if depth_enabled else ())
         if camera is not None:
             shape = camera.image_shape
-            # 取实际采集通道中最早的首次接收时刻，重复帧不刷新时间。
-            fields: list[tuple] = [("timestamp_ns", "<u8"), ("rgb", "u1", (*shape, 3))]
+            fields: list[tuple] = [(key, "<u8") for key in self.camera_clocks]
+            fields.append(("rgb", "u1", (*shape, 3)))
             if depth_enabled:
                 fields.append(("depth", "<u2", shape))
             self.camera = SharedSnapshot(np.dtype(fields, align=True))
@@ -49,27 +50,21 @@ class SensorChannels:
         self.vr = SharedSnapshot(VR_DTYPE) if vr else None
         # VR worker 是唯一写者，断开即推进，下一份数据可能尚未发布。
         self.vr_connection_epoch = SPAWN.RawValue("Q", 0) if vr else None
+        # 派生结果总是保留来源时刻。只有模型或写盘需要时才附带图像。
+        self.derived_camera_fields = (*self.camera_clocks, *derived_camera_fields)
+        camera_fields: list[tuple] = [("source_camera_sequence", "<u8")]
+        if pointcloud_num_points is not None or hoi:
+            assert self.camera is not None
+            camera_fields.extend((key, self.camera.dtype[key]) for key in self.derived_camera_fields)
         self.pointcloud = None
         if pointcloud_num_points is not None:
-            fields = [
-                ("source_camera_sequence", "<u8"),
-                ("timestamp_ns", "<u8"),
-                ("valid", "?"),
-                ("point_cloud", "<f4", (pointcloud_num_points, 6)),
-            ]
-            if include_derived_rgb:
-                fields.append(("rgb", cast(SharedSnapshot, self.camera).dtype["rgb"]))
+            fields = [("valid", "?"), ("point_cloud", "<f4", (pointcloud_num_points, 6)), *camera_fields]
             self.pointcloud = SharedSnapshot(np.dtype(fields, align=True))
 
         self.hoi = self.hoi_request = self.hoi_ready = None
         if hoi:
             self.hoi = SharedSnapshot(
-                [
-                    ("request_sequence", "u8"),
-                    ("timestamp_ns", "u8"),
-                    ("source_camera_sequence", "u8"),
-                    ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)),
-                ]
+                [("request_sequence", "u8"), ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)), *camera_fields]
             )
             self.hoi_request = SharedSnapshot([("active", "?"), ("after_ns", "u8"), ("after_sequence", "u8")])
             self.hoi_ready = SPAWN.RawValue("b", False)
@@ -83,7 +78,8 @@ class SensorChannels:
 
     def read_camera(self, *, fields: tuple[str, ...]) -> dict | None:
         """空字段只读取相机来源时间和序号。"""
-        result = cast(SharedSnapshot, self.camera).read(fields=("timestamp_ns", *fields))
+        camera = cast(SharedSnapshot, self.camera)
+        result = camera.read(fields=(*self.camera_clocks, *fields))
         if result is None:
             return None
         data, sequence = result
@@ -91,31 +87,21 @@ class SensorChannels:
         data["timestamp_ns"] = int(data["timestamp_ns"])
         return data
 
-    def read_scene(self, *, include_payloads: bool) -> tuple[dict | None, dict | None]:
-        """从同一份派生快照取得场景点云与可选 RGB。新帧无效时不能退回上一帧。"""
-        source = self.pointcloud
+    def read_cloud(self, *, fields: tuple[str, ...] = ()) -> dict | None:
+        """场景点云只用最新结果，物体点云只接受当前跟踪请求。元数据轮询不复制图像。"""
+        source = self.hoi if self.hoi is not None else self.pointcloud
         assert source is not None
-        fields = None if include_payloads else ("valid", "timestamp_ns", "source_camera_sequence")
-        result = source.read(fields=fields, minimum_sequence=source.latest_sequence)
-        if result is None:
-            return None, None
-        cloud, _ = result
-        camera = None
-        if "rgb" in source.field_names:
-            camera = {"timestamp_ns": int(cloud["timestamp_ns"]), "sequence_id": int(cloud["source_camera_sequence"])}
-            if include_payloads:
-                camera["rgb"] = cloud["rgb"]
-        return cloud, camera
-
-    def read_hoi(self, *, include_points: bool = False) -> dict | None:
-        """只返回当前请求发出后的相机帧。状态轮询无需复制点云。"""
-        assert self.hoi_request is not None and self.hoi is not None
-        fields = None if include_points else ("request_sequence", "timestamp_ns", "source_camera_sequence")
-        result = self.hoi.read(fields=fields)
+        status = "request_sequence" if self.hoi is not None else "valid"
+        result = source.read(
+            fields=(status, "source_camera_sequence", *self.camera_clocks, *fields),
+            minimum_sequence=source.latest_sequence if self.hoi is None else 1,
+        )
         if result is None:
             return None
-        data, _ = result
-        return data if data["request_sequence"] == self.hoi_request.latest_sequence else None
+        cloud, _ = result
+        if self.hoi_request is not None and cloud["request_sequence"] != self.hoi_request.latest_sequence:
+            return None
+        return cloud
 
 
 class SensorWorkers:

@@ -55,7 +55,7 @@ class RawWriter:
             compression="gzip",
             compression_opts=1,
         )
-        columns = schema.ROBOT_DATASET_SPECS | vr | {"timing/rows": schema.TIMING_ROW_DTYPE}
+        columns = schema.BASE_DATASET_SPECS | vr
         self.datasets = {
             name: self.data.create_dataset(
                 name,
@@ -82,7 +82,7 @@ class RawWriter:
     def _encode(self, frame):
         self.video.mux(self.stream.encode(frame))
 
-    def append_frame(self, row, submitted_command, segment_start: bool, action_timing: tuple[int, int]):
+    def append_frame(self, row, submission, segment_start: bool, kind: str):
         import av
 
         arm, hand, camera = row.arm[0], row.hand[0], row.camera
@@ -99,8 +99,21 @@ class RawWriter:
             arrays[name][i] = hand[f"tactile_{channel}"]
             arrays[name][i, ~valid] = np.nan
             tactile_times.append(hand[f"tactile_{channel}_timestamp_ns"].min() if valid.all() else 0)
-        arrays["action_arm_joint_target"][i] = np.nan if submitted_command is None else submitted_command.arm_qpos
-        arrays["action_hand_joint_target"][i] = np.nan if submitted_command is None else submitted_command.hand_qpos
+        event = arrays["action_events"][i]
+        event["kind"] = kind
+        event["overcurrent"] = hand["overcurrent"]
+        event["overcurrent_joint_mask"] = hand["overcurrent_joint_mask"]
+        event["sdk_codes"].fill(-1)
+        if submission is None:
+            arrays["action_arm_joint_target"][i] = np.nan
+            arrays["action_hand_joint_target"][i] = np.nan
+            action_timing = (0, 0)
+        else:
+            for attempt, write in enumerate(submission.hand_writes):
+                event["sdk_codes"][attempt] = write.return_code
+            arrays["action_arm_joint_target"][i] = submission.command.arm_qpos
+            arrays["action_hand_joint_target"][i] = submission.command.hand_qpos
+            action_timing = submission.action_timing
         for name, key in self.vr_fields.items():
             arrays[name][i] = row.vr[key]
         arrays["timing/rows"][i] = (

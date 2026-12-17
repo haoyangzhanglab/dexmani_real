@@ -11,7 +11,6 @@ AUDIO_DIR = ASSET_DIR / "audio"
 
 EVENT_FILES = {
     "begin": "遥操作启动.wav",
-    "quit": "准备退出遥操作.wav",
     "save": "成功保存轨迹.wav",
     "discard": "放弃保存轨迹.wav",
     "home": "即将回到初始姿态.wav",

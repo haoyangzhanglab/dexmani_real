@@ -6,6 +6,11 @@ import math
 INITIAL_STATE_TIMEOUT_S = 1.0
 
 
+def same_control_period(first_s: float, second_s: float) -> bool:
+    """允许检查点和 Raw 周期的浮点表示差异。"""
+    return math.isclose(first_s, second_s, rel_tol=1e-6)
+
+
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
     """跳到时钟网格的下一个未来时刻，不补发已错过的点。"""
     return planned_ns + max(1, (now_ns - planned_ns) // period_ns + 1) * period_ns

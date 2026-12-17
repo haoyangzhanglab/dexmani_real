@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal
 from dexmani_real.storage.async_writer import AsyncEpisodeWriter
 from dexmani_real.storage.episode_manager import EpisodeFiles
 from dexmani_real.storage.schema import camera_metadata
+from dexmani_real.utils.io import write_json
 from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
@@ -85,21 +86,21 @@ class EpisodeRecorder:
             raise
         self.check_error()
 
-    def append(self, row: Observation, submission: CommandSubmission | None = None) -> str | None:
+    def append(
+        self, row: Observation, submission: CommandSubmission | None = None, *, resend: bool = False
+    ) -> str | None:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         if submission is None:
             if self.pending_segment_start:
                 self.check_error()
                 return None
-            command, timing = None, (0, 0)
+            kind = "wait"
         else:
-            command, timing = submission.command, submission.action_timing
-            if submission.stage != "complete" or command.hand_qpos is None:
-                raise ValueError("Raw action requires a complete arm and hand submission")
-            publish_ns, reply_ns = timing
+            kind = "resend" if resend else "new"
+            publish_ns, reply_ns = submission.action_timing
             if publish_ns <= 0 or not row.observation_timestamp_ns <= publish_ns <= reply_ns:
                 raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
-        if not self.writer.try_append(row, command, self.pending_segment_start, timing):
+        if not self.writer.try_append(row, submission, self.pending_segment_start, kind):
             return self.truncate("recording_queue_full")
         self.pending_segment_start = False
         return None
@@ -110,6 +111,7 @@ class EpisodeRecorder:
         save: bool,
         reason: str | None,
         submission_failures: Sequence[dict] = (),
+        arm_goal_takes: Mapping[int, int] | None = None,
         service: Callable[[], bool] | None = None,
     ) -> RecordingCompletion | None:
         """只接纳第一次决定。段间等待可被退出打断，设备关闭后再调用会接着等。"""
@@ -131,7 +133,10 @@ class EpisodeRecorder:
         # 报告失败时保留要保存的数据，明确的丢弃请求仍生效。
         if not written.errors and files.staging is not None and (not request.save or report_error is None):
             try:
-                files.dispose(save=request.save and written.row_count > 0)
+                publish = request.save and written.row_count > 0
+                if publish and arm_goal_takes:
+                    write_json(arm_goal_takes, files.staging / "arm_goal_takes.json")
+                files.dispose(save=publish)
             except BaseException as exc:  # noqa: BLE001 — 发布中断也要报告实际落盘位置。
                 errors.append(("recording_disposition", exc))
 

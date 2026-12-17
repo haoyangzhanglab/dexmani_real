@@ -10,6 +10,7 @@ from dexmani_real.geometry import robot_model
 
 # SDK error_manager.hpp 的汇总代码与 XHand 协议的原始板卡代码。
 OVERCURRENT_WARNING_CODE = 1_501_035
+COMMUNICATION_CRC_ERROR_CODE = 1_501_070
 OVERCURRENT_BOARD_CODE = 110
 TACTILE_BOARD_CODES = {
     1_501_018: 200,  # 合力不可用

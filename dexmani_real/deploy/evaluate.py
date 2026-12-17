@@ -82,18 +82,30 @@ class PolicySession(ExperimentSession):
                 if remaining == 0:
                     motion.request_quit()
                     break
-            if not episode.finish_recording():
+            if not self._settle_episode(episode):
                 break
-            episode.collect_model_task(episode.service_between_episodes)
-            self.poll_operator()
-            if not motion.accepts_operations:
-                break  # 退出或急停，最终关闭负责本段结果。
-            result = episode.snapshot_result()
-            self.episode = None
             self.result.save(self.output_dir, estop=motion.estop_request)
-            result.log()
             if motion.accepts_operations:
                 print("B 新轮 | H 回位 | Q 退出", flush=True)
+
+    def _settle_episode(self, episode: PolicyRollout, *, closing=False) -> bool:
+        """每轮只生成一次结果。段间等待可中断，退出时设备与写盘已由 close_session 收尾。"""
+        if not closing and not episode.finish_recording():
+            return False
+        try:
+            episode.collect_model_task(None if closing else episode.service_between_episodes)
+        except BaseException as exc:
+            if not closing:
+                raise
+            # 末轮仍要把释放模型前完成的推理故障记入本轮。
+            episode.fail("episode_finalize", exc)
+        if not closing:
+            self.poll_operator()
+            if not self.motion.accepts_operations:
+                return False
+            self.episode = None  # 录制与模型均已处置，后续报告失败不重复写入本轮。
+        episode.snapshot_result().log()
+        return True
 
     def poll_operator(self, *, timeout=0) -> None:
         signals, _ = self.keyboard.poll(timeout=timeout)
@@ -203,6 +215,12 @@ class PolicySession(ExperimentSession):
         self.effective_parameters = {
             "policy": {key: value for key, value in vars(info).items() if key != "data_processing"},
             "execution": execution,
+            "acquisition": {
+                "rgb": self.inputs.stream_camera,
+                "depth": self.inputs.depth_enabled,
+                "tactile_channels": list(self.inputs.tactile_channels),
+                "paired_visual_source": self.inputs.cloud_field,
+            },
             "seed": self.model_options["seed"],
             "device": self.model_options["device"],
             **self.recording_parameters(info.action_mode),
@@ -242,19 +260,15 @@ class PolicySession(ExperimentSession):
             if self.model is not None:
                 with motion.cleanup_stage(errors, "model_close"):
                     self.model.close(on_interrupt=lambda exc: motion.record_error(errors, "model_wait", exc))
-                # 即使模型释放超时，也要收回已经完成的预测、加载或预热故障。
-                try:
-                    if episode is not None:
-                        episode.collect_model_task()
-                    else:
+                if episode is None:
+                    with motion.cleanup_stage(errors, "model_load"):
                         self.model.collect()
-                except BaseException as exc:  # noqa: BLE001 — 收尾故障归入对应试次。
-                    self.record_failure(errors, "model_load", exc)
+            if episode is not None:
+                with motion.cleanup_stage(errors, "reporting"):
+                    self._settle_episode(episode, closing=True)
 
         trial, errors = self.split_errors(errors)
         with motion.cleanup_stage(errors, "reporting"):
-            if episode is not None:
-                episode.snapshot_result().log()
             for stage, error in trial + errors:
                 logger.error("policy %s failed", stage, exc_info=error)
 

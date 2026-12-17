@@ -67,12 +67,12 @@ class AsyncEpisodeWriter:
         if self.finish_request is not None:
             raise RuntimeError("cannot append after recording finish was requested")
 
-    def try_append(self, row, command, segment_start: bool, timing: tuple[int, int]) -> bool:
+    def try_append(self, row, submission, segment_start: bool, kind: str) -> bool:
         with self._condition:
             self.check_accepting()
             if len(self._queue) >= MAX_PENDING_FRAMES:
                 return False
-            self._queue.append((row, command, segment_start, timing))
+            self._queue.append((row, submission, segment_start, kind))
             self._condition.notify()
         return True
 

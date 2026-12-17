@@ -25,10 +25,12 @@ class ExecutionConfig:
     # None 使用 checkpoint n_action_steps；显式值须在 [1, future_steps] 内。
     action_steps: int | None = None
     mode: Literal["sync", "async", "rtc"] = "sync"
-    # Async 必须按实测延迟指定，RTC 省略时提前一步，Sync 不预取。
+    # 最多提前几步预取。Async 必填，RTC 默认一步，Sync 不预取。
     prefetch_steps: int | None = None
     # 仅 RTC 使用，默认 10.0。显式设为 0.0 可在相同调度下关闭引导。
     rtc_guidance_cap: float | None = None
+    # 从最新一行最早的模型来源到首步确认。后续每完整提交一步只放宽一拍。
+    max_prediction_age_s: float = 0.25
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25
 

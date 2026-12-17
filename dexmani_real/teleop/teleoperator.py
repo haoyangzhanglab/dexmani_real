@@ -113,11 +113,10 @@ class VRTeleoperator:
         wrist = WristMapping(self.solver.workspace, self.config, self.rotation, pose, row.vr)
         if self.hand_retargeter is not None:
             initial = row.hand["qpos"][0] if hand_target is None or relative_hand_vectors is not None else hand_target
-            anchor = None
-            if relative_hand_vectors is not None:
-                anchor = int(row.vr["landmarks_sequence_id"]), relative_hand_vectors
             try:
-                self.hand_retargeter.reset(initial, timestamp_ns=row.observation_timestamp_ns, anchor=anchor)
+                self.hand_retargeter.reset(
+                    initial, timestamp_ns=row.observation_timestamp_ns, anchor=relative_hand_vectors
+                )
             except HandTargetRejected as exc:
                 raise StartPoseRejected(f"手部起点不可用，请核对实测手形和操作限位。{exc}") from exc
         return wrist
@@ -135,10 +134,7 @@ class VRTeleoperator:
         if self.hand_retargeter is not None:
             try:
                 hand, estimate = self.hand_retargeter.propose_target(
-                    row.vr["landmarks"],
-                    int(row.vr["landmarks_sequence_id"]),
-                    timestamp_ns=control_ns,
-                    period_s=period_s,
+                    row.vr["landmarks"], timestamp_ns=control_ns, period_s=period_s
                 )
             except HandTargetRejected as exc:
                 return TeleopAction(None, str(exc), target, step.anchor, discarded)

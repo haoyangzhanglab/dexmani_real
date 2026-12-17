@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dexmani_real.configs.real import load_config
-from dexmani_real.dataprocess.export_zarr import FIELD_PRESETS, export_zarr
+from dexmani_real.dataprocess.export_zarr import FIELD_PRESETS, SUPERVISION_MODES, export_zarr
 from dexmani_real.perception.features import FEATURE_FIELDS
 from dexmani_real.utils.log import configure_logging
 
@@ -35,6 +35,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     add("--output", type=Path, help="默认 datasets/<任务目录名>.zarr，单条 Raw 取父目录名")
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
+    add(
+        "--supervision",
+        choices=SUPERVISION_MODES,
+        default="human",
+        help="仅影响含动作的导出。human 默认选人工新动作，policy 选自主新动作，all 用于诊断，保留所有来源和等待、重发、告警行。",
+    )
+    add("--allow-interrupted", action="store_true", help="经人工检查后，允许从中断或未核实的轮次选取合格新动作。")
     fields = parser.add_mutually_exclusive_group()
     fields.add_argument(
         "--preset",

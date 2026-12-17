@@ -27,13 +27,22 @@ SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
 
 @dataclass(frozen=True)
 class CameraFrame:
-    """RGB 与可选的对齐深度，时间为实际采集通道中最早的首次接收时刻。"""
+    """各通道首次接收时间。只有使用 RGB-D 组合时才取较早者。"""
 
     rgb: np.ndarray
     depth: np.ndarray | None
     depth_frame_number: int | None
     color_frame_number: int
-    timestamp_ns: int
+    rgb_timestamp_ns: int
+    depth_timestamp_ns: int | None
+
+    @property
+    def timestamp_ns(self) -> int:
+        return (
+            self.rgb_timestamp_ns
+            if self.depth_timestamp_ns is None
+            else min(self.rgb_timestamp_ns, self.depth_timestamp_ns)
+        )
 
 
 class RealSenseCamera:
@@ -191,6 +200,8 @@ class RealSenseCamera:
             # 帧、序号和各通道时刻共用同一把锁。保留最早的接收时刻，重复帧不能续期。
             frames, self.pending_frame = self.pending_frame, None
             identity = self.last_identity
+            rgb_ns = self.received_ns[0]
+            depth_ns = self.received_ns[1] if self.depth_enabled else None
             timestamp_ns = min(self.received_ns)
             if time.monotonic_ns() - timestamp_ns >= SOURCE_STALL_TIMEOUT_NS:
                 name = "RGB" if timestamp_ns == self.received_ns[0] else "depth"
@@ -217,7 +228,8 @@ class RealSenseCamera:
             depth=depth,
             color_frame_number=identity[0],
             depth_frame_number=identity[1] if self.depth_enabled else None,
-            timestamp_ns=timestamp_ns,
+            rgb_timestamp_ns=rgb_ns,
+            depth_timestamp_ns=depth_ns,
         )
 
     def wait_for_frame(self) -> CameraFrame:
@@ -239,5 +251,9 @@ def run_camera(shared, config: CameraConfig, metadata):
             frame = camera.read()
             if frame is None:
                 continue
-            depth = {} if frame.depth is None else {"depth": frame.depth}
-            shared.camera.write(timestamp_ns=frame.timestamp_ns, rgb=frame.rgb, **depth)
+            depth = (
+                {} if frame.depth is None else {"depth": frame.depth, "depth_timestamp_ns": frame.depth_timestamp_ns}
+            )
+            shared.camera.write(
+                timestamp_ns=frame.timestamp_ns, rgb_timestamp_ns=frame.rgb_timestamp_ns, rgb=frame.rgb, **depth
+            )

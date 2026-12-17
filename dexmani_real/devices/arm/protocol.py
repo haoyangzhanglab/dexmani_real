@@ -1,4 +1,4 @@
-"""机械臂共享通道：新目标覆盖未消费目标；反馈快照与低频操作独立传递。"""
+"""臂手联合目标不能抢占未取走的目标。制动仍可立即覆盖，伺服不等待发布者。"""
 
 import time
 from dataclasses import dataclass
@@ -19,7 +19,15 @@ ARM_STATE_DTYPE = np.dtype(
     [("qpos", "<f8", ARM_JOINT_SHAPE), ("qvel", "<f8", ARM_JOINT_SHAPE), ("timestamp_ns", "<u8")]
 )
 
-GOAL_DTYPE = np.dtype([("pending", "?"), ("hold", "?"), ("expires_ns", "<i8"), ("q_goal", "<f8", ARM_JOINT_SHAPE)])
+GOAL_DTYPE = np.dtype(
+    [
+        ("published_ns", "<i8"),
+        ("taken_ns", "<i8"),
+        ("hold", "?"),
+        ("expires_ns", "<i8"),
+        ("q_goal", "<f8", ARM_JOINT_SHAPE),
+    ]
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +63,8 @@ class ArmChannels:
         self.home_hand_stamp = SPAWN.Value("q", 0)
         self.goal_lock, self.status_lock = SPAWN.Lock(), SPAWN.Lock()
         self.goal = SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
+        # 仅父进程写，复用发布时已持有的锁。0 表示到覆盖或确认停止时仍未取走。
+        self.goal_takes: dict[int, int] = {}
         self.status = SPAWN.RawArray("b", ARM_STATE_DTYPE.itemsize)
 
     def publish_goal(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
@@ -64,18 +74,23 @@ class ArmChannels:
                 raise CommandExpired("arm target publication expired waiting for mailbox")
             slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)
             previous = slot[0].copy()
+            if command.hand_qpos is not None and previous["published_ns"] and not previous["taken_ns"]:
+                raise OperationCancelled("previous arm target still pending in mailbox")
             # 即使 Owner 已取走旧目标，也不能越过它的有效期续租。
             if previous["expires_ns"]:
                 publish_by_ns = min(publish_by_ns, int(previous["expires_ns"]))
-            # 持锁时新值对 Owner 不可见。写完才判定提交，失败时连同旧 pending 状态一起恢复。
+            # 持锁时新值对 Owner 不可见。写完才判定提交，失败时恢复原槽。
             try:
                 qpos = command.arm_qpos if command.arm_qpos is not None else 0.0
-                slot[0] = (True, command.arm_hold, expires_ns, qpos)
+                slot[0] = (0, 0, command.arm_hold, expires_ns, qpos)
                 if self.closing.is_set() or self.stop.is_set() or self.emergency.is_set():
                     raise OperationCancelled("arm target run cancelled")
                 published_ns = time.monotonic_ns()
                 if published_ns >= publish_by_ns:
                     raise CommandExpired("arm target deadline expired")
+                slot[0]["published_ns"] = published_ns
+                if previous["published_ns"]:
+                    self.goal_takes[int(previous["published_ns"])] = int(previous["taken_ns"])
                 return published_ns
             except BaseException:
                 slot[0] = previous
@@ -87,17 +102,27 @@ class ArmChannels:
             if not acquired:
                 raise TimeoutError("arm mailbox clear timed out")
             np.frombuffer(self.goal, dtype=GOAL_DTYPE).fill(0)
+            self.goal_takes.clear()
+
+    def last_goal_taken(self, *, stopped: bool = False) -> bool:
+        """恢复前核对制动已取走，停稳后补记末拍。锁忙时保持未知，不阻塞伺服。"""
+        with try_lock(self.goal_lock) as acquired:
+            if not acquired:
+                return False
+            goal = np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]
+            if goal["published_ns"] and (stopped or goal["taken_ns"]):
+                self.goal_takes[int(goal["published_ns"])] = int(goal["taken_ns"])
+            return bool(goal["taken_ns"])
 
     def take_goal(self):
         with try_lock(self.goal_lock) as acquired:
             if not acquired:
                 return None  # 父进程持锁时跳过本次读取，不阻塞伺服。
             slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]
-            if not slot["pending"]:
+            if not slot["published_ns"] or slot["taken_ns"]:
                 return None
-            goal = slot.copy()
-            slot["pending"] = False
-            return goal
+            slot["taken_ns"] = time.monotonic_ns()
+            return slot.copy()
 
     def read_status(self, *, timeout_s) -> np.ndarray:
         with try_lock(self.status_lock, timeout_s) as acquired:

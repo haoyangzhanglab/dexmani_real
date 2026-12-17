@@ -2,24 +2,18 @@
 
 import logging
 from math import acos, degrees
-from typing import NamedTuple
+from typing import Literal
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
 VR_RECOVERY_SAMPLES = 3
-
-
-class VRUpdate(NamedTuple):
-    new_wrist: bool
-    new_landmarks: bool
-    jumped: bool = False
-    advances_recovery: bool = False
+VRUpdate = Literal["fresh", "jump"]
 
 
 class VRMotionTracker:
-    """仅比较连续的 VR 观测。腕包和关键点独立更新，腕部限速沿用上次新腕包的控制时刻。"""
+    """腕包和关键点独立到达。联合控制只在两路都推进后消费一个新样本。"""
 
     def __init__(self, teleoperator):
         self.config = teleoperator.config
@@ -31,7 +25,7 @@ class VRMotionTracker:
         self._previous: dict | None = None
 
     def update(self, row) -> VRUpdate | None:
-        """首帧只建基准。同一来源不续租，数值重复的新包不计入恢复窗口。"""
+        """首帧只建基准。用包身份和接收时间判定更新，坐标只用于检查运动。"""
         previous = self._previous
         vr = row.vr
         control_ns = row.control_timestamp_ns
@@ -39,26 +33,27 @@ class VRMotionTracker:
             self._previous = vr
             self.wrist_control_ns = control_ns
             return None
-        # 两个来源都没推进时不续租。保留上次基准，下一拍仍需检查腕姿跳变。
-        if vr["wrist_recv_ts_ns"] <= previous["wrist_recv_ts_ns"] and (
-            not self.hand_enabled or vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"]
+        # 同批包可以增加序号，但不能用同一个来源时刻续租。
+        if (
+            vr["wrist_sequence_id"] <= previous["wrist_sequence_id"]
+            or vr["wrist_recv_ts_ns"] <= previous["wrist_recv_ts_ns"]
         ):
             return None
 
+        jumped = self._wrist_pose_jumped(previous, row)
+        # 手部停更时仍立即响应腕姿跳变。普通半帧不消耗较快一路的更新。
+        if (
+            self.hand_enabled
+            and not jumped
+            and (
+                vr["landmarks_sequence_id"] <= previous["landmarks_sequence_id"]
+                or vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"]
+            )
+        ):
+            return None
         self._previous = vr
-        new_wrist = vr["wrist_sequence_id"] != previous["wrist_sequence_id"]
-        new_landmarks = self.hand_enabled and vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]
-        if not new_wrist:
-            return VRUpdate(False, new_landmarks)
-
-        q, prev_q = vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"]
-        same_wrist = np.array_equal(vr["wrist_pos"], previous["wrist_pos"]) and (
-            np.array_equal(q, prev_q) or np.array_equal(q, -prev_q)
-        )
-        jumped = not same_wrist and self._wrist_pose_jumped(previous, row)
         self.wrist_control_ns = control_ns
-        changed = not same_wrist or (new_landmarks and not np.array_equal(vr["landmarks"], previous["landmarks"]))
-        return VRUpdate(True, new_landmarks, jumped=jumped, advances_recovery=changed and not jumped)
+        return "jump" if jumped else "fresh"
 
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr

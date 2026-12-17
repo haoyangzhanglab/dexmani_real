@@ -39,7 +39,6 @@ def run_pointcloud_worker(
 ) -> None:
     processor = PointCloudProcessor(camera, pointcloud, table_plane_abcd)
     camera_sequence = 0
-    publish_rgb = "rgb" in shared.pointcloud.field_names
 
     empty_cloud = np.full((pointcloud.num_points, 6), np.nan, dtype=np.float32)
     while shared.is_running.value:
@@ -53,10 +52,9 @@ def run_pointcloud_worker(
         valid = len(cloud) > 0
         shared.pointcloud.write(
             source_camera_sequence=camera_sequence,
-            timestamp_ns=data["timestamp_ns"],
             valid=valid,
             point_cloud=cloud if valid else empty_cloud,
-            **({"rgb": data["rgb"]} if publish_rgb else {}),
+            **{name: data[name] for name in shared.derived_camera_fields},
         )
 
 
@@ -86,8 +84,7 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
         if int(data["timestamp_ns"]) <= int(command["after_ns"]):
             continue
         # 共享快照只读。跟踪器用 torch.as_tensor 接管 RGB，需要独立可写的数组。
-        data["rgb"] = data["rgb"].copy()
-        frame = RGBDFrame.from_camera(camera, data, source_sequence=last_sequence)
+        frame = RGBDFrame.from_camera(camera, {**data, "rgb": data["rgb"].copy()}, source_sequence=last_sequence)
         scene = tracker.initialize(frame, task.prompts) if initialize else tracker.track(frame)
         initialize = False
         if len(scene.poses) != len(names):
@@ -98,7 +95,7 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
         # 在途旧结果保留原请求标记，由读取端统一隔离已结束的 episode。
         shared.hoi.write(
             request_sequence=request_sequence,
-            timestamp_ns=data["timestamp_ns"],
             source_camera_sequence=last_sequence,
             object_pointcloud=points,
+            **{name: data[name] for name in shared.derived_camera_fields},
         )

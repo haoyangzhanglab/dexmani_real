@@ -1,6 +1,6 @@
 # 从 Raw 录制到训练与开环评估
 
-一轮实验最多生成一份 Raw，一份 Raw 可包含多个连续段。导出时，每个连续段对应一个 Zarr episode。**采样训练窗口时不能跨段，划分训练集和验证集时不能拆分同一份 Raw。**
+一轮实验最多生成一份 Raw，一份 Raw 可包含多个连续段。导出时，每个入选的连续区间对应一个 Zarr episode。**采样训练窗口时不能跨段，划分训练集和验证集时不能拆分同一份 Raw。**
 
 ## Raw 录制
 
@@ -10,6 +10,7 @@
 | --- | --- |
 | `data.h5` | 臂手实测状态、提交目标、触觉、对齐到彩色图的深度和时间表。人工示教还含 VR 腕姿与关键点 |
 | `rgb.mp4` | 按录制行排列的彩色图像 |
+| `arm_goal_takes.json` | 有臂目标取走记录时保存，按发布时间查询取走结果 |
 | `hoi.h5` | 可选的[物体位姿标注](object_reconstruction.md#标注与导出)，导出 `object_pointcloud` 时需要 |
 
 控制循环先读取观测，再下发本拍目标。[录制器](../dexmani_real/runtime/record.py)把观测和提交结果配成一行。**完整提交**表示臂目标已发布给控制进程，手目标已在期限内获得对应的 SDK 写入确认，且本次提交通过了最终运行状态检查。实际运动看后续的 `arm_qpos` 和 `hand_qpos`。
@@ -22,6 +23,10 @@
 
 同一行的各路观测可能来自不同时刻。[时间表](../dexmani_real/storage/schema.py) `timing/rows` 保留各自的来源时间、控制拍起点、观测读取完成时间、臂目标发布时间和手部回执时间，单位为主机单调时钟纳秒。`timing/segment_starts` 给出每段的首行。
 
+`action_events` 与时间表逐行对应。`kind` 为 `new`（新解或新策略动作）、`resend`（遥操作拒解后重发）或 `wait`（该行未提交）。连续两个新解可以相同。`sdk_codes` 按顺序记录一次提交中的手部写入返回码，未用位置填 −1。只有 CRC 错误允许重试。完整写入的末次返回码必须是成功或过流告警，记录中间不能有空位。`overcurrent` 和 `overcurrent_joint_mask` 来自本拍手部实测，写入时返回的过流码 1501035 另存于 `sdk_codes`。
+
+以臂目标发布时间的十进制字符串查 `arm_goal_takes.json`。正值表示臂进程取走目标的时刻，0 表示被覆盖或确认停机时仍未取走，缺项表示未知。取走后还要生成伺服参考并下发，不能据此判定到位。保持等操作也可出现在表中。策略评估和接管的[提交记录](policy_deployment.md#追溯某一步)按 `control_ns` 与 Raw 行匹配。
+
 ## 检查与真机回放
 
 将 `episode` 换成实际录制目录。先离线查看来源、结束原因、分段和标注覆盖，再用 Rerun 对照目标与实测轨迹。
@@ -32,7 +37,9 @@ python scripts/visualize_episode.py "$episode" --info
 python scripts/visualize_episode.py "$episode" --max-frames 60
 ```
 
-例如，某段自主轨迹显示 `完整提交 18/24`，表示 24 行中有 18 行提交了新目标。**导出动作标签**要求段首有完整提交，后续等待行沿用本段最近一次完整提交的目标。**真机回放**要求逐行完整提交，因此不能回放这一段。
+例如，某段自主轨迹显示 `完整提交 18/24`，表示 24 行中有 18 行完整提交。剩下的 6 行是等待。**真机回放**要求逐行完整提交，因此不能回放这一段。
+
+`--info` 显示文件结束原因和最终轮次结果。部署和 DAgger 按同目录 `session_result.json` 的发布路径核实对应轮次。例如操作员结束后，收回模型任务时才发现故障，文件可以是 `operator`，最终结果是 `failed`。找不到唯一对应路径时标为未核实。遥操作直接使用文件结束原因。
 
 遇到截断或提交故障，核对 `recording_truncated_reason` 和录制目录旁的 `episode_*.submission-failures.json`。导出前人工筛选示教，避免将自主动作或故障片段混入训练集。
 
@@ -44,7 +51,9 @@ python scripts/visualize_episode.py "$episode" --max-frames 60
 python scripts/replay_episode.py "$episode" --segment 0
 ```
 
-程序按录制的标称控制频率发送绝对关节目标，实际耗时和运动可能与示教不同。**S** 或 **Q** 停止退出，**Esc** 请求软件急停。正常结束并停稳后可按 **H** 回位退出。
+回放要求有 `action_events`。连接前检查选中段有无过流告警或明确未取走的臂目标，发现异常时拒绝回放整段，避免跨过问题行拼接轨迹。缺失臂取走回执时，无法核实对应目标是否被取走。
+
+程序还会按录制的标称控制周期检查整段相邻目标变化量。首行还要通过从最新实测起算的[单步检查](policy_deployment.md#提交时限与动作连续性)。连续两行的发布时间至少相隔一个标称周期，迟到不追发，实际耗时和运动可能与示教不同。**S** 或 **Q** 停止退出，**Esc** 请求软件急停。正常结束并停稳后可按 **H** 回位退出。
 
 ## 导出训练数据
 
@@ -70,15 +79,39 @@ python scripts/export_zarr.py episodes/pick_apple \
   --output datasets/pick_apple_actions.zarr
 ```
 
+### 选择动作监督
+
+含 `action` 或 `action_ee` 时，默认使用 `--supervision human`。仅导出观测时，保留全部符合所选字段要求的行。
+
+| 选项 | 入选来源和行 |
+| --- | --- |
+| `--supervision human` | `teleop` 和 `dagger_intervention` 的合格新动作 |
+| `--supervision policy` | 仅 `policy_rollout` 的合格新动作 |
+| `--allow-interrupted` | 经人工复核后，可与上述任一方式组合，允许从未核实、取消、故障或截断的轮次中选择合格新动作 |
+| `--supervision all` | **诊断用**。保留所有来源和所有行，包括未核实轮次、重发和告警。等待行的动作沿用段内最近一次提交 |
+
+默认要求文件和轮次都以 `operator`、`quit` 或 `duration_complete` 结束，无截断或提交故障报告。**Q** 保存退出，运行中收到 `SIGTERM` 记为取消。这些条件不能判定任务成功。
+
+部署与接管还要在同目录的 `session_result.json` 找到唯一对应的已发布路径，核对行数和连续段长度。轮次中的提交故障和独立的故障记录均生效。缺失或不匹配的轮次标为未核实。
+
+新动作须标为 `new`，排除手部实测或 SDK 有过流告警的行，以及明确未被臂进程取走的目标。缺少取走回执时单独统计为未知。保留原始段边界，每剔除一行就断段，训练窗口不会跨过缺口。
+
+含动作的导出要求有联合提交时间和 `action_events`，包括 `--supervision all`。缺失事件时仍可在时间表有效的前提下单独导出观测。`--preset all` 只选字段，动作筛选仍由 `--supervision` 控制。
+
 ### 核对训练集
 
 | 关注点 | 查看 Zarr |
 | --- | --- |
-| 哪些来源入选 | 根属性 `source_metadata` 包含来源、结束原因和截断信息。`rejected_episodes` 为不合格的 Raw，`excluded_episodes` 为主动排除的 Raw |
+| 哪些来源入选 | 根属性 `source_metadata` 包含来源、文件及最终结束原因、原段长度、`selected_rows` 和动作统计 `action_counts`。`rejected_episodes` 为不合格的 Raw，`excluded_episodes` 为主动排除的 Raw |
 | 每段对应哪些行 | `source_episodes` 和 `source_row_ranges` 对应来源 ID 和原始行区间 `[start, stop)`。`meta/episode_ends` 是各段累计行数 |
-| 哪些动作是新提交 | 导出动作时，`meta/action_submitted` 为真表示本行提交了新目标，为假表示沿用上一目标 |
+| 哪些动作可用 | `meta/action_events` 保留入选行的动作事件。`meta/action_submitted` 表示本行完整提交，重发也为真。过流、SDK 重试、臂未取走等统计可能重叠 |
+| 臂目标何时被取走 | `meta/action_arm_taken_ns` 按行保留主机单调时钟纳秒。0 表示确定未取走，−1 表示没有记录或该行未提交，结合 `meta/action_submitted` 区分 |
 
-默认按整份 Raw 拒收不合格输入。`--include` 或 `--exclude` 可重复指定来源 ID，两者互斥。用 `--include` 明确指定的来源缺失或不合格时，导出中止。
+导出会核对整份 Raw 的控制时钟、联合提交时间和所需来源的时序。导出动作时，事件、目标与提交记录也必须逐行一致。需要读取视频时，所有帧都要通过时间戳和尺寸检查。重复相机帧使用该来源第一次出现时的图像，即使首行被剔除。
+
+只为入选行构建特征。被剔除行的触觉缺失标记、物体跟踪缺口或未使用的空深度不会单独导致整份 Raw 被拒。所选触觉必须在入选行五指齐全，非空时间戳不能跨缺口倒退。`--supervision all` 和纯观测导出会检查全部行的所选模态。
+
+所需数据损坏或没有入选行时拒收该来源。`--include` 和 `--exclude` 互斥，各可重复指定来源 ID。`--include` 明确指定的来源缺失或不合格时，导出中止。只对实际选入的目录检查重复别名。
 
 ## 共用数据集训练 DP3 和 FlowMatch
 

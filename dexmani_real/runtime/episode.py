@@ -5,7 +5,8 @@ import time
 from abc import ABC, abstractmethod
 from typing import Literal
 
-from dexmani_real.devices.commands import CommandSubmission, RobotCommand, TargetDeadline
+from dexmani_real.devices.commands import CommandSubmission, RobotCommand
+from dexmani_real.devices.state import RobotState
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.runtime.record import CollectionSource, EpisodeRecorder
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
@@ -32,7 +33,7 @@ class Episode(ABC):
         self.submission_failures: list[dict] = []
         self.reason: str | None = None
         self.deadline_ns: int | None = None
-        self.target_deadline = TargetDeadline()
+        self.targets = self.robot.targets
 
     @property
     def finished(self) -> bool:
@@ -48,6 +49,9 @@ class Episode(ABC):
         finally:
             with self.motion.cleanup_stage(self.errors, "stop"):
                 self.robot.stop()
+            for event in self.submission_failures:
+                if published := event.get("arm_published_ns"):
+                    event["arm_taken_ns"] = self.robot.arm_goal_takes.get(published)
             if self.teleoperator is not None:
                 with self.motion.cleanup_stage(self.errors, "control_reset"):
                     self.teleoperator.clear()
@@ -110,7 +114,7 @@ class Episode(ABC):
                 return None
 
         # prepare_streaming 在切换前及等待期间均检查按键与设备。
-        self.robot.prepare_streaming(self.epoch, poll_operator=poll_operator)
+        self.robot.prepare_streaming(self.epoch, control_hz=control_hz, poll_operator=poll_operator)
         if self.wait_for_observation() is None:
             return None
         with self.motion.lock:
@@ -129,26 +133,34 @@ class Episode(ABC):
         self.stop(self.duration_detail, reason="duration_complete")
         return True
 
-    def vr_deadline(self, control_ns: int) -> int | None:
-        """示教和接管都从原控制拍起算，求解和读取反馈消耗同一份时间。"""
-        expires_ns = control_ns + int(self.teleoperator.config.target_max_age_s * 1e9)
-        if time.monotonic_ns() >= self.target_deadline.limit(expires_ns):
+    def vr_deadline(self, control_ns: int, vr: dict | None = None) -> int | None:
+        """跟踪从最早 VR 分量或控制拍起算。制动独立使用控制拍，不依赖 VR 恢复。"""
+        config = self.teleoperator.config
+        expires_ns = control_ns + int(config.target_max_age_s * 1e9)
+        if vr is not None:
+            source_end = int(vr["recv_ts_ns"]) + int(min(config.target_max_age_s, config.vr_stale_threshold_s) * 1e9)
+            expires_ns = min(expires_ns, source_end)
+        if time.monotonic_ns() >= self.targets.limit(expires_ns):
             self.stop("target_expired")
             return None
         return expires_ns
 
     def submit_target(
-        self, command: RobotCommand, expires_ns: int, *, submit_by_ns: int | None = None
+        self,
+        command: RobotCommand,
+        expires_ns: int,
+        *,
+        submit_by_ns: int | None = None,
+        initial_state: RobotState | None = None,
     ) -> CommandSubmission:
         """策略、VR 和保持共享同一个提交边界。部分提交只记故障，不推进目标期限。"""
-        deadline = self.target_deadline.limit(expires_ns)
-        if submit_by_ns is not None:
-            deadline = min(deadline, submit_by_ns)
-        submission = self.robot.send_action(
-            command, expires_ns=deadline, arm_expires_ns=expires_ns, on_failure=self.record_submission_failure
+        return self.robot.send_action(
+            command,
+            expires_ns=expires_ns if submit_by_ns is None else submit_by_ns,
+            arm_expires_ns=expires_ns,
+            initial_state=initial_state,
+            on_failure=self.record_submission_failure,
         )
-        self.target_deadline.expires_ns = submission.arm_expires_ns
-        return submission
 
     def record_submission_failure(self, event: dict) -> None:
         """试次始终保留提交故障，启用录制时再随收尾写入独立文件。"""
@@ -165,16 +177,16 @@ class Episode(ABC):
         if self.recorder is not None:
             self.recorder.mark_gap()
 
-    def record_frame(self, row, submission) -> bool:
+    def record_frame(self, row, submission, *, resend: bool = False) -> bool:
         """只入队一次。写盘队列满时保留已有数据并立即停止本轮。"""
-        if self.recorder is not None and (issue := self.recorder.append(row, submission)):
+        if self.recorder is not None and (issue := self.recorder.append(row, submission, resend=resend)):
             self.stop(issue)
             return False
         return True
 
     def commit_teleop_action(self, row, submission, target) -> bool:
         """示教和接管都先保存提交事实，再更新映射。"""
-        if not self.record_frame(row, submission):
+        if not self.record_frame(row, submission, resend=target.command is None):
             return False
         self.teleoperator.commit(submission, target)
         return True
@@ -208,6 +220,7 @@ class Episode(ABC):
             save=save,
             reason=self.reason,
             submission_failures=self.submission_failures,
+            arm_goal_takes=self.robot.arm_goal_takes,
             service=None if closing else self.service_between_episodes,
         )
         if result is None:
@@ -227,6 +240,8 @@ class Episode(ABC):
 
     def close_recording(self, errors):
         """等待时收到 Ctrl-C 仍要完成最后一次文件处置。"""
+        if self.recorder is not None and self.recorder.completion is not None:
+            return
         while True:
             try:
                 self.finish_recording(closing=True)

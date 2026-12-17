@@ -205,11 +205,12 @@ def print_episode_info(reader: RawReader, *, hoi: bool = True) -> None:
     source = reader.source_metadata()
     print(f"{reader.path}  ·  {reader.task_label}  ·  {source['collection_source']}")
     print(f"{len(timing)} 行，{reader.control_hz:g} Hz，RGB {'已保存' if reader.rgb_path.is_file() else '缺失'}")
-    print(f"结束原因 {reader.termination_reason}")
+    print(f"文件结束原因 {reader.termination_reason}，最终结果 {source['final_termination_reason'] or '未核实'}")
+    print(f"动作统计 {reader.read_action_events(timing).counts()}")
     if reason := source["recording_truncated_reason"]:
         print(f"截断原因 {reason}")
     if source["has_submission_failure_report"]:
-        print("存在提交故障记录，请核对同名的 .submission-failures.json")
+        print("存在提交故障记录，请核对同名的 .submission-failures.json 或 session_result.json")
     submitted = timing["action_arm_publish_ns"] > 0
     for index, (start, stop) in enumerate(reader.segments):
         print(f"段 {index}  [{start}, {stop})，完整提交 {submitted[start:stop].sum()}/{stop - start}")

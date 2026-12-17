@@ -71,9 +71,8 @@ class Keyboard:
             if name in OPERATION_KEYS and not self.accepting_starts:
                 return
             callback = self.bindings.get(name)
-            # VR 第一次 Q 只播报退出提示。
-            if callback is not None and callback() is False:
-                return
+            if callback is not None:
+                callback()
             self.events.append(name)
             self.condition.notify()
 

@@ -85,7 +85,7 @@ class KeyboardJog:
 
     def prepare_jog(self, cancel_epoch):
         self.ik_reference = None
-        self.robot.prepare_streaming(cancel_epoch)
+        self.robot.prepare_streaming(cancel_epoch, control_hz=self.runtime.jog.control_hz)
         if not self.motion.streaming_allowed(cancel_epoch):
             raise OperationCancelled("jog cancelled during preparation")
         self.send_target(None)

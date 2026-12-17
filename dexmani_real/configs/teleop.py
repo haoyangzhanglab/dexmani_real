@@ -25,7 +25,7 @@ class TeleopConfig:
     vr_pos_scale: float = 0.7
     # 腕部与手部中最早接收的分量决定整帧的时效。
     vr_stale_threshold_s: float = 0.5
-    # 命令目标租约，与来源观测 TTL 独立。
+    # 跟踪目标从较早的 VR 接收时间起算，保持目标从当前控制拍起算。
     target_max_age_s: float = 0.25
     vr_max_wrist_speed_m_s: float = 1.4
     vr_max_wrist_angular_speed_deg_s: float = 650.0
@@ -58,19 +58,18 @@ class JogConfig:
 
 @dataclass(frozen=True)
 class HandRetargetingConfig:
-    """DexRoam 右手向量重定向与真机目标预算。"""
+    """DexRoam 右手向量重定向。"""
 
     scaling_factor: float = DEXROAM_SCALE
     normal_delta: float = 0.008
     huber_delta_m: float = 0.02
     low_pass_alpha: float = 0.5
-    max_joint_speed_rad_s: float = 4.0
     max_evaluations: int = 300
     max_solve_time_s: float = 0.025
 
     def validate(self) -> None:
         require_integers(self, "max_evaluations", minimum=2)
-        require_positive(self, "scaling_factor", "huber_delta_m", "max_joint_speed_rad_s", "max_solve_time_s")
+        require_positive(self, "scaling_factor", "huber_delta_m", "max_solve_time_s")
         if not 0 <= self.normal_delta < inf or not 0 < self.low_pass_alpha <= 1:
             raise ValueError("normal_delta must be finite and non-negative and low_pass_alpha in (0, 1]")
 

@@ -27,12 +27,10 @@ SOLUTION_ROUNDOFF_RAD = np.finfo(np.float32).eps
 
 @dataclass(frozen=True, slots=True)
 class HandEstimate:
-    """SDK 顺序的热启动解、低通历史和修正限位舍入后的候选目标。"""
+    """SDK 顺序的热启动解和低通历史。限速后的设备目标单独保存。"""
 
-    sequence_id: int
     raw_qpos: np.ndarray
     filtered_qpos: np.ndarray
-    qpos: np.ndarray
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +46,7 @@ class HandRetargeter:
     def __init__(self, config: HandRetargetingConfig, hand_config: HandConfig):
         config.validate()
         self.config = config
+        self.max_joint_speed_rad_s = hand_config.max_joint_speed_rad_s
         self.limits = np.column_stack((hand_config.qpos_min_rad, hand_config.qpos_max_rad))
         robot = RobotWrapper(str(robot_model.XHAND_RIGHT_URDF_PATH))
         self.fk = HandFK(robot.model)
@@ -108,18 +107,13 @@ class HandRetargeter:
             self.opt.set_lower_bounds(self.limits[self.fk.sdk_to_urdf, 0])
             self.vector.norm_delta = self.config.normal_delta
 
-    def reset(
-        self, initial_qpos: np.ndarray, *, timestamp_ns: int, anchor: tuple[int, np.ndarray] | None = None
-    ) -> None:
-        """普通示教跟随绝对手形。相对接管传入当前关键点包序号及其映射向量。"""
-        if timestamp_ns <= 0:
-            raise ValueError("hand reset timestamp must be positive")
+    def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int, anchor: np.ndarray | None = None) -> None:
+        """普通示教跟随绝对手形。接管时用本帧的掌系向量建立相对零点。"""
         self.clear()
         qpos = robot_model.hand_reference_from_feedback(initial_qpos, *self.limits.T)
         if anchor is not None:
             if self.fingers.intersects(qpos):
                 raise HandTargetRejected("XHand fingers intersect at takeover")
-            sequence_id, vectors = anchor
             # 食指外展最多收回至中立位。已内收时允许原位接管和向外退回。
             lower = self.limits[:, 0].copy()
             lower[3] = max(lower[3], min(qpos[3], 0.0))
@@ -127,9 +121,8 @@ class HandRetargeter:
             self.vector.norm_delta = 0.0
             # VECTOR 内部乘 scaling_factor。抵消它对实测起点的缩放，只缩放后续位移。
             reference = self.fk.fingertips(qpos) / self.config.scaling_factor
-            self.relative = RelativeAnchor(vectors, reference, qpos)
-            self.previous = HandEstimate(sequence_id, qpos, qpos, qpos)
-        self.reference = qpos, int(timestamp_ns)
+            self.relative = RelativeAnchor(anchor, reference, qpos)
+        self.reference = qpos, timestamp_ns
 
     def _solve(self, ref: np.ndarray, seed: np.ndarray) -> np.ndarray:
         """按 DexRoam 的 Pinocchio 顺序求解。高层 retarget 会在 RuntimeError 时返回上一解。"""
@@ -145,16 +138,22 @@ class HandRetargeter:
             raise HandTargetRejected(f"XHand SLSQP did not converge (status {status})")
         return np.asarray(solution, dtype=np.float32)[self.fk.sdk_indices]
 
-    def estimate(self, landmarks: np.ndarray, sequence_id: int) -> HandEstimate:
-        """计算候选手形。腕包单独更新时不重复滤波，未提交的估计不推进历史。"""
+    def propose_target(
+        self, landmarks: np.ndarray, *, timestamp_ns: int, period_s: float
+    ) -> tuple[np.ndarray, HandEstimate]:
+        """VRMotionTracker 已选出新帧。候选解只有在联合提交成功后才进入滤波历史。"""
+        if self.reference is None:
+            raise RuntimeError("hand retargeting requires a reset pose")
+        q_prev, reference_ns = self.reference
+        if timestamp_ns < reference_ns:
+            raise ValueError("hand computation time moved backwards")
         previous = self.previous
-        if previous is not None:
-            if sequence_id < previous.sequence_id:
-                raise HandTargetRejected("hand landmark sequence moved backwards")
-            if sequence_id == previous.sequence_id:
-                return previous
-        vectors = self.geometry.vectors(landmarks)
         anchor = self.relative
+        if anchor is not None and previous is None:
+            # 接管首帧直接保持已检查过限位和跨指相交的实测抓握。
+            return anchor.qpos, HandEstimate(anchor.qpos, anchor.qpos)
+
+        vectors = self.geometry.vectors(landmarks)
         if anchor is None:
             ref = vectors / DEXROAM_SCALE
             seed = self.midpoint if previous is None else previous.raw_qpos
@@ -170,23 +169,13 @@ class HandRetargeter:
             filtered = last + self.config.low_pass_alpha * (filtered - last)
         lo, hi = self.limits.T
         robot_model.validate_hand_target(filtered, lo - SOLUTION_ROUNDOFF_RAD, hi + SOLUTION_ROUNDOFF_RAD)
-        return HandEstimate(sequence_id, solution, filtered, np.clip(filtered, lo, hi))
-
-    def propose_target(
-        self, landmarks: np.ndarray, sequence_id: int, *, timestamp_ns: int, period_s: float
-    ) -> tuple[np.ndarray, HandEstimate]:
-        if self.reference is None:
-            raise RuntimeError("hand retargeting requires a reset pose")
-        q_prev, reference_ns = self.reference
-        if timestamp_ns < reference_ns:
-            raise ValueError("hand computation time moved backwards")
-        estimate = self.estimate(landmarks, sequence_id)
         # 首拍从实测或保持目标起算，后续以 SDK 确认的目标为准。丢帧不积攒速度预算。
-        step = self.config.max_joint_speed_rad_s * min(period_s, (timestamp_ns - reference_ns) * 1e-9)
-        target = np.clip(estimate.qpos, q_prev - step, q_prev + step)
-        if self.relative is not None:
-            target = self.fingers.limit_step(q_prev, target, min(self.limits[3, 1], q_prev[3] + step))
-        return target, estimate
+        step = self.max_joint_speed_rad_s * min(period_s, (timestamp_ns - reference_ns) * 1e-9)
+        upper = np.minimum(hi, q_prev + step)
+        target = np.clip(filtered, np.maximum(lo, q_prev - step), upper)
+        if anchor is not None:
+            target = self.fingers.limit_step(q_prev, target, upper[3])
+        return target, HandEstimate(solution, filtered)
 
     def commit(self, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None) -> None:
         if self.reference is None or timestamp_ns < self.reference[1]:

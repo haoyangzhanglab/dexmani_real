@@ -16,6 +16,7 @@ from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.perception.hoi import load_hoi_task, template_metadata
+from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo
@@ -44,10 +45,11 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
     if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
         raise ValueError(f"execution.control_dt_s must be finite and at least 1 ns, got {dt!r}")
-    # 同步模式在末步后的下一拍请求新预测，再下一拍才能提交首个动作。
-    periods = 2 if mode == "sync" else 1
-    if periods * round(dt * 1e9) >= COMMAND_LEASE_NS:
-        raise ValueError(f"{mode} requires {periods} × control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
+    if round(dt * 1e9) >= COMMAND_LEASE_NS:
+        raise ValueError(f"{mode} requires control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
+    if not same_control_period(dt, info.control_dt_s):
+        logger.warning("控制周期已覆盖，训练为 %g s，部署为 %g s。动作序列的实际时长会改变。", info.control_dt_s, dt)
+    positive_seconds("execution.max_prediction_age_s", execution.max_prediction_age_s)
     steps = info.n_action_steps if execution.action_steps is None else execution.action_steps
     if type(steps) is not int or not 1 <= steps <= future:
         raise ValueError(f"execution.action_steps must be an integer in [1, {future}], got {steps!r}")
@@ -84,6 +86,18 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
             raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
     runtime.validate_robot(hand_target_hz=execution.control_hz)
+    assert execution.control_dt_s is not None
+    if runtime.hand.submission_budget_ns >= round(execution.control_dt_s * 1e9):
+        raise ValueError("hand.submission_budget_s must fit inside one policy control period")
+    if execution.max_prediction_age_s <= runtime.hand.submission_budget_s:
+        raise ValueError("max_prediction_age_s must leave time for hand submission")
+    if execution.mode != "sync":
+        assert execution.prefetch_steps is not None
+        if (
+            execution.max_prediction_age_s
+            <= execution.prefetch_steps * execution.control_dt_s + runtime.hand.submission_budget_s
+        ):
+            logger.warning("按预取上限等待将耗尽首步提交预算，调度器会缩短预取或保持等待新观测。")
     return replace(runtime, execution=execution)
 
 

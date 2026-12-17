@@ -282,6 +282,7 @@ class ArmProcess:
         )
         if not self._has_fresh_stop_observation:
             raise RobotError("arm physical stop unconfirmed: observation unavailable or stale")
+        self.io.last_goal_taken(stopped=True)
 
     def close(self) -> None:
         """回收 Owner 和管道，物理停稳确认须在关闭反馈通道前完成。"""

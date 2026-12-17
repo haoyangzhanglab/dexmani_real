@@ -26,7 +26,6 @@ logger = logging.getLogger(__name__)
 SDK_PROTOCOL = {"ethercat": "EtherCAT", "serial": "RS485"}
 CONNECT_TIMEOUT_S = 2.0
 CONNECT_POLL_INTERVAL_S = 0.02
-COMMUNICATION_CRC_ERROR_CODE = 1_501_070
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
@@ -154,7 +153,7 @@ class XHand:
             operation = f"tactile reset sensor=0x{sensor_id:02x}"
             if code == feedback.OVERCURRENT_WARNING_CODE:
                 self.warn_overcurrent(operation, reply.error_message)
-            elif code == COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
+            elif code == feedback.COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
                 logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
             elif code != 0:
                 raise XHandError(operation, code, reply.error_message)
@@ -258,7 +257,7 @@ class XHand:
             if started_ns >= deadline_ns:
                 return None
             error, payload = self.control.read_state(self.cfg.device_id, True)
-            if int(error.error_code) != COMMUNICATION_CRC_ERROR_CODE:
+            if int(error.error_code) != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 return started_ns, error, payload
             self.last_read_crc_ns.value = started_ns
             self.consecutive_read_crc += 1
@@ -351,7 +350,7 @@ class XHand:
                     f"XHand submission confirmation missed deadline (code={code}, "
                     f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
                 )
-            if code != COMMUNICATION_CRC_ERROR_CODE:
+            if code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 return code
         if self.write_slots[0].started_ns:
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
@@ -363,9 +362,9 @@ class XHand:
         code = int(error.error_code)
         write.return_code = code
         write.reply_ns = reply_ns
-        if code not in (0, feedback.OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE):
+        if code not in (0, feedback.OVERCURRENT_WARNING_CODE, feedback.COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
-        if code == COMMUNICATION_CRC_ERROR_CODE:
+        if code == feedback.COMMUNICATION_CRC_ERROR_CODE:
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
         elif code == feedback.OVERCURRENT_WARNING_CODE:
             self.warn_overcurrent("send", error.error_message)

@@ -257,7 +257,13 @@ class XHandProcess:
             last = slot
             self._last_reply_ns = slot.reply_ns
             if writes is not None:
-                writes.append(HandWrite(slot.reply_ns or None, slot.return_code if slot.reply_ns else None))
+                writes.append(
+                    HandWrite(
+                        started_ns=slot.started_ns,
+                        reply_ns=slot.reply_ns or None,
+                        return_code=slot.return_code if slot.reply_ns else None,
+                    )
+                )
         if last is not None and 0 < last.started_ns <= last.reply_ns and last.return_code == code:
             return True
         self._unconfirmed_ns = time.monotonic_ns()
@@ -326,9 +332,7 @@ class XHandProcess:
             if now >= deadline_ns:
                 # 当前动作必须中止。只为已核实且按期成功的写入保留停机保持通道。
                 if op == "stream" and result == 0 and self._last_reply_ns < deadline_ns:
-                    raise HandReplyLate(
-                        f"XHand stream confirmation missed deadline (confirmed_ns={now}, deadline_ns={deadline_ns})"
-                    ) from cancelled
+                    raise HandReplyLate(now, deadline_ns) from cancelled
                 self._raise_timeout(op, cancelled)
             # 已确认的动作必须保留回执，调用方在记录提交后检查停止。
             if not position and check_abort is not None:

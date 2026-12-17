@@ -8,8 +8,9 @@ from typing import Literal, cast
 from dexmani_real.control.ik import IKReference, IKReferenceError
 from dexmani_real.deploy.actions import ActionRejected, decode_action
 from dexmani_real.deploy.dagger import VRIntervention, VRPause
-from dexmani_real.deploy.results import RolloutResult, latency_ms, utc_now
+from dexmani_real.deploy.results import RolloutResult, utc_now
 from dexmani_real.deploy.scheduler import ActionScheduler, SelectedAction, WindowEnd
+from dexmani_real.deploy.trace import PolicyTrace
 from dexmani_real.devices.commands import (
     ARM_HOLD,
     COMMAND_LEASE_NS,
@@ -20,6 +21,7 @@ from dexmani_real.devices.commands import (
     OperationCancelled,
     RobotCommand,
 )
+from dexmani_real.devices.state import RobotState
 from dexmani_real.geometry.pose import DegenerateRotationError
 from dexmani_real.geometry.robot_model import HandTargetRejected, PositionLimitError, arm_reference_from_feedback
 from dexmani_real.runtime import observation as obs
@@ -32,7 +34,11 @@ from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
 logger = logging.getLogger(__name__)
 
 ARM_HOLD_REFRESH_S = 1.0
-ControlPhase = Literal["RUNNING", "RESUMING", "TAKEOVER_PENDING", "EXPERT", "RETURN_PENDING", "RETURNING"]
+ControlPhase = Literal[
+    "RUNNING", "RESUMING", "TAKEOVER_PENDING", "EXPERT", "EXPERT_PAUSED", "RETURN_PENDING", "RETURNING"
+]
+HUMAN_PHASES = ("TAKEOVER_PENDING", "EXPERT", "EXPERT_PAUSED")
+RETURN_PHASES = ("RETURN_PENDING", "RETURNING")
 
 
 class PolicyRollout(Episode):
@@ -45,12 +51,14 @@ class PolicyRollout(Episode):
         self.result = RolloutResult(index, submission_failures=self.submission_failures)
         info = self.inputs.info
         self.scheduler = ActionScheduler(
-            self.runtime.execution, info.future_steps, target_deadline=self.target_deadline
+            self.runtime.execution,
+            info.future_steps,
+            targets=self.targets,
+            submission_budget_ns=self.runtime.hand.submission_budget_ns,
         )
         # 设备快照有独立的只读载荷，历史窗口只持有引用，组帧交给模型线程。
         self.history: deque[obs.Observation] = deque(maxlen=info.n_obs_steps)
-        self.inference_ns: list[int] = []
-        self.submission_ages_ns: list[int] = []
+        self.trace = PolicyTrace(session.output_dir, index)
         self.intervention = None
         if self.teleoperator is not None:
             self.intervention = VRIntervention(self.runtime, self.robot, self.teleoperator, self.channels)
@@ -61,27 +69,30 @@ class PolicyRollout(Episode):
         self.hand_hold = HoldResult()
 
     def run_control(self):
-        poll_operator = self.session.poll_operator
         try:
             self.prepare()
             while not self.finished:
                 timeout = min(0.005, max(0, self.scheduler.next_step_ns - time.monotonic_ns()) / 1e9)
-                poll_operator(timeout=timeout)
-                self.robot.service_feedback()
-                if self.finished:
-                    break
-                self.check_motion()
-                self.check_recording()
-                if not self.duration_expired():
+                if self._service_control(timeout):
                     self.run_control_tick()
         except OperationCancelled as exc:
             # 取消不能掩盖同时发生的设备或 worker 故障。
             self.robot.check_health()
-            poll_operator()
+            self.session.poll_operator()
             preparing = self.scheduler.started_ns is None
             if preparing and self.motion.operation_current(self.epoch) and not isinstance(exc, FeedbackUnavailable):
                 raise
             self.stop(str(exc))
+
+    def _service_control(self, timeout: float) -> bool:
+        """控制拍之间和拍内等待共用同一组停止条件。"""
+        self.session.poll_operator(timeout=timeout)
+        self.robot.service_feedback()
+        if self.finished:
+            return False
+        self.check_motion()
+        self.check_recording()
+        return not self.duration_expired()
 
     def prepare(self):
         session, inputs = self.session, self.inputs
@@ -114,9 +125,9 @@ class PolicyRollout(Episode):
             poll_operator=session.poll_operator,
             index=self.result.index,
         )
-        if self.finished:
-            return
         if started_ns is None:
+            if self.finished:
+                return
             raise OperationCancelled("final admission declined")
         self.scheduler.started_ns = started_ns
         self.result.started_utc = utc_now()
@@ -124,35 +135,57 @@ class PolicyRollout(Episode):
 
     def run_control_tick(self) -> None:
         """在同一个时钟上执行人工示范或策略。只有完整提交才能更新控制参考。"""
-        # 控制权切换不会取消正在计算的任务。即使人工持续控制也要核对其原期限。
         self.collect_model_task()
-        if self.finished:
+        if self.finished or self._expert_expired():
             return
-        if self.phase not in ("RUNNING", "EXPERT"):
+        holding = self.phase not in ("RUNNING", "EXPERT")
+        if holding:
             self.refresh_hold()
-        if self.phase in ("TAKEOVER_PENDING", "EXPERT"):
+        skipped = self.scheduler.advance(time.monotonic_ns())
+        if skipped:
+            self.history.clear()
+            self.result.skipped_slots += skipped
+            self.mark_gap()
+        # 保持续租可能恰好落在恢复拍。不能让新动作抢占尚未取走的制动。
+        if holding and skipped is not None and self.robot.arm_hold_pending:
+            return
+        if self.phase in HUMAN_PHASES:
             assert self.intervention is not None
             try:
-                self._expert_tick(self.intervention)
+                self._expert_tick(self.intervention, skipped)
             except (StartPoseRejected, IKReferenceError, HandTargetRejected) as exc:
                 self.stop(str(exc))
-            return
-        self._policy_tick()
+        else:
+            self._policy_tick(skipped)
 
-    def _policy_tick(self) -> None:
+    def _policy_tick(self, skipped: int | None) -> None:
         """每拍只读一次。等待时只检查来源，DAgger 在人工控制时另行录制。"""
-        ready = self._policy_ready()
-        if self.finished or self.advance_slot() is None:
+        if skipped is None:
+            if not self._pause_if_interrupted() and self.phase in RETURN_PHASES:
+                self._observe_return()
             return
+        if skipped * self.scheduler.dt_ns >= self.scheduler.max_age_ns and (
+            self.scheduler.active or (self.phase == "RUNNING" and self.targets.last is not None)
+        ):
+            self._finish_expired_window("prediction_expired")
+            return
+        request = self.model.request
+        ready = (self.phase == "RUNNING" or self.hand_hold.confirmed_ns is not None) and (
+            request is None or request is self.scheduler.pending
+        )
         payload = "record" if self.recorder is not None and self.intervention is None else "model"
         sample = self.inputs.read(self.channels, self.robot, payload if ready else "metadata")
         if sample.recording_issue:
             self._truncate_recording(sample.recording_issue)
             return
         row = sample.model
-        if not self._model_input_valid(row) or not ready or not self._check_return(row):
+        if not self._check_hand_feedback():
+            self._begin_hold()
             return
-
+        if not self._model_input_valid(row) or not ready:
+            return
+        if self.phase in RETURN_PHASES and self._observe_return(row) is None:
+            return
         submission = anchor = None
         try:
             if (selected := self._select_action(row)) is not None:
@@ -168,33 +201,19 @@ class PolicyRollout(Episode):
         except (DegenerateRotationError, ActionRejected) as exc:
             self.stop(f"action_rejected: {exc}")
             return
-        except (IKReferenceError, HandTargetRejected, HandCommandUnconfirmed) as exc:
+        except (IKReferenceError, PositionLimitError, HandTargetRejected, HandCommandUnconfirmed) as exc:
             self.stop(str(exc))
             return
 
         # 断段后首条完整提交前的空拍由录制器过滤。停止信号不能抹掉已提交动作。
-        if sample.raw is not None:
-            keep = submission is not None or not self.motion.stop_signal.is_set()
-            if keep and not self.record_frame(sample.raw, submission):
-                return
+        if submission is None and self.motion.stop_signal.is_set():
+            return
+        if sample.raw is not None and not self.record_frame(sample.raw, submission):
+            return
         if submission is None or self.duration_expired():
             return
         if anchor is not None:
             self.ik_reference = IKReference.from_submission(submission, anchor)
-
-    def _policy_ready(self) -> bool:
-        """拍间持续观察中断与停稳。交还后必须等首条完整提交才算恢复。"""
-        if self._pause_if_interrupted() or (self.phase != "RUNNING" and self.hand_hold.confirmed_ns is None):
-            return False
-        if not self._check_return():
-            return False
-        # 作废动作不会中断模型线程，恢复前仍须收回原任务。
-        request = self.model.request
-        if request is not None and request is not self.scheduler.pending and not self.collect_model_task():
-            return False
-        if self.phase == "RETURN_PENDING":
-            self.phase = "RETURNING"
-        return True
 
     def _select_action(self, row) -> SelectedAction | None:
         """接纳观测，选取本拍动作并按需预取下一段预测。"""
@@ -202,89 +221,134 @@ class PolicyRollout(Episode):
         self.check_motion()
         if self.duration_expired():
             return None
-        self.collect_model_task()
-        if self.finished:
-            return None
-        decision = self.scheduler.select(time.monotonic_ns(), observation_ns=row.observation_timestamp_ns)
+        scheduler = self.scheduler
+        source_ns = min(self.inputs.source_times(row).values(), default=row.observation_timestamp_ns)
+
+        decision = scheduler.select(time.monotonic_ns(), source_ns=source_ns)
+        if request := decision.request:
+            self.model.predict(self.inputs, self.history, request)
+            self.trace.requested(request, self.inputs, self.history)
+        # 用同一行和同一拍再选一次。慢模型留给后续拍回收，不重复发起推理。
+        pending = scheduler.pending
+        if (
+            scheduler.mode == "sync"
+            and decision.window_end is None
+            and pending is not None
+            and self.collect_model_task(self._service_sync_wait)
+            and scheduler.pending is pending
+        ):
+            decision = scheduler.select(time.monotonic_ns(), source_ns=source_ns)
         if decision.window_end is not None:
             self._finish_expired_window(decision.window_end)
             return None
-        if request := decision.request:
-            if not self._model_input_valid(row, before="prediction"):
-                return None
-            self.check_motion()
-            if time.monotonic_ns() < request.deadline_ns:
-                self.model.predict(self.inputs, self.history, request)
-            elif decision.selected is None:
-                self.stop("prediction_expired")
-                return None
-        return decision.selected
+        selected = decision.selected
+        if selected is None:
+            if scheduler.pending is not None:
+                self.result.prediction_wait_slots += 1
+            return None
+        if self.deadline_ns is not None and self.deadline_ns < selected.submit_by_ns:
+            selected = selected._replace(submit_by_ns=self.deadline_ns)
+        # 本拍已无联合提交余量时跳过解码和 IK。
+        return None if self._out_of_time(selected.submit_by_ns) else selected
+
+    def _service_policy_wait(self, *, timeout: float = 0) -> bool:
+        """拍内等待时仍处理停止、接管和设备异常，控制权变化即放弃原动作。"""
+        return self._service_control(timeout) and self.scheduler.active and not self._pause_if_interrupted()
+
+    def _service_sync_wait(self) -> bool:
+        if not self._service_policy_wait():
+            return False
+        pending = self.scheduler.pending
+        assert pending is not None
+        deadline = self.targets.limit(min(pending.first_by_ns, self.scheduler.next_step_ns))
+        if self.deadline_ns is not None:
+            deadline = min(deadline, self.deadline_ns)
+        return time.monotonic_ns() + self.scheduler.submission_budget_ns < deadline
+
+    def _out_of_time(self, submit_by: int, *, due: int = 0) -> bool:
+        if max(due, time.monotonic_ns()) + self.scheduler.submission_budget_ns < submit_by:
+            return False
+        self.result.insufficient_budget_slots += 1
+        return True
 
     def _submit_policy(self, row, command: RobotCommand, selected: SelectedAction) -> CommandSubmission | None:
         """交还时在 IK 后再读一次停稳反馈。所有阻塞计算结束后复核本拍来源和时限。"""
-        if not self._check_return():
+        submit_by = selected.submit_by_ns
+        latest = submit_by - self.scheduler.submission_budget_ns
+        # 推理延迟可能压缩下一步的实际间隔。只等待本拍内可满足的最短时间，禁止追发。
+        due = self.robot.earliest_submission_ns(command)
+        while (now := time.monotonic_ns()) < due < latest:
+            if not self._service_policy_wait(timeout=min(0.005, (due - now) / 1e9)):
+                return None
+        initial = None
+        if self.phase == "RETURNING" and (initial := self._observe_return()) is None:
             return None
-        late = self.scheduler.mode == "sync" and time.monotonic_ns() >= selected.submit_by_ns
-        if late and self.motion.operation_current(self.epoch):
-            self.robot.check_health()
-            self.stop("prediction_expired")
+        if self._control_changed():
             return None
         self.check_motion()
-        if self.duration_expired() or not self._model_input_valid(row, before="submission"):
+        if self.duration_expired() or not self._model_input_valid(row, before_submission=True):
             return None
         now = time.monotonic_ns()
         if end := self.scheduler.window_end(now):
             self._finish_expired_window(end)
             return None
-        if now >= selected.submit_by_ns:
+        # 等待期间可能已消费更新的手部反馈。余量不足先让过本拍，发布时由设备再核对。
+        submit_by = min(submit_by, self.robot.hand_feedback_deadline_ns())
+        if self._out_of_time(submit_by, due=due):
             return None
         submission = self.submit_target(
-            command, min(now + COMMAND_LEASE_NS, selected.arm_expires_ns), submit_by_ns=selected.submit_by_ns
+            command, min(now + COMMAND_LEASE_NS, selected.arm_expires_ns), submit_by_ns=submit_by, initial_state=initial
         )
         self.scheduler.commit()
+        self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns, selected)
         if self.phase == "RETURNING":
             self.result.policy_returns += 1
         self.phase = "RUNNING"
         self.result.policy_submissions += 1
-        _, reply_ns = submission.action_timing
-        if reply_ns:
-            self.submission_ages_ns.append(reply_ns - selected.observation_ns)
         return submission
-
-    def advance_slot(self) -> int | None:
-        skipped = self.scheduler.advance(time.monotonic_ns())
-        if skipped:
-            self.history.clear()
-            self.result.skipped_slots += skipped
-            self.mark_gap()
-        return skipped
 
     def collect_model_task(self, service=None) -> bool:
         """仅当模型空闲且本轮仍可继续时返回 True。段间也要收回被打断的预热。"""
         if self.model.idle:
             return not self.finished
-        # 先取出原请求。即使已经交给人工，也要检查旧预测的期限并传播故障。
         request = self.model.request
-        expired = request is not None and time.monotonic_ns() >= request.deadline_ns
-        result = self.model.collect(service)
+        try:
+            result = self.model.collect(service)
+        except Exception as exc:
+            # 只隔离已经作废的预测异常。设备、操作员回调和当前模型的错误仍立即传播。
+            if (
+                service is not None
+                or not self.model.idle
+                or self.finished
+                or self.phase not in HUMAN_PHASES
+                or request is None
+                or request is self.scheduler.pending
+            ):
+                raise
+            self.errors.append(("discarded_prediction", exc))
+            logger.exception("已作废的推理失败，人工纠正仍有效。本轮不能交还策略，请按 S 停止。")
+            return True
         if request is not None and result is not None:
             actions, finished_ns, duration_ns = result
-            self.inference_ns.append(duration_ns)
-            expired = not self.scheduler.resolve(request, actions, finished_ns=finished_ns)
-        if expired:
-            self.stop("prediction_expired")
+            self.scheduler.resolve(request, actions, finished_ns=finished_ns)
+            self.trace.inference_ns.append(duration_ns)
         return self.model.idle and not self.finished
 
     def _finish_expired_window(self, end: WindowEnd) -> None:
         self.collect_model_task()
-        if self.finished or self.scheduler.adopt_at_time(time.monotonic_ns()):
+        if self.finished:
             return
-        # Async / RTC 错过交接时保持并重新预测；推理本身超时则结束试次。
+        now = time.monotonic_ns()
+        if self.targets.expired(now):
+            self.stop("target_expired")
+            return
         if end == "prediction_expired":
-            self.stop("prediction_expired")
+            self.result.prediction_expirations += 1
+        elif self.scheduler.adopt_at_time(now):
+            return
         else:
             self.result.handoff_misses += 1
-            self._begin_hold()
+        self._begin_hold()
 
     def _pause_if_interrupted(self) -> bool:
         """控制拍之间或计算期间收到中断时，丢弃旧预测并沿用已有保持。"""
@@ -303,7 +367,7 @@ class PolicyRollout(Episode):
 
     def refresh_hold(self, *, start=False):
         previous = self.hand_hold.confirmed_ns
-        hand_deadline_ns = self.target_deadline.expires_ns
+        hand_deadline_ns = self.targets.expires_ns
         if start or time.monotonic_ns() >= self.next_arm_hold_ns:
             self.check_motion()
             state = self.robot.read_state()
@@ -329,40 +393,47 @@ class PolicyRollout(Episode):
         self.scheduler.clear()
         self.ik_reference = None
 
-    def _begin_hold(self, phase: Literal["RESUMING", "TAKEOVER_PENDING", "RETURN_PENDING"] = "RESUMING") -> None:
+    def _begin_hold(
+        self, phase: Literal["RESUMING", "TAKEOVER_PENDING", "EXPERT_PAUSED", "RETURN_PENDING"] = "RESUMING"
+    ) -> None:
         """离开实际控制时才断段、发布保持。再次中断只丢弃尚未执行的预测。"""
         previous = self.phase
         # 交还期间失去反馈要重新累计停稳，其余策略中断等待新观测。
-        if phase == "RESUMING" and previous in ("RETURN_PENDING", "RETURNING"):
+        if phase == "RESUMING" and previous in RETURN_PHASES:
             phase = "RETURN_PENDING"
+        # 跳拍可能先清掉历史，在途的预测仍须按控制权作废。
         self._clear_policy_context()
         self.phase = phase
         if previous in ("RUNNING", "EXPERT"):
             self.mark_gap()
             self.refresh_hold(start=True)
-        elif self.intervention is not None and phase != "RESUMING":
+        elif self.intervention is not None and phase != "RESUMING" and phase != previous:
             self.intervention.reset_standstill(confirmed=self.hand_hold.confirmed_ns is not None)
         if phase == "TAKEOVER_PENDING":
             assert self.intervention is not None
-            self.intervention.begin(recovering=previous in ("TAKEOVER_PENDING", "EXPERT"))
+            self.intervention.begin()
+        elif phase == "EXPERT_PAUSED":
+            logger.warning("VR 连接或追踪中断。确认追踪恢复后按 V 重新接管，按 S 结束本轮。")
 
     def toggle_intervention(self) -> None:
         if self.intervention is None or self.finished or self.scheduler.started_ns is None:
             return
         if self.motion.stop_signal.is_set() or self.duration_expired():
             return
-        if self.phase in ("RUNNING", "RESUMING", "RETURNING"):
-            if self.inputs.tracking_unavailable(self.channels):
-                self._begin_hold()
-                return
+        if self.phase == "EXPERT_PAUSED":
+            self._begin_hold("TAKEOVER_PENDING")
+        elif self.phase not in HUMAN_PHASES:
             self.result.takeover_requests += 1
             self._begin_hold("TAKEOVER_PENDING")
-        elif self.phase == "EXPERT" and not self._expert_expired():
+        elif not self._expert_expired():
+            if self.errors:
+                self.stop("policy_unavailable", reason="failed")
+                return
             self._begin_hold("RETURN_PENDING")
             logger.info("交还策略，保持至首条新预测提交。")
 
     def _expert_expired(self) -> bool:
-        if self.phase == "EXPERT" and self.target_deadline.expired(time.monotonic_ns()):
+        if self.phase == "EXPERT" and self.targets.expired(time.monotonic_ns()):
             self.stop("target_expired")
             return True
         return False
@@ -378,66 +449,68 @@ class PolicyRollout(Episode):
         # 重复帧不续租。旧目标能覆盖下一拍时只断段，否则立即保持。
         if reason == "wait":
             return
-        if reason == "repeat" and not self.target_deadline.expired(time.monotonic_ns() + self.scheduler.dt_ns):
+        if reason == "repeat" and not self.targets.expired(time.monotonic_ns() + self.scheduler.dt_ns):
             self.mark_gap()
         elif not self._expert_expired():
-            self._begin_hold("TAKEOVER_PENDING")
+            self._begin_hold("EXPERT_PAUSED" if reason in ("repeat", "tracking_lost") else "TAKEOVER_PENDING")
 
-    def _expert_tick(self, vr: VRIntervention) -> None:
+    def _expert_tick(self, vr: VRIntervention, skipped: int | None) -> None:
         active = self.phase == "EXPERT"
-        if self._expert_expired():
+        if self.phase == "EXPERT_PAUSED":
+            if skipped is not None:
+                self._expert_sample_valid(obs.read_vr_observation(self.channels, self.robot, include_payloads=False))
             return
-        if pause := vr.before_tick(active=active):
+        if pause := vr.before_tick(active=active, due=skipped is not None):
             self._expert_pause(pause)
-            self.advance_slot()
             return
 
         assert self.recorder is not None
-        skipped = self.advance_slot()
         if skipped is None:
             return
         row = obs.read_vr_observation(self.channels, self.robot)
         if not self._expert_sample_valid(row):
             return
-        target = vr.target(row, active=active, skipped=skipped)
-        if isinstance(target, str):
-            self._expert_pause(target)
+        decision = vr.target(row, active=active, skipped=skipped)
+        if self._control_changed() or self.duration_expired():
             return
-
+        if isinstance(decision, str):
+            self._expert_pause(decision)
+            return
         self.check_motion()
         self.recorder.check_error()
-        command = vr.checked_command(row, target, active=active)
-        if self.duration_expired():
-            return
-        expires = self.vr_deadline(row.control_timestamp_ns)
+        assert row.vr is not None
+        expires = self.vr_deadline(row.control_timestamp_ns, row.vr)
         if expires is None or not self._expert_sample_valid(row):
             return
-        if isinstance(command, str):
-            self._expert_pause(command)
-            return
 
-        # 求解期间旧推理可能失败或超时。仍在途时，两个设备都须在原期限内提交。
-        self.collect_model_task()
-        if self.finished:
-            return
-        submit_by = self.model.request.deadline_ns if self.model.request else None
-        submission = self.submit_target(command, expires, submit_by_ns=submit_by)
+        target, initial = decision
+        assert target.command is not None
+        submission = self.submit_target(target.command, expires, initial_state=initial)
+        self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns)
         self.result.expert_submissions += 1
         if self.commit_teleop_action(row, submission, target) and not active:
             self.phase = "EXPERT"
             self.result.expert_entries += 1
             logger.info("人工控制已接管。")
 
-    def _check_return(self, row=None) -> bool:
-        if self.phase not in ("RETURN_PENDING", "RETURNING"):
-            return True
+    def _control_changed(self) -> bool:
+        """V 由主线程处理。求解期间若收到了切换请求，本拍的旧动作就作废。"""
+        if self.intervention is None:
+            return False
+        phase = self.phase
+        self.session.poll_operator()
+        return self.finished or self.phase != phase
+
+    def _observe_return(self, row=None) -> RobotState | None:
+        """首次停稳后才允许预测，交还首步还要用求解后复核的实测。"""
         assert self.intervention is not None
-        if self.intervention.observe_standstill(row):
-            return True
+        if (state := self.intervention.observe_standstill(row)) is not None:
+            if row is not None:
+                self.phase = "RETURNING"
+            return state
         if self.phase == "RETURNING":
-            self._clear_policy_context()
-            self.phase = "RETURN_PENDING"
-        return False
+            self._begin_hold("RETURN_PENDING")
+        return None
 
     def check_motion(self):
         if not self.motion.streaming_allowed(self.epoch):
@@ -475,15 +548,15 @@ class PolicyRollout(Episode):
         self.recorder.truncate(issue)
         self.stop(issue)
 
-    def _model_input_valid(self, row, *, before: str | None = None) -> bool:
-        """等待或 IK 可能跨过反馈期限，预测和提交前按原始时间复核整帧。"""
+    def _model_input_valid(self, row, *, before_submission: bool = False) -> bool:
+        """采样后检查一次。等待或 IK 可能跨过反馈期限，提交前按原始时间复核。"""
         issue = self.inputs.issue(row)
         if issue is None:
-            return before is None or not self._pause_if_interrupted()
+            return not before_submission or not self._pause_if_interrupted()
         if issue in ("hoi_unavailable", "hoi_stale"):
             self._begin_hold()
         else:
-            context = f"model_input before {before}" if before else "model_input"
+            context = "model_input before submission" if before_submission else "model_input"
             self.stop(f"{context}: {issue}")
         return False
 
@@ -517,6 +590,5 @@ class PolicyRollout(Episode):
         if self.recorder is not None:
             self.result.raw = self.recorder.result()
         self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
-        self.result.inference_ms = {"count": len(self.inference_ns), **latency_ms(self.inference_ns)}
-        self.result.observation_to_submission_ms = latency_ms(self.submission_ages_ns)
+        self.trace.finish(self.result, self.robot.arm_goal_takes)
         return self.result

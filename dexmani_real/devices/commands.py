@@ -1,19 +1,26 @@
+from __future__ import annotations
+
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 import numpy as np
 
-from dexmani_real.geometry.robot_model import XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
+from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
 
 
 @dataclass(slots=True)
-class TargetDeadline:
-    """本轮最近一次完整提交的目标期限。只有提交方写入，调度和恢复流程只读。"""
+class CommandStream:
+    """一次流式控制的周期和最近完整提交。Robot 独占更新，调度和恢复流程只读。"""
 
-    expires_ns: int | None = None
+    period_ns: int = 0
+    last: CommandSubmission | None = None
+
+    @property
+    def expires_ns(self) -> int | None:
+        return self.last.arm_expires_ns if self.last is not None else None
 
     def limit(self, deadline_ns: int) -> int:
         """新请求必须在旧目标到期前完成，不能用新目标的有效期延长提交时间。"""
@@ -45,8 +52,32 @@ class RobotCommand:
                 value.flags.writeable = False
                 object.__setattr__(self, name, value)
 
+    def joint_delta(self, arm, hand) -> np.ndarray:
+        assert self.arm_qpos is not None and self.hand_qpos is not None
+        return np.concatenate((self.arm_qpos - arm, self.hand_qpos - hand))
+
 
 ARM_HOLD = RobotCommand(arm_hold=True)
+
+
+def target_speeds(arm, hand) -> np.ndarray:
+    return np.repeat([arm.max_joint_velocity_rad_per_s, hand.max_joint_speed_rad_s], [ARM_DOF, HAND_DOF])
+
+
+def check_target_steps(delta: np.ndarray, speeds: np.ndarray, *, dt_s: float, first_row: int | None = None) -> None:
+    """单次联合目标或整段回放的相邻差值。只检查目标变化，不推断实测速度。"""
+    limits = speeds * dt_s
+    steps = np.abs(np.atleast_2d(delta))
+    # 只为关节角减法和时钟换算留浮点余量。
+    outside = ~np.isfinite(steps) | (steps > limits + 1e-9)
+    if outside.any():
+        row, joint = np.unravel_index(outside.argmax(), outside.shape)
+        name = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)[joint]
+        location = "" if first_row is None else f" at row {first_row + row}"
+        raise ValueError(
+            f"target step{location}: {name} changed by {steps[row, joint]:.6g} rad, "
+            f"limit {limits[joint]:.6g} rad in {dt_s * 1000:.3f} ms"
+        )
 
 
 @dataclass
@@ -55,6 +86,7 @@ class HandWrite:
 
     reply_ns: int | None = None
     return_code: int | None = None
+    started_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +110,18 @@ class CommandSubmission:
     hand_feedback_timestamp_ns: int | None = None
     hand_deadline_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
-    hand_confirmed: bool = False
+    hand_confirmed_ns: int | None = None
 
     @property
     def action_timing(self) -> tuple[int, int]:
-        """Host timestamps of the mailbox publication and the confirmed SDK write."""
-        reply = self.hand_writes[-1].reply_ns if self.hand_confirmed and self.hand_writes else None
-        return self.arm_published_ns or 0, reply or 0
+        """只有完整臂手提交才有动作时间。等待行的零值由 Raw 写入端生成。"""
+        published = self.arm_published_ns
+        reply = self.hand_writes[-1].reply_ns if self.hand_writes else None
+        if self.stage != "complete" or self.command.hand_qpos is None or self.hand_confirmed_ns is None:
+            raise ValueError("action timing requires a complete arm and hand submission")
+        if published is None or reply is None:
+            raise ValueError("missing arm publication or hand SDK reply timestamp")
+        return published, reply
 
     def _arm_status(self, error: BaseException) -> str | None:
         if self.arm_published_ns is not None:
@@ -97,7 +134,7 @@ class CommandSubmission:
     def _hand_status(self, error: BaseException) -> str | None:
         if self.command.hand_qpos is None:
             return "not_requested"
-        if self.hand_confirmed or isinstance(error, HandReplyLate):
+        if self.hand_confirmed_ns is not None or isinstance(error, HandReplyLate):
             return "sdk_reply_received"
         if self.hand_writes:
             return "write_attempted_unconfirmed"
@@ -114,8 +151,9 @@ class CommandSubmission:
         if arm is None or hand in (None, "write_attempted_unconfirmed"):
             outcome = "submission_unknown"
         elif arm == "published_to_mailbox" and hand in {"sdk_reply_received", "not_requested"}:
-            outcome = "complete_submission"
-        elif self.arm_published_ns is not None or self.hand_confirmed:
+            # 副作用齐全也可能因确认超时或最终检查取消，不能与成功的动作标签混用。
+            outcome = "rejected_after_submission"
+        elif self.arm_published_ns is not None or self.hand_confirmed_ns is not None:
             outcome = "partial_submission"
         else:
             outcome = "rejected_before_any_submission"
@@ -126,12 +164,13 @@ class CommandSubmission:
             "arm_joint_names": XARM7_JOINT_NAMES,
             "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
-            "requested_arm_rad": _json_positions(self.command.arm_qpos),
+            "requested_arm_rad": json_positions(self.command.arm_qpos),
             "arm_hold": bool(self.command.arm_hold),
-            "requested_hand_rad": _json_positions(self.command.hand_qpos),
+            "requested_hand_rad": json_positions(self.command.hand_qpos),
             "arm_status": arm,
             "arm_published_ns": self.arm_published_ns,
             "hand_status": hand,
+            "hand_confirmed_ns": error.confirmed_ns if isinstance(error, HandReplyLate) else self.hand_confirmed_ns,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
@@ -142,7 +181,7 @@ class CommandSubmission:
         }
 
 
-def _json_positions(target: np.ndarray | None):
+def json_positions(target: np.ndarray | None):
     """畸形输入也保留形状，NaN 和无穷值用字符串写入严格 JSON。"""
     if target is None:
         return None
@@ -172,6 +211,10 @@ class CommandExpired(OperationCancelled):
 
 class HandReplyLate(CommandExpired):
     """SDK 按时写入成功，控制进程核实本次回执时已过提交期限。"""
+
+    def __init__(self, confirmed_ns: int, deadline_ns: int):
+        self.confirmed_ns = confirmed_ns
+        super().__init__(f"XHand stream confirmation missed deadline ({confirmed_ns=}, {deadline_ns=})")
 
 
 class HandCommandUnconfirmed(OperationCancelled):

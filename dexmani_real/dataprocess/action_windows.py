@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
+
+from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo
@@ -36,7 +37,7 @@ def iter_action_windows(path: str | Path, info: PolicyInfo, *, source_id: str) -
     segments = np.flatnonzero(selected)
     if not len(segments):
         raise ValueError(f"Unknown Raw source: {source_id!r}")
-    if not math.isclose(store.attrs["dt"], info.control_dt_s):
+    if not same_control_period(store.attrs["dt"], info.control_dt_s):
         raise ValueError(f"Zarr dt={store.attrs['dt']} differs from checkpoint control_dt_s={info.control_dt_s}")
 
     past = info.n_obs_steps - 1

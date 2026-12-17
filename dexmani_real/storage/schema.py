@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from dexmani_real.configs.xhand import MAX_CRC_RETRIES
 from dexmani_real.devices.hand import feedback
 from dexmani_real.devices.vr.preprocessor import VR_DTYPE, VR_FIELDS
 from dexmani_real.geometry import robot_model
@@ -44,19 +45,17 @@ JOINT_NAMES = {"arm": robot_model.XARM7_JOINT_NAMES, "hand": robot_model.XHAND_S
 JOINT_COLUMNS = {"arm": ("arm_qpos", "action_arm_joint_target"), "hand": ("hand_qpos", "action_hand_joint_target")}
 JOINT_DEVICE = {column: device for device, columns in JOINT_COLUMNS.items() for column in columns}
 ACTION_TARGET_FIELDS = tuple(target for _, target in JOINT_COLUMNS.values())
+# 与 timing/rows 同行。单独存储，不改变已有时钟列。SDK 重试仍属于同一次目标提交。
+ACTION_EVENT_DTYPE = np.dtype(
+    [
+        ("kind", "S7"),  # new / resend / wait
+        ("sdk_codes", "<i4", (1 + MAX_CRC_RETRIES,)),  # 按写入顺序，未用位置填 -1
+        ("overcurrent", "?"),
+        ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
+    ]
+)
 TACTILE_DATASETS = {"aggregate": "hand_contact", "dense": "hand_tactile_force"}
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
-
-# 每个 dtype 同时描述单帧的形状和元素类型，供 HDF5 列和批缓冲共用。
-ROBOT_DATASET_SPECS = {
-    **{column: np.dtype((np.float64, (len(JOINT_NAMES[device]),))) for column, device in JOINT_DEVICE.items()},
-    "hand_contact": np.dtype((np.float32, feedback.TACTILE_AGGREGATE_SHAPE)),
-    "hand_tactile_force": np.dtype((np.float32, feedback.TACTILE_DENSE_SHAPE)),
-}
-
-# 重连代数只用于在线跟踪。整包序号由共享快照返回，腕和手的序号来自接收端。
-VR_DATASET_SPECS = {f"vr_{name}": VR_DTYPE[name] for name, *_ in VR_FIELDS}
-VR_DATASET_SPECS["vr_sequence_id"] = np.dtype(np.uint64)
 
 # 主机单调时钟，单位 ns。触觉以最老的指尖样本计时，缺指时为 0。
 CAMERA_TIMING_FIELDS = ("camera_ns", "camera_sequence")
@@ -73,6 +72,19 @@ TIMING_FIELDS = (
 )
 TIMING_ROW_DTYPE = np.dtype([(name, "<i8") for name in TIMING_FIELDS])
 CAMERA_TIMING_DTYPE = np.dtype([(name, TIMING_ROW_DTYPE[name]) for name in CAMERA_TIMING_FIELDS])
+
+# Raw 读写和批缓冲共用每行的形状与类型。深度图尺寸由相机决定。
+BASE_DATASET_SPECS = {
+    **{column: np.dtype((np.float64, (len(JOINT_NAMES[device]),))) for column, device in JOINT_DEVICE.items()},
+    "hand_contact": np.dtype((np.float32, feedback.TACTILE_AGGREGATE_SHAPE)),
+    "hand_tactile_force": np.dtype((np.float32, feedback.TACTILE_DENSE_SHAPE)),
+    "timing/rows": TIMING_ROW_DTYPE,
+    "action_events": ACTION_EVENT_DTYPE,
+}
+# 重连代数只用于在线跟踪。整包序号由共享快照返回，腕和手的序号来自接收端。
+VR_DATASET_SPECS = {f"vr_{name}": VR_DTYPE[name] for name, *_ in VR_FIELDS}
+VR_DATASET_SPECS["vr_sequence_id"] = np.dtype(np.uint64)
+NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
 
 
 def termination_reason(reason: object, path: Path) -> str:

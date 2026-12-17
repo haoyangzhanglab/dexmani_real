@@ -83,10 +83,9 @@ def calibrate_tactile(robot, epoch, poll_operator) -> None:
 class ExperimentSession(ABC):
     """会话持有设备与键盘。单轮控制只借用这些资源，不负责断开设备。"""
 
-    sigterm_reason: EndReason = "quit"
     max_duration_s: float | None
 
-    def __init__(self, runtime: RealConfig, *, on_quit=None):
+    def __init__(self, runtime: RealConfig):
         self.runtime = runtime
         self.motion = motion = MotionAuthority()
         self.startup_epoch = motion.cancel_epoch
@@ -94,7 +93,7 @@ class ExperimentSession(ABC):
             "s": motion.request_stop,
             "c": motion.request_stop,
             "d": self.request_discard,
-            "q": on_quit or motion.request_quit,
+            "q": motion.request_quit,
         }
         self.keyboard = Keyboard(motion, bindings=bindings)
         self.sensors: SensorWorkers | None = None
@@ -174,7 +173,7 @@ class ExperimentSession(ABC):
 
     def check_services(self) -> None:
         if self.motion.poll_termination() and self.episode is not None:
-            self.episode.stop("SIGTERM", reason=self.sigterm_reason)
+            self.episode.stop("SIGTERM")
         self.keyboard.check_health()
         if self.sensors is not None:
             self.sensors.check()

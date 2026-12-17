@@ -12,10 +12,18 @@ from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 # XHand 额定范围内 |q| < 2 rad，最大 float32 间距为 2⁻²³ rad。
 # 给训练目标转型和仿射反归一化留两个间距，覆盖 DDIM 构造例的 1.49e-7 rad 端点误差。
 MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
+# xArm7 的额定范围达到 ±2π，同样只允许两个 float32 间距。
+MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 
 class ActionRejected(ValueError):
-    """末端动作在当前约束下无可用关节解。"""
+    """模型动作不可用，不能提交。"""
+
+
+def _correct_roundoff(values, lower, upper, tolerance):
+    """仅修正端点舍入，真实越界值原样交给设备入口拒绝并记录。"""
+    near = (values >= lower - tolerance) & (values <= upper + tolerance)
+    return np.where(near, np.clip(values, lower, upper), values)
 
 
 def decode_action(
@@ -27,11 +35,18 @@ def decode_action(
     reference: IKReference | None,
     period_s: float,
 ) -> tuple[RobotCommand, np.ndarray | None]:
-    """关节模式限制臂目标，末端模式限制笛卡尔位置后求 IK。两种模式共用手部限位策略。"""
+    """关节模式不截断大幅越界；末端模式仅将容差带内的请求投回工作区。"""
+    action = np.asarray(action, dtype=np.float64)
+    expected = (ARM_DOF if solver is None else EEF_POSE_DIM) + HAND_DOF
+    if action.shape != (expected,) or not np.isfinite(action).all():
+        raise ActionRejected(f"expected {expected} finite action values")
     anchor = None
     if solver is None:
-        arm = np.clip(action[:ARM_DOF], robot.arm_lower, robot.arm_upper)
+        arm = _correct_roundoff(action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD)
     else:
+        lo, hi = solver.workspace_with_tolerance.T
+        if np.any((action[:3] < lo) | (action[:3] > hi)):
+            raise ActionRejected("EEF position outside workspace tolerance")
         rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
         target = Pose(np.clip(action[:3], *solver.workspace.T), rotation)
         step = solver.prepare_step(reference, measured, control_ns=time.monotonic_ns(), period_s=period_s)
@@ -40,9 +55,5 @@ def decode_action(
             raise ActionRejected(result.reason)
         arm, anchor = result.qpos, step.anchor
 
-    # 只修正端点附近的浮点误差。其余越界值原样传给提交前校验，以记录真实请求。
-    hand = action[-HAND_DOF:]
-    lower, upper = robot.hand_lower, robot.hand_upper
-    near = (hand >= lower - MODEL_HAND_ROUNDOFF_RAD) & (hand <= upper + MODEL_HAND_ROUNDOFF_RAD)
-    hand = np.where(near, np.clip(hand, lower, upper), hand)
+    hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
     return RobotCommand(arm, hand), anchor

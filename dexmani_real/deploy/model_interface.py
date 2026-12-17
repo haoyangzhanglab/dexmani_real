@@ -111,12 +111,15 @@ class PolicyWorker:
             observation = inputs.stack_history(rows)
             model = self.model
             assert model is not None
-            actions = model.predict(
-                observation,
-                rtc_prefix=request.prefix,
-                delay_steps=request.delay_steps,
-                rtc_guidance_cap=request.rtc_guidance_cap,
-            )
+            if request.prefix is None:
+                actions = model.predict(observation)
+            else:
+                actions = model.predict(
+                    observation,
+                    rtc_prefix=request.prefix,
+                    delay_steps=request.delay_steps,
+                    rtc_guidance_cap=inputs.runtime.execution.rtc_guidance_cap,
+                )
             finished_ns = time.monotonic_ns()
             return actions, finished_ns, finished_ns - started_ns
 
