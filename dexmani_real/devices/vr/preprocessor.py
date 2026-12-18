@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -13,6 +14,7 @@ from dexmani_real.geometry.pose import normalize_quat_wxyz
 if TYPE_CHECKING:
     import hand_tracking_sdk as hts
 
+logger = logging.getLogger(__name__)
 VRSource = Literal["hand", "wrist", "head"]
 
 # 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
@@ -29,12 +31,15 @@ VR_FIELDS: list[tuple] = [
 VR_DTYPE = np.dtype([*VR_FIELDS, ("connection_epoch", "<u8")], align=True)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class VRSample:
-    pose: hts.WristPose | hts.HeadPose
+    """FLU 系下的头部或右腕位姿，联合跟踪时附带同一坐标系的关键点。"""
+
+    position: np.ndarray
+    quat_wxyz: np.ndarray
     pose_recv_ts_ns: int
     wrist_sequence_id: int = 0
-    landmarks: hts.HandLandmarks | None = None
+    landmarks: np.ndarray | None = None
     landmarks_recv_ts_ns: int = 0
     landmarks_sequence_id: int = 0
 
@@ -43,30 +48,21 @@ class VRSample:
         """较早分量决定组合观测的新鲜度。"""
         return self.pose_recv_ts_ns if self.landmarks is None else min(self.pose_recv_ts_ns, self.landmarks_recv_ts_ns)
 
-    def to_flu(self) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        from hand_tracking_sdk import BASIS_UNITY_LEFT_TO_FLU, unity_left_to_flu_position
 
-        # SDK 解析时已限定浮点数个数，仍需排除文本中的 NaN、Inf。
-        pose = self.pose
-        position = np.array(unity_left_to_flu_position(pose.x, pose.y, pose.z))
+def _pose_to_flu(pose: hts.WristPose | hts.HeadPose) -> tuple[np.ndarray, np.ndarray] | None:
+    from hand_tracking_sdk import unity_left_to_flu_position, unity_left_to_flu_rotation
+
+    position = np.array(unity_left_to_flu_position(pose.x, pose.y, pose.z))
+    try:
         if not np.isfinite(position).all():
             raise ValueError("non-finite VR position")
-        landmarks = None
-        if self.landmarks is not None:
-            points = np.asarray(self.landmarks.points)
-            if not np.isfinite(points).all():
-                raise ValueError("non-finite VR landmarks")
-            landmarks = points @ np.asarray(BASIS_UNITY_LEFT_TO_FLU).T
-        return position, rotation_to_flu(pose), landmarks
-
-
-def rotation_to_flu(pose: hts.WristPose | hts.HeadPose) -> np.ndarray:
-    from hand_tracking_sdk import unity_left_to_flu_rotation
-
-    # SDK 基变换会把零四元数变成单位姿态，必须先检查原始输入。
-    qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
+        # SDK 基变换会把零四元数变成单位姿态，必须先检查原始输入。
+        qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
+    except ValueError as exc:
+        logger.warning("Invalid VR pose rejected: %s", exc)
+        return None
     x, y, z, w = unity_left_to_flu_rotation(qx, qy, qz, qw)
-    return np.array([w, x, y, z])
+    return position, np.array([w, x, y, z])
 
 
 def preprocess_packets(
@@ -75,6 +71,7 @@ def preprocess_packets(
     """一包对应一个事件。断线时清空分量，序号在同一进程内继续递增。"""
     import hand_tracking_sdk as hts
 
+    basis = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
     wrist = landmarks = None
     wrist_id = landmarks_id = wrist_ns = landmarks_ns = 0
     for event in packets:
@@ -87,23 +84,25 @@ def preprocess_packets(
         packet, stamp = event
         if source == "head":
             is_head = isinstance(packet, hts.HeadPosePacket) and packet.side == hts.HandSide.HEAD
-            yield VRSample(packet.data, stamp) if is_head else None
+            head = _pose_to_flu(packet.data) if is_head else None
+            yield VRSample(*head, stamp) if head is not None else None
             continue
-
-        # 腕和关键点独立更新，同批等时包仍推进各自序号。断连后必须重新收齐分量。
         if packet.side != hts.HandSide.RIGHT:
             yield None
             continue
+        # 只变换新到的分量。坏包也推进其序号和时间，禁止用旧值与下一包配对。
         if isinstance(packet, hts.WristPacket) and stamp >= wrist_ns:
-            wrist, wrist_ns = packet.data, stamp
+            wrist, wrist_ns = _pose_to_flu(packet.data), stamp
             wrist_id += 1
         elif source == "hand" and isinstance(packet, hts.LandmarksPacket) and stamp >= landmarks_ns:
-            landmarks, landmarks_ns = packet.data, stamp
+            landmarks_ns = stamp
             landmarks_id += 1
+            points = np.asarray(packet.data.points)
+            landmarks = points @ basis if np.isfinite(points).all() else None
         else:
             yield None
             continue
         if wrist is not None and (source == "wrist" or landmarks is not None):
-            yield VRSample(wrist, wrist_ns, wrist_id, landmarks, landmarks_ns, landmarks_id)
+            yield VRSample(*wrist, wrist_ns, wrist_id, landmarks, landmarks_ns, landmarks_id)
         else:
             yield None

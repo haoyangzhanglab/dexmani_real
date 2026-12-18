@@ -32,6 +32,9 @@ def _collision_geometry(model, urdf):
 class FingerCollisions:
     """XHand 不同手指间的 URDF 网格相交，输入为 SDK 顺序的关节角。"""
 
+    SUBDIVISIONS = 32
+    _INTERIOR = np.arange(1, SUBDIVISIONS)[:, None] / SUBDIVISIONS
+
     def __init__(self, fk: HandFK):
         self.fk = fk
         model = fk.model
@@ -56,24 +59,46 @@ class FingerCollisions:
             fk.model, fk.data, self.geometry, self.geometry_data, qpos[fk.sdk_to_urdf], True
         )
 
-    def limit_step(self, previous: np.ndarray, target: np.ndarray, index_upper: float) -> np.ndarray:
-        """在限速范围内优先保留屈伸。以无相交姿态为起点，二分逼近原目标。"""
-        if not self.intersects(target):
-            return target
+    def limit_step(
+        self, previous: np.ndarray, target: np.ndarray, index_upper: float
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """返回可执行的手形和受限手指的关节掩码。起点已通过跨指检查。"""
+
+        def blocked(goal: np.ndarray) -> bool:
+            # 优先检查终点。两端分离时，拇指仍可能在中途穿过长指。
+            if self.intersects(goal):
+                return True
+            return any(map(self.intersects, previous + self._INTERIOR * (goal - previous)))
+
+        if np.array_equal(previous, target) or not blocked(target):
+            return target, None
+        requested = target
         clear = previous
-        if target[3] < 0:
+        spread_limit = min(0.0, index_upper)
+        if target[3] < spread_limit:
             # 食指内收时，单独让出侧向间隙可避免食指和中指互锁。
             spread = target.copy()
-            spread[3] = min(0.0, index_upper)
-            if not self.intersects(spread):
+            spread[3] = spread_limit
+            if not blocked(spread):
                 clear = spread
         for _ in range(3):
             mid = (clear + target) / 2
-            if self.intersects(mid):
+            if blocked(mid):
                 target = mid
             else:
                 clear = mid
-        return clear.copy()
+        # 一对手指相碰时，仍允许其余手指跟随。每次替换都检查完整手形。
+        limited = np.zeros(robot_model.HAND_DOF, dtype=bool)
+        for finger in robot_model.XHAND_FINGERS:
+            if np.array_equal(clear[finger], requested[finger]):
+                continue
+            candidate = clear.copy()
+            candidate[finger] = requested[finger]
+            if blocked(candidate):
+                limited[finger] = True
+            else:
+                clear = candidate
+        return clear, limited
 
 
 class CollisionModel:
@@ -92,7 +117,7 @@ class CollisionModel:
             for index, geometry in enumerate(self.geometry.geometryObjects)
             if self.model.frames[geometry.parentFrame].name.startswith("right_hand_")
         }
-        # 整机检查跳过手内几何。相对接管的跨指检查由 FingerCollisions 单独处理。
+        # 整机检查跳过手内几何。VR 重定向的跨指检查由 FingerCollisions 单独处理。
         for first, second in combinations(range(robot_count), 2):
             if first in hand_geometry_ids and second in hand_geometry_ids:
                 continue

@@ -7,6 +7,7 @@ import numpy as np
 
 from dexmani_real.configs.deploy import ExecutionConfig
 from dexmani_real.devices.commands import CommandStream
+from dexmani_real.utils.timing import sampling_clock_ns
 
 WindowEnd = Literal["handoff_missed", "prediction_expired"]
 
@@ -65,7 +66,7 @@ class ActionScheduler:
             raise ValueError("resolve execution settings with resolve_deployment_config before scheduling")
         self.action_steps, self.future_steps = steps, future_steps
         self.prefetch_steps = prefetch
-        self.dt_ns = round(dt * 1e9)
+        self.dt_ns = sampling_clock_ns(execution.control_hz)
         self.max_age_ns = round(execution.max_prediction_age_s * 1e9)
         self.submission_budget_ns = submission_budget_ns
         self.started_ns: int | None = None

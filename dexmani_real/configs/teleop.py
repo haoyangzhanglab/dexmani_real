@@ -1,12 +1,10 @@
 """遥操作与手部重定向参数；不导入优化器或设备后端。"""
 
 from dataclasses import dataclass
-from math import inf
+from math import radians
 
-from dexmani_real.configs.validation import require_integers, require_positive
+from dexmani_real.configs.validation import require_integers, require_nonnegative, require_positive
 from dexmani_real.utils.timing import sampling_clock_ns
-
-DEXROAM_SCALE = 1.2
 
 
 def _control_period_ns(control_hz: float, lifetime_ns: int, hand_budget_ns: int = 0) -> int:
@@ -41,9 +39,7 @@ class TeleopConfig:
 
     def validate(self, *, hand_budget_ns: int = 0) -> int:
         """校验 VR 控制参数并返回实际调度周期（ns）。"""
-        for name in ("wrist_position_beta_hz_per_m", "wrist_rotation_beta_hz_per_rad"):
-            if not 0 <= getattr(self, name) < inf:
-                raise ValueError(f"{name} must be finite and non-negative")
+        require_nonnegative(self, "wrist_position_beta_hz_per_m", "wrist_rotation_beta_hz_per_rad")
         if not 0 < self.max_rotation_lead_deg < 180:
             raise ValueError("max_rotation_lead_deg must be in (0, 180)")
         require_positive(
@@ -73,22 +69,37 @@ class JogConfig:
         return _control_period_ns(self.control_hz, int(self.target_max_age_s * 1e9))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class HandRetargetingConfig:
-    """DexRoam 右手向量重定向。"""
+    """XHand 右手。指尖以米计，关节以弧度计。"""
 
-    scaling_factor: float = DEXROAM_SCALE
-    normal_delta: float = 0.008
+    posture_scale_m_per_rad: float = 0.02
+    direction_weight: float = 1.0  # 按 URDF 末节长度匹配方向，置零关闭方向损失
+    pinch_weight: float = 20.0  # 对指向量的最大权重，置零关闭对捏映射
+    normal_delta: float = 0.06  # 相邻解的关节二次正则系数
     huber_delta_m: float = 0.02
-    low_pass_cutoff_hz: float = 1.8  # 16 Hz 时每次更新约一半残差。
+
+    low_pass_cutoff_hz: float = 0.4
+    motion_boost_hz: float = 2.5
+    pinch_boost_hz: float = 3.5
+
+    joint_margin_rad: float = radians(1.0)  # 仅重定向求解向操作限位内侧留量
     max_evaluations: int = 300
     max_solve_time_s: float = 0.025
 
     def validate(self) -> None:
         require_integers(self, "max_evaluations", minimum=2)
-        require_positive(self, "scaling_factor", "huber_delta_m", "max_solve_time_s", "low_pass_cutoff_hz")
-        if not 0 <= self.normal_delta < inf:
-            raise ValueError("normal_delta must be finite and non-negative")
+        require_positive(self, "huber_delta_m", "max_solve_time_s", "low_pass_cutoff_hz")
+        require_nonnegative(
+            self,
+            "normal_delta",
+            "posture_scale_m_per_rad",
+            "direction_weight",
+            "joint_margin_rad",
+            "pinch_weight",
+            "motion_boost_hz",
+            "pinch_boost_hz",
+        )
 
 
 DEFAULT_TASK_NAME = "test"

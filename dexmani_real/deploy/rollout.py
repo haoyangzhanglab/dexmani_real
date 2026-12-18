@@ -61,7 +61,7 @@ class PolicyRollout(Episode):
         self.trace = PolicyTrace(session.output_dir, index)
         self.intervention = None
         if self.teleoperator is not None:
-            self.intervention = VRIntervention(self.runtime, self.robot, self.teleoperator, self.channels)
+            self.intervention = VRIntervention(self.robot, self.teleoperator, self.channels)
         self.collection_source = "dagger_intervention" if self.intervention is not None else "policy_rollout"
         self.ik_reference: IKReference | None = None
         self.phase: ControlPhase = "RUNNING"
@@ -186,16 +186,15 @@ class PolicyRollout(Episode):
             return
         if self.phase in RETURN_PHASES and self._observe_return(row) is None:
             return
-        submission = anchor = None
+        submission = step = None
         try:
             if (selected := self._select_action(row)) is not None:
-                command, anchor = decode_action(
+                command, step = decode_action(
                     selected.action,
                     self.robot,
                     solver=self.session.solver,
                     measured=row.arm["qpos"][0],
                     reference=self.ik_reference,
-                    period_s=self.runtime.execution.control_dt_s,
                 )
                 submission = self._submit_policy(row, command, selected)
         except (DegenerateRotationError, ActionRejected) as exc:
@@ -212,10 +211,8 @@ class PolicyRollout(Episode):
             return
         if submission is None or self.duration_expired():
             return
-        if anchor is not None:
-            self.ik_reference = IKReference.from_submission(
-                submission, anchor, self.ik_reference, period_s=self.runtime.execution.control_dt_s
-            )
+        if step is not None:
+            self.ik_reference = step.commit(submission)
 
     def _select_action(self, row) -> SelectedAction | None:
         """接纳观测，选取本拍动作并按需预取下一段预测。"""
@@ -299,7 +296,10 @@ class PolicyRollout(Episode):
         if self._out_of_time(submit_by, due=due):
             return None
         submission = self.submit_target(
-            command, min(now + COMMAND_LEASE_NS, selected.arm_expires_ns), submit_by_ns=submit_by, initial_state=initial
+            command,
+            arm_expires_ns=min(now + COMMAND_LEASE_NS, selected.arm_expires_ns),
+            submit_by_ns=submit_by,
+            initial_state=initial,
         )
         self.scheduler.commit()
         self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns, selected)
@@ -369,8 +369,8 @@ class PolicyRollout(Episode):
             now = time.monotonic_ns()
             if not state.arm_fresh(self.runtime.arm, now):
                 raise FeedbackUnavailable("device feedback: arm_feedback_stale")
-            submission = self.submit_target(ARM_HOLD, now + COMMAND_LEASE_NS)
-            hand_deadline_ns = submission.expires_ns
+            submission = self.submit_target(ARM_HOLD, arm_expires_ns=now + COMMAND_LEASE_NS)
+            hand_deadline_ns = submission.submit_by_ns
             self.next_arm_hold_ns = cast(int, submission.arm_published_ns) + int(ARM_HOLD_REFRESH_S * 1e9)
             # 正常回执跨臂续租沿用。告警只在下一次续租时重试，期间禁止恢复。
             if start or self.hand_hold.status == "overcurrent":
@@ -385,7 +385,7 @@ class PolicyRollout(Episode):
                 raise FeedbackUnavailable("XHand position hold not confirmed")
 
         if self.intervention is not None and (start or previous != self.hand_hold.confirmed_ns):
-            self.intervention.reset_standstill(self.hand_hold.confirmed_ns)
+            self.intervention.recovery.reset(self.hand_hold.confirmed_ns)
 
     def _clear_policy_context(self) -> None:
         self.history.clear()
@@ -407,7 +407,7 @@ class PolicyRollout(Episode):
             self.mark_gap()
             self.refresh_hold(start=True)
         elif self.intervention is not None and phase != "RESUMING" and phase != previous:
-            self.intervention.reset_standstill(self.hand_hold.confirmed_ns)
+            self.intervention.recovery.reset(self.hand_hold.confirmed_ns)
         if phase == "EXPERT_PAUSED":
             logger.warning("人工跟随已暂停。保持手形稳定后按 V 重新接管，按 S 结束本轮。")
 
@@ -449,7 +449,7 @@ class PolicyRollout(Episode):
     def _expert_pause(self, reason: VRPause, row) -> None:
         if reason == "wait":
             return
-        if reason in ("repeat", "gap") and self.wait_vr(row, continuous=reason == "repeat"):
+        if reason in ("pending", "gap") and self.wait_vr(row, continuous=reason == "pending"):
             return
         if not self._expert_expired():
             self._begin_hold("TAKEOVER_PENDING" if reason == "reanchor" else "EXPERT_PAUSED")
@@ -480,8 +480,7 @@ class PolicyRollout(Episode):
             self._expert_pause(decision, row)
             return
         self.check_motion()
-        assert self.recorder is not None
-        self.recorder.check_error()
+        self.check_recording()
         if issue := vr.source_issue(row):
             self._expert_pause(issue, row)
             return
@@ -498,7 +497,7 @@ class PolicyRollout(Episode):
 
         target, initial = decision
         assert target.command is not None
-        submission = self.submit_target(target.command, expires, initial_state=initial)
+        submission = self.submit_target(target.command, arm_expires_ns=expires, initial_state=initial)
         self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns)
         self.result.expert_submissions += 1
         if self.commit_teleop_action(row, submission, target) and not active:

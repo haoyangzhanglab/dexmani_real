@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_positive
+from dexmani_real.configs.validation import require_nonnegative, require_positive
 from dexmani_real.paths import TABLE_PLANE_RELATIVE_PATH
 
 
@@ -26,8 +26,7 @@ class MotionConfig:
 
     def validate(self) -> None:
         require_positive(self, "ik_target_speed_deg_s", "ik_max_joint_step_deg", "ik_max_tracking_error_deg")
-        if not 0 <= self.ik_workspace_margin_m < np.inf:
-            raise ValueError("ik_workspace_margin_m must be finite and non-negative")
+        require_nonnegative(self, "ik_workspace_margin_m")
         if not 0 < self.ik_singularity_threshold < 1:
             raise ValueError("ik_singularity_threshold must be in (0, 1)")
         if not 1 < self.ik_max_rate_change_ratio <= 2:

@@ -207,15 +207,16 @@ class Robot:
         self,
         command: RobotCommand,
         *,
-        expires_ns: int,
-        arm_expires_ns: int | None = None,
+        arm_expires_ns: int,
+        submit_by_ns: int | None = None,
         initial_state: RobotState | None = None,
         on_failure: Callable[[dict], None] | None = None,
     ) -> CommandSubmission:
         """返回本次完整提交的回执，失败时记录各设备已发生的副作用。"""
-        lease = expires_ns if arm_expires_ns is None else arm_expires_ns
-        deadline = self.targets.limit(min(expires_ns, lease))
-        attempt = CommandSubmission(time.monotonic_ns(), deadline, command, arm_expires_ns=lease)
+        deadline = self.targets.limit(arm_expires_ns)
+        if submit_by_ns is not None:
+            deadline = min(deadline, submit_by_ns)
+        attempt = CommandSubmission(time.monotonic_ns(), deadline, command, arm_expires_ns)
         try:
             self._submit_command(attempt, initial_state)
             attempt.stage = "complete"
@@ -277,14 +278,14 @@ class Robot:
             self.motion.stop_signal.set()
             hand.check_error()
             raise RobotError("hand device unavailable")
-        target = validate_hand_target(attempt.command.hand_qpos, self.hand_lower, self.hand_upper)
+        validate_hand_target(attempt.command.hand_qpos, self.hand_lower, self.hand_upper)
         self._check_step(attempt, initial_state)
         attempt.stage = "hand_feedback"
         stamp = hand.feedback_timestamp_ns
         if stamp <= hand.feedback_after_ns:
             raise FeedbackUnavailable("fresh XHand feedback pending after discarded read or unconfirmed submission")
         attempt.hand_feedback_timestamp_ns = stamp
-        return hand, target, stamp
+        return hand, stamp
 
     def _submit_command(self, attempt: CommandSubmission, initial_state: RobotState | None) -> None:
         command = attempt.command
@@ -297,15 +298,14 @@ class Robot:
 
         hand = None
         if command.hand_qpos is not None:
-            hand, hand_target, stamp = self._validate_hand_command(attempt, initial_state)
+            hand, stamp = self._validate_hand_command(attempt, initial_state)
 
         # 等待新反馈时允许保持。反馈已过期或提交中途失败时则必须停机。
         with self.motion.stop_on_error():
-            publish_by_ns = attempt.expires_ns
+            publish_by_ns = attempt.submit_by_ns
             if hand is not None:
-                hand_deadline_ns = min(publish_by_ns, self.hand_feedback_deadline_ns(stamp))
-                attempt.hand_deadline_ns = hand_deadline_ns
-                publish_by_ns = hand_deadline_ns - self.hand_config.submission_budget_ns
+                attempt.submit_by_ns = min(attempt.submit_by_ns, self.hand_feedback_deadline_ns(stamp))
+                publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
             attempt.stage = "runtime_precheck"
             self.check_motion_allowed()
             if hand is not None and time.monotonic_ns() >= publish_by_ns:
@@ -317,16 +317,16 @@ class Robot:
             if hand is not None:
                 attempt.stage = "hand_submission"
                 hand.submit(
-                    hand_target,
+                    command.hand_qpos,
                     feedback_timestamp_ns=stamp,
-                    deadline_ns=hand_deadline_ns,
+                    deadline_ns=attempt.submit_by_ns,
                     check_abort=self.check_motion_allowed,
                     writes=attempt.hand_writes,
                 )
                 attempt.hand_confirmed_ns = time.monotonic_ns()
                 # RPC 核实回包后，控制线程仍可能被切走。以本次实际确认时刻裁定。
-                if attempt.hand_confirmed_ns >= hand_deadline_ns:
-                    raise HandReplyLate(attempt.hand_confirmed_ns, hand_deadline_ns)
+                if attempt.hand_confirmed_ns >= attempt.submit_by_ns:
+                    raise HandReplyLate(attempt.hand_confirmed_ns, attempt.submit_by_ns)
             attempt.stage = "runtime_postcheck"
             self.check_motion_allowed()
 

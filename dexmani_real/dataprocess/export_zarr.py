@@ -252,7 +252,7 @@ class ZarrExporter:
                 array.resize((length, *array.shape[1:]))
 
     def _processing_metadata(self):
-        metadata = self.features.pointcloud_metadata(self.pointcloud, self.table_plane)
+        metadata = self.features.processing_metadata(self.pointcloud, self.table_plane)
         if self.hoi_template is not None:
             cloud = metadata["object_pointcloud"]
             cloud.update(template_metadata(self.hoi_template))

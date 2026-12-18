@@ -23,9 +23,8 @@ TACTILE_BOARD_CODES = {
 }
 TACTILE_ERRORS = frozenset((*TACTILE_BOARD_CODES, *TACTILE_BOARD_CODES.values()))
 
-# 从拇指到小指，各指尖传感器对应的 SDK 关节 ID。两种触觉共用指序和 XYZ 轴序。
-TACTILE_JOINT_IDS = (2, 5, 7, 9, 11)
-FINGER_COUNT = len(TACTILE_JOINT_IDS)
+# 指尖传感器接在各指末关节板上。
+FINGER_COUNT = len(robot_model.XHAND_FINGERS)
 TACTILE_CHANNELS = ("aggregate", "dense")
 TACTILE_AGGREGATE_SHAPE = (FINGER_COUNT, 3)
 TACTILE_DENSE_SHAPE = (FINGER_COUNT, 120, 3)
@@ -101,7 +100,7 @@ def tactile_samples(state, joints, summary_code, channels, bias):
     """按指尖板状态分别解析合力和分布力。不能定位的告警影响该模态的所有手指。"""
     summary_code = TACTILE_BOARD_CODES.get(summary_code, summary_code)
     tip_codes = []
-    for finger_id in TACTILE_JOINT_IDS:
+    for finger_id in robot_model.XHAND_DISTAL_JOINT_IDS:
         try:
             code = int(joints[finger_id].tipboard_err)
         except (AttributeError, TypeError, ValueError, OverflowError):

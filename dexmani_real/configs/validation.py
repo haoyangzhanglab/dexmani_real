@@ -17,6 +17,12 @@ def require_positive(config: object, *names: str) -> None:
             raise ValueError(f"{type(config).__name__}.{name} must be finite and positive")
 
 
+def require_nonnegative(config: object, *names: str) -> None:
+    for name in names:
+        if not 0 <= getattr(config, name) < inf:
+            raise ValueError(f"{type(config).__name__}.{name} must be finite and non-negative")
+
+
 def require_integers(config: object, *names: str, minimum: int) -> None:
     """计数和 SDK 整数参数不接收 bool 或浮点数。"""
     for name in names:

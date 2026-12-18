@@ -10,13 +10,13 @@ from dexmani_real.configs.validation import positive_seconds
 from dexmani_real.control.homing import home_hand
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
+from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import VR_TRANSFORM_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorChannels, SensorWorkers
 from dexmani_real.storage.schema import NORMAL_ENDINGS, validate_task_label
 from dexmani_real.teleop.episode import TeleopEpisode
 from dexmani_real.teleop.teleoperator import VRTeleoperator
-from dexmani_real.teleop.tracker import start_vr
 from dexmani_real.ui.audio import AudioFeedback, play_wav
 
 logger = logging.getLogger(__name__)
@@ -87,7 +87,7 @@ class TeleopSession(ExperimentSession):
             self.camera_snapshot = sensors.start_camera(
                 runtime.camera, self.camera_calibration_path, extrinsics="optional"
             )
-        start_vr(sensors, self.teleoperator, runtime.vr)
+        sensors.start("vr", run_vr, runtime.vr, hand_enabled=runtime.hand.enabled)
         if record:
             self.effective_parameters = self.recording_parameters("eef")
         check_startup()

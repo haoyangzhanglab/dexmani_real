@@ -45,12 +45,6 @@ class EpisodeRecorder:
         self._truncated_reason: str | None = None
         self.completion: RecordingCompletion | None = None
 
-    def check_error(self):
-        self.writer.check_accepting()
-
-    def mark_gap(self):
-        self.pending_segment_start = True
-
     def truncate(self, reason: str) -> str:
         """只保留首次导致录制中止的原因。"""
         if self._truncated_reason is None:
@@ -85,7 +79,7 @@ class EpisodeRecorder:
         except BaseException as exc:
             self.writer.record_error("recording_start", exc)
             raise
-        self.check_error()
+        self.writer.check_accepting()
 
     def append(
         self,
@@ -96,16 +90,16 @@ class EpisodeRecorder:
         hand_mapping: str | None = None,
     ) -> str | None:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
-        if submission is None:
-            if self.pending_segment_start:
-                self.check_error()
-                return None
-            kind = "wait"
-        else:
-            kind = "resend" if resend else "new"
+        if submission is not None:
             publish_ns, reply_ns = submission.action_timing
             if publish_ns <= 0 or not row.observation_timestamp_ns <= publish_ns <= reply_ns:
                 raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
+            kind = "resend" if resend else "new"
+        elif self.pending_segment_start:
+            self.writer.check_accepting()
+            return None
+        else:
+            kind = "wait"
         if not self.writer.try_append(row, submission, self.pending_segment_start, kind):
             return self.truncate("recording_queue_full")
         if hand_mapping is not None:

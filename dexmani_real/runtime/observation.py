@@ -38,7 +38,7 @@ def read_vr_observation(channels, robot, *, include_payloads: bool = True) -> Ob
 
 
 def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
-    """启动录制后需要新关节样本，手部 CRC 或未确认写入也必须已恢复。"""
+    """启动录制后需要新关节样本，手部读写中断也必须已恢复。"""
     if not row.sampled_since(after_ns, hand_enabled=robot.hand_config.enabled) or robot.hand_feedback_pending:
         return "initial_joint_feedback_unavailable"
     return None
@@ -56,7 +56,7 @@ def camera_issue(camera: dict | None, config, *, now_ns: int) -> str | None:
     return source_issue("camera_source", camera, config.max_frame_age_s, now_ns)
 
 
-def vr_issue(row: Observation, runtime, *, epoch: int, now_ns: int) -> str | None:
+def vr_issue(row: Observation, config, *, epoch: int, now_ns: int) -> str | None:
     if row.vr is not None and row.vr["connection_epoch"] != epoch:
         return "vr_waiting_for_current_connection"
-    return source_issue("vr", row.vr, runtime.teleop.vr_stale_threshold_s, now_ns, clock="recv_ts_ns")
+    return source_issue("vr", row.vr, config.vr_stale_threshold_s, now_ns, clock="recv_ts_ns")

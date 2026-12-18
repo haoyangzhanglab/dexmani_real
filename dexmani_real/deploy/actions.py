@@ -4,7 +4,7 @@ import time
 
 import numpy as np
 
-from dexmani_real.control.ik import IKReference, IKSolver
+from dexmani_real.control.ik import IKReference, IKSolver, IKStep
 from dexmani_real.devices.commands import RobotCommand
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
@@ -27,20 +27,14 @@ def _correct_roundoff(values, lower, upper, tolerance):
 
 
 def decode_action(
-    action: np.ndarray,
-    robot,
-    *,
-    solver: IKSolver | None,
-    measured: np.ndarray,
-    reference: IKReference | None,
-    period_s: float,
-) -> tuple[RobotCommand, np.ndarray | None]:
+    action: np.ndarray, robot, *, solver: IKSolver | None, measured: np.ndarray, reference: IKReference | None
+) -> tuple[RobotCommand, IKStep | None]:
     """关节模式不截断大幅越界；末端模式仅将容差带内的请求投回工作区。"""
     action = np.asarray(action, dtype=np.float64)
     expected = (ARM_DOF if solver is None else EEF_POSE_DIM) + HAND_DOF
     if action.shape != (expected,) or not np.isfinite(action).all():
         raise ActionRejected(f"expected {expected} finite action values")
-    anchor = None
+    step = None
     if solver is None:
         arm = _correct_roundoff(action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD)
     else:
@@ -49,11 +43,13 @@ def decode_action(
             raise ActionRejected("EEF position outside workspace tolerance")
         rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
         target = Pose(np.clip(action[:3], *solver.workspace.T), rotation)
-        step = solver.prepare_step(reference, measured, control_ns=time.monotonic_ns(), period_s=period_s)
+        step = solver.prepare_step(
+            reference, measured, control_ns=time.monotonic_ns(), period_s=robot.targets.period_ns * 1e-9
+        )
         result = solver.solve(target, step)
         if result.qpos is None:
             raise ActionRejected(result.reason)
-        arm, anchor = result.qpos, step.anchor
+        arm = result.qpos
 
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
-    return RobotCommand(arm, hand), anchor
+    return RobotCommand(arm, hand), step

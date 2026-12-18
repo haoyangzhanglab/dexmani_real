@@ -9,13 +9,14 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.control.ik import IKReference, IKSolver
+from dexmani_real.control.ik import IKReference, IKSolver, IKStep
 from dexmani_real.devices.commands import CommandSubmission, RobotCommand
 from dexmani_real.geometry.robot_model import HandTargetRejected
 from dexmani_real.teleop.recovery import anchor_parameters
 from dexmani_real.teleop.wrist import StartPoseRejected, WristMapping, WristTrackingLost, map_wrist
 
 if TYPE_CHECKING:
+    from dexmani_real.teleop.retargeting.landmarks import HandShape
     from dexmani_real.teleop.retargeting.solver import HandEstimate
 
 
@@ -24,7 +25,7 @@ class TeleopAction:
     command: RobotCommand | None
     reason: str | None
     wrist: WristMapping
-    ik_anchor: np.ndarray
+    ik_step: IKStep
     hand_estimate: HandEstimate | None = None
     anchor_mode: Literal["absolute", "relative"] | None = None
 
@@ -42,6 +43,7 @@ class VRTeleoperator:
         self.config = runtime.teleop if control_hz is None else replace(runtime.teleop, control_hz=control_hz)
         hand_budget_ns = runtime.hand.submission_budget_ns if runtime.hand.enabled else 0
         self.period_ns = self.config.validate(hand_budget_ns=hand_budget_ns)
+        self.period_s = self.period_ns * 1e-9
         self.renewal_ns = self.period_ns + hand_budget_ns
         runtime.vr.validate()
         self.rotation = Rotation.from_matrix(vr_to_robot_rot)
@@ -71,32 +73,36 @@ class VRTeleoperator:
         if self.hand_retargeter is not None:
             self.hand_retargeter.clear()
 
-    def get_action(self, row, *, control_ns: int, relative_hand_vectors: np.ndarray | None = None) -> TeleopAction:
-        period_s = 1 / self.config.control_hz
-        step = self.solver.prepare_step(self.ik_reference, row.arm["qpos"][0], control_ns=control_ns, period_s=period_s)
+    def get_action(self, row, shape: HandShape | None, *, control_ns: int, reanchor: bool) -> TeleopAction:
+        step = self.solver.prepare_step(
+            self.ik_reference, row.arm["qpos"][0], control_ns=control_ns, period_s=self.period_s
+        )
         # 实测起点按名义工作区准入。跟随时与点动共用内缩的指令范围。
         workspace = self.solver.workspace if self.wrist is None else self.solver.inner_workspace
-        wrist = map_wrist(self.wrist, row.vr, self.solver.eef_pose(step.command), self.rotation, workspace, self.config)
+        wrist = map_wrist(self.wrist, row.vr, step.eef_pose, self.rotation, workspace, self.config)
         hand = estimate = None
         anchor_mode: Literal["absolute", "relative"] | None = None
         if self.hand_retargeter is not None:
+            assert shape is not None
             if self.wrist is None:
-                anchor_mode = "absolute" if relative_hand_vectors is None else "relative"
+                anchor_mode = "relative" if reanchor else "absolute"
                 try:
                     self.hand_retargeter.reset(
-                        row.hand["qpos"][0], timestamp_ns=row.observation_timestamp_ns, anchor=relative_hand_vectors
+                        row.hand["qpos"][0],
+                        timestamp_ns=row.observation_timestamp_ns,
+                        anchor=shape if reanchor else None,
                     )
                 except HandTargetRejected as exc:
                     raise StartPoseRejected(f"手部起点不可用，请核对实测手形和操作限位。{exc}") from exc
             try:
                 hand, estimate = self.hand_retargeter.propose_target(
-                    row.vr["landmarks"],
+                    shape,
                     source_ns=int(row.vr["landmarks_recv_ts_ns"]),
                     timestamp_ns=control_ns,
-                    period_s=period_s,
+                    period_s=self.period_s,
                 )
             except HandTargetRejected as exc:
-                return TeleopAction(None, str(exc), wrist, step.anchor)
+                return TeleopAction(None, str(exc), wrist, step)
 
         # 锚定首帧已经检查关节反馈和末端起点，直接保持实测臂姿。
         arm = step.command
@@ -105,14 +111,12 @@ class VRTeleoperator:
             if result.reason == "ik_tracking_limit":
                 raise WristTrackingLost("ik_tracking_limit，实测关节滞后，暂停跟随")
             if result.qpos is None:
-                return TeleopAction(None, result.reason, wrist, step.anchor)
+                return TeleopAction(None, result.reason, wrist, step)
             arm = result.qpos
-        return TeleopAction(RobotCommand(arm, hand), None, wrist, step.anchor, estimate, anchor_mode)
+        return TeleopAction(RobotCommand(arm, hand), None, wrist, step, estimate, anchor_mode)
 
     def commit(self, submission: CommandSubmission, target: TeleopAction):
-        reference = IKReference.from_submission(
-            submission, target.ik_anchor, self.ik_reference, period_s=1 / self.config.control_hz
-        )
+        reference = target.ik_step.commit(submission)
         if self.hand_retargeter is not None:
             self.hand_retargeter.commit(
                 cast(np.ndarray, submission.command.hand_qpos),

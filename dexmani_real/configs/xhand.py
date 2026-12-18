@@ -2,10 +2,8 @@
 
 from dataclasses import dataclass
 from math import inf, isfinite, radians
-from numbers import Integral
 
 import numpy as np
-from numpy.typing import NDArray
 
 from dexmani_real.configs.validation import require_integers, require_positive
 from dexmani_real.geometry import robot_model
@@ -13,7 +11,6 @@ from dexmani_real.geometry import robot_model
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
 MAX_CRC_RETRIES = 2
-JointIntegers = tuple[int, ...] | list[int] | NDArray[np.integer]
 
 
 @dataclass(frozen=True)
@@ -33,12 +30,12 @@ class HandConfig:
     qpos_min_rad: tuple[float, ...] = (0.0, -0.698, radians(10.0), -0.174, 0.0, radians(5.0)) + (0.0, radians(5.0)) * 3
     qpos_max_rad: tuple[float, ...] = robot_model.XHAND_RATED_QPOS_MAX_RAD
 
-    kp: JointIntegers = (100, 100, 100, 120, 100, 100) + (100, 100) * 3
+    kp: tuple[int, ...] = (100, 100, 100, 120, 100, 100) + (100, 100) * 3
     ki: int = 0
     kd: int = 0
 
     # Mode 3 输出范围为 0–400，400 表示 100%，单位不是 mA。
-    tor_max: JointIntegers = (360, 300, 300, 360, 300, 300) + (300, 300) * 3
+    tor_max: tuple[int, ...] = (360, 300, 300, 360, 300, 300) + (300, 300) * 3
 
     # 关节及触觉各自使用主机查询时间判断时效。
     feedback_max_age_s: float = 0.20
@@ -57,27 +54,16 @@ class HandConfig:
     crc_retry_interval_s: float = 0.05
     home_tolerance_deg: float = 5.0
 
-    def __post_init__(self):
-        """按 SDK 顺序固定增益和输出限制。接受整数列表和一维 NumPy 整数数组。"""
-        if not self.enabled:
-            return
-        for name, values, low, high in (("kp", self.kp, 1, inf), ("tor_max", self.tor_max, 0, 400)):
-            if isinstance(values, np.ndarray) and values.ndim == 1:
-                values = values.tolist()
-            if (
-                not isinstance(values, (list, tuple))
-                or len(values) != robot_model.HAND_DOF
-                or any(isinstance(v, bool) or not isinstance(v, Integral) or not low <= v <= high for v in values)
-            ):
-                raise ValueError(f"hand {name} requires twelve integers in [{low}, {high}]")
-            object.__setattr__(self, name, tuple(map(int, values)))
-
     def validate(self) -> None:
-        rated = robot_model.XHAND_RATED_LIMITS
         if not self.enabled:
             # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
-            robot_model.validate_hand_target(self.home_qpos_rad, *rated)
+            robot_model.validate_hand_target(self.home_qpos_rad, *robot_model.XHAND_RATED_LIMITS)
             return
+
+        limits = self.qpos_min_rad, self.qpos_max_rad
+        robot_model.validate_joint_limits("hand command limits", limits, robot_model.XHAND_RATED_LIMITS)
+        robot_model.validate_hand_target(self.home_qpos_rad, *limits)
+
         if self.comm_type not in ("ethercat", "serial"):
             raise ValueError("hand comm_type must be 'ethercat' or 'serial'")
         if self.device_name is not None:
@@ -92,9 +78,13 @@ class HandConfig:
         require_integers(self, "tactile_calibration_samples", minimum=2)
         if self.comm_type == "serial":
             require_integers(self, "baudrate", minimum=1)
-        limits = self.qpos_min_rad, self.qpos_max_rad
-        robot_model.validate_joint_limits("hand command limits", limits, rated)
-        robot_model.validate_hand_target(self.home_qpos_rad, *limits)
+        for name, values, low, high in (("kp", self.kp, 1, inf), ("tor_max", self.tor_max, 0, 400)):
+            if (
+                not isinstance(values, tuple)
+                or len(values) != robot_model.HAND_DOF
+                or not all(type(v) is int and low <= v <= high for v in values)
+            ):
+                raise ValueError(f"hand {name} requires a tuple of twelve integers in [{low}, {high}]")
         if not isfinite(self.feedback_max_age_s) or int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s:
@@ -103,11 +93,11 @@ class HandConfig:
             raise ValueError(f"hand crc_retries must be an integer in [0, {MAX_CRC_RETRIES}]")
         require_positive(
             self,
+            "max_joint_speed_rad_s",
             "crc_retry_interval_s",
             "tactile_max_age_s",
             "tactile_calibration_timeout_s",
             "home_tolerance_deg",
-            "max_joint_speed_rad_s",
         )
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
             pair = getattr(self, name)

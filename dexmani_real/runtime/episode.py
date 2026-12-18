@@ -3,10 +3,9 @@
 import logging
 import time
 from abc import ABC, abstractmethod
+from functools import partial
 from typing import Literal
 
-from dexmani_real.devices.commands import CommandSubmission, RobotCommand
-from dexmani_real.devices.state import RobotState
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.runtime.record import CollectionSource, EpisodeRecorder
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
@@ -31,6 +30,7 @@ class Episode(ABC):
         self.save_recording: bool | None = None
         self.errors: list[tuple[str, BaseException]] = []
         self.submission_failures: list[dict] = []
+        self.submit_target = partial(self.robot.send_action, on_failure=self.submission_failures.append)
         self.reason: str | None = None
         self.deadline_ns: int | None = None
         self.targets = self.robot.targets
@@ -52,6 +52,8 @@ class Episode(ABC):
             for event in self.submission_failures:
                 if published := event.get("arm_published_ns"):
                     event["arm_taken_ns"] = self.robot.arm_goal_takes.get(published)
+                if self.recorder is None:
+                    logger.error("%s 提交故障：%s", self.collection_source, event)
             if self.teleoperator is not None:
                 with self.motion.cleanup_stage(self.errors, "control_reset"):
                     self.teleoperator.clear()
@@ -177,37 +179,14 @@ class Episode(ABC):
             since_ns is not None and self.robot.hand_feedback_after_ns > since_ns
         )
 
-    def submit_target(
-        self,
-        command: RobotCommand,
-        expires_ns: int,
-        *,
-        submit_by_ns: int | None = None,
-        initial_state: RobotState | None = None,
-    ) -> CommandSubmission:
-        """策略、VR 和保持共享同一个提交边界。部分提交只记故障，不推进目标期限。"""
-        return self.robot.send_action(
-            command,
-            expires_ns=expires_ns if submit_by_ns is None else submit_by_ns,
-            arm_expires_ns=expires_ns,
-            initial_state=initial_state,
-            on_failure=self.record_submission_failure,
-        )
-
-    def record_submission_failure(self, event: dict) -> None:
-        """试次始终保留提交故障，启用录制时再随收尾写入独立文件。"""
-        self.submission_failures.append(event)
-        if self.recorder is None:
-            logger.error("%s 提交故障：%s", self.collection_source, event)
-
     def check_recording(self) -> None:
         if self.recorder is not None:
-            self.recorder.check_error()
+            self.recorder.writer.check_accepting()
 
     def mark_gap(self) -> None:
         """重复标记只会使下一次完整提交另起一段。"""
         if self.recorder is not None:
-            self.recorder.mark_gap()
+            self.recorder.pending_segment_start = True
 
     def record_frame(self, row, submission, *, resend: bool = False, hand_mapping: str | None = None) -> bool:
         """只入队一次。写盘队列满时保留已有数据并立即停止本轮。"""

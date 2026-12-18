@@ -2,6 +2,7 @@
 
 import logging
 import time
+from math import cos, radians
 
 import numpy as np
 
@@ -15,6 +16,7 @@ from dexmani_real.geometry.robot_model import (
     HandTargetRejected,
     hand_reference_from_feedback,
 )
+from dexmani_real.teleop.retargeting.landmarks import HandShape
 from dexmani_real.teleop.tracker import VRUpdate, wrist_delta
 from dexmani_real.teleop.wrist import StartPoseRejected
 
@@ -23,6 +25,7 @@ logger = logging.getLogger(__name__)
 WRIST_STABILITY_M = 0.005
 WRIST_STABILITY_DEG = 3.0
 TIP_STABILITY_M = 0.002
+HAND_STABILITY_RAD = radians(5)
 MIN_STABLE_NS = 100_000_000
 ARM_STABLE_SAMPLES = 3
 HAND_STABLE_INTERVALS = 3
@@ -31,6 +34,8 @@ HAND_STABLE_INTERVALS = 3
 def anchor_parameters() -> dict:
     return {
         "max_tip_displacement_m": TIP_STABILITY_M,
+        "max_posture_change_rad": HAND_STABILITY_RAD,
+        "max_direction_change_rad": HAND_STABILITY_RAD,
         "max_wrist_displacement_m": WRIST_STABILITY_M,
         "max_wrist_rotation_deg": WRIST_STABILITY_DEG,
         "stable_intervals": HAND_STABLE_INTERVALS,
@@ -46,29 +51,35 @@ class VRAnchorWindow:
 
     def reset(self) -> None:
         self.first: dict | None = None
-        self.first_vectors: np.ndarray | None = None
+        self.first_shape: HandShape | None = None
         self.samples = 0
 
-    def update(self, vr: dict, vectors: np.ndarray | None, *, fresh: bool = True) -> bool:
+    def update(self, vr: dict, shape: HandShape | None, *, fresh: bool = True) -> bool:
         if self.first is not None:
             distance, angle = wrist_delta(self.first, vr)
             if distance > WRIST_STABILITY_M or angle > WRIST_STABILITY_DEG:
                 self.reset()
-            elif vectors is not None:
-                assert self.first_vectors is not None
-                if np.max(np.linalg.norm(vectors - self.first_vectors, axis=1)) > TIP_STABILITY_M:
+            elif shape is not None and self.first_shape is not None:
+                tips = np.linalg.norm(shape.vectors - self.first_shape.vectors, axis=1)
+                angles = np.abs(shape.posture - self.first_shape.posture)
+                cosines = (shape.directions * self.first_shape.directions).sum(axis=1)
+                if (
+                    tips.max() > TIP_STABILITY_M
+                    or angles.max() > HAND_STABILITY_RAD
+                    or cosines.min() < cos(HAND_STABILITY_RAD)
+                ):
                     self.reset()
         # 等待配对时仍能看到单路移手，但不能把它算作新的稳定样本。
         if not fresh:
             return False
         if self.first is None:
-            self.first, self.first_vectors = vr, vectors
+            self.first, self.first_shape = vr, shape
         self.samples += 1
-        required = ARM_STABLE_SAMPLES if vectors is None else HAND_STABLE_INTERVALS + 1
+        required = ARM_STABLE_SAMPLES if shape is None else HAND_STABLE_INTERVALS + 1
         if self.samples < required:
             return False
         duration = int(vr["wrist_recv_ts_ns"]) - int(self.first["wrist_recv_ts_ns"])
-        if vectors is not None:
+        if shape is not None:
             duration = min(duration, int(vr["landmarks_recv_ts_ns"]) - int(self.first["landmarks_recv_ts_ns"]))
         return duration >= MIN_STABLE_NS
 
@@ -78,9 +89,9 @@ class VRRecovery:
 
     def __init__(self, robot, teleoperator):
         self.robot = robot
-        self.retargeter = teleoperator.hand_retargeter
+        self.teleoperator = teleoperator
         self.arm = ArmStandstillTracker(robot.arm_config)
-        self.hand = HandStandstillTracker(robot.hand_config) if self.retargeter is not None else None
+        self.hand = HandStandstillTracker(robot.hand_config) if teleoperator.hand_retargeter is not None else None
         self.window = VRAnchorWindow()
         self.requested_ns: int | None = None
         self.reset(None)
@@ -92,8 +103,9 @@ class VRRecovery:
         return max(self.requested_ns, self.confirmed_ns)
 
     def reset(self, confirmed_ns: int | None) -> None:
+        """新保持清空映射和停稳历史，保留操作员的恢复请求。"""
+        self.teleoperator.clear()
         self.confirmed_ns = confirmed_ns
-        self.vectors: np.ndarray | None = None
         self.hand_wait_until_ns: int | None = None
         self.arm.reset()
         if self.hand is not None:
@@ -124,27 +136,19 @@ class VRRecovery:
         hand_settled = self.hand.observe(row.hand[0], after_ns=after, observed_ns=now)
         return row if settled and hand_settled else None
 
-    def ready(self, row, motion: VRUpdate | None) -> bool:
+    def ready(self, row, motion: VRUpdate, shape: HandShape | None) -> bool:
         """只有新的完整样本才能累计停稳时间。手形零点取最后一帧。"""
-        if motion is None or self.robot.arm_hold_pending:
+        if motion not in ("fresh", "pending") or self.robot.arm_hold_pending:
             self.window.reset()
             return False
         settled = self.observe(row) is not None
-        if motion == "repeat":
-            return False
         vr = row.vr
         if not row.sampled_since(self.after_ns, hand_enabled=self.hand is not None) or not self.arm.stable_since(
             int(vr["wrist_recv_ts_ns"])
         ):
             self.window.reset()
             return False
-        if self.retargeter is not None:
-            try:
-                self.vectors = self.retargeter.geometry.vectors(vr["landmarks"])
-            except HandTargetRejected:
-                self.window.reset()
-                return False
-        if not self.window.update(vr, self.vectors, fresh=motion == "fresh") or not settled:
+        if not self.window.update(vr, shape, fresh=motion == "fresh") or not settled:
             return False
         assert self.window.first is not None
         start = int(self.window.first["wrist_recv_ts_ns"])
@@ -156,10 +160,12 @@ class VRRecovery:
         """停稳容差内的漂移仍可能跨过操作限位，或让原本分离的手指相交。"""
         state = self.observe()
         if state is None or not self._hand_start_ready(state):
+            self.teleoperator.clear()
+            self.window.reset()
             return None
-        if self.retargeter is not None:
+        if self.hand is not None:
             assert state.hand is not None
-            if self.retargeter.fingers.intersects(state.hand["qpos"][0]):
+            if self.teleoperator.hand_retargeter.fingers.intersects(state.hand["qpos"][0]):
                 raise StartPoseRejected("重新锚定期间实测手指网格相交，请核对抓握姿态")
         return state
 

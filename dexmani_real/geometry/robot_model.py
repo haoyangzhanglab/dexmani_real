@@ -1,6 +1,7 @@
 """xArm7 与 XHand 的模型文件、SDK 关节顺序和位置限位。"""
 
 from functools import partial
+from itertools import accumulate, pairwise
 from math import pi
 
 import numpy as np
@@ -8,7 +9,10 @@ import numpy as np
 from dexmani_real.paths import ASSET_DIR
 
 ARM_DOF = 7
-HAND_DOF = 12
+XHAND_FINGER_DOFS = (3, 3, 2, 2, 2)  # SDK 顺序，拇指至小指
+XHAND_FINGERS = tuple(slice(a, b) for a, b in pairwise(accumulate(XHAND_FINGER_DOFS, initial=0)))
+XHAND_DISTAL_JOINT_IDS = tuple(finger.stop - 1 for finger in XHAND_FINGERS)
+HAND_DOF = sum(XHAND_FINGER_DOFS)
 ARM_JOINT_SHAPE = (ARM_DOF,)
 HAND_JOINT_SHAPE = (HAND_DOF,)
 

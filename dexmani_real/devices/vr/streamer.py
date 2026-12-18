@@ -49,16 +49,10 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
                 continue
             if event is None:
                 continue
-            try:
-                wrist_pos, wrist_quat, landmarks = event.to_flu()
-            except ValueError as exc:
-                logger.warning("Invalid VR hand frame rejected: %s", exc)
-                continue
-            # IPC 写入失败属于 worker 故障，不能当作坏包跳过。
             shared.vr.write(
-                wrist_pos=wrist_pos,
-                wrist_quat_wxyz=wrist_quat,
-                landmarks=empty_landmarks if landmarks is None else landmarks,
+                wrist_pos=event.position,
+                wrist_quat_wxyz=event.quat_wxyz,
+                landmarks=empty_landmarks if event.landmarks is None else event.landmarks,
                 recv_ts_ns=event.recv_ts_ns,
                 wrist_recv_ts_ns=event.pose_recv_ts_ns,
                 landmarks_recv_ts_ns=event.landmarks_recv_ts_ns,

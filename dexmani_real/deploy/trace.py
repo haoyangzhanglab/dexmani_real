@@ -63,7 +63,7 @@ class PolicyTrace:
                     "arm_published_ns": published,
                     "hand_sdk_reply_ns": reply,
                     "hand_confirmed_ns": confirmed,
-                    "submit_by_ns": submission.hand_deadline_ns,
+                    "submit_by_ns": submission.submit_by_ns,
                 }
             )
 

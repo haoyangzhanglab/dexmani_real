@@ -28,7 +28,7 @@ control = [
     "qpsolvers==4.12.0",
     "daqp==0.8.7",
 ]
-retargeting = ["dex-retargeting==0.4.6", "torch>=2.0", "nlopt==2.7.1", "pin==2.7.0", "hpp-fcl==2.4.4"]
+retargeting = ["nlopt==2.7.1", "pin==2.7.0", "hpp-fcl==2.4.4"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
     "open3d==0.19.0",
@@ -58,7 +58,7 @@ explicit_package_bases = true
 check_untyped_defs = true
 
 [[tool.mypy.overrides]]
-module = ["dex_retargeting.*", "pink.*"]
+module = ["pink.*"]
 follow_untyped_imports = true
 
 [tool.ruff]

@@ -1,6 +1,5 @@
-"""VR 朝向估计、统计与基座对齐。"""
+"""由 VR 水平前向标定机器人基座的朝向。"""
 
-import logging
 import math
 import signal
 import time
@@ -12,7 +11,7 @@ from typing import Literal
 import numpy as np
 
 from dexmani_real.configs.sensor import VRConfig
-from dexmani_real.devices.vr.preprocessor import VRSample, rotation_to_flu
+from dexmani_real.devices.vr.preprocessor import VRSample
 from dexmani_real.devices.vr.streamer import iter_vr_events
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW
 from dexmani_real.paths import VR_TRANSFORM_PATH
@@ -30,35 +29,31 @@ MAX_HEADING_STD_DEG = 2.0
 class HeadingCalibration:
     theta_deg: float
     std_deg: float
-    max_deviation_deg: float
     frames: int
+
+
+def _mean_heading(directions: np.ndarray) -> float:
+    if len(directions) < MIN_HEADING_SAMPLES:
+        raise ValueError(f"VR heading requires at least {MIN_HEADING_SAMPLES} valid samples")
+    mean = directions.mean(axis=0)
+    if np.linalg.norm(mean) < MIN_FORWARD_NORM:
+        raise ValueError("VR samples have no stable mean heading")
+    return np.arctan2(mean[1], mean[0])
 
 
 def estimate_heading(forwards: np.ndarray) -> HeadingCalibration:
     directions = forwards[:, :2]
     norms = np.linalg.norm(directions, axis=1)
-    valid = np.isfinite(directions).all(axis=1) & (norms >= MIN_FORWARD_NORM)
+    valid = np.isfinite(norms) & (norms >= MIN_FORWARD_NORM)
     directions = directions[valid] / norms[valid, None]
-    if len(directions) < MIN_HEADING_SAMPLES:
-        raise ValueError("not enough horizontal VR heading samples")
-    mean = directions.mean(axis=0)
-    if np.linalg.norm(mean) < MIN_FORWARD_NORM:
-        raise ValueError("VR samples have no stable mean heading")
-
+    center = _mean_heading(directions)
     angles = np.arctan2(directions[:, 1], directions[:, 0])
-    center = np.arctan2(mean[1], mean[0])
+    # 用最短角差筛除离群帧，避免把跨越 ±π 的样本分到两侧。
     delta = np.angle(np.exp(1j * (angles - center)))
     inliers = np.abs(delta) <= max(1e-12, 3 * np.sqrt(np.mean(delta**2)))
-    if np.count_nonzero(inliers) < MIN_HEADING_SAMPLES:
-        raise ValueError("not enough VR heading inliers")
-    mean = directions[inliers].mean(axis=0)
-    if np.linalg.norm(mean) < MIN_FORWARD_NORM:
-        raise ValueError("VR inliers have no stable mean heading")
-    theta = np.arctan2(mean[1], mean[0])
+    theta = _mean_heading(directions[inliers])
     deviation = np.rad2deg(np.angle(np.exp(1j * (angles[inliers] - theta))))
-    return HeadingCalibration(
-        float(np.rad2deg(theta)), float(deviation.std()), float(np.abs(deviation).max()), int(inliers.sum())
-    )
+    return HeadingCalibration(float(np.rad2deg(theta)), float(deviation.std()), len(deviation))
 
 
 def save_vr_transform(calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH) -> Path:
@@ -98,14 +93,6 @@ def _events_until(events, deadline_ns: int):
             yield event
 
 
-def _read_heading(sample: VRSample) -> np.ndarray | None:
-    try:
-        return rotation_to_flu(sample.pose)
-    except ValueError as exc:
-        logging.getLogger(__name__).warning("Invalid VR heading rejected: %s", exc)
-        return None
-
-
 def _collect_headings(events, duration_s: float) -> np.ndarray:
     """摆位和采集共用一条连接，按 SDK 的主机接收时刻截取采样窗口。"""
     from hand_tracking_sdk import TransportDisconnectedError
@@ -125,8 +112,8 @@ def _collect_headings(events, duration_s: float) -> np.ndarray:
             last_count = count
         if not isinstance(event, VRSample) or not start_ns <= event.pose_recv_ts_ns < deadline_ns:
             continue
-        if event.pose_recv_ts_ns <= now_ns and (quaternion := _read_heading(event)) is not None:
-            forwards.append(Rotation.from_quat(quaternion[WXYZ_TO_XYZW]).apply([1, 0, 0]))
+        if event.pose_recv_ts_ns <= now_ns:
+            forwards.append(Rotation.from_quat(event.quat_wxyz[WXYZ_TO_XYZW]).apply([1, 0, 0]))
     return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
 
 
@@ -135,7 +122,7 @@ def capture_headings(config: VRConfig, *, source: Literal["head", "wrist"], dura
     with closing(iter_vr_events(config, source=source, running=lambda: True)) as events:
         deadline_ns = time.monotonic_ns() + int(TRACKING_DATA_TIMEOUT_S * 1e9)
         for event in _events_until(events, deadline_ns):
-            if isinstance(event, VRSample) and _read_heading(event) is not None:
+            if isinstance(event, VRSample):
                 print(f"已收到有效位姿。准备 {PREPARE_S:g} 秒，随后保持静止 {duration_s:g} 秒。", flush=True)
                 return _collect_headings(events, duration_s)
     return None

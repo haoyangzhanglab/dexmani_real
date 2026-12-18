@@ -1,4 +1,4 @@
-"""采集实时 VR 数据标定朝向，显示统计并保存对齐角度。"""
+"""采集实时 VR 位姿并保存对齐角度。"""
 
 import argparse
 import sys
@@ -76,9 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    rejected = len(forwards) - calibration.frames
-    print(f"VR heading {calibration.theta_deg:.2f}°, {calibration.frames} inliers, {rejected} rejected")
-    print(f"σ={calibration.std_deg:.2f}°, max={calibration.max_deviation_deg:.2f}° | {output_path}", flush=True)
+    print(
+        f"VR 朝向 {calibration.theta_deg:.2f}°，σ={calibration.std_deg:.2f}°，"
+        f"采用 {calibration.frames}/{len(forwards)} 帧，已保存到 {output_path}",
+        flush=True,
+    )
     play_wav("轴向已标定.wav")
 
     return 0

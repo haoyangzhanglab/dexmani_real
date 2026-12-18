@@ -15,12 +15,12 @@ from dexmani_real.deploy.results import SessionResult, session_directory
 from dexmani_real.deploy.rollout import HUMAN_PHASES, PolicyRollout
 from dexmani_real.deploy.vision import run_hoi_worker, run_pointcloud_worker
 from dexmani_real.devices.commands import OperationCancelled
+from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import CAMERAS_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorWorkers
 from dexmani_real.storage.schema import camera_metadata, validate_task_label
 from dexmani_real.teleop.teleoperator import VRTeleoperator
-from dexmani_real.teleop.tracker import start_vr
 from dexmani_real.utils.io import write_yaml
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ class PolicySession(ExperimentSession):
         elif inputs.scene_cloud is not None:
             sensors.start("pointcloud", run_pointcloud_worker, inputs.scene_cloud, camera, vision.table_plane)
         if self.teleoperator is not None:
-            start_vr(sensors, self.teleoperator, runtime.vr)
+            sensors.start("vr", run_vr, runtime.vr, hand_enabled=runtime.hand.enabled)
 
     def check_startup(self) -> None:
         if not self.robot.connected:

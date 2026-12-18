@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from typing import Literal
 
 import numpy as np
@@ -99,22 +100,21 @@ class HoldResult:
 
 @dataclass
 class CommandSubmission:
-    """记录两台设备各自的提交边界，供 Raw 与故障记录使用。"""
+    """submit_by_ns 限制本次提交，arm_expires_ns 限制新目标在臂端的有效期。"""
 
     attempt_ns: int
-    expires_ns: int
+    submit_by_ns: int
     command: RobotCommand
     arm_expires_ns: int
     stage: str = "validation"
     arm_published_ns: int | None = None
     hand_feedback_timestamp_ns: int | None = None
-    hand_deadline_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
     hand_confirmed_ns: int | None = None
 
-    @property
+    @cached_property
     def action_timing(self) -> tuple[int, int]:
-        """只有完整臂手提交才有动作时间。等待行的零值由 Raw 写入端生成。"""
+        """完整提交后回执不再变化。跟随、录制和策略日志共用核对过的时间对。"""
         published = self.arm_published_ns
         reply = self.hand_writes[-1].reply_ns if self.hand_writes else None
         if self.stage != "complete" or self.command.hand_qpos is None or self.hand_confirmed_ns is None:
@@ -160,7 +160,7 @@ class CommandSubmission:
 
         return {
             "attempt_ns": self.attempt_ns,
-            "expires_ns": int(self.expires_ns),
+            "submit_by_ns": int(self.submit_by_ns),
             "arm_joint_names": XARM7_JOINT_NAMES,
             "hand_joint_names": XHAND_SDK_JOINT_NAMES,
             "arm_expires_ns": self.arm_expires_ns,
@@ -172,7 +172,6 @@ class CommandSubmission:
             "hand_status": hand,
             "hand_confirmed_ns": error.confirmed_ns if isinstance(error, HandReplyLate) else self.hand_confirmed_ns,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
-            "hand_deadline_ns": int(self.hand_deadline_ns) if self.hand_deadline_ns is not None else None,
             "hand_writes": [asdict(write) for write in self.hand_writes],
             "outcome": outcome,
             "failure_stage": self.stage,

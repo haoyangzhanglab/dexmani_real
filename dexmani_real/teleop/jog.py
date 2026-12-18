@@ -121,7 +121,7 @@ class KeyboardJog:
 
     def send_target(self, target: np.ndarray | None):
         command = ARM_HOLD if target is None else RobotCommand(target)
-        return self.robot.send_action(command, expires_ns=time.monotonic_ns() + self.target_max_age_ns)
+        return self.robot.send_action(command, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns)
 
     def step(self) -> None:
         """仅在目标提交后推进 IK 参考，松键或拒解时减速保持。"""
@@ -146,13 +146,12 @@ class KeyboardJog:
             return
         target = None
         rejection_reason = None
-        period_s = 1 / runtime.jog.control_hz
         delta = jog_delta(pressed_keys, runtime.jog.delta_pos_m, runtime.jog.delta_rpy_rad)
         if delta is not None:
             step = self.solver.prepare_step(
-                self.ik_reference, row.arm["qpos"][0], control_ns=time.monotonic_ns(), period_s=period_s
+                self.ik_reference, row.arm["qpos"][0], control_ns=time.monotonic_ns(), period_s=self.period_ns * 1e-9
             )
-            pose = jog_pose(self.solver.eef_pose(step.command), *delta, self.solver.inner_workspace)
+            pose = jog_pose(step.eef_pose, *delta, self.solver.inner_workspace)
             result = self.solver.solve(pose, step)
             target, rejection_reason = result.qpos, result.reason
             if target is not None and self.target_rejection is not None:
@@ -168,12 +167,7 @@ class KeyboardJog:
         if target is not None:
             row.require_feedback(runtime.arm, runtime.hand, stage="jog mapping sources expired")
         submission = self.send_target(target)
-        if target is None:
-            self.ik_reference = None
-        else:
-            self.ik_reference = IKReference.from_submission(
-                submission, step.anchor, self.ik_reference, period_s=period_s
-            )
+        self.ik_reference = step.commit(submission) if target is not None else None
 
 
 def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:

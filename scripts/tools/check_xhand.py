@@ -10,10 +10,10 @@ import numpy as np
 from dexmani_real.configs.real import load_config
 from dexmani_real.configs.xhand import HandConfig
 from dexmani_real.devices.commands import FeedbackUnavailable, HandWrite, OperationCancelled, RobotError
-from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS, TACTILE_JOINT_IDS, TACTILE_SCALE_DIVISOR
+from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS, TACTILE_SCALE_DIVISOR
 from dexmani_real.devices.hand.process import XHandProcess, cancel_check
 from dexmani_real.devices.hand.standstill import HAND_STABLE_SAMPLES
-from dexmani_real.geometry.robot_model import validate_hand_target
+from dexmani_real.geometry.robot_model import XHAND_DISTAL_JOINT_IDS, validate_hand_target
 from dexmani_real.runtime.lifecycle import run_session_cli
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import sample_is_fresh
@@ -21,7 +21,7 @@ from dexmani_real.utils.timing import sample_is_fresh
 ACTION_TIMEOUT_NS = 2_000_000_000
 DWELL_NS = 1_000_000_000
 
-# 沿用 control_xhand.py 的手势，按 SDK 关节编号排列，单位为度。
+# SDK 关节顺序，单位为度。
 PRESET_QPOS_DEG = {
     "fist": (11.85, 74.58, 40, -3.08, 106.02, 109.5, 109.75, 107.56, 107.66, 109.5, 109.1, 109.15),
     "V": (38.32, 90, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23),
@@ -45,11 +45,11 @@ def print_feedback(frame, finger_id: int | None) -> None:
     print("实测关节角 (deg)", np.rad2deg(frame["qpos"]).round(2).tolist())
     for channel in TACTILE_CHANNELS:
         stamps = frame[f"tactile_{channel}_timestamp_ns"]
-        valid = [joint for joint, stamp in zip(TACTILE_JOINT_IDS, stamps, strict=True) if stamp]
+        valid = [joint for joint, stamp in zip(XHAND_DISTAL_JOINT_IDS, stamps, strict=True) if stamp]
         print(f"{channel} 有触觉反馈的关节", valid)
     if finger_id is None:
         return
-    index = TACTILE_JOINT_IDS.index(finger_id)
+    index = XHAND_DISTAL_JOINT_IDS.index(finger_id)
     force = frame["tactile_aggregate"][index]
     dense = frame["tactile_dense"][index]
     units = f"(SDK / {TACTILE_SCALE_DIVISOR:g})"
@@ -143,7 +143,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", type=Path, help="可信 Python 实验配置，仅使用 CONFIG.hand")
     parser.add_argument("--print-config", action="store_true", help="只打印手部配置，不连接设备")
-    parser.add_argument("--finger-id", type=int, choices=TACTILE_JOINT_IDS, help="显示指定 SDK 指尖的触觉详情")
+    parser.add_argument("--finger-id", type=int, choices=XHAND_DISTAL_JOINT_IDS, help="显示指定 SDK 指尖的触觉详情")
     parser.add_argument("--move", action="store_true", help="驱动真机执行手势序列，每次到位后停留 1 秒，Ctrl+C 中断")
     args = parser.parse_args(argv)
     try:

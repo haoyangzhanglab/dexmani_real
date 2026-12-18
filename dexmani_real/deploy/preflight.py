@@ -16,7 +16,7 @@ from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.perception.hoi import load_hoi_task, template_metadata
-from dexmani_real.utils.timing import same_control_period
+from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo
@@ -45,8 +45,6 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     dt = info.control_dt_s if execution.control_dt_s is None else execution.control_dt_s
     if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
         raise ValueError(f"execution.control_dt_s must be finite and at least 1 ns, got {dt!r}")
-    if round(dt * 1e9) >= COMMAND_LEASE_NS:
-        raise ValueError(f"{mode} requires control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
     if not same_control_period(dt, info.control_dt_s):
         logger.warning("控制周期已覆盖，训练为 %g s，部署为 %g s。动作序列的实际时长会改变。", info.control_dt_s, dt)
     positive_seconds("execution.max_prediction_age_s", execution.max_prediction_age_s)
@@ -86,18 +84,17 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
             raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
     runtime.validate_robot(hand_target_hz=execution.control_hz)
-    assert execution.control_dt_s is not None
-    if runtime.hand.submission_budget_ns >= round(execution.control_dt_s * 1e9):
+    period_ns = sampling_clock_ns(execution.control_hz)
+    budget_ns = runtime.hand.submission_budget_ns
+    max_age_ns = round(execution.max_prediction_age_s * 1e9)
+    if period_ns >= COMMAND_LEASE_NS:
+        raise ValueError(f"{execution.mode} requires control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
+    if budget_ns >= period_ns:
         raise ValueError("hand.submission_budget_s must fit inside one policy control period")
-    if execution.max_prediction_age_s <= runtime.hand.submission_budget_s:
+    if max_age_ns <= budget_ns:
         raise ValueError("max_prediction_age_s must leave time for hand submission")
-    if execution.mode != "sync":
-        assert execution.prefetch_steps is not None
-        if (
-            execution.max_prediction_age_s
-            <= execution.prefetch_steps * execution.control_dt_s + runtime.hand.submission_budget_s
-        ):
-            logger.warning("按预取上限等待将耗尽首步提交预算，调度器会缩短预取或保持等待新观测。")
+    if execution.prefetch_steps is not None and max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
+        logger.warning("按预取上限等待将耗尽首步提交预算，调度器会缩短预取或保持等待新观测。")
     return replace(runtime, execution=execution)
 
 
@@ -114,7 +111,9 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
     """只加载模型所需的标定与模板，先核对训练点序，再检查跟踪后端。"""
     runtime = inputs.runtime
     plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
-    processing = inputs.features.pointcloud_metadata(runtime.pointcloud, plane)
+    processing = inputs.features.processing_metadata(
+        runtime.pointcloud, plane, eef_action=inputs.info.action_mode == "eef"
+    )
     hoi = None
     if inputs.hoi:
         if task_dir is None:

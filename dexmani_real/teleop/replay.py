@@ -177,11 +177,10 @@ class Replay:
             last_row = i == len(trajectory.targets) - 1
             row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
             # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
-            lease_end = row_deadline_ns + COMMAND_LEASE_NS
             submission = self.robot.send_action(
                 RobotCommand(target[:ARM_DOF], target[ARM_DOF:]),
-                expires_ns=min(lease_end, int(current.arm["timestamp_ns"][0]) + arm_max_age_ns),
-                arm_expires_ns=lease_end,
+                arm_expires_ns=row_deadline_ns + COMMAND_LEASE_NS,
+                submit_by_ns=int(current.arm["timestamp_ns"][0]) + arm_max_age_ns,
                 initial_state=current if i == 0 else None,
                 on_failure=log_failure,
             )
