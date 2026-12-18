@@ -39,6 +39,8 @@ def _marker_preview(rgb: np.ndarray, sampler: aruco.ArucoSampler) -> tuple[np.nd
 
 
 class CameraCalibrator(KeyboardJog):
+    operation_keys = KeyboardJog.operation_keys | {"space", "enter", "backspace", "x"}
+
     def __init__(self, runtime: RealConfig, *, output_path: str | Path):
         super().__init__(replace(runtime, hand=replace(runtime.hand, enabled=False)))
         self.output_path = Path(output_path).expanduser().resolve()

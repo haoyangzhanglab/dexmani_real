@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
-from math import isfinite
+from math import expm1, isfinite, pi
 
 import nlopt
 import numpy as np
@@ -31,6 +31,7 @@ class HandEstimate:
 
     raw_qpos: np.ndarray
     filtered_qpos: np.ndarray
+    source_ns: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +140,7 @@ class HandRetargeter:
         return np.asarray(solution, dtype=np.float32)[self.fk.sdk_indices]
 
     def propose_target(
-        self, landmarks: np.ndarray, *, timestamp_ns: int, period_s: float
+        self, landmarks: np.ndarray, *, source_ns: int, timestamp_ns: int, period_s: float
     ) -> tuple[np.ndarray, HandEstimate]:
         """VRMotionTracker 已选出新帧。候选解只有在联合提交成功后才进入滤波历史。"""
         if self.reference is None:
@@ -151,7 +152,7 @@ class HandRetargeter:
         anchor = self.relative
         if anchor is not None and previous is None:
             # 接管首帧直接保持已检查过限位和跨指相交的实测抓握。
-            return anchor.qpos, HandEstimate(anchor.qpos, anchor.qpos)
+            return anchor.qpos, HandEstimate(anchor.qpos, anchor.qpos, source_ns)
 
         vectors = self.geometry.vectors(landmarks)
         if anchor is None:
@@ -162,11 +163,15 @@ class HandRetargeter:
             ref = anchor.reference + (vectors - anchor.vectors) / DEXROAM_SCALE
             seed = anchor.qpos
         solution = self._solve(ref, seed)
-        # 沿用 DexRoam 的 EMA。限位舍入和设备限速都不写回滤波历史。
+        # 低通使用两帧关键点的接收间隔。设备限速仍使用上次写入的时间。
         filtered = solution.astype(np.float64)
         if previous is not None:
+            dt = (source_ns - previous.source_ns) * 1e-9
+            if dt <= 0:
+                raise ValueError("landmark sample time must advance")
+            alpha = -expm1(-2 * pi * self.config.low_pass_cutoff_hz * dt)
             last = previous.filtered_qpos
-            filtered = last + self.config.low_pass_alpha * (filtered - last)
+            filtered = last + alpha * (filtered - last)
         lo, hi = self.limits.T
         robot_model.validate_hand_target(filtered, lo - SOLUTION_ROUNDOFF_RAD, hi + SOLUTION_ROUNDOFF_RAD)
         # 首拍从实测或保持目标起算，后续以 SDK 确认的目标为准。丢帧不积攒速度预算。
@@ -175,7 +180,7 @@ class HandRetargeter:
         target = np.clip(filtered, np.maximum(lo, q_prev - step), upper)
         if anchor is not None:
             target = self.fingers.limit_step(q_prev, target, upper[3])
-        return target, HandEstimate(solution, filtered)
+        return target, HandEstimate(solution, filtered, source_ns)
 
     def commit(self, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None) -> None:
         if self.reference is None or timestamp_ns < self.reference[1]:

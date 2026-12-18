@@ -8,8 +8,14 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-VR_RECOVERY_SAMPLES = 3
-VRUpdate = Literal["fresh", "jump"]
+VRUpdate = Literal["fresh", "repeat", "partial", "jump", "lost"]
+
+
+def wrist_delta(previous: dict, vr: dict) -> tuple[float, float]:
+    """接收端已归一化四元数。按最短转角比较，忽略符号翻转。"""
+    displacement = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
+    dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
+    return displacement, degrees(2.0 * acos(min(dot, 1.0)))
 
 
 class VRMotionTracker:
@@ -17,53 +23,70 @@ class VRMotionTracker:
 
     def __init__(self, teleoperator):
         self.config = teleoperator.config
-        self.period_ns = teleoperator.period_ns
+        self.max_interval_ns = 1.5 * teleoperator.period_ns
+        self.max_source_age_ns = self.config.vr_lifetime_ns - teleoperator.renewal_ns
         self.hand_enabled = teleoperator.hand_retargeter is not None
+        sources = ("wrist", "landmarks") if self.hand_enabled else ("wrist",)
+        self.fields = [(f"{src}_sequence_id", f"{src}_recv_ts_ns") for src in sources]
         self.reset()
 
     def reset(self):
-        self._previous: dict | None = None
+        self._wrist: dict | None = None
+        self._pair: dict | None = None
 
-    def update(self, row) -> VRUpdate | None:
-        """首帧只建基准。用包身份和接收时间判定更新，坐标只用于检查运动。"""
-        previous = self._previous
+    @property
+    def started(self) -> bool:
+        return self._pair is not None
+
+    def update(self, row, *, after_ns: int | None = None) -> VRUpdate | None:
+        """自动保持沿用腕速检查和来源期限。只有人工重新对齐才丢弃这段历史。"""
         vr = row.vr
-        control_ns = row.control_timestamp_ns
-        if previous is None:
-            self._previous = vr
-            self.wrist_control_ns = control_ns
-            return None
-        # 同批包可以增加序号，但不能用同一个来源时刻续租。
+        source_ns = int(vr["recv_ts_ns"])
+        previous = self._pair
         if (
-            vr["wrist_sequence_id"] <= previous["wrist_sequence_id"]
-            or vr["wrist_recv_ts_ns"] <= previous["wrist_recv_ts_ns"]
+            previous is not None
+            and row.control_timestamp_ns - int(previous["recv_ts_ns"]) >= self.config.vr_lifetime_ns
+        ):
+            return "lost"
+        before_anchor = after_ns is not None and source_ns <= after_ns
+        if before_anchor and self._wrist is None:
+            return None
+
+        wrist = self._wrist
+        if wrist is None or vr["wrist_sequence_id"] > wrist["wrist_sequence_id"]:
+            jumped = wrist is not None and self._wrist_pose_jumped(wrist, row)
+            self._wrist = vr
+            self.wrist_control_ns = row.control_timestamp_ns
+            if jumped:
+                return "jump"
+
+        # 过晚的包仍参与腕速检查，但不能建立锚点或生成下一拍前就无法续租的目标。
+        age = row.control_timestamp_ns - source_ns
+        if before_anchor or age >= self.max_source_age_ns:
+            return None
+        if self.hand_enabled and abs(int(vr["wrist_recv_ts_ns"]) - int(vr["landmarks_recv_ts_ns"])) > (
+            self.config.vr_max_pair_skew_s * 1e9
         ):
             return None
 
-        jumped = self._wrist_pose_jumped(previous, row)
-        # 手部停更时仍立即响应腕姿跳变。普通半帧不消耗较快一路的更新。
-        if (
-            self.hand_enabled
-            and not jumped
-            and (
-                vr["landmarks_sequence_id"] <= previous["landmarks_sequence_id"]
-                or vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"]
-            )
-        ):
+        if previous is None or (after_ns is not None and int(previous["recv_ts_ns"]) <= after_ns):
+            self._pair = vr
             return None
-        self._previous = vr
-        self.wrist_control_ns = control_ns
-        return "jump" if jumped else "fresh"
+        # 两路独立到达。在等另一半时保留最后一对，不消费半帧，也不续租。
+        if any(vr[seq] <= previous[seq] or vr[stamp] <= previous[stamp] for seq, stamp in self.fields):
+            if age > self.max_interval_ns:
+                return None
+            return "repeat" if all(vr[seq] == previous[seq] for seq, _ in self.fields) else "partial"
+        self._pair = vr
+        return "fresh"
 
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr
         control_interval_ns = row.control_timestamp_ns - self.wrist_control_ns
         wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
         # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
-        budget_s = min(max(control_interval_ns, wrist_interval_ns), 1.5 * self.period_ns) / 1e9
-        displacement_m = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
-        dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
-        rotation_deg = degrees(2.0 * acos(min(dot, 1.0)))
+        budget_s = min(max(control_interval_ns, wrist_interval_ns), self.max_interval_ns) / 1e9
+        displacement_m, rotation_deg = wrist_delta(previous, vr)
         if (
             displacement_m <= self.config.vr_max_wrist_speed_m_s * budget_s
             and rotation_deg <= self.config.vr_max_wrist_angular_speed_deg_s * budget_s

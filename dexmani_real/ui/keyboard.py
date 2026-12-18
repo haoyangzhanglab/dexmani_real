@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 
 LISTENER_START_TIMEOUT_S = 2.0
 LISTENER_STOP_TIMEOUT_S = 0.25
-OPERATION_KEYS = frozenset({"b", "h", "r", "t", "space", "enter", "backspace", "x"})
 
 
 def suppress_terminal_echo():
@@ -34,7 +33,7 @@ def restore_terminal_echo(saved):
 
 
 class Keyboard:
-    def __init__(self, motion: MotionAuthority, *, bindings=None):
+    def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings=None):
         self.events: list[str] = []
         self.accepting_starts = False
         self.held_keys: set[str] = set()
@@ -44,6 +43,8 @@ class Keyboard:
         self._emergency_event_sent = False
         self.motion = motion
         self.bindings = dict(bindings or {})
+        # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
+        self.operation_keys = operation_keys
         self.saved_termios = None
 
     def latch_emergency_stop(self):
@@ -68,7 +69,7 @@ class Keyboard:
                 self.held_keys.remove(name)
                 return
             self.held_keys.add(name)
-            if name in OPERATION_KEYS and not self.accepting_starts:
+            if name in self.operation_keys and not self.accepting_starts:
                 return
             callback = self.bindings.get(name)
             if callback is not None:
@@ -87,7 +88,7 @@ class Keyboard:
             if not self.accepting_starts or any(event in self.bindings or event == "esc" for event in self.events):
                 return None
             self.accepting_starts = False
-            self.events = [event for event in self.events if event not in OPERATION_KEYS]
+            self.events = [event for event in self.events if event not in self.operation_keys]
             with self.motion.lock:
                 if not self.motion.accepts_operations:
                     return None

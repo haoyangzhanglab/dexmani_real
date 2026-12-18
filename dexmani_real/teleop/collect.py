@@ -92,7 +92,10 @@ class TeleopSession(ExperimentSession):
             self.effective_parameters = self.recording_parameters("eef")
         check_startup()
         home = "H 先手后臂回位 | T 无接触校准触觉" if runtime.hand.enabled else "H 机械臂回位"
-        print(f"就绪：B 开始 | S/C 保存 | D 丢弃 | V 确认恢复跟踪 | Q 保存退出 | Esc 急停 | {home}", flush=True)
+        print(
+            f"就绪：B 开始 | 空格 离合暂停 | V 对齐恢复 | S/C 保存 | D 丢弃 | Q 保存退出 | Esc 急停 | {home}",
+            flush=True,
+        )
 
     def run_episodes(self):
         while (epoch := self.wait_for_start(poll_operator=self.poll_operator, audio=self.audio)) is not None:
@@ -125,8 +128,11 @@ class TeleopSession(ExperimentSession):
         if commands is None:
             commands, _ = self.keyboard.poll(timeout=0)
         if (action := terminal_action(commands)) is None:
-            if "v" in commands and self.episode is not None:
-                self.episode.resume_tracking()
+            if self.episode is not None:
+                if "space" in commands:
+                    self.episode.clutch_requested = True
+                elif "v" in commands:
+                    self.episode.resume_tracking()
             return False
         reason, detail = action
         motion = self.motion

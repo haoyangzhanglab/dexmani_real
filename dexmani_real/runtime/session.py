@@ -95,7 +95,7 @@ class ExperimentSession(ABC):
             "d": self.request_discard,
             "q": motion.request_quit,
         }
-        self.keyboard = Keyboard(motion, bindings=bindings)
+        self.keyboard = Keyboard(motion, bindings=bindings, operation_keys=frozenset({"b", "h", "t"}))
         self.sensors: SensorWorkers | None = None
         self.robot = Robot(runtime.arm, runtime.hand, motion=motion, check_services=self.check_services)
         self.episode: Episode | None = None

@@ -101,7 +101,9 @@ class Replay:
     def run(self, termination_requested: Callable[[], bool] | None = None) -> None:
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
-        keyboard = self.keyboard = Keyboard(motion, bindings={"s": motion.request_stop, "q": motion.request_quit})
+        keyboard = self.keyboard = Keyboard(
+            motion, operation_keys=frozenset({"h"}), bindings={"s": motion.request_stop, "q": motion.request_quit}
+        )
 
         def check_services():
             motion.poll_termination()

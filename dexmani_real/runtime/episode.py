@@ -138,12 +138,44 @@ class Episode(ABC):
         config = self.teleoperator.config
         expires_ns = control_ns + int(config.target_max_age_s * 1e9)
         if vr is not None:
-            source_end = int(vr["recv_ts_ns"]) + int(min(config.target_max_age_s, config.vr_stale_threshold_s) * 1e9)
-            expires_ns = min(expires_ns, source_end)
-        if time.monotonic_ns() >= self.targets.limit(expires_ns):
+            expires_ns = min(expires_ns, int(vr["recv_ts_ns"]) + config.vr_lifetime_ns)
+        now = time.monotonic_ns()
+        submit_by = self.targets.limit(expires_ns)
+        if now >= submit_by:
             self.stop("target_expired")
             return None
+        if vr is not None:
+            # 新目标要允许下一拍续租。旧目标和手部反馈须覆盖本次联合提交。
+            if now + self.teleoperator.renewal_ns >= expires_ns:
+                return None
+            if self.runtime.hand.enabled:
+                submit_by = min(submit_by, self.robot.hand_feedback_deadline_ns())
+                if now + self.runtime.hand.submission_budget_ns >= submit_by:
+                    return None
         return expires_ns
+
+    def vr_target_expiring(self) -> bool:
+        """再等一拍仍须能在旧目标到期前完成臂手联合提交。"""
+        return self.targets.expired(time.monotonic_ns() + self.teleoperator.renewal_ns)
+
+    def wait_vr(self, row: Observation, *, continuous: bool) -> bool:
+        """短暂等包只录观测，超时或错位断段。若旧目标撑不到下一拍则须制动。"""
+        if self.vr_target_expiring():
+            return False
+        if continuous:
+            self.record_frame(row, None)
+        else:
+            self.mark_gap()
+        return True
+
+    def hand_interrupted(self, since_ns: int | None) -> bool:
+        """跟踪看上次提交使用的反馈，其他阶段看启动或保持确认时间。"""
+        last = self.targets.last
+        if last is not None and not last.command.arm_hold:
+            since_ns = last.hand_feedback_timestamp_ns
+        return self.robot.hand_feedback_pending or (
+            since_ns is not None and self.robot.hand_feedback_after_ns > since_ns
+        )
 
     def submit_target(
         self,
@@ -177,16 +209,18 @@ class Episode(ABC):
         if self.recorder is not None:
             self.recorder.mark_gap()
 
-    def record_frame(self, row, submission, *, resend: bool = False) -> bool:
+    def record_frame(self, row, submission, *, resend: bool = False, hand_mapping: str | None = None) -> bool:
         """只入队一次。写盘队列满时保留已有数据并立即停止本轮。"""
-        if self.recorder is not None and (issue := self.recorder.append(row, submission, resend=resend)):
+        if self.recorder is None:
+            return True
+        if issue := self.recorder.append(row, submission, resend=resend, hand_mapping=hand_mapping):
             self.stop(issue)
             return False
         return True
 
     def commit_teleop_action(self, row, submission, target) -> bool:
         """示教和接管都先保存提交事实，再更新映射。"""
-        if not self.record_frame(row, submission, resend=target.command is None):
+        if not self.record_frame(row, submission, resend=target.command is None, hand_mapping=target.anchor_mode):
             return False
         self.teleoperator.commit(submission, target)
         return True

@@ -2,10 +2,7 @@
 
 import logging
 import time
-from dataclasses import dataclass
 from typing import Literal
-
-import numpy as np
 
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.devices.commands import (
@@ -17,37 +14,13 @@ from dexmani_real.devices.commands import (
 )
 from dexmani_real.runtime import observation as obs
 from dexmani_real.runtime.episode import EndReason, Episode
-from dexmani_real.teleop.teleoperator import StartPoseRejected
-from dexmani_real.teleop.tracker import VR_RECOVERY_SAMPLES, VRMotionTracker, VRUpdate
+from dexmani_real.teleop.recovery import VRRecovery
+from dexmani_real.teleop.tracker import VRMotionTracker
+from dexmani_real.teleop.wrist import StartPoseRejected, WristTrackingLost
 from dexmani_real.utils.timing import next_tick_ns
 
 logger = logging.getLogger(__name__)
 TICK_REJECTIONS = (StartPoseRejected, IKReferenceError, FeedbackUnavailable, CommandExpired, HandCommandUnconfirmed)
-
-
-@dataclass
-class TrackingPause:
-    """保持确认后，才开始累计连续、稳定的新腕部样本。"""
-
-    confirmed_ns: int | None = None
-    resume_after_ns: int | None = None
-    stable_samples: int = 0
-    hand_target: np.ndarray | None = None
-
-    def ready(self, row: obs.Observation, motion: VRUpdate | None, runtime) -> bool:
-        # 保持确认后，VR 必须更新，关节反馈允许与确认同刻。
-        if self.confirmed_ns is None or self.resume_after_ns is None:
-            return False
-        since = max(self.confirmed_ns, self.resume_after_ns)
-        stable = (
-            motion == "fresh"
-            and row.vr is not None
-            and int(row.vr["recv_ts_ns"]) > since
-            and runtime.arm.within_standstill_speed(row.arm["qvel"][0])
-            and row.sampled_since(since, hand_enabled=runtime.hand.enabled)
-        )
-        self.stable_samples = self.stable_samples + 1 if stable else 0
-        return self.stable_samples >= VR_RECOVERY_SAMPLES
 
 
 class TeleopEpisode(Episode):
@@ -61,7 +34,8 @@ class TeleopEpisode(Episode):
         self.channels = session.sensors.channels
         self.vr_epoch = self.channels.vr_connection_epoch.value
         self.tracking = VRMotionTracker(self.teleoperator)
-        self.pause: TrackingPause | None = None
+        self.pause: VRRecovery | None = None
+        self.clutch_requested = False
         self.hold_reason: str | None = None
 
     def run_control(self):
@@ -110,86 +84,141 @@ class TeleopEpisode(Episode):
                 raise
             self.stop(str(exc))
 
+    def _apply_clutch(self) -> bool:
+        """在控制线程制动。即使尚未到下一拍，也不能继续跟随或重发旧目标。"""
+        if not self.clutch_requested:
+            return False
+        self.clutch_requested = False
+        if self.pause is not None and self.pause.requested_ns is None:
+            return False
+        self.pause_tracking("clutch", time.monotonic_ns())
+        return True
+
     def run_control_tick(self, now_ns: int, planned_ns: int):
-        """到拍时采样。腕姿跳变立即制动，恢复须等连续新帧，重复帧不延长旧目标。"""
-        if (sample := self._tracking_observation(now_ns, planned_ns)) is None:
+        """拍间响应离合和反馈中断。到拍只读一次传感器，重复包不续租。"""
+        if self._apply_clutch():
             return
-        row, motion = sample
-        if motion == "jump":
-            first_jump = self.pause is None
-            self.pause_tracking("wrist_jump")
-            self.send_hold(self.command_deadline(row.control_timestamp_ns), brake=first_jump)
+        pause = self.pause
+        waiting = pause is not None and pause.confirmed_ns is None
+        interrupted = self.hand_interrupted(pause.confirmed_ns if pause else None)
+        if now_ns < planned_ns and (not interrupted or waiting):
             return
-        if self.pause is not None:
-            if not self.pause.ready(row, motion, self.runtime):
-                self.send_hold(self.command_deadline(row.control_timestamp_ns))
+        if self.targets.expired(now_ns):
+            self.stop("target_expired")
+            return
+        if interrupted and not waiting:
+            self.pause_tracking("hand_feedback", now_ns)
+            if now_ns < planned_ns or self.finished:
                 return
-        elif motion is None:
-            if self.targets.expired(time.monotonic_ns() + self.teleoperator.period_ns):
-                self.pause_tracking("tracking_lost")
-                self.send_hold(self.command_deadline(row.control_timestamp_ns))
-            elif self.targets.expires_ns is not None:
+            pause = self.pause
+        if now_ns >= planned_ns + self.teleoperator.period_ns:
+            if pause is None:
                 self.mark_gap()
+            else:
+                pause.window.reset()
+
+        after = pause.after_ns if pause else None
+        sampling = pause is None or after is not None
+        row = obs.read_vr_observation(self.channels, self.robot, include_payloads=sampling)
+        issue = self.observation_issue(row)
+        if not self.check_vr_connection():
             return
-        self.track(row)
+        if issue and (pause is None or issue not in ("vr_stale", "vr_unavailable")):
+            self.stop(f"control_sources: {issue}")
+            return
+        control_ns = row.control_timestamp_ns
+        # 反馈恢复期间也监测 VR。人工暂停时允许移手，按 V 后重新建立基准。
+        watching = sampling or self.tracking.started
+        motion = self.tracking.update(row, after_ns=after) if watching and not issue else None
+        if motion in ("jump", "lost") or (issue and self.tracking.started):
+            self.pause_tracking("tracking_lost", control_ns)
+            return
+        if pause is not None:
+            if not sampling or not pause.ready(row, motion):
+                self.send_hold(control_ns)
+                return
+        elif motion != "fresh":
+            if self.targets.last is not None and not self.wait_vr(row, continuous=motion is not None):
+                self.pause_tracking("tracking_lost", control_ns)
+            return
+        try:
+            self.track(row)
+        except WristTrackingLost as exc:
+            logger.warning("%s", exc)
+            self.pause_tracking("tracking_lost", control_ns)
 
     def track(self, row: obs.Observation):
-        """从新 VR 观测求解目标，计算结束后复核来源。只有完整的跟踪提交写入 Raw。"""
+        """从新 VR 观测求解目标，计算结束后复核来源和提交期限。"""
         previous = self.targets.last
-        hand_target = self.pause.hand_target if self.pause is not None else None
-        target = self.teleoperator.get_action(row, control_ns=time.monotonic_ns(), hand_target=hand_target)
+        anchor = self.pause.vectors if self.pause is not None else None
+        target = self.teleoperator.get_action(row, control_ns=time.monotonic_ns(), relative_hand_vectors=anchor)
+        command = target.command
+        initial = self.pause.recheck() if self.pause is not None and command is not None else None
         self.check_recording()
+        # 求解过程中可能收到离合或停止，丢弃尚未提交的候选。
+        if self.session.poll_operator() or self._apply_clutch():
+            return
         if issue := self.observation_issue(row):
             raise FeedbackUnavailable(f"control_sources: {issue}")
-        deadline = self.command_deadline(row.control_timestamp_ns, row.vr)
-        if deadline is None:
+        # 读帧或求解期间可能已经恢复新反馈，不能让本次提交覆盖故障前的参考。
+        if self.hand_interrupted(self.pause.confirmed_ns if self.pause else None):
+            self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
-
-        command = target.command
         if target.reason != self.hold_reason:
             logger.info("Teleop %s", f"保持/等待：{target.reason}" if command is None else "恢复有效目标")
             self.hold_reason = target.reason
+        if self.pause is not None and initial is None:
+            self.teleoperator.clear()
+            self.pause.window.reset()
+            self.send_hold(row.control_timestamp_ns)
+            return
+
+        deadline = self.command_deadline(row.control_timestamp_ns, row.vr)
+        if deadline is None:
+            if not self.finished:
+                self.pause_tracking("tracking_lost", row.control_timestamp_ns)
+            return
         if command is None:
             # 仅普通跟踪拒解时可重新提交旧目标，仍然沿用原租期。
-            if self.pause is not None or previous is None:
+            if previous is None:
                 self.teleoperator.clear()
-                if previous is not None:
-                    self.send_hold(deadline)
+                return
+            if self.vr_target_expiring():
+                self.pause_tracking("tracking_lost", row.control_timestamp_ns)
                 return
             command, deadline = previous.command, previous.arm_expires_ns
-        submission = self.submit_target(command, deadline)
+        submission = self.submit_target(command, deadline, initial_state=initial)
         if not self.commit_teleop_action(row, submission, target):
             return
         if self.pause is not None:
             self.pause = None
-            logger.info("VR 跟踪恢复，已按实测位姿重新锚定。")
+            logger.info("VR 跟踪恢复，已按实测位姿重新锚定。启用 XHand 时跟随相对指尖位移。")
         elif previous is None:
             self.session.audio.play("begin")
 
-    def send_hold(self, deadline_ns: int | None, *, brake: bool = False):
+    def send_hold(self, control_ns: int, *, brake: bool = False):
+        deadline_ns = self.command_deadline(control_ns)
         if deadline_ns is None:
             return
         # 首次腕姿跳变立即制动。仅手部反馈中断时，不为尚未跟随的臂发布目标。
-        hand_deadline_ns = deadline_ns
-        if brake or self.targets.expires_ns is not None:
-            # 臂已发布新目标，配对的手部保持仍须在本次提交的原期限内确认。
-            hand_deadline_ns = self.submit_target(ARM_HOLD, deadline_ns).expires_ns
-        # 机械臂持续续租；手部只在没有可沿用的指令时确认一次位置保持。
-        assert self.pause is not None
-        if self.pause.confirmed_ns is not None:
-            return
-        if self.runtime.hand.enabled and self.pause.hand_target is None:
-            if self.robot.hand_feedback_pending:
-                return
-            result = self.robot.hold_hand(deadline_ns=hand_deadline_ns, check_abort=self.robot.check_motion_allowed)
-            if result.status == "unconfirmed":
-                raise FeedbackUnavailable("XHand position hold not confirmed")
-            if result.status == "overcurrent":
-                self.stop("hand_hold_overcurrent")
-                return
-            self.pause.confirmed_ns = result.confirmed_ns
+        if (brake or self.targets.last is not None) and not self.robot.arm_hold_pending:
+            deadline_ns = self.submit_target(ARM_HOLD, deadline_ns).expires_ns
         else:
-            self.pause.confirmed_ns = time.monotonic_ns()
+            deadline_ns = self.targets.limit(deadline_ns)
+        # 手部保持沿用原提交期限，反馈中断后才重新确认。
+        assert self.pause is not None
+        if self.pause.confirmed_ns is not None or self.robot.hand_feedback_pending:
+            return
+        if not self.runtime.hand.enabled:
+            self.pause.reset(time.monotonic_ns())
+            return
+        result = self.robot.hold_hand(deadline_ns=deadline_ns, check_abort=self.robot.check_motion_allowed)
+        if result.status == "unconfirmed":
+            raise FeedbackUnavailable("XHand position hold not confirmed")
+        if result.status == "overcurrent":
+            self.stop("hand_hold_overcurrent")
+            return
+        self.pause.reset(result.confirmed_ns)
 
     def command_deadline(self, control_ns: int, vr: dict | None = None) -> int | None:
         """跟踪和保持在提交前都要检查取消、连接和新旧目标的时限。"""
@@ -200,60 +229,30 @@ class TeleopEpisode(Episode):
             return None
         return self.vr_deadline(control_ns, vr)
 
-    def _tracking_observation(self, now_ns: int, planned_ns: int) -> tuple[obs.Observation, VRUpdate | None] | None:
-        """拍间只处理新的手部中断。到拍后即使 VR 未更新，仍可用本拍观测处理保持。"""
-        pending = self.robot.hand_feedback_pending
-        waiting = self.pause is not None and self.pause.confirmed_ns is None
-        if now_ns < planned_ns and (not pending or waiting):
-            return None
-        if now_ns >= planned_ns + self.teleoperator.period_ns:
-            if self.pause is not None:
-                self.pause.stable_samples = 0
-            elif not pending:
-                self.mark_gap()
-        if self.targets.expired(now_ns):
-            self.stop("target_expired")
-            return None
-        if pending:
-            if not waiting:
-                self.pause_tracking("hand_feedback")
-            if self.targets.expires_ns is not None:
-                self.send_hold(self.command_deadline(now_ns))
-            return None
-
-        row = obs.read_vr_observation(self.channels, self.robot)
-        issue = self.observation_issue(row)
-        # 读取快照期间可能已断线，更新腕部基准前复核连接。
-        if not self.check_vr_connection():
-            return None
-        if issue and (self.pause is None or issue not in ("vr_stale", "vr_unavailable")):
-            self.stop(f"control_sources: {issue}")
-            return None
-        motion = None if waiting or issue else self.tracking.update(row)
-        return row, motion
-
-    def pause_tracking(self, reason: Literal["wrist_jump", "tracking_lost", "hand_feedback"]):
+    def pause_tracking(self, reason: Literal["clutch", "tracking_lost", "hand_feedback"], control_ns: int):
         if self.pause is None:
             self.teleoperator.clear()
             self.mark_gap()
-            self.pause = TrackingPause(resume_after_ns=time.monotonic_ns())
-            # 臂制动会替换最近提交。仅腕姿突变时保留原来的抓握目标。
-            if reason == "wrist_jump" and self.targets.last is not None:
-                self.pause.hand_target = self.targets.last.command.hand_qpos
-        if reason != "hand_feedback" and self.pause.resume_after_ns is not None:
-            self.pause.resume_after_ns = None
-            logger.warning("VR 追踪中断，确认恢复后按 V 重新跟随，按 S 结束本轮。")
-        self.pause.stable_samples = 0
-        if reason != "wrist_jump":
-            self.pause.hand_target = None
+            self.pause = VRRecovery(self.robot, self.teleoperator)
+            if reason == "hand_feedback":
+                self.pause.requested_ns = control_ns
+        elif reason == "hand_feedback":
+            # 保留当前 V 请求，通信恢复不得解除人工暂停。
+            self.pause.reset(None)
+        if reason != "hand_feedback":
             self.tracking.reset()
-            self.pause.confirmed_ns = None
+            self.pause.requested_ns = None
+            self.pause.window.reset()
+            if reason == "clutch":
+                logger.info("离合暂停。移手后保持腕姿和手形稳定，按 V 对齐恢复，按 S 结束本轮。")
+            else:
+                logger.warning("VR 跟踪中断，确认恢复后按 V 重新跟随，按 S 结束本轮。")
+        self.send_hold(control_ns, brake=reason != "hand_feedback")
 
     def resume_tracking(self):
-        if self.pause is not None and self.pause.resume_after_ns is None and not self.finished:
-            self.tracking.reset()
-            self.pause.resume_after_ns = time.monotonic_ns()
-            logger.info("等待新的 VR 样本与臂手反馈。")
+        if self.pause is not None and self.pause.requested_ns is None and not self.finished:
+            self.pause.requested_ns = time.monotonic_ns()
+            logger.info("请保持腕姿和手形稳定，等待新的 VR 样本与臂手反馈。")
 
     def observation_issue(self, row: obs.Observation) -> str | None:
         runtime = self.runtime
@@ -293,7 +292,14 @@ class TeleopEpisode(Episode):
         if not motion.estop_request and not self.check_vr_connection():
             return
         try:
-            self.robot.service_feedback()
+            if self.pause is not None and self.pause.confirmed_ns is not None:
+                state = self.robot.read_state()
+                self.robot.service_feedback(state)
+                state.require_feedback(self.runtime.arm, self.runtime.hand)
+                if not self.robot.arm_hold_pending:
+                    self.pause.observe(state)
+            else:
+                self.robot.service_feedback()
         except FeedbackUnavailable as exc:
             self.stop(str(exc))
             return

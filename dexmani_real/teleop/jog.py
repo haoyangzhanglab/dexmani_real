@@ -7,7 +7,9 @@ from collections.abc import Callable
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKReference, IKReferenceError, IKSolver
+from dexmani_real.devices.arm.standstill import ArmStandstillTracker
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import ARM_HOLD, OperationCancelled, RobotCommand
 from dexmani_real.devices.robot import Robot
@@ -27,34 +29,31 @@ JOG_CONTROL_KEYS = JOG_MOTION_KEYS | JOG_OVERRIDE_KEYS
 
 
 class KeyboardJog:
-    def __init__(self, runtime):
-        self.runtime = runtime
+    operation_keys = frozenset({"r"})
 
-    def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
-        configure_logging()
-        self.runtime.validate_robot()
-        config = self.runtime.jog
+    def __init__(self, runtime: RealConfig):
+        runtime.validate_robot()
+        self.runtime = runtime
+        config = runtime.jog
         self.period_ns = config.validate()
         self.target_max_age_ns = int(config.target_max_age_s * 1e9)
-        self.solver = IKSolver(self.runtime)
-        workspace = self.solver.workspace
-        margin = config.workspace_command_margin_m
-        lower, upper = workspace[:, 0] + margin, workspace[:, 1] - margin
-        if np.any(lower >= upper):
-            raise ValueError("jog workspace command margin leaves no interior workspace")
-        self.position_lower, self.position_upper = lower, upper
+        self.solver = IKSolver(runtime)
         self.target_rejection: Callable[[np.ndarray], str | None] | None = None
         self.ik_reference: IKReference | None = None
         self.rejection_reason: str | None = None
+        self._tracking_stop: ArmStandstillTracker | None = None
+
+    def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
+        configure_logging()
         self.motion = MotionAuthority(termination_requested=termination_requested)
         self.robot = Robot(self.runtime.arm, self.runtime.hand, motion=self.motion, check_services=self.check_services)
 
-        self.keys = Keyboard(self.motion, bindings={"q": self.motion.request_quit})
+        self.keys = Keyboard(self.motion, bindings={"q": self.motion.request_quit}, operation_keys=self.operation_keys)
         try:
             try:
                 self.start()
                 self.run_control_loop()
-            except OperationCancelled as exc:
+            except (OperationCancelled, IKReferenceError) as exc:
                 logger.info("Keyboard jog cancelled: %s", exc)
             self.robot.check_health()
             clean = self.motion.quit_requested
@@ -77,7 +76,7 @@ class KeyboardJog:
         self.prepare_jog(startup_epoch)
         home = "手、臂依次回位" if self.runtime.hand.enabled else "机械臂回位"
         print(f"点动就绪。WASD、方向键和 IJKL 点动，R {home}，Q 退出，Esc 急停。")
-        print("松键或拒解时减速保持。关节反馈或控制参考失效时停机。")
+        print("松键或拒解时减速保持。触发跟踪保护后请松开点动键，待停稳后重新按键。")
 
     def check_services(self) -> None:
         self.motion.poll_termination()
@@ -134,33 +133,47 @@ class KeyboardJog:
 
         row = robot.read_state()
         row.require_feedback(runtime.arm, runtime.hand, stage="jog feedback rejected")
+        # 纯臂目标可覆盖邮箱。先让伺服取走制动，未取走时也不刷新它的期限。
+        if robot.arm_hold_pending:
+            return
+        if self._tracking_stop is not None:
+            settled = self._tracking_stop.observe(row.arm, observed_ns=time.monotonic_ns())
+            if settled and not pressed_keys & JOG_MOTION_KEYS:
+                self._tracking_stop = None
+                self.rejection_reason = None
+                logger.info("机械臂已停稳，可重新按键点动。")
+            self.send_target(None)
+            return
         target = None
         rejection_reason = None
+        period_s = 1 / runtime.jog.control_hz
         delta = jog_delta(pressed_keys, runtime.jog.delta_pos_m, runtime.jog.delta_rpy_rad)
         if delta is not None:
-            try:
-                step = self.solver.prepare_step(
-                    self.ik_reference,
-                    row.arm["qpos"][0],
-                    control_ns=time.monotonic_ns(),
-                    period_s=1 / runtime.jog.control_hz,
-                )
-                pose = jog_pose(self.solver.eef_pose(step.command), *delta, self.position_lower, self.position_upper)
-                result = self.solver.solve(pose, step)
-            except IKReferenceError as exc:
-                raise OperationCancelled(str(exc)) from exc
+            step = self.solver.prepare_step(
+                self.ik_reference, row.arm["qpos"][0], control_ns=time.monotonic_ns(), period_s=period_s
+            )
+            pose = jog_pose(self.solver.eef_pose(step.command), *delta, self.solver.inner_workspace)
+            result = self.solver.solve(pose, step)
             target, rejection_reason = result.qpos, result.reason
             if target is not None and self.target_rejection is not None:
                 rejection_reason = self.target_rejection(target)
             if rejection_reason is not None or keys.snapshot() & JOG_CONTROL_KEYS != pressed_keys:
                 target = None
-        if rejection_reason is not None and rejection_reason != self.rejection_reason:
+        if rejection_reason == "ik_tracking_limit":
+            logger.warning("触发关节跟踪保护，请松开点动键并等待停稳。")
+            self._tracking_stop = ArmStandstillTracker(runtime.arm)
+        elif rejection_reason is not None and rejection_reason != self.rejection_reason:
             logger.warning("Jog target rejected; braking and holding: %s", rejection_reason)
         self.rejection_reason = rejection_reason
         if target is not None:
             row.require_feedback(runtime.arm, runtime.hand, stage="jog mapping sources expired")
         submission = self.send_target(target)
-        self.ik_reference = IKReference.from_submission(submission, step.anchor) if target is not None else None
+        if target is None:
+            self.ik_reference = None
+        else:
+            self.ik_reference = IKReference.from_submission(
+                submission, step.anchor, self.ik_reference, period_s=period_s
+            )
 
 
 def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:
@@ -178,14 +191,11 @@ def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple
     return dx, drpy
 
 
-def jog_pose(
-    command_pose: Pose, dx: np.ndarray, drpy: np.ndarray, position_lower: np.ndarray, position_upper: np.ndarray
-) -> Pose:
+def jog_pose(command_pose: Pose, dx: np.ndarray, drpy: np.ndarray, workspace: np.ndarray) -> Pose:
     p = command_pose.p
     # 允许从内缩范围外逐步退回；无平移输入的轴保持原位。
-    lower = np.minimum(position_lower, p)
-    upper = np.maximum(position_upper, p)
-    position = np.clip(p + dx, lower, upper)
+    lo, hi = workspace.T
+    position = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p))
     quaternion = command_pose.q
     if drpy.any():
         rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion[WXYZ_TO_XYZW])

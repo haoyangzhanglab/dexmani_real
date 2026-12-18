@@ -8,12 +8,11 @@ from dexmani_real.configs.calibration_io import load_vr_transform, resolve_table
 from dexmani_real.configs.deploy import DEFAULT_MAX_DURATION_S, DEFAULT_NUM_EPISODES, resolve_budget
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKSolver
-from dexmani_real.deploy.dagger import ANCHOR_STABILITY_M, ANCHOR_STABLE_INTERVALS
 from dexmani_real.deploy.inputs import PolicyInputs
 from dexmani_real.deploy.model_interface import PolicyWorker
 from dexmani_real.deploy.preflight import VisionSetup, prepare_vision, resolve_deployment_config
 from dexmani_real.deploy.results import SessionResult, session_directory
-from dexmani_real.deploy.rollout import PolicyRollout
+from dexmani_real.deploy.rollout import HUMAN_PHASES, PolicyRollout
 from dexmani_real.deploy.vision import run_hoi_worker, run_pointcloud_worker
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.paths import CAMERAS_PATH
@@ -114,6 +113,8 @@ class PolicySession(ExperimentSession):
             return
         if action := terminal_action(signals):
             episode.stop("operator input", reason=action[0])
+        elif "space" in signals and episode.phase in HUMAN_PHASES:
+            episode.clutch()
         elif "v" in signals:
             episode.toggle_intervention()
 
@@ -151,7 +152,7 @@ class PolicySession(ExperimentSession):
 
         self.start_devices(vision)
         if self.teleoperator is not None:
-            logger.info("V 切换策略/人工控制；只录制人工干预。")
+            logger.info("V 接管或交还策略。人工控制时按空格离合暂停，按 V 对齐恢复。")
 
         self.recording_dir = self.output_dir if self.record_raw else None
         self._save_config(declared_execution, execution, vision)
@@ -226,11 +227,6 @@ class PolicySession(ExperimentSession):
             **self.recording_parameters(info.action_mode),
             "actual_processing": vision.processing,
         }
-        if self.teleoperator is not None:
-            self.effective_parameters["dagger_hand_anchor"] = {
-                "max_tip_displacement_m": ANCHOR_STABILITY_M,
-                "stable_intervals": ANCHOR_STABLE_INTERVALS,
-            }
         camera = self.camera_snapshot
         has_extrinsics = camera is not None and camera.T_xarm_base_from_color is not None
         payload = {

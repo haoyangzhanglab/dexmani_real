@@ -41,6 +41,7 @@ class EpisodeRecorder:
         self.files = EpisodeFiles()
         self.collection_source: CollectionSource | None = None
         self.pending_segment_start = True
+        self.vr_anchors: list[dict] = []
         self._truncated_reason: str | None = None
         self.completion: RecordingCompletion | None = None
 
@@ -87,7 +88,12 @@ class EpisodeRecorder:
         self.check_error()
 
     def append(
-        self, row: Observation, submission: CommandSubmission | None = None, *, resend: bool = False
+        self,
+        row: Observation,
+        submission: CommandSubmission | None = None,
+        *,
+        resend: bool = False,
+        hand_mapping: str | None = None,
     ) -> str | None:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         if submission is None:
@@ -102,6 +108,8 @@ class EpisodeRecorder:
                 raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
         if not self.writer.try_append(row, submission, self.pending_segment_start, kind):
             return self.truncate("recording_queue_full")
+        if hand_mapping is not None:
+            self.vr_anchors.append({"control_ns": row.control_timestamp_ns, "hand_mapping": hand_mapping})
         self.pending_segment_start = False
         return None
 
@@ -136,6 +144,8 @@ class EpisodeRecorder:
                 publish = request.save and written.row_count > 0
                 if publish and arm_goal_takes:
                     write_json(arm_goal_takes, files.staging / "arm_goal_takes.json")
+                if publish and self.vr_anchors:
+                    write_json(self.vr_anchors, files.staging / "vr_anchors.json")
                 files.dispose(save=publish)
             except BaseException as exc:  # noqa: BLE001 — 发布中断也要报告实际落盘位置。
                 errors.append(("recording_disposition", exc))
