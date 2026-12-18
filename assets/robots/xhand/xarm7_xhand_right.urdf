@@ -39,7 +39,7 @@
     </collision>
   </link>
   <joint name="joint1" type="revolute">
-    <origin rpy="0 0 0" xyz="0 0 0.267" />
+    <origin rpy="-0.001509811263531446 -0.001985063310712576 1.498536221333671e-06" xyz="-0.0009489713702350855 0.0001750443771015853 0.2651051580905914" />
     <parent link="link_base" />
     <child link="link1" />
     <axis xyz="0 0 1" />
@@ -66,7 +66,7 @@
     </collision>
   </link>
   <joint name="joint2" type="revolute">
-    <origin rpy="-1.5708 0 0" xyz="0 0 0" />
+    <origin rpy="-1.574604153633118 0.001984188798815012 -0.0007595159695488185" xyz="0.0003125295042991638 -0.000751173822209239 2.859041387637262e-06" />
     <parent link="link1" />
     <child link="link2" />
     <axis xyz="0 0 1" />
@@ -93,7 +93,7 @@
     </collision>
   </link>
   <joint name="joint3" type="revolute">
-    <origin rpy="1.5708 0 0" xyz="0 -0.293 0" />
+    <origin rpy="1.577862501144409 -0.0007583954138681293 -0.0004244654264766723" xyz="-0.000980646931566298 -0.292984277009964 -0.002070973860099912" />
     <parent link="link2" />
     <child link="link3" />
     <axis xyz="0 0 1" />
@@ -120,7 +120,7 @@
     </collision>
   </link>
   <joint name="joint4" type="revolute">
-    <origin rpy="1.5708 0 0" xyz="0.0525 0 0" />
+    <origin rpy="1.571219682693481 0.000422760407673195 0.0004670406924559556" xyz="0.05401488021016121 0.001752798678353429 7.578910867778177e-07" />
     <parent link="link3" />
     <child link="link4" />
     <axis xyz="0 0 1" />
@@ -147,7 +147,7 @@
     </collision>
   </link>
   <joint name="joint5" type="revolute">
-    <origin rpy="1.5708 0 0" xyz="0.0775 -0.3425 0" />
+    <origin rpy="1.569734811782837 -0.0004638881364371628 0.002178265945986024" xyz="0.07784158736467361 -0.3424233198165894 0.0003634947061073035" />
     <parent link="link4" />
     <child link="link5" />
     <axis xyz="0 0 1" />
@@ -174,7 +174,7 @@
     </collision>
   </link>
   <joint name="joint6" type="revolute">
-    <origin rpy="1.5708 0 0" xyz="0 0 0" />
+    <origin rpy="1.569683909416199 -0.002177760470658541 1.211237076859106e-06" xyz="-0.0005903718410991132 0.0008949236362241209 -9.947495982487453e-07" />
     <parent link="link5" />
     <child link="link6" />
     <axis xyz="0 0 1" />
@@ -200,13 +200,19 @@
       <origin rpy="0 0 0" xyz="0 0 0" />
     </collision>
   </link>
+  <link name="link7_axis" />
   <joint name="joint7" type="revolute">
-    <origin rpy="-1.5708 0 0" xyz="0.076 0.097 0" />
+    <origin rpy="-1.570798428574282 -4.99999590168887e-05 -7.333518934338201e-07" xyz="0.07705080631986239 0.09526800323427334 -6.154201725099917e-08" />
     <parent link="link6" />
-    <child link="link7" />
+    <child link="link7_axis" />
     <axis xyz="0 0 1" />
     <limit effort="20" lower="-6.28318530718" upper="6.28318530718" velocity="3.14" />
     <dynamics damping="2" friction="1" />
+  </joint>
+  <joint name="link7_flange_joint" type="fixed">
+    <origin rpy="-3.084380925248126e-05 2.26664821001421e-06 -3.495603251437796e-11" xyz="-0.0002298012325764446 -0.0001140730344255882 0" />
+    <parent link="link7_axis" />
+    <child link="link7" />
   </joint>
   <link name="link_eef" />
   <joint name="joint_eef" type="fixed">
@@ -224,7 +230,7 @@
   </joint>
 
   <joint name="right_hand_mount_joint" type="fixed">
-    <origin rpy="0 1.5707963267948966 0" xyz="-0.005 0 0" />
+    <origin rpy="1.571271552827574 1.563066864254346 1.571271538631554" xyz="-0.00373951615419555 -0.000261202388666808 -0.0006334298766977275" />
     <parent link="custom_eef_link" />
     <child link="right_hand_link" />
   </joint>

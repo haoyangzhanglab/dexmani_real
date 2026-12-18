@@ -151,7 +151,7 @@ class Robot:
 
     @property
     def hand_feedback_pending(self) -> bool:
-        """读 CRC 尚未恢复，或写入结果未明确后尚无有效关节反馈。"""
+        """丢弃读回包或写入结果未明确后，尚无有效关节反馈。"""
         hand = self.hand
         return hand is not None and hand.feedback_timestamp_ns <= self.hand_feedback_after_ns
 
@@ -282,7 +282,7 @@ class Robot:
         attempt.stage = "hand_feedback"
         stamp = hand.feedback_timestamp_ns
         if stamp <= hand.feedback_after_ns:
-            raise FeedbackUnavailable("fresh XHand feedback pending after CRC or unconfirmed submission")
+            raise FeedbackUnavailable("fresh XHand feedback pending after discarded read or unconfirmed submission")
         attempt.hand_feedback_timestamp_ns = stamp
         return hand, target, stamp
 
@@ -299,7 +299,7 @@ class Robot:
         if command.hand_qpos is not None:
             hand, hand_target, stamp = self._validate_hand_command(attempt, initial_state)
 
-        # CRC 待恢复时允许保持。反馈已过期或提交中途失败时则必须停机。
+        # 等待新反馈时允许保持。反馈已过期或提交中途失败时则必须停机。
         with self.motion.stop_on_error():
             publish_by_ns = attempt.expires_ns
             if hand is not None:
@@ -337,7 +337,9 @@ class Robot:
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
         check_abort()
         if feedback_timestamp_ns <= self.hand_feedback_after_ns:
-            raise FeedbackUnavailable("HOME requires fresh XHand feedback after CRC or unconfirmed submission")
+            raise FeedbackUnavailable(
+                "HOME requires fresh XHand feedback after discarded read or unconfirmed submission"
+            )
         feedback_deadline_ns = self.hand_feedback_deadline_ns(feedback_timestamp_ns)
         if time.monotonic_ns() >= deadline_ns:
             raise HomeTimeout("hand HOME budget exhausted before submission")

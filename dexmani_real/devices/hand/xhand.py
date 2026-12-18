@@ -26,6 +26,9 @@ logger = logging.getLogger(__name__)
 SDK_PROTOCOL = {"ethercat": "EtherCAT", "serial": "RS485"}
 CONNECT_TIMEOUT_S = 2.0
 CONNECT_POLL_INTERVAL_S = 0.02
+# 本机原生 SDK 1.4.2 的串口状态和位置请求等满 100 ms 后，丢包也可能返回 0。
+# 读可能拿到全零或缓存帧，写不能据此确认。此期限独立于上层的反馈时效和动作截止时间。
+SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
@@ -51,10 +54,10 @@ class SDKWrite(ctypes.Structure):
 
 
 class XHand:
-    def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...], last_read_crc_ns, write_slots):
+    def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...], last_invalid_read_ns, write_slots):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.last_read_crc_ns = last_read_crc_ns
+        self.last_invalid_read_ns = last_invalid_read_ns
         self.consecutive_read_crc = 0
         self.next_warning_ns: dict[str, int] = {}
         self._overcurrent_warned = False
@@ -246,8 +249,11 @@ class XHand:
         time.sleep(delay)
         return True
 
+    def _serial_reply_timed_out(self, started_ns: int, reply_ns: int) -> bool:
+        return self.cfg.comm_type == "serial" and reply_ns - started_ns >= SERIAL_REPLY_TIMEOUT_NS
+
     def _query(self, deadline_ns: int, *, retry_crc: bool):
-        """CRC 错误时丢弃整帧。只返回有效载荷及其本次查询时间。"""
+        """丢弃 CRC 错误或串口超时的帧，只有明确的 CRC 错误走 CRC 重试。"""
         retries = self.cfg.crc_retries if retry_crc else 0
         for attempt in range(retries + 1):
             if attempt and not self._wait_crc_retry(deadline_ns):
@@ -257,9 +263,16 @@ class XHand:
             if started_ns >= deadline_ns:
                 return None
             error, payload = self.control.read_state(self.cfg.device_id, True)
-            if int(error.error_code) != feedback.COMMUNICATION_CRC_ERROR_CODE:
+            reply_ns = time.monotonic_ns()
+            code = int(error.error_code)
+            if code == 0 and self._serial_reply_timed_out(started_ns, reply_ns):
+                self.last_invalid_read_ns.value = started_ns
+                self.consecutive_read_crc = 0
+                self.warn_limited("read_timeout", "XHand serial read timed out despite code=0; payload discarded")
+                return None
+            if code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 return started_ns, error, payload
-            self.last_read_crc_ns.value = started_ns
+            self.last_invalid_read_ns.value = started_ns
             self.consecutive_read_crc += 1
             self.warn_limited("read_crc", "XHand read CRC; payload discarded")
         return None
@@ -317,8 +330,8 @@ class XHand:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if self.command is None:
             raise RuntimeError("XHand command path is not initialized")
-        if feedback_timestamp_ns <= self.last_read_crc_ns.value:
-            raise FeedbackUnavailable("XHand write requires feedback newer than the last read CRC")
+        if feedback_timestamp_ns <= self.last_invalid_read_ns.value:
+            raise FeedbackUnavailable("XHand write requires feedback newer than the last discarded read")
         # 普通目标已校验操作限位，实测位置保持使用额定限位。
         target = validate_hand_target(target, *XHAND_RATED_LIMITS)
         for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
@@ -368,6 +381,8 @@ class XHand:
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
         elif code == feedback.OVERCURRENT_WARNING_CODE:
             self.warn_overcurrent("send", error.error_message)
+        elif self._serial_reply_timed_out(write.started_ns, reply_ns):
+            raise HandCommandUnconfirmed("XHand serial write timed out despite code=0; target delivery unconfirmed")
         return code
 
     def warn_limited(self, key: str, message: str, *args) -> None:

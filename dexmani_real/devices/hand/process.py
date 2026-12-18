@@ -41,7 +41,7 @@ class _HandIO:
         # 每次都消费整帧，沿用 SharedSnapshot 的只读副本，无需在父进程逐字段重组。
         self.feedback = SharedSnapshot([("frame", HAND_STATE_DTYPE, (1,))])
         self.writes = SPAWN.RawArray(SDKWrite, cfg.crc_retries + 1)
-        self.last_read_crc_ns = SPAWN.RawValue(ctypes.c_int64, 0)
+        self.last_invalid_read_ns = SPAWN.RawValue(ctypes.c_int64, 0)
         self.ready = SPAWN.RawValue("b", False)  # Parent has copied the command-initializing sample.
         self.cancel = SPAWN.RawValue("b", False)
         self.closing = SPAWN.RawValue("b", False)
@@ -81,8 +81,8 @@ class XHandProcess:
 
     @property
     def feedback_after_ns(self) -> int:
-        """读 CRC 或写入未确认之后，必须消费新的关节查询。"""
-        return max(self.io.last_read_crc_ns.value, self._unconfirmed_ns)
+        """读 CRC、串口读超时或写入未确认之后，必须消费新的关节查询。"""
+        return max(self.io.last_invalid_read_ns.value, self._unconfirmed_ns)
 
     def check_error(self):
         if self._fault is not None:

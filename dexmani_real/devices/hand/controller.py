@@ -104,7 +104,7 @@ class HandController:
 
 def run_hand(cfg, channels, defer_crc, io, pipe):
     configure_logging()
-    hand = XHand(cfg, tactile_channels=channels, last_read_crc_ns=io.last_read_crc_ns, write_slots=io.writes)
+    hand = XHand(cfg, tactile_channels=channels, last_invalid_read_ns=io.last_invalid_read_ns, write_slots=io.writes)
     with pipe:
         try:
             HandController(hand, io, defer_crc=defer_crc).run(pipe)
