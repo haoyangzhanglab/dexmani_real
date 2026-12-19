@@ -1,12 +1,12 @@
 # VR 示教与手部重定向
 
-右腕的相对运动控制 xArm7 末端，右手的 21 个关键点控制 XHand 的 12 个关节。两路映射独立求解，最终联合提交。普通示教和 [DAgger 接管](dagger.md#接管与交还)共用这套映射。
+右腕的相对运动控制 xArm7 末端，右手的 21 个关键点控制 XHand 的 12 个关节。两路目标分别求解、联合提交。[DAgger](dagger.md) 接管也使用这套映射。
 
 ## 采集示教
 
 ### 对齐 VR 朝向
 
-先完成[真机准备](../README.md#标定与真机准备)。在 Hand Tracking Streamer 中开启头部追踪，面向机器人基座 +X，按提示保持朝向稳定。
+完成[真机准备](../README.md#标定与真机准备)后，在 Hand Tracking Streamer 中开启头部追踪，面向机器人基座 +X，按提示保持稳定。
 
 ```bash
 python scripts/calibrate_vr_heading.py
@@ -16,9 +16,9 @@ python scripts/calibrate_vr_heading.py
 
 ### 录制一轮
 
-开启右腕和右手关键点追踪。默认录制需要 RealSense。训练场景或物体点云策略时，采集前就要核对相机外参。
+开启右腕和右手关键点追踪，准备好 RealSense。后续若要生成场景或物体点云，采集前先核对相机外参。
 
-**启动时 XHand 会自动回位，请先清空手指活动范围。** 加 `--no-record` 可关闭相机、录制和录制时限，仍会驱动真机。仅控制机械臂时需在配置中关闭 `hand.enabled`，并加 `--no-record`。
+**启动时 XHand 会自动回位。** 先清空手指活动范围。加 `--no-record` 会关闭相机、录制和录制时限，仍会驱动真机。仅控制机械臂时，需在配置中禁用 XHand 并加 `--no-record`。
 
 ```bash
 python scripts/collect_teleop.py pick_apple
@@ -26,46 +26,36 @@ python scripts/collect_teleop.py pick_apple
 
 | 阶段 | 操作 |
 | --- | --- |
-| 待命 | **H** 先让手回位，再让机械臂回位。五指无接触时可按 **T** 校准触觉 |
-| 开始 | 右手保持可见，摆好初始手形，按 **B**。等开始跟随后再动作 |
-| 离合换位 | 按**空格**，确认停稳再移手。保持腕姿和手形稳定，按 **V** 对齐恢复 |
-| 结束本轮 | **S** 或 **C** 保存，**D** 丢弃。重新就绪后可按 **B** 继续 |
+| 待命 | **H** 先让手回位，再让臂回位。五指无接触时可按 **T** 校准触觉 |
+| 开始 | 保持右手可见，摆好初始手形，按 **B**。开始跟随后再动作 |
+| 换位 | 按**空格**离合，确认停稳后移手。稳定腕姿和手形，按 **V** 重新对齐 |
+| 结束 | **S** 或 **C** 保存本轮，**D** 丢弃。回到待命后可再次按 **B** |
 | 退出 | **Q** 保存退出，**Esc** 请求软件急停 |
 
-默认控制频率为 16 Hz，每轮最多录制 60 秒，可用 `--max-duration` 修改。先[检查首份 Raw](data.md#检查与真机回放)，对照目标与实测轨迹、指尖开合和接触时刻，再批量录制。
+默认控制频率为 16 Hz，单轮录制上限为 60 秒，可用 `--max-duration` 调整。保存后在 `episodes/pick_apple/` 下[检查录制](data.md#检查与真机回放)，重点看手指开合、接触时刻和连续段长度。
 
 ## 从人手运动到臂手目标
 
-[跟踪模块](../dexmani_real/teleop/tracker.py)按接收时间配对腕姿和关键点。启用 XHand 时，两路都要更新，接收时差默认不超过 50 ms，且手形几何有效。只有一路更新时会等待另一份输入。纯臂模式只用腕姿。
+[跟踪模块](../dexmani_real/teleop/tracker.py)配对新到的腕姿与关键点。启用 XHand 时，两路输入都有效才生成新的跟随目标。纯臂模式只用腕姿。
 
-**腕部映射。** [腕姿控制器](../dexmani_real/teleop/wrist.py)用起始腕姿和实测末端位姿建立相对关系，将后续位移和转动转换到基座系。默认人手平移 10 cm 对应 7 cm 的末端请求。控制器限制工作空间，小幅运动加强平滑，大幅运动加快跟随，再由 [Pink 逆运动学](../README.md#xarm7-末端跟随)求解臂关节角。
+- [腕部映射](../dexmani_real/teleop/wrist.py)以初始腕姿和实测末端位姿为基准，把后续位移与转动转换到基座系。经平滑和工作空间限制后，由[逆运动学](../README.md#xarm7-末端跟随)求出臂关节目标。
+- [手形提取](../dexmani_real/teleop/retargeting/landmarks.py)将关键点转换到掌坐标系，分离转腕与手指屈伸。[手部求解器](../dexmani_real/teleop/retargeting/solver.py)综合指尖位置、末节方向和关节姿态，拇指接近其他指尖时加强对捏约束。
+- [遥操作控制器](../dexmani_real/teleop/teleoperator.py)组合臂手目标。只有提交成功才更新跟随参考。手指运动受限速和[跨指碰撞检查](../dexmani_real/control/collision.py)约束，物体接触与抓握力仍需结合实测判断。
 
 ### XHand 手形映射
 
-[手形提取](../dexmani_real/teleop/retargeting/landmarks.py)以腕根为原点，用中指根和掌宽方向建立掌坐标系。整只手平移或转腕时，相同的手形仍产生相同的掌系输入。
-
-| 场景 | 映射方式 | 操作含义 |
+| 何时建立映射 | 手形基准 | 操作要点 |
 | --- | --- | --- |
-| 普通示教开始 | 绝对手形 | 四根长指按人手屈伸、食指外展和机器人连杆长度重建，拇指按运动链长度缩放。开始前先摆好希望机器人跟随的手形 |
-| 暂停后重新对齐、DAgger 接管 | 相对手形 | 首拍保持实测抓握，随后跟随相对起点的关节角、末节方向、拇指位置和开度变化。接手时无需复刻机器人的抓握 |
+| 普通示教首次跟随 | 绝对手形 | 按人的当前手形生成目标，开始前先摆好希望机器人跟随的手形 |
+| 暂停后重新对齐、DAgger 接管 | 相对手形 | 以机器人的实测抓握为起点，随后跟随人手的开合与姿态变化。无需模仿当前抓握 |
 
-普通示教一旦重新对齐，本轮余下时间使用相对手形。下一轮重新从绝对手形开始。
+普通示教重新对齐后，本轮余下时间沿用相对映射。下一轮重新从绝对手形开始。
 
-[手部求解器](../dexmani_real/teleop/retargeting/solver.py)用 Pinocchio 计算指尖位姿和雅可比，用 NLopt SLSQP 求解关节目标。主要考虑三类运动。
-
-- **自由运动**同时匹配腕根到指尖的向量、末节方向和关节姿态。相邻解之间的正则项抑制突变。
-- **对捏**随拇指靠近长指，逐渐提高三维对指向量的权重。各长指共用一个拇指目标，开度和方向分别处理。绝对映射的最小目标间距为 8 mm，接管时允许保留更小的已有开度。
-- **连续跟随**按每根手指的运动和对捏开度变化调整低通滤波，再逐指等比限速，默认上限为 4 rad/s。[跨指检查](../dexmani_real/control/collision.py)沿目标之间的路径采样，发现网格相交时缩步，尽量保留其他手指的运动。
-
-求解默认在操作限位内留出 1° 余量。自定义限位时，扣除余量后每个关节都要有活动范围，食指侧摆要保留向外展开的空间。
-
-起点已在余量区时允许保持或向内退回，允许范围随已提交位置逐步收紧。食指已内收时也可原位接管，退回中立位后不再主动内收。
-
-**8 mm 指两个指尖坐标原点之间的目标距离。** 实际指腹间隙和抓握力仍需单独核实。离散网格检查可能漏检，也不覆盖物体接触。
+手形映射的设计参考了 [DexRoam](https://github.com/zhourui9813/DexRoam/blob/e539387a847ac3f70285bfd9ceb35cfff98db614/human_robot_alignment/configs/xhand_right.yml)、[VR-Dex-Retargeting](https://github.com/wengmister/vr-dex-retargeting) 和[重定向目标对比研究](https://arxiv.org/html/2506.09384v2)。
 
 ### 手部实验配置
 
-在[重定向配置](../dexmani_real/configs/teleop.py)中一次改变一组参数，保留相同的控制频率、设备限位和任务条件。下例关闭末节方向损失，保存为 `experiment.py` 后给采集或 DAgger 命令加 `--config experiment.py`。
+例如，比较末节方向约束对抓取的影响时，将以下内容保存为 `experiment.py`，给采集或 DAgger 命令加 `--config experiment.py`。
 
 ```python
 from dexmani_real.configs.real import RealConfig
@@ -74,28 +64,27 @@ from dexmani_real.configs.teleop import HandRetargetingConfig
 CONFIG = RealConfig(hand_retargeting=HandRetargetingConfig(direction_weight=0))
 ```
 
-| 实验 | 参数设置 | 保留的行为 |
-| --- | --- | --- |
-| 去掉末节方向损失 | `direction_weight=0` | 指尖位置和屈伸姿态仍参与求解 |
-| 关闭对捏映射 | `pinch_weight=0` | 保留自由手形跟随，关闭对捏目标、权重切换和对捏滤波增益 |
-| 固定滤波频率 | `motion_boost_hz=0, pinch_boost_hz=0` | 各指共用 `low_pass_cutoff_hz`，默认 0.4 Hz |
-
-从 Raw 的 `effective_parameters` 核对本次配置、求解参数和模型版本。对照实验可分别观察静止抖动、开合响应、接触时刻和任务成功率。
-
-**方法参考**包括 [DexRoam 的腕尖映射](https://github.com/zhourui9813/DexRoam/blob/e539387a847ac3f70285bfd9ceb35cfff98db614/human_robot_alignment/configs/xhand_right.yml)、[VR-Dex-Retargeting](https://github.com/wengmister/vr-dex-retargeting)、[LeFranX](https://github.com/wengmister/LeFranX)、[AnyDexRT](https://chenxi-wang.github.io/projects/anydexrt/) 和 [Analyzing Key Objectives in Human-to-Robot Retargeting for Dexterous Manipulation](https://arxiv.org/html/2506.09384v2)。
+还可单独设置 `pinch_weight=0` 关闭对捏映射，或同时设置 `motion_boost_hz=0, pinch_boost_hz=0` 固定滤波频率。其余参数见[重定向配置](../dexmani_real/configs/teleop.py)。对照时固定控制周期与设备限位，比较静止抖动、开合响应和抓取成功率。
 
 ## 暂停与恢复
 
-按**空格**请求臂制动和手部位置保持。松开空格不会恢复运动。**位置保持不能保证抓握力，移手前先检查物体是否稳定。**
+**离合只用于换位。** 按空格后，系统请求机械臂制动和手部位置保持。松开空格不会恢复运动。位置保持无法保证抓握力，移手前先确认物体稳定。
 
-按 **V** 后，保持右手可见、腕姿和手形稳定。[恢复流程](../dexmani_real/teleop/recovery.py)用新的 VR 样本确认输入稳定，用实测反馈确认设备停稳，再检查操作限位和跨指相交。看到恢复提示后再动作。
-
-| 普通示教中出现的情况 | 应对方式 |
+| 情况 | 如何继续 |
 | --- | --- |
-| 短暂等包或手形无效 | 等包时只记录观测。无效手形会断段，不能延长上次有效目标的期限 |
-| 手部反馈短暂中断 | 若 VR 持续有效，系统确认保持和停稳后可自动重新对齐。已人工暂停时仍需按 **V** |
-| 手形拒解或末端无法继续接近目标 | 旧目标仍有足够有效时间时可以重发，时间不足则暂停 |
-| 腕姿跳变、目标过度超前或出现跟踪暂停提示 | 检查 VR 追踪、设备跟随和现场，确认恢复后按 **V** |
-| VR 断连、保持过流或关节跟踪偏差已超限 | 本轮结束，核查设备与现场后再开始 |
+| 短暂等包或手部通信忙 | 旧目标仍有足够时间时等待或跳过本拍，不追发遗漏动作 |
+| 手部反馈短暂中断 | 若 VR 持续有效，系统可在确认保持和停稳后自动重新对齐。人工暂停仍需按 **V** |
+| 腕姿跳变或出现跟踪暂停提示 | 检查现场与 VR，保持右手可见且稳定，按 **V**，等[恢复确认](../dexmani_real/teleop/recovery.py)后再动作 |
+| VR 断连、设备反馈过期或跟踪偏差超限 | 本轮结束。核查设备与现场后再开始 |
 
-发现方向或开合异常时立即停止本轮。离合用于换位，不能替代急停。
+## 过流与通信异常
+
+示教和策略部署共用 [XHand 控制](../dexmani_real/devices/hand/)与[停止流程](../dexmani_real/devices/robot.py)。
+
+- **读 CRC** 会丢弃坏帧并保留上次有效样本的原始时间。在线跟随遇到单次丢帧时，只要必需信号仍新鲜即可继续。连续丢帧会中断跟随。回位、停稳确认和回放对丢帧更严格。
+- **写 CRC** 在时间充足且未取消时，默认重试一次相同的位置目标。若臂目标已发布而手部写入未确认，本轮停止，并记录部分提交。
+- **过流**（关节板 `110` 或 SDK `1501035`）会请求机械臂停止，禁止继续写手。正常帧不会自动解除保护。**保持失败**也会阻止继续运动，系统不会反复发送未确认的保持命令。
+
+**过流或保持失败后，先确保物体有支撑，检查堵转、关节姿态和设备保护状态。** 若臂已停稳且通信正常，示教和部署可保留会话，进入只读待命。此时不能回位或校准。故障排除、手部反馈稳定后，重新按 **B**。系统复核停稳并按实测位置确认保持，成功后开始新一轮。若实测明显超出模型限位，系统拒绝保持。
+
+**Esc 请求软件急停**，阻止后续位置写入、重试和退出保持。已发送的目标仍可能施力。若存在跌落或持续夹持风险，请按现场硬件安全流程处理。

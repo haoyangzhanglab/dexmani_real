@@ -133,7 +133,9 @@ class VRRecovery:
             # 纯臂模式沿用三个新腕包的恢复窗口，实测也要推进且整个窗口内停稳。
             return row if self.arm.stable_since(stamp) else None
         assert row.hand is not None
-        hand_settled = self.hand.observe(row.hand[0], after_ns=after, observed_ns=now)
+        hand_settled = self.hand.observe(
+            row.hand[0], after_ns=max(after, self.robot.hand.strict_after_ns), observed_ns=now
+        )
         return row if settled and hand_settled else None
 
     def ready(self, row, motion: VRUpdate, shape: HandShape | None) -> bool:

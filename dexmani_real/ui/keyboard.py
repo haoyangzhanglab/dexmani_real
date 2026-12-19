@@ -4,6 +4,7 @@ import logging
 import sys
 import termios
 import threading
+import time
 from typing import Any
 
 from dexmani_real.devices.authority import MotionAuthority
@@ -35,6 +36,8 @@ def restore_terminal_echo(saved):
 class Keyboard:
     def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings=None):
         self.events: list[str] = []
+        self._operation_ns = 0
+        self.polled_operation_ns = 0
         self.accepting_starts = False
         self.held_keys: set[str] = set()
         self.condition = threading.Condition(threading.Lock())
@@ -69,8 +72,12 @@ class Keyboard:
                 self.held_keys.remove(name)
                 return
             self.held_keys.add(name)
-            if name in self.operation_keys and not self.accepting_starts:
-                return
+            if name in self.operation_keys:
+                if not self.accepting_starts:
+                    return
+                # 与待命循环选取的第一个操作键对应，排队时间不能算作按键前的停稳时间。
+                if not self._operation_ns:
+                    self._operation_ns = time.monotonic_ns()
             callback = self.bindings.get(name)
             if callback is not None:
                 callback()
@@ -89,6 +96,7 @@ class Keyboard:
                 return None
             self.accepting_starts = False
             self.events = [event for event in self.events if event not in self.operation_keys]
+            self._operation_ns = 0
             with self.motion.lock:
                 if not self.motion.accepts_operations:
                     return None
@@ -165,6 +173,7 @@ class Keyboard:
             if timeout > 0:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
             events, self.events = self.events, []
+            self.polled_operation_ns, self._operation_ns = self._operation_ns, 0
             return events, self.motion.stop_signal.is_set()
 
     def check_health(self) -> None:

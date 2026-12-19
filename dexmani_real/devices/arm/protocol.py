@@ -63,7 +63,8 @@ class ArmChannels:
         self.home_hand_stamp = SPAWN.Value("q", 0)
         self.goal_lock, self.status_lock = SPAWN.Lock(), SPAWN.Lock()
         self.goal = SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
-        # 仅父进程写，复用发布时已持有的锁。0 表示到覆盖或确认停止时仍未取走。
+        # 父进程按需保留整轮回执。未开记录时只在停稳后补记末次提交。
+        self.record_goals = False
         self.goal_takes: dict[int, int] = {}
         self.status = SPAWN.RawArray("b", ARM_STATE_DTYPE.itemsize)
 
@@ -89,7 +90,7 @@ class ArmChannels:
                 if published_ns >= publish_by_ns:
                     raise CommandExpired("arm target deadline expired")
                 slot[0]["published_ns"] = published_ns
-                if previous["published_ns"]:
+                if self.record_goals and previous["published_ns"]:
                     self.goal_takes[int(previous["published_ns"])] = int(previous["taken_ns"])
                 return published_ns
             except BaseException:
@@ -110,7 +111,7 @@ class ArmChannels:
             if not acquired:
                 return False
             goal = np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]
-            if goal["published_ns"] and (stopped or goal["taken_ns"]):
+            if goal["published_ns"] and (stopped or (self.record_goals and goal["taken_ns"])):
                 self.goal_takes[int(goal["published_ns"])] = int(goal["taken_ns"])
             return bool(goal["taken_ns"])
 

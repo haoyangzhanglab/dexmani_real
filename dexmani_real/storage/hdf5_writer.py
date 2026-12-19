@@ -82,7 +82,7 @@ class RawWriter:
     def _encode(self, frame):
         self.video.mux(self.stream.encode(frame))
 
-    def append_frame(self, row, submission, segment_start: bool, kind: str):
+    def append_frame(self, row, submission, *, segment_start: bool, resend: bool):
         import av
 
         arm, hand, camera = row.arm[0], row.hand[0], row.camera
@@ -100,15 +100,16 @@ class RawWriter:
             arrays[name][i, ~valid] = np.nan
             tactile_times.append(hand[f"tactile_{channel}_timestamp_ns"].min() if valid.all() else 0)
         event = arrays["action_events"][i]
-        event["kind"] = kind
         event["overcurrent"] = hand["overcurrent"]
         event["overcurrent_joint_mask"] = hand["overcurrent_joint_mask"]
         event["sdk_codes"].fill(-1)
         if submission is None:
+            event["kind"] = "wait"
             arrays["action_arm_joint_target"][i] = np.nan
             arrays["action_hand_joint_target"][i] = np.nan
             action_timing = (0, 0)
         else:
+            event["kind"] = "resend" if resend else "new"
             for attempt, write in enumerate(submission.hand_writes):
                 event["sdk_codes"][attempt] = write.return_code
             arrays["action_arm_joint_target"][i] = submission.command.arm_qpos

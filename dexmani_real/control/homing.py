@@ -10,17 +10,20 @@ import numpy as np
 from dexmani_real.configs.calibration_io import load_table_plane
 from dexmani_real.control.collision import CollisionModel
 from dexmani_real.devices.arm.protocol import HOME_POSITION_TOLERANCE_RAD
-from dexmani_real.devices.commands import FeedbackUnavailable, HomeTimeout, OperationCancelled, RobotError
-from dexmani_real.devices.hand.feedback import OVERCURRENT_BOARD_CODE, OVERCURRENT_WARNING_CODE
+from dexmani_real.devices.commands import (
+    FeedbackUnavailable,
+    HandOvercurrent,
+    HomeTimeout,
+    OperationCancelled,
+    RobotError,
+)
 from dexmani_real.devices.hand.standstill import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
-from dexmani_real.devices.hand.xhand import XHandError
 from dexmani_real.geometry.robot_model import PositionLimitError, arm_reference_from_feedback
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
 ARM_HOME_TIMEOUT_S = 60.0
 HAND_HOME_TIMEOUT_S = 10.0
-HOME_OVERCURRENT_CONSECUTIVE_CYCLES = 3
 
 
 class HomeConfigurationError(ValueError):
@@ -76,11 +79,14 @@ def _plan_home(cfg, q, v, hand_q, collision, check):
 
 
 def _hand_sample(robot):
+    robot.motion.require_hand_ready()
     frame = robot.read_hand()
     if frame is None or not sample_is_fresh(
         frame["timestamp_ns"][0], robot.hand_config.feedback_max_age_s, time.monotonic_ns()
     ):
         raise FeedbackUnavailable("HOME hand feedback unavailable/stale")
+    if frame["overcurrent"][0]:
+        raise HandOvercurrent("hand_home_overcurrent")
     return frame[0]
 
 
@@ -92,7 +98,6 @@ def home_hand(robot, check) -> np.ndarray:
     tolerance = np.deg2rad(cfg.home_tolerance_deg)
     tracker = HandStandstillTracker(cfg)
     last = 0
-    overcurrent_consecutive = 0
     first_home_ns: int | None = None
     while True:
         check()
@@ -103,14 +108,10 @@ def home_hand(robot, check) -> np.ndarray:
         if observed_ns >= deadline:
             raise HomeTimeout("hand HOME feedback exceeded deadline")
         stamp = int(sample["timestamp_ns"])
-        after_ns = robot.hand_feedback_after_ns
+        after_ns = robot.hand.strict_after_ns
         if stamp <= after_ns or stamp < last:
             tracker.reset()
         elif stamp > last:
-            read_warning = bool(sample["overcurrent"])
-            write_warning = False
-            # 第三次读取告警不再发送；其余周期合并读写结果后只计一次。
-            abort_before_send = read_warning and overcurrent_consecutive + 1 >= HOME_OVERCURRENT_CONSECUTIVE_CYCLES
             if first_home_ns is not None and np.max(np.abs(sample["qpos"] - target)) <= tolerance:
                 if tracker.observe(
                     sample, after_ns=max(after_ns, first_home_ns), observed_ns=observed_ns, dwell_from_receipt=True
@@ -119,26 +120,10 @@ def home_hand(robot, check) -> np.ndarray:
                     return tracker.anchor
             else:
                 tracker.reset()
-            if tracker.samples < HAND_STABLE_SAMPLES and not abort_before_send:
-                write_warning = robot.send_hand_home(
-                    feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check
-                )
-                if write_warning:
-                    tracker.reset()
-                    first_home_ns = None
-                elif first_home_ns is None:
+            if tracker.samples < HAND_STABLE_SAMPLES:
+                robot.send_hand_home(feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check)
+                if first_home_ns is None:
                     first_home_ns = time.monotonic_ns()
-            warned = read_warning or write_warning
-            overcurrent_consecutive = overcurrent_consecutive + 1 if warned else 0
-            if overcurrent_consecutive >= HOME_OVERCURRENT_CONSECUTIVE_CYCLES:
-                source = "read" if read_warning else "send"
-                joints = np.flatnonzero(sample["overcurrent_joint_mask"]).tolist()
-                raise XHandError(
-                    "HOME",
-                    OVERCURRENT_WARNING_CODE,
-                    f"persistent overcurrent: source={source}, joints={joints}, "
-                    f"board_code={OVERCURRENT_BOARD_CODE if joints else 'unknown'}, consecutive={overcurrent_consecutive}",
-                )
             last = stamp
         time.sleep(0.005)
 
@@ -157,7 +142,7 @@ def _home_arm(robot, model, hand_anchor, cancel_epoch, check):
             raise HomeTimeout("arm HOME budget exhausted")
         if hand_enabled:
             sample = _hand_sample(robot)
-            if robot.hand_feedback_pending:
+            if int(sample["timestamp_ns"]) <= robot.hand.strict_after_ns:
                 raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
             if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
                 raise FeedbackUnavailable("hand moved from the pose used for HOME collision checks")
@@ -218,7 +203,7 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
             raise OperationCancelled("HOME cancelled")
 
     try:
-        robot.stop(before_home=True)
+        robot.stop(mode="home")
     except Exception as exc:
         raise RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
     fatal = False

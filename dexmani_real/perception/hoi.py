@@ -85,6 +85,13 @@ def template_metadata(template) -> dict:
     }
 
 
+def validate_object_template(expected: dict, actual: dict) -> None:
+    """训练、开环评估和部署须使用相同的物体顺序及模板点序。"""
+    for key in ("template_sha256", "object_names", "num_points"):
+        if expected.get(key) is None or expected[key] != actual.get(key):
+            raise ValueError(f"object_pointcloud.{key} 缺失或与训练模板不符")
+
+
 def transform_task_points(template, poses_camera, base_from_camera):
     """将 [..., objects, 4, 4] 位姿变换为 [..., 1024, 3] 基座系点云。"""
     # 在线与离线采用相同位姿精度。

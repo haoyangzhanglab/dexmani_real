@@ -70,7 +70,7 @@ class RobotFeatures:
                 self.points, self.offsets, links, self.hand_digest = load_hand_template(self.hand_fk, hand_num_points)
                 self.frame_ids += links
 
-    def processing_metadata(self, scene, table_plane, *, eef_action: bool = False) -> dict[str, dict]:
+    def processing_metadata(self, scene, table_plane, *, rgb_shape=None, eef_action: bool = False) -> dict[str, dict]:
         """训练只保留所选字段的元数据。部署时动作类型由检查点单独给出。"""
         metadata: dict[str, dict] = {}
         fk_fields = ["eef_pose"] if "eef_pose" in self.fields else []
@@ -84,6 +84,8 @@ class RobotFeatures:
             hand_digest = sha256(robot_model.XHAND_RIGHT_URDF_PATH.read_bytes()).hexdigest()
             for field in self.hand_fields:
                 metadata[field]["hand_urdf_sha256"] = hand_digest
+        if rgb_shape is not None:
+            metadata["rgb"] = {"size": list(rgb_shape), "geometry": "pinhole"}
         if "point_cloud" in self.fields:
             metadata["point_cloud"] = scene_metadata(scene, table_plane)
         if "hand_pointcloud" in self.fields:

@@ -12,6 +12,7 @@ from dexmani_real.geometry import robot_model
 OVERCURRENT_WARNING_CODE = 1_501_035
 COMMUNICATION_CRC_ERROR_CODE = 1_501_070
 OVERCURRENT_BOARD_CODE = 110
+CRC_BOARD_CODE = 307
 TACTILE_BOARD_CODES = {
     1_501_018: 200,  # 合力不可用
     1_501_019: 201,  # 分布力不可用
@@ -62,9 +63,10 @@ class XHandState:
     tactile: dict[str, TactileSample] = field(default_factory=dict)
 
 
-def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
+def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray] | None:
     qpos = np.empty(robot_model.HAND_JOINT_SHAPE, dtype=np.float64)
     joints = {}
+    crc_error = False
     overcurrent_joint_mask = np.zeros(robot_model.HAND_JOINT_SHAPE, dtype=bool)
     for joint in state.finger_state:
         index = integer_index(joint.id)
@@ -77,7 +79,8 @@ def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
         comm_error = int(joint.commboard_err)
         # SDK 字段名实际拼写为 jonitboard_err。
         joint_error = int(joint.jonitboard_err)
-        if comm_error or joint_error not in (0, OVERCURRENT_BOARD_CODE):
+        crc_error |= comm_error == CRC_BOARD_CODE
+        if comm_error not in (0, CRC_BOARD_CODE) or joint_error not in (0, OVERCURRENT_BOARD_CODE):
             raise ValueError(
                 f"joint/communication board fault at {robot_model.XHAND_SDK_JOINT_NAMES[index]} (SDK id {index}): "
                 f"commboard_err={comm_error}, jointboard_err={joint_error}"
@@ -86,6 +89,10 @@ def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray]:
     if len(joints) != robot_model.HAND_DOF:
         missing = [name for i, name in enumerate(robot_model.XHAND_SDK_JOINT_NAMES) if i not in joints]
         raise ValueError(f"missing XHand SDK joints: {', '.join(missing)}")
+    if crc_error:
+        if overcurrent_joint_mask.any():
+            raise ValueError("XHand board CRC and joint overcurrent in the same frame")
+        return None
     return robot_model.validate_hand_qpos(qpos), joints, overcurrent_joint_mask
 
 

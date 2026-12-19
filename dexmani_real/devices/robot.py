@@ -1,6 +1,7 @@
 """父进程编排臂手动作，各设备的 SDK 由独立子进程持有。"""
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import Literal, cast
@@ -14,8 +15,10 @@ from dexmani_real.devices.commands import (
     CommandStream,
     CommandSubmission,
     FeedbackUnavailable,
+    HandCommandUnconfirmed,
+    HandFeedbackGap,
+    HandOvercurrent,
     HandReplyLate,
-    HoldResult,
     HomeTimeout,
     OperationCancelled,
     RobotCommand,
@@ -26,10 +29,11 @@ from dexmani_real.devices.commands import (
 from dexmani_real.devices.hand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.devices.hand.process import XHandProcess
 from dexmani_real.devices.state import RobotState
-from dexmani_real.geometry.robot_model import validate_arm_target, validate_hand_target
+from dexmani_real.geometry.robot_model import ARM_DOF, validate_arm_target, validate_hand_target
 from dexmani_real.utils.log import raise_cleanup_errors
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S, sample_is_fresh, sampling_clock_ns
 
+logger = logging.getLogger(__name__)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 
@@ -41,7 +45,7 @@ class Robot:
         *,
         motion: MotionAuthority,
         check_services: Callable[[], None] | None = None,
-        defer_hand_crc: bool = True,
+        strict_hand_crc: bool = False,
     ):
         self.arm_config, self.hand_config = arm_config, hand_config
         self.arm_lower = np.asarray(arm_config.joint_limit_lower, dtype=np.float64)
@@ -52,7 +56,7 @@ class Robot:
         self.hand_home_qpos.setflags(write=False)
         self.motion = motion
         self.check_services = check_services
-        self.defer_hand_crc = defer_hand_crc
+        self.strict_hand_crc = strict_hand_crc
         self.arm: ArmProcess | None = None
         self.arm_goal_takes: dict[int, int] = {}
         self.targets = CommandStream()
@@ -70,37 +74,48 @@ class Robot:
         if self.check_services is not None:
             self.check_services()
 
+    @property
+    def stop_reason(self) -> str | None:
+        if self.motion.hand_overcurrent_ns.value:
+            return "hand_overcurrent"
+        if self.motion.hand_hold_failed_ns.value:
+            return "hand_hold_failed"
+        return self.arm.stop_reason if self.arm is not None else None
+
     def check_motion_allowed(self) -> None:
         """健康检查先于流式提交的停止和急停检查。"""
         self.check_health()
+        self.motion.require_hand_ready()
         if self.motion.stop_signal.is_set() or self.motion.emergency_signal.is_set():
-            reason = self.arm.stop_reason if self.arm is not None else None
-            raise OperationCancelled(reason or "device operation cancelled")
+            raise OperationCancelled(self.stop_reason or "device operation cancelled")
 
     def operation_cancelled(self, epoch: int, poll_operator: Callable[[], bool] | None = None) -> bool:
         """先检查设备与外部服务。本代操作可在普通停止期间继续准备或回位。"""
         self.check_health()
         return (poll_operator is not None and poll_operator()) or not self.motion.operation_current(epoch)
 
-    def connect(self, *, tactile_channels: tuple[str, ...] = ()):
+    def connect(self, *, tactile_channels: tuple[str, ...] = (), record_goals: bool = False):
         if self.arm is not None or self.hand is not None:
             raise RobotError("robot still owns devices; close the old connection before reconnecting")
         cancel_epoch = self.motion.cancel_epoch
 
         def cancelled():
-            return self.operation_cancelled(cancel_epoch) or self.motion.stop_signal.is_set()
+            return self.operation_cancelled(cancel_epoch) or (
+                self.motion.stop_signal.is_set() and not self.motion.hand_overcurrent_ns.value
+            )
 
         # 各运行入口的 finally 统一关闭设备，也覆盖部分连接失败。
         if cancelled():
             raise OperationCancelled("robot startup cancelled")
         self.arm = ArmProcess(self.arm_config, motion=self.motion)
+        self.arm.io.record_goals = record_goals
         self.arm_goal_takes = self.arm.io.goal_takes
         self.arm.connect(check_services=self.check_services)
         if cancelled():
             raise OperationCancelled("robot startup cancelled before hand connection")
         if self.hand_config.enabled:
             self.hand = XHandProcess(
-                self.hand_config, tactile_channels=tactile_channels, defer_crc=self.defer_hand_crc, motion=self.motion
+                self.hand_config, tactile_channels=tactile_channels, strict_crc=self.strict_hand_crc, motion=self.motion
             )
             self.hand.connect(cancel_requested=cancelled)
         self.connected = True
@@ -120,9 +135,24 @@ class Robot:
             check_wait()
             state = self.read_state()
             check_wait()
-            if not state.feedback_issue(self.arm_config, self.hand_config) and not self.hand_feedback_pending:
+            issue = state.feedback_issue(self.arm_config, self.hand_config)
+            if issue in (None, "hand_overcurrent") and not self.hand_feedback_pending:
                 return
             time.sleep(0.005)
+
+    def recover_hand(self, epoch: int, requested_ns: int) -> bool:
+        """仅供待命时按 B 调用，重新确认臂停稳后由手部进程核实本次授权。"""
+        assert self.arm is not None and self.hand is not None
+
+        def check_abort():
+            if self.operation_cancelled(epoch):
+                raise OperationCancelled("XHand recovery cancelled")
+
+        check_abort()
+        if not self.arm.physical_stop_confirmed or self.arm.io.stop_observed_ns.value > requested_ns:
+            raise FeedbackUnavailable("请在机械臂停稳后重新按 B")
+        self.arm.wait_physical_stop()
+        return self.hand.recover(requested_ns, check_abort=check_abort)
 
     def calibrate_tactile(self, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None) -> bool:
         if self.hand is None:
@@ -139,8 +169,14 @@ class Robot:
         return self.hand.calibrate_tactile(cancel_requested=cancelled)
 
     def read_hand(self) -> np.ndarray | None:
-        """消费 owner 的最新共享帧，保留原始来源时间。"""
-        return self.hand.latest_feedback() if self.hand is not None else None
+        """运动期间禁止使用过流反馈，待命时继续接收状态。"""
+        if self.hand is None:
+            return None
+        frame = self.hand.latest_feedback()
+        if frame["overcurrent"][0] and not self.motion.stop_signal.is_set():
+            self.motion.stop_signal.set()
+            raise HandOvercurrent("XHand feedback reported overcurrent")
+        return frame
 
     @property
     def arm_hold_pending(self) -> bool:
@@ -148,6 +184,17 @@ class Robot:
         if last is None or not last.command.arm_hold:
             return False
         return self.arm is None or not self.arm.io.last_goal_taken()
+
+    def hand_submission_fits(self, submit_by_ns: int) -> bool:
+        """臂发布前，扣除尚未完成的读、发送间隔及一次手部收发的预计用时。"""
+        assert self.hand is not None
+        io = self.hand.io
+        read_due = io.read_due_ns.value
+        now = time.monotonic_ns()
+        if 0 < read_due <= now:
+            return False  # 强制读已超出预算，不能把迟迟未返回当作空闲。
+        earliest = max(now, read_due, io.next_send_ns.value)
+        return earliest + self.hand_config.submission_budget_ns < submit_by_ns
 
     @property
     def hand_feedback_pending(self) -> bool:
@@ -176,13 +223,10 @@ class Robot:
             if self.check_services is not None:
                 self.check_services()
             if frame is not None and not self.motion.stop_signal.is_set():
-                self.hand_feedback_deadline_ns(int(frame["timestamp_ns"][0]))
+                self._hand_feedback_deadline_ns(int(frame["timestamp_ns"][0]))
 
-    def hand_feedback_deadline_ns(self, stamp: int | None = None) -> int:
-        """当前控制进程已消费的关节样本期限。给定样本时固定使用其来源时间。"""
-        if stamp is None:
-            assert self.hand is not None
-            stamp = self.hand.feedback_timestamp_ns
+    def _hand_feedback_deadline_ns(self, stamp: int) -> int:
+        """按已消费的关节样本来源时间限制写入期限。"""
         if not sample_is_fresh(stamp, self.hand_config.feedback_max_age_s, time.monotonic_ns()):
             raise FeedbackUnavailable("current hand feedback unavailable/stale")
         return stamp + int(self.hand_config.feedback_max_age_s * 1e9)
@@ -211,61 +255,79 @@ class Robot:
         submit_by_ns: int | None = None,
         initial_state: RobotState | None = None,
         on_failure: Callable[[dict], None] | None = None,
-    ) -> CommandSubmission:
-        """返回本次完整提交的回执，失败时记录各设备已发生的副作用。"""
+        stream_from: RobotState | None = None,
+    ) -> CommandSubmission | None:
+        """在线跟随以 stream_from 为准，臂发布前可跳拍或重新对齐。initial_state 供首步限速。"""
         deadline = self.targets.limit(arm_expires_ns)
         if submit_by_ns is not None:
             deadline = min(deadline, submit_by_ns)
         attempt = CommandSubmission(time.monotonic_ns(), deadline, command, arm_expires_ns)
+        source = stream_from if stream_from is not None else initial_state
+        if source is not None and command.hand_qpos is not None:
+            attempt.hand_feedback_timestamp_ns = int(source.hand["timestamp_ns"][0]) if source.hand is not None else 0
         try:
-            self._submit_command(attempt, initial_state)
+            if not self._submit_command(attempt, initial_state):
+                if stream_from is not None:
+                    return None
+                raise CommandExpired("insufficient time for joint arm and hand submission")
             attempt.stage = "complete"
             self.targets.last = attempt
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
                 self.motion.request_emergency_stop()
+            # 在线控制在该缺口处断段并重新锚定，不污染已完成的录制。
+            if stream_from is not None and isinstance(exc, HandFeedbackGap) and attempt.arm_published_ns is None:
+                raise
             if on_failure is not None:
                 try:
                     on_failure(attempt.failure_event(exc))
                 except (Exception, KeyboardInterrupt) as error:
                     if isinstance(error, KeyboardInterrupt):
                         self.motion.request_emergency_stop()
-                    logging.getLogger(__name__).exception("Could not record submission failure")
+                    logger.exception("Could not record submission failure")
             raise
         return attempt
 
-    def earliest_submission_ns(self, command: RobotCommand) -> int:
-        """给调度器的拍内等待建议。首步和超过整拍预算的请求直接由提交入口裁定。"""
+    def _continuous_step_ns(self, command: RobotCommand) -> int | None:
+        """相邻联合目标只用一拍额度。臂从邮箱发布算，手从最后一次已核实的 SDK 写入开始算。"""
         previous = self.targets.last
         if previous is None or previous.command.hand_qpos is None:
-            return 0
-        assert previous.arm_published_ns is not None
+            return None
         delta = command.joint_delta(previous.command.arm_qpos, previous.command.hand_qpos)
-        required_ns = np.max(np.abs(delta) / self.target_speeds) * 1e9
-        if not 0 < required_ns <= self.targets.period_ns + 1:
+        period = self.targets.period_ns
+        steps = check_target_steps(delta, self.target_speeds, dt_s=period * 1e-9)
+        required = steps / self.target_speeds * 1e9
+        arm_ns = previous.arm_published_ns
+        hand_ns = previous.hand_writes[-1].started_ns
+        assert arm_ns is not None and hand_ns is not None
+        return max(
+            arm_ns + min(period, math.ceil(required[:ARM_DOF].max())),
+            hand_ns + min(period, math.ceil(required[ARM_DOF:].max())),
+        )
+
+    def earliest_submission_ns(self, command: RobotCommand) -> int:
+        """调度只等待本拍可行的动作。不可行请求由提交入口拒绝并记录。"""
+        try:
+            return self._continuous_step_ns(command) or 0
+        except ValueError:
             return 0
-        return previous.arm_published_ns + min(self.targets.period_ns, int(np.ceil(required_ns)))
 
     def _check_step(self, attempt: CommandSubmission, initial_state: RobotState | None) -> None:
-        """首步和制动后从新鲜反馈起算，其余从上次完整提交起算，跳拍不累积额度。"""
         attempt.stage = "target_step"
-        previous = self.targets.last
-        dt_ns = self.targets.period_ns
-        if dt_ns <= 0:
+        if self.targets.period_ns <= 0:
             raise OperationCancelled("control period not set before joint submission")
-        if previous is None or previous.command.hand_qpos is None:
-            # 交接和回放沿用刚核对的起点，提交时仍须检查时效。
+        try:
+            due = self._continuous_step_ns(attempt.command)
+            if due is not None:
+                if attempt.attempt_ns < due:
+                    raise OperationCancelled("target step too early for arm or hand speed limit")
+                return
+            # 首步和制动后从新鲜实测起算。交接和回放沿用刚核对的起点。
             state = self.read_state() if initial_state is None else initial_state
             state.require_feedback(self.arm_config, self.hand_config)
             assert state.hand is not None
-            arm, hand = state.arm["qpos"][0], state.hand["qpos"][0]
-        else:
-            assert previous.arm_published_ns is not None
-            dt_ns = min(dt_ns, attempt.attempt_ns - previous.arm_published_ns)
-            arm, hand = previous.command.arm_qpos, previous.command.hand_qpos
-        delta = attempt.command.joint_delta(arm, hand)
-        try:
-            check_target_steps(delta, self.target_speeds, dt_s=dt_ns * 1e-9)
+            delta = attempt.command.joint_delta(state.arm["qpos"][0], state.hand["qpos"][0])
+            check_target_steps(delta, self.target_speeds, dt_s=self.targets.period_ns * 1e-9)
         except ValueError as exc:
             raise OperationCancelled(str(exc)) from exc
 
@@ -281,13 +343,11 @@ class Robot:
         validate_hand_target(attempt.command.hand_qpos, self.hand_lower, self.hand_upper)
         self._check_step(attempt, initial_state)
         attempt.stage = "hand_feedback"
-        stamp = hand.feedback_timestamp_ns
-        if stamp <= hand.feedback_after_ns:
-            raise FeedbackUnavailable("fresh XHand feedback pending after discarded read or unconfirmed submission")
-        attempt.hand_feedback_timestamp_ns = stamp
-        return hand, stamp
+        if attempt.hand_feedback_timestamp_ns is None:
+            attempt.hand_feedback_timestamp_ns = hand.feedback_timestamp_ns
+        return hand, attempt.hand_feedback_timestamp_ns
 
-    def _submit_command(self, attempt: CommandSubmission, initial_state: RobotState | None) -> None:
+    def _submit_command(self, attempt: CommandSubmission, initial_state: RobotState | None) -> bool:
         command = attempt.command
         # 先校验全部请求，避免手部目标被拒时已经发布机械臂目标。
         arm = self.arm
@@ -304,19 +364,30 @@ class Robot:
         with self.motion.stop_on_error():
             publish_by_ns = attempt.submit_by_ns
             if hand is not None:
-                attempt.submit_by_ns = min(attempt.submit_by_ns, self.hand_feedback_deadline_ns(stamp))
+                # 解码或 IK 期间可能出现新告警。只复查共享帧，不给原采样续期。
+                self.read_hand()
+                attempt.submit_by_ns = min(attempt.submit_by_ns, self._hand_feedback_deadline_ns(stamp))
                 publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
             attempt.stage = "runtime_precheck"
             self.check_motion_allowed()
-            if hand is not None and time.monotonic_ns() >= publish_by_ns:
-                raise CommandExpired("insufficient time for joint arm and hand submission")
+
+        if hand is not None:
+            fits = self.hand_submission_fits(attempt.submit_by_ns)
+            # 读操作可能刚结束。以本次动作原有的反馈时间复核最新缺口，不能借新帧续期。
+            if stamp <= hand.feedback_after_ns:
+                attempt.stage = "hand_feedback"
+                raise HandFeedbackGap("fresh XHand feedback pending after discarded read or unconfirmed submission")
+            if not fits:
+                return False
+
+        with self.motion.stop_on_error():
             attempt.stage = "arm_publication"
             attempt.arm_published_ns = arm.submit(
                 command, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by_ns
             )
             if hand is not None:
                 attempt.stage = "hand_submission"
-                hand.submit(
+                code = hand.submit(
                     command.hand_qpos,
                     feedback_timestamp_ns=stamp,
                     deadline_ns=attempt.submit_by_ns,
@@ -324,23 +395,26 @@ class Robot:
                     writes=attempt.hand_writes,
                 )
                 attempt.hand_confirmed_ns = time.monotonic_ns()
+                if code == OVERCURRENT_WARNING_CODE:
+                    raise HandOvercurrent(f"XHand command reported overcurrent (code={code})")
                 # RPC 核实回包后，控制线程仍可能被切走。以本次实际确认时刻裁定。
                 if attempt.hand_confirmed_ns >= attempt.submit_by_ns:
                     raise HandReplyLate(attempt.hand_confirmed_ns, attempt.submit_by_ns)
             attempt.stage = "runtime_postcheck"
             self.check_motion_allowed()
+            return True
 
-    def send_hand_home(self, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> bool:
-        """提交入口已验证的固定 HOME 目标，返回是否收到过流告警。"""
+    def send_hand_home(self, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> None:
+        """提交入口已验证的固定 HOME 目标。"""
         if not self.connected or self.hand is None or not self.hand.is_connected:
             raise RobotError("hand device unavailable")
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
         check_abort()
-        if feedback_timestamp_ns <= self.hand_feedback_after_ns:
+        if feedback_timestamp_ns <= self.hand.strict_after_ns:
             raise FeedbackUnavailable(
                 "HOME requires fresh XHand feedback after discarded read or unconfirmed submission"
             )
-        feedback_deadline_ns = self.hand_feedback_deadline_ns(feedback_timestamp_ns)
+        feedback_deadline_ns = self._hand_feedback_deadline_ns(feedback_timestamp_ns)
         if time.monotonic_ns() >= deadline_ns:
             raise HomeTimeout("hand HOME budget exhausted before submission")
         tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in self.hand_config.tor_max)
@@ -352,13 +426,21 @@ class Robot:
             deadline_ns=min(deadline_ns, feedback_deadline_ns),
             check_abort=check_abort,
         )
-        return code == OVERCURRENT_WARNING_CODE
+        if code == OVERCURRENT_WARNING_CODE:
+            raise HandOvercurrent("hand_home_overcurrent")
 
-    def hold_hand(self, *, deadline_ns: int | None, check_abort: Callable[[], None]) -> HoldResult:
-        """控制期间的手部保持始终服从取消和急停。停机收尾另走设备的 hold 请求。"""
-        if self.hand is None:
-            return HoldResult()
-        return self.hand.hold(mode="stream", deadline_ns=deadline_ns, check_abort=check_abort)
+    def hold_hand(self, *, deadline_ns: int | None, check_abort: Callable[[], None]) -> int | None:
+        """返回流式保持的确认时间。反馈中断时等下一帧，过流结束本轮。"""
+        with self.motion.stop_on_error():
+            if self.hand is None:
+                raise RobotError("XHand unavailable for streaming hold")
+            if self.hand_feedback_pending or (deadline_ns is not None and not self.hand_submission_fits(deadline_ns)):
+                return None
+            try:
+                return self.hand.hold(mode="stream", deadline_ns=deadline_ns, check_abort=check_abort)
+            except HandFeedbackGap:
+                check_abort()
+                return None
 
     @staticmethod
     def _raise_stop_errors(errors: list[tuple[str, BaseException]]) -> None:
@@ -367,19 +449,26 @@ class Robot:
         raise_cleanup_errors("robot", errors)
 
     def _stop_devices(
-        self, mode: Literal["hold", "home", "close"], errors: list[tuple[str, BaseException]]
-    ) -> HoldResult | None:
+        self, mode: Literal["hold", "standby", "home", "close"], errors: list[tuple[str, BaseException]]
+    ) -> None:
         """先通知臂停止，再保持手，最后等臂停稳。关闭时允许部分设备尚未连接。"""
         self.motion.stop_signal.set()
-        result = None
         hand = self.hand
         if mode != "home" and hand is not None and (mode != "close" or hand.is_connected):
             with self.motion.cleanup_stage(errors, "hand_hold"):
-                result = hand.hold(mode="hold")
-                if result.status == "overcurrent":
-                    raise RobotError("XHand position hold reported overcurrent")
-                if result.status == "unconfirmed":
-                    raise FeedbackUnavailable("XHand position hold not confirmed")
+                if self.motion.estop_request or self.motion.hand_recovery_pending:
+                    hand.check_error()
+                    if mode == "close" and not self.motion.estop_request and hand.unconfirmed_hold:
+                        raise HandCommandUnconfirmed(hand.unconfirmed_hold)
+                else:
+                    try:
+                        hand.hold(mode="hold")
+                    except HandOvercurrent:
+                        hand.check_error()
+                    except (FeedbackUnavailable, HandCommandUnconfirmed, CommandExpired) as exc:
+                        if mode != "standby" or not self.motion.hand_hold_failed_ns.value:
+                            raise
+                        logger.warning("XHand 保持失败，%s", exc)
 
         def service_hand():
             if not errors:
@@ -391,23 +480,31 @@ class Robot:
             service = service_hand if mode == "home" and self.hand_config.enabled else None
             with self.motion.cleanup_stage(errors, "arm_stop_confirm"):
                 self.arm.wait_physical_stop(service=service)
-        return result
 
-    def stop(self, *, before_home: bool = False) -> HoldResult | None:
-        """等待臂实测停稳，返回手部保持回执。无手或即将 HOME 时返回 None，失败抛出异常。"""
+    def stop(self, *, mode: Literal["hold", "standby", "home"] = "hold") -> None:
+        """HOME 接管手部。交互待命允许保持失败，但必须确认臂停稳且设备健康。"""
         errors: list[tuple[str, BaseException]] = []
-        result = self._stop_devices("home" if before_home else "hold", errors)
+        self._stop_devices(mode, errors)
         self._raise_stop_errors(errors)
-        return result
+        if mode == "standby" and self.motion.hand_hold_failed_ns.value:
+            self.check_health()
+            logger.warning(
+                "XHand 保持%s，当前只读。检查物体支撑和设备状态，停稳后按 B 重新确认。",
+                "写入未确认" if self.hand and self.hand.unconfirmed_hold else "未写入",
+            )
 
     def service_idle(self):
         """待命和控制拍之间处理已请求的停止，再消费反馈。"""
         stop_requested = self.motion.stop_signal.is_set() or self.motion.emergency_signal.is_set()
-        if stop_requested and (
-            (self.hand is not None and self.hand.hold_result.status != "acknowledged")
-            or (self.arm is not None and not self.arm.physical_stop_confirmed)
-        ):
-            self.stop()
+        if stop_requested:
+            need_hold = (
+                self.hand is not None
+                and self.hand.hold_confirmed_ns is None
+                and not self.motion.estop_request
+                and not self.motion.hand_recovery_pending
+            )
+            if need_hold or (self.arm is not None and not self.arm.physical_stop_confirmed):
+                self.stop(mode="standby")
         if self.connected:
             self.service_feedback()
 

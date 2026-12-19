@@ -42,7 +42,9 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
         default=DEFAULT_MAX_DURATION_S,
         help="单轮秒数，含暂停（默认 %(default)g，none 不限时）",
     )
-    add("--print-config", action="store_true", help="只打印声明的配置，不加载模型或硬件")
+    inspect = parser.add_mutually_exclusive_group()
+    inspect.add_argument("--print-config", action="store_true", help="只打印声明的配置，不加载模型或硬件")
+    inspect.add_argument("--check", action="store_true", help="加载策略并检查部署配置，不连接设备或执行动作")
 
     add_data = parser.add_argument_group("数据与标定").add_argument
     add_data("--output", dest="output_root", type=Path, metavar="DIR", help="输出目录，录制默认 ./rollouts")
@@ -62,15 +64,16 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
 
     add_inference = parser.add_argument_group("推理").add_argument
     add_inference("--weights", choices=("ema", "raw"), help="覆盖 checkpoint 的权重选择")
+    add_inference("--action-steps", type=int, metavar="N", help="每段最多执行的步数，优先于 execution.action_steps")
     add_inference("--inference-steps", type=int, metavar="N", help="覆盖 checkpoint 的推理步数")
+    add_inference("--sampler", choices=("ddim", "ddpm"), help="扩散采样器")
+    add_inference("--timestep-spacing", choices=("leading", "trailing"), help="扩散采样时间网格")
+    add_inference("--inference-init", choices=("zeros", "gaussian"), help="SAT 推理初值")
+    add_inference("--compile-mode", choices=("default", "reduce-overhead"), help="编译动作网络，默认不编译")
     add_inference("--seed", type=int, default=0, help="每轮固定的初始种子，轮内恢复不重置（默认 %(default)s）")
     add_inference("--device", default="cuda:0", help="推理设备（默认 %(default)s）")
 
     args = parser.parse_args(argv)
-    if args.seed < 0:
-        parser.error("--seed must be non-negative")
-    if args.inference_steps is not None and args.inference_steps < 1:
-        parser.error("--inference-steps must be positive")
     if args.policy is None and not args.print_config:
         parser.error("POLICY is required unless --print-config is used")
 
@@ -79,6 +82,7 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
     try:
         options = vars(args)
         runtime = load_config(options.pop("config"))
+        check = options.pop("check")
         if options.pop("print_config"):
             resolve_budget(args.num_episodes, args.max_duration_s)
             sections = POLICY_SECTIONS + (("teleop", "vr", "hand_retargeting") if dagger else ())
@@ -88,7 +92,17 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
         from dexmani_real.deploy.evaluate import PolicySession
 
         session = PolicySession(runtime, **options)
-    except (OSError, SyntaxError, TypeError, ValueError) as exc:
+        if check:
+            from hydra.errors import InstantiationException
+
+            try:
+                session.check_policy()
+            except InstantiationException as exc:
+                parser.error(str(exc.__cause__ or exc))
+            return 0
+    except KeyError as exc:
+        parser.error(f"缺少必需字段或标定条目 {exc}")
+    except (ImportError, OSError, SyntaxError, TypeError, ValueError, NotImplementedError) as exc:
         parser.error(str(exc))
 
     from dexmani_real.runtime.lifecycle import run_session_cli

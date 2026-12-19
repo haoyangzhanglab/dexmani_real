@@ -5,15 +5,16 @@ import logging
 import os
 import stat
 import time
+from math import ceil
 from typing import Any
 
 import numpy as np
 
-from dexmani_real.configs.xhand import HandConfig
+from dexmani_real.configs.xhand import MAX_COMMAND_HZ, HandConfig
 from dexmani_real.devices.commands import (
     CommandExpired,
-    FeedbackUnavailable,
     HandCommandUnconfirmed,
+    HandOvercurrent,
     OperationCancelled,
     RobotError,
 )
@@ -32,6 +33,8 @@ SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
+# XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
+MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)
 
 
 def _within_tactile_limits(channels, limits):
@@ -54,16 +57,19 @@ class SDKWrite(ctypes.Structure):
 
 
 class XHand:
-    def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...], last_invalid_read_ns, write_slots):
+    def __init__(self, config: HandConfig, *, tactile_channels: tuple[str, ...], io):
         self.cfg = config
         self.tactile_channels = tactile_channels
-        self.last_invalid_read_ns = last_invalid_read_ns
+        self.io = io
+        self.last_write_ns = 0
+        self.last_confirmed_ns = 0
+        self.last_confirmed_target: np.ndarray | None = None
+        self._logged_overcurrent_joints = False
+        self.hold_tor_max = config.tor_max
         self.consecutive_read_crc = 0
         self.next_warning_ns: dict[str, int] = {}
-        self._overcurrent_warned = False
         self.control: Any = None
         self.command: Any = None
-        self.write_slots = write_slots
         self.tactile_reset_metadata: dict[str, object] = {}
         self._tactile_bias: tuple[np.ndarray, np.ndarray] | None = None
         self._tactile_bias_time_ns: int | None = None
@@ -124,7 +130,7 @@ class XHand:
         else:
             error = self.control.open_ethercat(device_name)
         if error.error_code == feedback.OVERCURRENT_WARNING_CODE:
-            self.warn_overcurrent("connect", error.error_message)
+            self._stop_for_overcurrent("connect", error.error_message)
         elif error.error_code != 0:
             raise XHandError("connect", error.error_code, f"{device_name}: {error.error_message}")
         return device_name
@@ -155,8 +161,9 @@ class XHand:
             code = results[sensor_id] = int(reply.error_code)
             operation = f"tactile reset sensor=0x{sensor_id:02x}"
             if code == feedback.OVERCURRENT_WARNING_CODE:
-                self.warn_overcurrent(operation, reply.error_message)
-            elif code == feedback.COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
+                self._stop_for_overcurrent(operation, reply.error_message)
+                break
+            if code == feedback.COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
                 logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
             elif code != 0:
                 raise XHandError(operation, code, reply.error_message)
@@ -176,9 +183,13 @@ class XHand:
 
     def _calibration_sample(self, deadline_ns, cancel_requested):
         while time.monotonic_ns() < deadline_ns:
+            if self.io.overcurrent_ns.value:
+                raise HandOvercurrent("hand_overcurrent")
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
             state = self.get_state(deadline_ns=deadline_ns, tactile_channels=feedback.TACTILE_CHANNELS)
+            if self.io.overcurrent_ns.value:
+                raise HandOvercurrent("hand_overcurrent")
             if cancel_requested():
                 raise OperationCancelled("XHand tactile calibration cancelled")
             now_ns = time.monotonic_ns()
@@ -241,75 +252,75 @@ class XHand:
         logger.info("XHand tactile calibration accepted (%d fit samples)", len(samples) - 1)
         return True
 
-    def _wait_crc_retry(self, deadline_ns: int) -> bool:
-        """读写重试共用原请求期限，等待后由调用点核对实际进入 SDK 的时间。"""
-        delay = self.cfg.crc_retry_interval_s
-        if time.monotonic_ns() + round(delay * 1e9) >= deadline_ns:
-            return False
-        time.sleep(delay)
-        return True
-
     def _serial_reply_timed_out(self, started_ns: int, reply_ns: int) -> bool:
         return self.cfg.comm_type == "serial" and reply_ns - started_ns >= SERIAL_REPLY_TIMEOUT_NS
 
-    def _query(self, deadline_ns: int, *, retry_crc: bool):
-        """丢弃 CRC 错误或串口超时的帧，只有明确的 CRC 错误走 CRC 重试。"""
-        retries = self.cfg.crc_retries if retry_crc else 0
-        for attempt in range(retries + 1):
-            if attempt and not self._wait_crc_retry(deadline_ns):
-                return None
-            # SDK 1.5.2 无硬件采样时间，使用实际发起本次查询的时刻。
-            started_ns = time.monotonic_ns()
-            if started_ns >= deadline_ns:
-                return None
-            error, payload = self.control.read_state(self.cfg.device_id, True)
-            reply_ns = time.monotonic_ns()
-            code = int(error.error_code)
-            if code == 0 and self._serial_reply_timed_out(started_ns, reply_ns):
-                self.last_invalid_read_ns.value = started_ns
-                self.consecutive_read_crc = 0
-                self.warn_limited("read_timeout", "XHand serial read timed out despite code=0; payload discarded")
-                return None
-            if code != feedback.COMMUNICATION_CRC_ERROR_CODE:
-                return started_ns, error, payload
-            self.last_invalid_read_ns.value = started_ns
-            self.consecutive_read_crc += 1
-            self.warn_limited("read_crc", "XHand read CRC; payload discarded")
-        return None
+    def _discard_crc(self, started_ns: int) -> None:
+        self.io.last_invalid_read_ns.value = started_ns
+        self.consecutive_read_crc += 1
+        if self.consecutive_read_crc >= 2 or self.io.strict_crc or self.io.stop.is_set():
+            self.io.stream_gap_ns.value = started_ns
+        self.warn_limited("read_crc", "XHand read CRC; payload discarded")
 
     def get_state(
-        self, *, deadline_ns: int | None = None, retry_crc: bool = True, tactile_channels: tuple[str, ...] | None = None
+        self, *, deadline_ns: int | None = None, tactile_channels: tuple[str, ...] | None = None
     ) -> feedback.XHandState | None:
-        """首帧与周期反馈共用一次查询。触觉标定始终读取两种通道。"""
+        """只查询一次，坏帧不更新缓存。SDK 没有采样时间，保留查询起点。"""
         if self.control is None:
             raise RobotError("XHand is not connected")
         if tactile_channels is None:
             tactile_channels = self.tactile_channels
-        retry_deadline_ns = time.monotonic_ns() + int(self.cfg.feedback_max_age_s * 1e9)
+        query_started_ns = time.monotonic_ns()
+        expires = query_started_ns + int(self.cfg.feedback_max_age_s * 1e9)
         if deadline_ns is not None:
-            retry_deadline_ns = min(retry_deadline_ns, deadline_ns)
-        response = self._query(retry_deadline_ns, retry_crc=retry_crc)
-        if response is None:
+            expires = min(expires, deadline_ns)
+        if query_started_ns >= expires:
             return None
-        query_started_ns, error, raw_state = response
+        error, raw_state = self.control.read_state(self.cfg.device_id, True)
+        reply_ns = time.monotonic_ns()
         code = int(error.error_code)
+        timed_out = self._serial_reply_timed_out(query_started_ns, reply_ns)
+        if timed_out:
+            self.io.last_invalid_read_ns.value = self.io.stream_gap_ns.value = query_started_ns
+            self.consecutive_read_crc = 0
+            self.warn_limited("read_timeout", "XHand serial read timed out (code=%d); payload discarded", code)
+        if code == feedback.COMMUNICATION_CRC_ERROR_CODE:
+            if not timed_out:
+                self._discard_crc(query_started_ns)
+            return None
         if code not in (0, feedback.OVERCURRENT_WARNING_CODE) and code not in feedback.TACTILE_ERRORS:
             raise XHandError("read", code, error.error_message)
-        if raw_state is None:
+        warned = code == feedback.OVERCURRENT_WARNING_CODE
+        # 串口超时的零填充包没有可解析的位置。独立板卡故障和 SDK 告警仍须处理。
+        if raw_state is None and not (warned or timed_out):
             raise XHandError("read", code, "missing state payload")
-
         try:
-            qpos, joints, overcurrent_joint_mask = feedback.parse_joints(raw_state)
+            if (
+                timed_out
+                and raw_state is not None
+                and not any(j.commboard_err or j.jonitboard_err for j in raw_state.finger_state)
+            ):
+                raw_state = None
+            parsed = feedback.parse_joints(raw_state) if raw_state is not None else None
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            if warned:
+                self._stop_for_overcurrent("read", error.error_message)
             raise XHandError("read", code, f"invalid joint payload: {exc}") from exc
-        if time.monotonic_ns() >= retry_deadline_ns:
+        if parsed is None:
+            if warned:
+                self._stop_for_overcurrent("read", error.error_message)
+            if raw_state is not None and not timed_out:
+                self._discard_crc(query_started_ns)
+            return None
+
+        qpos, joints, overcurrent_joint_mask = parsed
+        warned = warned or bool(overcurrent_joint_mask.any())
+        valid = not timed_out and time.monotonic_ns() < expires
+        if warned:
+            self._stop_for_overcurrent("read", error.error_message, code, query_started_ns, parsed if valid else None)
+        if not valid:
             return None
         self.consecutive_read_crc = 0
-
-        warned = code == feedback.OVERCURRENT_WARNING_CODE or bool(overcurrent_joint_mask.any())
-        if warned:
-            overcurrent_joints = np.flatnonzero(overcurrent_joint_mask).tolist()
-            self.warn_overcurrent("read", f"{error.error_message}; joints={overcurrent_joints}")
 
         state = feedback.XHandState(qpos, query_started_ns, warned, overcurrent_joint_mask)
         if not tactile_channels:
@@ -330,8 +341,6 @@ class XHand:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if self.command is None:
             raise RuntimeError("XHand command path is not initialized")
-        if feedback_timestamp_ns <= self.last_invalid_read_ns.value:
-            raise FeedbackUnavailable("XHand write requires feedback newer than the last discarded read")
         # 普通目标已校验操作限位，实测位置保持使用额定限位。
         target = validate_hand_target(target, *XHAND_RATED_LIMITS)
         for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
@@ -339,13 +348,18 @@ class XHand:
             joint.mode = POSITION_MODE
             joint.position = float(value)
 
-        for index, write in enumerate(self.write_slots):
-            if index:
+        deadline_ns = min(deadline_ns, feedback_timestamp_ns + int(self.cfg.feedback_max_age_s * 1e9))
+        reserve = self.cfg.submission_budget_ns
+        for write in self.io.writes:
+            earliest = self.io.next_send_ns.value
+            now = time.monotonic_ns()
+            if max(now, earliest) + reserve >= deadline_ns:
+                break
+            if now < earliest:
                 check_abort()
-                if not self._wait_crc_retry(deadline_ns):
-                    break
+                time.sleep((earliest - now) / 1e9)
 
-            # 先发布写入边界，再检查撤销和期限。父进程撤销后未见的写入无法进入 SDK。
+            # 先向父进程标记可能写入，再复查撤销和预算，进入 SDK 时记实际起点。
             write.reply_ns = 0
             write.started_ns = time.monotonic_ns()
             try:
@@ -353,9 +367,10 @@ class XHand:
             except BaseException:
                 write.started_ns = 0
                 raise
-            if time.monotonic_ns() >= deadline_ns:
+            if time.monotonic_ns() + reserve >= deadline_ns:
                 write.started_ns = 0
                 break
+            self.hold_tor_max = tor_max
             code = self._send_command(write)
             # SDK 回执与父进程确认分别计时，避免进程切换改写已发生的写入。
             if write.reply_ns >= deadline_ns:
@@ -363,25 +378,34 @@ class XHand:
                     f"XHand submission confirmation missed deadline (code={code}, "
                     f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
                 )
+            if code == 0:
+                self.last_confirmed_target = target.copy()
+                self.last_confirmed_ns = write.reply_ns
             if code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 return code
-        if self.write_slots[0].started_ns:
+            reserve = max(reserve, write.reply_ns - write.started_ns, MIN_SEND_PERIOD_NS)
+        if self.io.writes[0].started_ns:
             raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
         raise CommandExpired("XHand command expired before SDK submission")
 
     def _send_command(self, write: SDKWrite) -> int:
-        error = self.control.send_command(self.cfg.device_id, self.command)
-        reply_ns = time.monotonic_ns()
+        write.started_ns = time.monotonic_ns()
+        self.io.next_send_ns.value = write.started_ns + MIN_SEND_PERIOD_NS
+        try:
+            error = self.control.send_command(self.cfg.device_id, self.command)
+        finally:
+            # 即使写入结果未知，保持也要使用 SDK 调用结束后的实测。
+            self.last_write_ns = time.monotonic_ns()
         code = int(error.error_code)
         write.return_code = code
-        write.reply_ns = reply_ns
+        write.reply_ns = self.last_write_ns
         if code not in (0, feedback.OVERCURRENT_WARNING_CODE, feedback.COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         if code == feedback.COMMUNICATION_CRC_ERROR_CODE:
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
         elif code == feedback.OVERCURRENT_WARNING_CODE:
-            self.warn_overcurrent("send", error.error_message)
-        elif self._serial_reply_timed_out(write.started_ns, reply_ns):
+            self._stop_for_overcurrent("send", error.error_message)
+        elif self._serial_reply_timed_out(write.started_ns, write.reply_ns):
             raise HandCommandUnconfirmed("XHand serial write timed out despite code=0; target delivery unconfirmed")
         return code
 
@@ -391,10 +415,39 @@ class XHand:
             logger.warning(message, *args)
             self.next_warning_ns[key] = now_ns + 1_000_000_000
 
-    def warn_overcurrent(self, operation: str, message: str) -> None:
-        if not self._overcurrent_warned:
-            logger.warning("XHand 过流告警：%s code=%d msg=%s", operation, feedback.OVERCURRENT_WARNING_CODE, message)
-            self._overcurrent_warned = True
+    def _stop_for_overcurrent(
+        self, operation: str, message: str, code=feedback.OVERCURRENT_WARNING_CODE, query_ns=None, sample=None
+    ) -> None:
+        first = not self.io.overcurrent_ns.value
+        self.io.overcurrent_ns.value = time.monotonic_ns()
+        self.io.stop.set()
+        if first:
+            self._logged_overcurrent_joints = False
+        if self._logged_overcurrent_joints:
+            return
+        detail = "joints=unknown"
+        if sample is not None and (ids := np.flatnonzero(sample[2]).tolist()):
+            self._logged_overcurrent_joints = True
+            qpos, joints, _ = sample
+            target = self.last_confirmed_target
+            detail = (
+                f"query_ns={query_ns} joint_code={feedback.OVERCURRENT_BOARD_CODE} joints={ids}"
+                f" torque_raw={[getattr(joints[i], 'torque', None) for i in ids]}"
+                f" temperature_raw={[getattr(joints[i], 'temperature', None) for i in ids]}"
+                f" measured_rad={qpos[ids].round(5).tolist()}"
+                f" confirmed_rad={target[ids].round(5).tolist() if target is not None else None}"
+                f" write_unconfirmed={self.last_write_ns != self.last_confirmed_ns}"
+            )
+        elif not first:
+            return
+        logger.warning(
+            "XHand 过流告警 %s sdk_code=%d %s%s%s",
+            operation,
+            code,
+            detail,
+            f" {message}" if message else "",
+            " 已请求停止，请检查物体支撑、堵转与设备保护状态。" if first else "",
+        )
 
     def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
         """用首帧已校验的关节位置初始化命令。"""

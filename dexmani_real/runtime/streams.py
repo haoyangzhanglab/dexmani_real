@@ -5,7 +5,6 @@ import signal
 import time
 from collections.abc import Callable
 from multiprocessing.process import BaseProcess
-from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
@@ -50,26 +49,23 @@ class SensorChannels:
         self.vr = SharedSnapshot(VR_DTYPE) if vr else None
         # VR worker 是唯一写者，断开即推进，下一份数据可能尚未发布。
         self.vr_connection_epoch = SPAWN.RawValue("Q", 0) if vr else None
-        # 派生结果总是保留来源时刻。只有模型或写盘需要时才附带图像。
-        self.derived_camera_fields = (*self.camera_clocks, *derived_camera_fields)
-        camera_fields: list[tuple] = [("source_camera_sequence", "<u8")]
-        if pointcloud_num_points is not None or hoi:
-            assert self.camera is not None
-            camera_fields.extend((key, self.camera.dtype[key]) for key in self.derived_camera_fields)
-        self.pointcloud = None
-        if pointcloud_num_points is not None:
-            fields = [("valid", "?"), ("point_cloud", "<f4", (pointcloud_num_points, 6)), *camera_fields]
-            self.pointcloud = SharedSnapshot(np.dtype(fields, align=True))
+        self.is_running = SPAWN.RawValue("b", True)
 
-        self.hoi = self.hoi_request = self.hoi_ready = None
+        # 一次实验只启动一种点云。两者都携带原相机序号、时钟和实际需要的图像。
+        self.cloud = self.hoi_request = self.hoi_ready = None
         if hoi:
-            self.hoi = SharedSnapshot(
-                [("request_sequence", "u8"), ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)), *camera_fields]
-            )
+            fields = [("request_sequence", "u8"), ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3))]
             self.hoi_request = SharedSnapshot([("active", "?"), ("after_ns", "u8"), ("after_sequence", "u8")])
             self.hoi_ready = SPAWN.RawValue("b", False)
-
-        self.is_running = SPAWN.RawValue("b", True)
+        elif pointcloud_num_points is not None:
+            fields = [("valid", "?"), ("point_cloud", "f4", (pointcloud_num_points, 6))]
+        else:
+            return
+        assert self.camera is not None
+        self.derived_camera_fields = (*self.camera_clocks, *derived_camera_fields)
+        fields.append(("source_camera_sequence", "u8"))
+        fields.extend((key, self.camera.dtype[key]) for key in self.derived_camera_fields)
+        self.cloud = SharedSnapshot(np.dtype(fields, align=True))
 
     def request_hoi(self, *, active: bool) -> None:
         """每次启停都发布新序号，旧跟踪任务即使晚到也无法进入新一轮。"""
@@ -87,14 +83,21 @@ class SensorChannels:
         data["timestamp_ns"] = int(data["timestamp_ns"])
         return data
 
+    def publish_cloud(self, source: tuple[dict, int], **fields) -> None:
+        """序号、时钟和配图必须来自计算点云的同一个快照。"""
+        frame, sequence = source
+        assert self.cloud is not None
+        self.cloud.write(
+            source_camera_sequence=sequence, **{key: frame[key] for key in self.derived_camera_fields}, **fields
+        )
+
     def read_cloud(self, *, fields: tuple[str, ...] = ()) -> dict | None:
         """场景点云只用最新结果，物体点云只接受当前跟踪请求。元数据轮询不复制图像。"""
-        source = self.hoi if self.hoi is not None else self.pointcloud
-        assert source is not None
-        status = "request_sequence" if self.hoi is not None else "valid"
-        result = source.read(
+        assert self.cloud is not None
+        status = "request_sequence" if self.hoi_request is not None else "valid"
+        result = self.cloud.read(
             fields=(status, "source_camera_sequence", *self.camera_clocks, *fields),
-            minimum_sequence=source.latest_sequence if self.hoi is None else 1,
+            minimum_sequence=self.cloud.latest_sequence if self.hoi_request is None else 1,
         )
         if result is None:
             return None
@@ -112,13 +115,8 @@ class SensorWorkers:
         self._reported_exits: set[BaseProcess] = set()
 
     def start_camera(
-        self,
-        config: CameraConfig,
-        calibration_path: str | Path | None,
-        *,
-        extrinsics: Literal["required", "optional"] | None,
+        self, config: CameraConfig, extrinsics: Callable[[str], np.ndarray | None] | None
     ) -> CameraSnapshot:
-        from dexmani_real.configs.calibration_io import load_camera_extrinsics
         from dexmani_real.devices.camera import run_camera
 
         # 相机参数只传一次。首帧就绪时子进程已发完参数并关闭写端。
@@ -127,9 +125,7 @@ class SensorWorkers:
             with writer:
                 self.start("camera", run_camera, config, writer)
             serial, color, scale = reader.recv()
-        transform = None
-        if extrinsics is not None:
-            transform = load_camera_extrinsics(serial, calibration_path, optional=extrinsics == "optional")
+        transform = extrinsics(serial) if extrinsics is not None else None
         return CameraSnapshot(serial, color, scale, transform)
 
     def start(self, name: Literal["camera", "pointcloud", "hoi", "vr"], target, *args, **kwargs) -> None:
@@ -137,7 +133,7 @@ class SensorWorkers:
         channels = self.channels
         timeout_s, ready = {
             "camera": (15.0, lambda: channels.camera.latest_sequence),
-            "pointcloud": (30.0, lambda: channels.pointcloud.latest_sequence),
+            "pointcloud": (30.0, lambda: channels.cloud.latest_sequence),
             "hoi": (120.0, lambda: channels.hoi_ready.value),
             "vr": (120.0, lambda: channels.vr.latest_sequence),
         }[name]

@@ -4,11 +4,11 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 
-from dexmani_real.configs.calibration_io import load_vr_transform
+from dexmani_real.configs.calibration_io import load_camera_transforms, load_vr_transform
 from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
 from dexmani_real.configs.validation import positive_seconds
 from dexmani_real.control.homing import home_hand
-from dexmani_real.devices.commands import OperationCancelled
+from dexmani_real.devices.commands import HandOvercurrent, OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import VR_TRANSFORM_PATH
@@ -54,7 +54,11 @@ class TeleopSession(ExperimentSession):
         self.audio = AudioFeedback()
         self.task_name, self.recording_dir = task_name, recording_dir
         self.max_duration_s = max_duration_s if record else None
-        self.camera_calibration_path = camera_calibration_path
+        self.extrinsics = (
+            load_camera_transforms(camera_calibration_path, serial=runtime.camera.serial, optional=True)
+            if record
+            else None
+        )
         self.teleoperator = VRTeleoperator(runtime, vr_to_robot_rotation)
 
     def start(self):
@@ -76,17 +80,18 @@ class TeleopSession(ExperimentSession):
         sensors = self.sensors = SensorWorkers(channels, check_startup)
         self.audio.start()
         self.keyboard.start()
-        robot.connect(tactile_channels=TACTILE_CHANNELS if record else ())
+        robot.connect(tactile_channels=TACTILE_CHANNELS if record else (), record_goals=record)
         if runtime.hand.enabled:
             motion.stop_signal.set()
             logger.info("XHand 启动回位。")
-            home_hand(robot, check_home)
+            try:
+                home_hand(robot, check_home)
+            except HandOvercurrent:
+                logger.warning("启动回位已取消，XHand 过流保护中。")
         # 相机和 VR 初始化期间保持停止，不撤销操作者的启动意图。
-        robot.stop()
+        robot.stop(mode="standby")
         if record:
-            self.camera_snapshot = sensors.start_camera(
-                runtime.camera, self.camera_calibration_path, extrinsics="optional"
-            )
+            self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
         sensors.start("vr", run_vr, runtime.vr, hand_enabled=runtime.hand.enabled)
         if record:
             self.effective_parameters = self.recording_parameters("eef")

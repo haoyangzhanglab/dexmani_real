@@ -31,6 +31,8 @@ class RobotState:
                 return "hand_feedback_unavailable"
             if not sample_is_fresh(self.hand["timestamp_ns"][0], hand.feedback_max_age_s, now):
                 return "hand_timestamp_ns_unavailable_or_stale"
+            if self.hand["overcurrent"][0]:
+                return "hand_overcurrent"
         return None
 
     def require_feedback(self, arm: ArmConfig, hand: HandConfig, *, stage="device feedback") -> None:

@@ -17,7 +17,7 @@ from dexmani_real.configs.perception import DEFAULT_HAND_NUM_POINTS, PointCloudC
 from dexmani_real.configs.sensor import CameraConfig, VRConfig
 from dexmani_real.configs.teleop import HandRetargetingConfig, JogConfig, TeleopConfig
 from dexmani_real.configs.xarm7 import ArmConfig
-from dexmani_real.configs.xhand import HandConfig
+from dexmani_real.configs.xhand import MAX_COMMAND_HZ, HandConfig
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -51,8 +51,8 @@ class RealConfig:
             vectors = np.asarray((box.center_xyz_m, box.size_xyz_m), dtype=float)
             if vectors.shape != (2, 3) or not np.isfinite(vectors).all() or np.any(vectors[1] <= 0):
                 raise ValueError("static collision boxes require finite XYZ centers and positive XYZ sizes")
-        if self.hand.enabled and hand_target_hz is not None and hand_target_hz > 83:
-            raise ValueError("XHand targets exceed the documented 83 Hz upper bound")
+        if self.hand.enabled and hand_target_hz is not None and hand_target_hz > MAX_COMMAND_HZ:
+            raise ValueError(f"XHand targets exceed the documented {MAX_COMMAND_HZ} Hz upper bound")
 
 
 def load_config(path: str | Path | None = None) -> RealConfig:

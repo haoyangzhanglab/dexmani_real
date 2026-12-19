@@ -24,7 +24,7 @@ class Observation(RobotState):
         return cls(state.arm, state.hand, camera, vr, cloud, observed_ns, control_ns)
 
 
-def read_vr_observation(channels, robot, *, include_payloads: bool = True) -> Observation:
+def read_vr_observation(channels, robot, *, include_payloads: bool) -> Observation:
     """示教和 DAgger 共用同一拍臂手、录制相机和 VR 输入。"""
     control_ns = time.monotonic_ns()
     state = robot.read_state()
@@ -39,7 +39,9 @@ def read_vr_observation(channels, robot, *, include_payloads: bool = True) -> Ob
 
 def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
     """启动录制后需要新关节样本，手部读写中断也必须已恢复。"""
-    if not row.sampled_since(after_ns, hand_enabled=robot.hand_config.enabled) or robot.hand_feedback_pending:
+    if not row.sampled_since(after_ns, hand_enabled=robot.hand_config.enabled) or (
+        robot.hand is not None and (row.hand is None or int(row.hand["timestamp_ns"][0]) <= robot.hand.strict_after_ns)
+    ):
         return "initial_joint_feedback_unavailable"
     return None
 

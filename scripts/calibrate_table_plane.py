@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from dexmani_real.calibration.table_plane import collect_table_plane, save_table_plane
-from dexmani_real.configs.calibration_io import load_camera_extrinsics, resolve_table_plane_path
+from dexmani_real.configs.calibration_io import load_camera_transforms, resolve_table_plane_path
 from dexmani_real.configs.real import load_config
 from dexmani_real.devices.camera import RealSenseCamera
 from dexmani_real.geometry.camera import CameraSnapshot
@@ -20,13 +20,13 @@ def main(argv=None) -> int:
     runtime.camera.validate()
     bounds = runtime.pointcloud.validate()
     path = resolve_table_plane_path(runtime.environment.table_plane_path)
+    extrinsics = load_camera_transforms(args.camera_calibration, serial=runtime.camera.serial)
     configure_logging()
 
     input("请清空桌面，按 Enter 采集深度。")
     with RealSenseCamera(runtime.camera, prioritize_fps=False).stream() as camera:
         serial = camera.active_serial
-        transform = load_camera_extrinsics(serial, args.camera_calibration)
-        snapshot = CameraSnapshot(serial, camera.color_intrinsics, camera.depth_scale_m, transform)
+        snapshot = CameraSnapshot(serial, camera.color_intrinsics, camera.depth_scale_m, extrinsics(serial))
         fit = collect_table_plane(camera, snapshot, bounds)
 
     a, b, c, d = fit.plane_abcd

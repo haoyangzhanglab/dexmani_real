@@ -10,7 +10,7 @@ import numpy as np
 import zarr
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.dataprocess import conversion
+from dexmani_real.dataprocess import SUPERVISION_SOURCES, conversion
 from dexmani_real.devices.hand import feedback
 from dexmani_real.geometry import robot_model
 from dexmani_real.perception.features import FEATURE_FIELDS, RobotFeatures
@@ -28,11 +28,15 @@ STORAGE_CHUNK_BYTES = 1024 * 1024
 STORAGE_CHUNK_MAX_ROWS = 128
 
 JOINT_FIELDS = ("joint_state", "point_cloud", "action")
-SUPERVISION_SOURCES = {"human": ("teleop", "dagger_intervention"), "policy": ("policy_rollout",)}
-SUPERVISION_MODES = (*SUPERVISION_SOURCES, "all")
+SEMANTIC_FIELDS = (*JOINT_FIELDS, "rgb", "camera_intrinsic", "camera_extrinsic")
 FIELD_PRESETS = {
+    "dp": ("joint_state", "rgb", "action"),
     "dp3": JOINT_FIELDS,
-    "flowmatch": (*JOINT_FIELDS, "rgb", "camera_intrinsic", "camera_extrinsic"),
+    "maniflow": JOINT_FIELDS,
+    "flowmatch": SEMANTIC_FIELDS,
+    "sat": SEMANTIC_FIELDS,
+    "dqrise": SEMANTIC_FIELDS,
+    "cordvip": ("joint_state", "hand_pointcloud", "object_pointcloud", "action"),
     "all": FEATURE_FIELDS,
 }
 
@@ -61,33 +65,6 @@ def selected_ranges(segments, keep):
     return ranges
 
 
-def normal_ending(source) -> bool:
-    return (
-        source["termination_reason"] in schema.NORMAL_ENDINGS
-        and source["final_termination_reason"] in schema.NORMAL_ENDINGS
-        and not source["recording_truncated_reason"]
-        and not source["has_submission_failure_report"]
-    )
-
-
-def supervision_mask(source, events, mode: str, *, allow_interrupted: bool):
-    """筛选监督，不把操作员停止、到时或文件发布当作任务成功。"""
-    if mode == "all":
-        return np.ones(len(events.rows), dtype=bool)
-    if source["collection_source"] not in SUPERVISION_SOURCES[mode]:
-        raise RawDataError(f"{source['collection_source']} is outside --supervision {mode}")
-    if not allow_interrupted and not normal_ending(source):
-        raise RawDataError(
-            f"interrupted or unverified Raw (file={source['termination_reason']}, "
-            f"final={source['final_termination_reason']}, truncated={source['recording_truncated_reason']}, "
-            f"submission_failure={source['has_submission_failure_report']}). Review before --allow-interrupted"
-        )
-    keep = (events.rows["kind"] == b"new") & ~events.overcurrent & (events.arm_taken_ns != 0)
-    if not keep.any():
-        raise RawDataError(f"no usable new actions {source['action_counts']}. Inspect with --supervision all")
-    return keep
-
-
 class ZarrExporter:
     """持有这次导出的数组与来源清单。只有整条 Raw 读取、转换和关闭成功才登记段边界。"""
 
@@ -99,7 +76,6 @@ class ZarrExporter:
             self.pointcloud.validate()
             self.table_plane = runtime.load_pointcloud_plane()
         self.features = RobotFeatures(fields, runtime.hand_num_points)
-        self.columns, self.clocks = conversion.input_columns(self.features)
         self.sources: dict[str, dict] = {}
         self.segments: list[tuple[str, int, int]] = []
         self.supervision = supervision
@@ -108,6 +84,25 @@ class ZarrExporter:
         self.calibrations: dict[str, dict] = {}
         self.hoi_template: dict[str, np.ndarray] | None = None
 
+    def _check_source(self, source_id, source):
+        if self.features.has_actions and source["collection_source"] not in SUPERVISION_SOURCES[self.supervision]:
+            raise RawDataError(f"{source['collection_source']} is outside --supervision {self.supervision}")
+        if (
+            source["termination_reason"] in schema.NORMAL_ENDINGS
+            and source["final_termination_reason"] in schema.NORMAL_ENDINGS
+            and not source["recording_truncated_reason"]
+            and not source["has_submission_failure_report"]
+        ):
+            return
+        issue = (
+            f"interrupted or unverified Raw (file={source['termination_reason']}, "
+            f"final={source['final_termination_reason']}, truncated={source['recording_truncated_reason']}, "
+            f"submission_failure={source['has_submission_failure_report']})"
+        )
+        if self.features.has_actions and not self.allow_interrupted:
+            raise RawDataError(f"{issue}. Review before --allow-interrupted")
+        logger.warning("%s: %s", source_id, issue)
+
     def append(self, source_id: str, episode: Path):
         """读完、写完并关闭该 Raw 后才提交来源清单和行偏移。"""
         with RawReader(episode) as reader:
@@ -115,23 +110,23 @@ class ZarrExporter:
                 task = reader.task_label
                 hz = reader.control_hz
                 source = reader.source_metadata()
+                self._check_source(source_id, source)
                 timing = reader.read_timing()
                 if self.features.has_actions:
                     events = reader.read_action_events(timing)
                     source["action_counts"] = events.counts()
-                    keep = supervision_mask(source, events, self.supervision, allow_interrupted=self.allow_interrupted)
-                    targets, submitted = reader.read_actions(timing)
+                    keep = (events.rows["kind"] == b"new") & ~events.overcurrent & (events.arm_taken_ns != 0)
+                    if not keep.any():
+                        raise RawDataError(f"no usable new actions {source['action_counts']}")
                 else:
                     keep = np.ones(len(timing), dtype=bool)
-                reader.check_source_clocks(timing, self.clocks, keep=keep)
                 ranges = selected_ranges(reader.segments, keep)
                 selected = int(keep.sum())
-                camera, columns = conversion.read_camera_inputs(reader, self.features.fields)
+                camera, columns = conversion.read_inputs(reader, timing, self.features, keep)
                 if self.sources:
                     self._check_compatibility(camera, hz, task)
-                columns.update({name: reader[key] for name, key in self.columns.items()})
                 if self.features.has_actions:
-                    columns["targets"] = conversion.held_targets(targets, submitted, reader.segment_starts, keep)
+                    columns["targets"], _ = reader.read_actions(timing)
                 calibration = reader.read_tactile_calibration() if self.features.tactile_fields else None
                 template = None
                 if "object_pointcloud" in self.features.fields:
@@ -165,20 +160,7 @@ class ZarrExporter:
                     self.arrays[name][offset : offset + count] = values
                 offset += count
 
-        if self.features.has_actions:
-            rows = slice(self.frame_count, offset)
-            self.arrays["action_events"][rows] = events.rows[keep]
-            self.arrays["action_submitted"][rows] = submitted[keep]
-            self.arrays["action_arm_taken_ns"][rows] = events.arm_taken_ns[keep]
-            source["complete_submissions"] = int(submitted.sum())
-            logger.info(
-                "%s 保留 %d/%d 行，%d 段，动作统计 %s",
-                source_id,
-                selected,
-                len(timing),
-                len(ranges),
-                source["action_counts"],
-            )
+        logger.info("%s 保留 %d/%d 行，%d 段", source_id, selected, len(timing), len(ranges))
         self.frame_count = offset
         self.segments.extend((source_id, start, end) for start, end in ranges)
         source["selected_rows"] = selected
@@ -187,15 +169,6 @@ class ZarrExporter:
             self.hoi_template = template
         if calibration is not None:
             self.calibrations[source_id] = calibration
-        if not normal_ending(source):
-            logger.warning(
-                "已纳入 %s，文件结束原因 %s，最终结果 %s，录制截断 %s，提交故障报告 %s",
-                source_id,
-                source["termination_reason"],
-                source["final_termination_reason"],
-                source["recording_truncated_reason"],
-                source["has_submission_failure_report"],
-            )
 
     def _check_compatibility(self, camera, hz, task_label):
         """读取大数组前排除任务、周期、深度尺度或分辨率不一致的 Raw。"""
@@ -216,7 +189,9 @@ class ZarrExporter:
         root = self.root = zarr.group(store=zarr.DirectoryStore(str(self.staging)), overwrite=True)
         attrs = {"format": CANONICAL_FORMAT, "dt": 1.0 / control_hz, "task_name": task_name, "action_space": "joint"}
         if self.features.has_actions:
-            attrs.update(action_semantics="held_accepted_joint_target", **schema.ACTION_SEMANTICS)
+            attrs.update(
+                observation_timing="before_action", action_semantics="submitted_joint_target", **schema.ACTION_SEMANTICS
+            )
         if "fingertip_xyz" in fields:
             attrs["fingertip_link_names"] = list(robot_model.XHAND_FINGERTIP_LINK_NAMES)
         if "rgb" in fields or "depth" in fields:
@@ -225,18 +200,7 @@ class ZarrExporter:
             attrs["depth_scale_m_per_unit"] = camera.depth_scale_m
         root.attrs.update(attrs)
         data = root.create_group("data")
-        meta = root.create_group("meta")
         self.arrays = {}
-        if self.features.has_actions:
-            # 与特征共用行偏移和回滚逻辑，避免在内存中累积所有示教的事件。
-            for name, dtype in (
-                ("action_events", schema.ACTION_EVENT_DTYPE),
-                ("action_submitted", np.bool_),
-                ("action_arm_taken_ns", np.int64),
-            ):
-                self.arrays[name] = meta.create_dataset(
-                    name, shape=(length,), dtype=dtype, chunks=(STORAGE_CHUNK_MAX_ROWS,)
-                )
         compressor = zarr.get_codec({"id": "zstd", "level": 3})
         for name, values in block.items():
             shape = values.shape[1:]
@@ -252,7 +216,8 @@ class ZarrExporter:
                 array.resize((length, *array.shape[1:]))
 
     def _processing_metadata(self):
-        metadata = self.features.processing_metadata(self.pointcloud, self.table_plane)
+        rgb_shape = self.arrays["rgb"].shape[1:3] if "rgb" in self.arrays else None
+        metadata = self.features.processing_metadata(self.pointcloud, self.table_plane, rgb_shape=rgb_shape)
         if self.hoi_template is not None:
             cloud = metadata["object_pointcloud"]
             cloud.update(template_metadata(self.hoi_template))
@@ -290,7 +255,7 @@ class ZarrExporter:
                 tactile_scale_divisor=feedback.TACTILE_SCALE_DIVISOR, source_tactile_calibration=self.calibrations
             )
         self.root.attrs.update(**selection, **source_attrs, data_processing=self._processing_metadata())
-        self.root["meta"].create_dataset("episode_ends", data=np.cumsum(lengths, dtype=np.int64))
+        self.root.create_dataset("meta/episode_ends", data=np.cumsum(lengths, dtype=np.int64))
         return len(lengths)
 
 
@@ -315,11 +280,12 @@ def select_episodes(source, *, sessions=(), include=None, exclude=()):
     if not selected:
         raise ValueError("export has no selected episodes")
     entries: dict[Path, str] = {}
-    # 同一目录的别名可能让一条示范同时进入训练和验证。
-    for source_id, episode in selected.items():
+    # 仅排除一个别名也会把留出示范带回训练集。两个别名都没选时无影响。
+    for source_id, episode in episodes.items():
         resolved = episode.resolve()
-        if resolved in entries:
-            raise ValueError(f"duplicate Raw directory: {entries[resolved]} and {source_id}")
+        other = entries.get(resolved)
+        if other is not None and (source_id in selected or other in selected):
+            raise ValueError(f"duplicate Raw directory: {other} and {source_id}")
         entries[resolved] = source_id
     return selected, excluded
 
@@ -343,7 +309,7 @@ def export_zarr(
         raise FileExistsError(target)
     selected, excluded = select_episodes(input_root, sessions=sessions, include=include, exclude=exclude)
     fields = resolve_fields(fields, preset=preset)
-    if supervision not in SUPERVISION_MODES:
+    if supervision not in SUPERVISION_SOURCES:
         raise ValueError(f"unknown supervision mode: {supervision!r}")
     logger.info("Training fields: %s", ", ".join(fields))
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -352,8 +318,6 @@ def export_zarr(
         writer = ZarrExporter(
             Path(staging), fields, runtime, supervision=supervision, allow_interrupted=allow_interrupted
         )
-        if writer.features.has_actions and supervision == "all":
-            logger.warning("诊断导出保留全部来源与动作行，包括等待、重发、告警和未核实的轮次。")
         for index, (source_id, episode) in enumerate(selected.items(), start=1):
             logger.info("Exporting %d/%d: %s", index, len(selected), source_id)
             try:
@@ -367,7 +331,7 @@ def export_zarr(
             raise ValueError(f"all Raw episodes rejected: {rejected}")
         selection = {"fields": list(fields), "rejected_episodes": rejected, "excluded_episodes": sorted(excluded)}
         if writer.features.has_actions:
-            selection.update(supervision=supervision, allow_interrupted=allow_interrupted or supervision == "all")
+            selection.update(supervision=supervision, allow_interrupted=allow_interrupted)
         segment_count = writer.finish(selection)
         publish(staging, target)
 

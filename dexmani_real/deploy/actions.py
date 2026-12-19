@@ -9,10 +9,8 @@ from dexmani_real.devices.commands import RobotCommand
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 
-# XHand 额定范围内 |q| < 2 rad，最大 float32 间距为 2⁻²³ rad。
-# 给训练目标转型和仿射反归一化留两个间距，覆盖 DDIM 构造例的 1.49e-7 rad 端点误差。
+# 为反归一化保留各设备关节量程内的两个 float32 间距。
 MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
-# xArm7 的额定范围达到 ±2π，同样只允许两个 float32 间距。
 MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 
@@ -29,11 +27,8 @@ def _correct_roundoff(values, lower, upper, tolerance):
 def decode_action(
     action: np.ndarray, robot, *, solver: IKSolver | None, measured: np.ndarray, reference: IKReference | None
 ) -> tuple[RobotCommand, IKStep | None]:
-    """关节模式不截断大幅越界；末端模式仅将容差带内的请求投回工作区。"""
+    """PolicyRuntime 已核对整段形状和有限值。这里只处理端点舍入与末端 IK。"""
     action = np.asarray(action, dtype=np.float64)
-    expected = (ARM_DOF if solver is None else EEF_POSE_DIM) + HAND_DOF
-    if action.shape != (expected,) or not np.isfinite(action).all():
-        raise ActionRejected(f"expected {expected} finite action values")
     step = None
     if solver is None:
         arm = _correct_roundoff(action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD)

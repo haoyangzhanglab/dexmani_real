@@ -1,9 +1,8 @@
-"""每轮汇总延迟。启用输出时，用 control_ns 将实际提交及其预测输入关联到 Raw。"""
+"""只在指定输出目录时记录推理与提交。control_ns 对齐同轮 Raw。"""
 
-from itertools import pairwise
 from pathlib import Path
 
-from dexmani_real.deploy.results import RolloutResult, latency_ms
+from dexmani_real.deploy.results import RolloutResult
 from dexmani_real.deploy.scheduler import PredictionRequest, SelectedAction
 from dexmani_real.devices.commands import CommandSubmission
 from dexmani_real.utils.io import write_json
@@ -14,10 +13,6 @@ class PolicyTrace:
         self.path = directory / f"episode_{index:03d}_trace.json" if directory is not None else None
         self.requests: dict[int, dict] = {}
         self.steps: list[dict] = []
-        self.inference_ns: list[int] = []
-        self.first_action_ns: dict[int, int] = {}
-        self.submitted_ns: list[int] = []
-        self.confirmation_ns: list[int] = []
 
     def requested(self, request: PredictionRequest, inputs, rows) -> None:
         if self.path is None:
@@ -34,6 +29,7 @@ class PolicyTrace:
             history.append(item)
         self.requests[request.slot] = {
             "request_slot": request.slot,
+            "source_ns": request.source_ns,
             "handoff_slot": request.handoff_slot,
             "first_by_ns": request.first_by_ns,
             "deadline_ns": request.deadline_ns,
@@ -42,42 +38,34 @@ class PolicyTrace:
             "pad_left": inputs.info.n_obs_steps - len(rows),
         }
 
+    def predicted(self, request: PredictionRequest, finished_ns: int, duration_ns: int) -> None:
+        if item := self.requests.get(request.slot):
+            item.update(finished_ns=finished_ns, inference_ns=duration_ns)
+
     def submitted(
         self, submission: CommandSubmission, slot: int, control_ns: int, selected: SelectedAction | None = None
     ) -> None:
+        if self.path is None:
+            return
         published, reply = submission.action_timing
-        confirmed = submission.hand_confirmed_ns
-        assert confirmed is not None
-        self.confirmation_ns.append(confirmed - published)
-        if selected is not None:
-            request = selected.request
-            self.submitted_ns.append(reply)
-            self.first_action_ns.setdefault(request.slot, reply - request.source_ns)
-        if self.path is not None:
-            self.steps.append(
-                {
-                    "slot": slot,
-                    "control_ns": control_ns,
-                    "request_slot": selected.request.slot if selected else None,
-                    "action_index": selected.action_index if selected else None,
-                    "arm_published_ns": published,
-                    "hand_sdk_reply_ns": reply,
-                    "hand_confirmed_ns": confirmed,
-                    "submit_by_ns": submission.submit_by_ns,
-                }
-            )
+        self.steps.append(
+            {
+                "slot": slot,
+                "control_ns": control_ns,
+                "request_slot": selected.request.slot if selected else None,
+                "action_index": selected.action_index if selected else None,
+                "arm_published_ns": published,
+                "hand_sdk_start_ns": submission.hand_writes[-1].started_ns,
+                "hand_sdk_reply_ns": reply,
+                "hand_confirmed_ns": submission.hand_confirmed_ns,
+                "submit_by_ns": submission.submit_by_ns,
+            }
+        )
 
     def finish(self, result: RolloutResult, arm_takes: dict[int, int]) -> None:
-        if result.duration_s > 0:
-            result.policy_submission_hz = result.policy_submissions / result.duration_s
-        result.inference_ms = {"count": len(self.inference_ns), **latency_ms(self.inference_ns)}
-        result.first_action_ms = latency_ms(list(self.first_action_ns.values()))
-        result.publication_to_confirmation_ms = latency_ms(self.confirmation_ns)
-        result.submission_interval_ms = latency_ms([b - a for a, b in pairwise(self.submitted_ns)])
-        if self.path is None or result.discard_requested or not self.steps:
+        if self.path is None or result.discard_requested or not (self.requests or self.steps):
             return
         for step in self.steps:
             step["arm_taken_ns"] = arm_takes.get(step["arm_published_ns"])
-        requests = [self.requests[slot] for slot in self.first_action_ns]
-        write_json({"requests": requests, "steps": self.steps}, self.path)
+        write_json({"requests": list(self.requests.values()), "steps": self.steps}, self.path)
         result.trace_path = self.path.name

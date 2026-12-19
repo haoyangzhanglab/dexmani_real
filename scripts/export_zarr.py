@@ -6,7 +6,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from dexmani_real.configs.real import load_config
-from dexmani_real.dataprocess.export_zarr import FIELD_PRESETS, SUPERVISION_MODES, export_zarr
+from dexmani_real.dataprocess import SUPERVISION_SOURCES
+from dexmani_real.dataprocess.export_zarr import FIELD_PRESETS, export_zarr
 from dexmani_real.perception.features import FEATURE_FIELDS
 from dexmani_real.utils.log import configure_logging
 
@@ -37,16 +38,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
     add(
         "--supervision",
-        choices=SUPERVISION_MODES,
+        choices=SUPERVISION_SOURCES,
         default="human",
-        help="仅影响含动作的导出。human 默认选人工新动作，policy 选自主新动作，all 用于诊断，保留所有来源和等待、重发、告警行。",
+        help="含动作时选择标签来源，human 默认选人工新动作，policy 选自主新动作。",
     )
     add("--allow-interrupted", action="store_true", help="经人工检查后，允许从中断或未核实的轮次选取合格新动作。")
     fields = parser.add_mutually_exclusive_group()
     fields.add_argument(
         "--preset",
         choices=FIELD_PRESETS,
-        help="默认 dp3。比较 DP3 和 FlowMatch 关节策略时共用一份 flowmatch 导出，含 RGB 和相机参数。all 还要求 HOI 标注和触觉。",
+        help="按策略名选择关节策略字段，默认 dp3。flowmatch 含场景点云、RGB 和相机参数。cordvip 和 all 需要 HOI 标注。",
     )
     fields.add_argument(
         "--fields",

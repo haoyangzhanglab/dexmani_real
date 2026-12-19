@@ -2,54 +2,127 @@
 
 import time
 
+import numpy as np
+
 from dexmani_real.configs.xhand import FEEDBACK_PERIOD_NS
-from dexmani_real.devices.commands import CommandExpired, OperationCancelled
+from dexmani_real.devices.commands import (
+    CommandExpired,
+    FeedbackUnavailable,
+    HandFeedbackGap,
+    HandOvercurrent,
+    OperationCancelled,
+)
 from dexmani_real.devices.hand.feedback import XHandFeedback
+from dexmani_real.devices.hand.standstill import HAND_HOLD_TOLERANCE_RAD, HandStandstillTracker
 from dexmani_real.devices.hand.xhand import XHand
+from dexmani_real.geometry.robot_model import XHAND_RATED_LIMITS
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns
 
-POSITION_COMMANDS = ("stream", "direct", "hold")
+HOLD_COMMANDS = ("hold", "stream_hold", "recover")
+POSITION_COMMANDS = ("stream", "direct", *HOLD_COMMANDS)
 
 
 class HandController:
     """与臂控制器一样，只有设备进程能更新采样时钟和反馈缓存。"""
 
-    def __init__(self, hand: XHand, io, *, defer_crc):
-        self.hand, self.io = hand, io
-        self.defer_crc = defer_crc
+    def __init__(self, hand: XHand):
+        self.hand, self.io = hand, hand.io
         self.cache = XHandFeedback()
         self.next_read_ns = 0
+        self.standstill = HandStandstillTracker(hand.cfg)
+        self.stable_since_ns = 0
 
-    def read(self, *, deadline_ns=None, retry_crc):
+    def read(self, *, deadline_ns=None):
         started = time.monotonic_ns()
+        self.io.read_due_ns.value = started + self.hand.cfg.submission_budget_ns
         try:
-            state = self.hand.get_state(deadline_ns=deadline_ns, retry_crc=retry_crc)
+            state = self.hand.get_state(deadline_ns=deadline_ns)
         finally:
-            finished = time.monotonic_ns()
-            cfg = self.hand.cfg
-            if self.defer_crc and 0 < self.hand.consecutive_read_crc <= cfg.crc_retries:
-                self.next_read_ns = finished + round(cfg.crc_retry_interval_s * 1e9)
-            elif self.next_read_ns <= finished:
-                # 提前的主动查询不改变下一次周期采样时间。
-                self.next_read_ns = next_tick_ns(self.next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
+            self.io.read_due_ns.value = 0
+        finished = time.monotonic_ns()
+        if self.next_read_ns <= finished:
+            self.next_read_ns = next_tick_ns(self.next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
         if state is None:
+            self.standstill.reset()
+            self.stable_since_ns = 0
             return None
         self.cache.consume(state)
-        return self.io.feedback.write(frame=self.cache.frame)
+        recovery = self.io.recovery_after_ns
+        if recovery:
+            stable = self.standstill.observe(self.cache.frame[0], after_ns=recovery, observed_ns=finished)
+            self.stable_since_ns = (self.stable_since_ns or finished) if stable else 0
+        self.io.feedback.write(frame=self.cache.frame)
+        return self.cache.frame[0]
+
+    def hold(self, deadline_ns, check_abort, *, requested_ns=None):
+        """保持只使用本进程的最新实测。过流或保持失败后须在稳定后重新按 B。"""
+        hand, io = self.hand, self.io
+        cfg = hand.cfg
+        sample = self.cache.frame[0]
+        recovery = io.recovery_after_ns
+        stamp = int(sample["timestamp_ns"])
+        after = max(hand.last_write_ns, io.last_invalid_read_ns.value)
+        now = time.monotonic_ns()
+        fresh = (
+            after < stamp <= now
+            and max(now, io.next_send_ns.value) + cfg.submission_budget_ns < stamp + cfg.hold_max_age_ns
+        )
+        if recovery or requested_ns is not None:
+            if not (
+                fresh
+                and io.stop.is_set()
+                and requested_ns is not None
+                and 0 < recovery < self.stable_since_ns <= requested_ns
+            ):
+                error = HandOvercurrent if io.overcurrent_ns.value else FeedbackUnavailable
+                raise error("XHand 尚未恢复稳定，检查设备后重新按 B")
+            # 本次写入未确认时也要重新观察停稳。
+            self.standstill.reset()
+            self.stable_since_ns = 0
+        elif not fresh:
+            for _ in range(1 + cfg.crc_retries):
+                check_abort()
+                if time.monotonic_ns() + 2 * cfg.submission_budget_ns >= deadline_ns:
+                    raise CommandExpired("XHand hold needs time for both read and write")
+                sample = self.read(deadline_ns=deadline_ns - cfg.submission_budget_ns)
+                if io.overcurrent_ns.value:
+                    raise HandOvercurrent("hand_overcurrent")
+                if sample is not None or not hand.consecutive_read_crc:
+                    break
+            if sample is None and 0 < stamp <= io.stream_gap_ns.value:
+                raise HandFeedbackGap("fresh XHand hold feedback pending after discarded read")
+            if sample is None or int(sample["timestamp_ns"]) <= after:
+                raise FeedbackUnavailable("fresh XHand hold feedback unavailable")
+            stamp = int(sample["timestamp_ns"])
+
+        # 允许模型边界处的微小读数偏差，不能用限位点代替明显越界的实测姿态。
+        target = np.clip(sample["qpos"], *XHAND_RATED_LIMITS)
+        if np.max(np.abs(target - sample["qpos"])) > HAND_HOLD_TOLERANCE_RAD:
+            raise FeedbackUnavailable("XHand 实测位置超出模型范围，拒绝保持，请检查手部姿态和限位")
+        code = hand.send_position(
+            target,
+            tor_max=hand.hold_tor_max,
+            feedback_timestamp_ns=stamp,
+            deadline_ns=min(deadline_ns, stamp + cfg.hold_max_age_ns),
+            check_abort=check_abort,
+        )
+        if requested_ns is not None and code == 0 and io.recovery_after_ns == recovery:
+            check_abort()
+            io.overcurrent_ns.value = 0
+        return code
 
     def handle_request(self, op, deadline_ns, args):
-        # 清理 HOLD 允许在停机后发送。HOME 的普通取消由父进程通知。
+        # 清理保持可跨过普通停止，所有写入都服从急停。HOME 的普通取消由父进程通知。
         io = self.io
-        stop = io.stop if op == "stream" else None
-        emergency = io.emergency if op in ("connect", "calibrate", "stream", "direct") else None
+        streaming = op in ("stream", "stream_hold")
 
         def cancelled():
             return (
                 io.cancel.value
                 or io.closing.value
-                or (emergency is not None and emergency.is_set())
-                or (stop is not None and stop.is_set())
+                or (io.emergency is not None and io.emergency.is_set())
+                or (streaming and io.stop.is_set())
             )
 
         def check_abort():
@@ -61,16 +134,25 @@ class HandController:
 
         if time.monotonic_ns() >= deadline_ns:
             raise CommandExpired(f"XHand {op} expired before SDK entry")
+        if op not in ("connect", "recover"):
+            if io.overcurrent_ns.value:
+                raise HandOvercurrent("hand_overcurrent")
+            if io.hold_failed_ns.value:
+                raise FeedbackUnavailable("XHand 保持失败，待命时需重新按 B")
         check_abort()
+        if op in HOLD_COMMANDS:
+            return self.hold(deadline_ns, check_abort, **args)
         if op in POSITION_COMMANDS:
+            after = io.stream_gap_ns if op == "stream" else io.last_invalid_read_ns
+            if args["feedback_timestamp_ns"] <= after.value:
+                raise FeedbackUnavailable("XHand write requires feedback newer than the last discarded read")
             return self.hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
-        if op == "read":
-            return self.read(retry_crc=True, deadline_ns=deadline_ns)
         if op == "connect":
             state = self.hand.connect(cancel_requested=lifecycle_cancelled)
             self.cache.consume(state)
             self.next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
-            return io.feedback.write(frame=self.cache.frame)
+            io.feedback.write(frame=self.cache.frame)
+            return None
         if op == "calibrate":
             self.cache.clear_tactile()
             io.feedback.write(frame=self.cache.frame)
@@ -99,20 +181,19 @@ class HandController:
                     return
             # 每次最多处理一个请求，避免连续命令挤占到期的反馈采样。
             if io.ready.value and not io.closing.value and time.monotonic_ns() >= self.next_read_ns:
-                self.read(retry_crc=not self.defer_crc)
+                self.read()
 
 
-def run_hand(cfg, channels, defer_crc, io, pipe):
+def run_hand(cfg, channels, io, pipe):
     configure_logging()
-    hand = XHand(cfg, tactile_channels=channels, last_invalid_read_ns=io.last_invalid_read_ns, write_slots=io.writes)
+    hand = XHand(cfg, tactile_channels=channels, io=io)
     with pipe:
         try:
-            HandController(hand, io, defer_crc=defer_crc).run(pipe)
+            HandController(hand).run(pipe)
         except BaseException as exc:  # noqa: BLE001 -- owner 异常退出时必须通知臂停止。
             # 臂恢复时会清除普通停止信号，先永久拒绝新请求。
             io.closing.value = True
-            if io.stop is not None:
-                io.stop.set()
+            io.stop.set()
             pipe.send((None, None, exc, None))
         finally:
             error = None

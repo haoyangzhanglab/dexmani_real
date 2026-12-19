@@ -57,7 +57,7 @@ class VRIntervention:
         elif after is None or not self.recovery.ready(row, motion, shape):
             return "wait"
         try:
-            target = self.teleoperator.get_action(row, shape, control_ns=time.monotonic_ns(), reanchor=not active)
+            target = self.teleoperator.get_action(row, shape, reanchor=not active)
         except WristTrackingLost as exc:
             logger.warning("%s", exc)
             return "tracking_lost"

@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.configs.xhand import MAX_CRC_RETRIES
 from dexmani_real.devices.hand import feedback
 from dexmani_real.devices.vr.preprocessor import VR_DTYPE, VR_FIELDS
 from dexmani_real.geometry import robot_model
@@ -49,7 +48,7 @@ ACTION_TARGET_FIELDS = tuple(target for _, target in JOINT_COLUMNS.values())
 ACTION_EVENT_DTYPE = np.dtype(
     [
         ("kind", "S7"),  # new / resend / wait
-        ("sdk_codes", "<i4", (1 + MAX_CRC_RETRIES,)),  # 按写入顺序，未用位置填 -1
+        ("sdk_codes", "<i4", (3,)),  # 按写入顺序，未用位置填 -1
         ("overcurrent", "?"),
         ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
     ]

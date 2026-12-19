@@ -4,7 +4,7 @@ import logging
 from dataclasses import asdict
 from pathlib import Path
 
-from dexmani_real.configs.calibration_io import load_vr_transform, resolve_table_plane_path
+from dexmani_real.configs import calibration_io
 from dexmani_real.configs.deploy import DEFAULT_MAX_DURATION_S, DEFAULT_NUM_EPISODES, resolve_budget
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKSolver
@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 class PolicySession(ExperimentSession):
-    """指定 dagger_vr_transform 时开启人工接管，只录制人工干预。"""
+    """采样选项直接传给 Policy。指定 dagger_vr_transform 时只录制人工干预。"""
 
     episode: PolicyRollout | None
 
@@ -36,22 +36,27 @@ class PolicySession(ExperimentSession):
         runtime: RealConfig,
         policy,
         *,
-        weights=None,
-        inference_steps=None,
         output_root=None,
         device="cuda:0",
         seed=0,
+        action_steps=None,
         max_duration_s: float | None = DEFAULT_MAX_DURATION_S,
         num_episodes=DEFAULT_NUM_EPISODES,
         record_raw=False,
         camera_calibration_path=None,
         task_dir=None,
         dagger_vr_transform: str | Path | None = None,
+        **inference,
     ):
         self.num_episodes, self.max_duration_s = resolve_budget(num_episodes, max_duration_s)
         super().__init__(runtime)
         self.policy = policy
-        self.model_options = {"weights": weights, "inference_steps": inference_steps, "device": device, "seed": seed}
+        self.model_options = dict(
+            device=device,
+            seed=seed,
+            action_steps=runtime.execution.action_steps if action_steps is None else action_steps,
+            **inference,
+        )
         self.task_dir = task_dir
         self.camera_calibration_path = (
             Path(camera_calibration_path).expanduser().resolve() if camera_calibration_path is not None else None
@@ -81,30 +86,17 @@ class PolicySession(ExperimentSession):
                 if remaining == 0:
                     motion.request_quit()
                     break
-            if not self._settle_episode(episode):
+            if not episode.finish_recording():
                 break
+            episode.collect_model_task(episode.service_between_episodes)
+            self.poll_operator()
+            if not motion.accepts_operations:
+                break
+            self.episode = None  # 录制与模型均已处置，报告失败时不重复写入本轮。
+            episode.report()
             self.result.save(self.output_dir, estop=motion.estop_request)
             if motion.accepts_operations:
                 print("B 新轮 | H 回位 | Q 退出", flush=True)
-
-    def _settle_episode(self, episode: PolicyRollout, *, closing=False) -> bool:
-        """每轮只生成一次结果。段间等待可中断，退出时设备与写盘已由 close_session 收尾。"""
-        if not closing and not episode.finish_recording():
-            return False
-        try:
-            episode.collect_model_task(None if closing else episode.service_between_episodes)
-        except BaseException as exc:
-            if not closing:
-                raise
-            # 末轮仍要把释放模型前完成的推理故障记入本轮。
-            episode.fail("episode_finalize", exc)
-        if not closing:
-            self.poll_operator()
-            if not self.motion.accepts_operations:
-                return False
-            self.episode = None  # 录制与模型均已处置，后续报告失败不重复写入本轮。
-        episode.snapshot_result().log()
-        return True
 
     def poll_operator(self, *, timeout=0) -> None:
         signals, _ = self.keyboard.poll(timeout=timeout)
@@ -118,6 +110,48 @@ class PolicySession(ExperimentSession):
         elif "v" in signals:
             episode.toggle_intervention()
 
+    def check_policy(self) -> None:
+        """离线检查与真机共用预检，跳过键盘监听、设备连接和输出目录创建。"""
+        from dexmani_policy.deployment import load_policy
+
+        self._prepare_policy(load_policy(self.policy, **self.model_options))
+        print("策略预检通过，未连接设备或执行推理。")
+
+    def _prepare_policy(self, policy) -> VisionSetup:
+        info = policy.info
+        if self.record_raw:
+            validate_task_label(info.task_name)
+        self.runtime = resolve_deployment_config(policy, self.runtime)
+        self.inputs = PolicyInputs(info, self.runtime, record_raw=self.record_raw)
+        self.extrinsics = None
+        if self.inputs.needs_extrinsics or self.record_raw:
+            serial = self.runtime.camera.serial
+            self.extrinsics = calibration_io.load_camera_transforms(
+                self.camera_calibration_path, serial=serial, optional=not self.inputs.needs_extrinsics
+            )
+            if serial is None:
+                print("相机序列号未指定，连接设备后再核对外参。")
+        self.solver = IKSolver(self.runtime) if info.action_mode == "eef" else None
+        vision = prepare_vision(self.inputs, self.task_dir)
+        if self.dagger_vr_transform is not None:
+            self.teleoperator = VRTeleoperator(
+                self.runtime,
+                calibration_io.load_vr_transform(self.dagger_vr_transform),
+                control_hz=self.runtime.execution.control_hz,
+                solver=self.solver,
+            )
+
+        execution = self.runtime.execution
+        print(
+            f"{info.checkpoint_path} ({info.weights}) | {info.task_name} | {info.action_mode} | "
+            f"{self.model_options['device']} | 种子 {self.model_options['seed']}\n"
+            f"{execution.control_hz:g} Hz | {execution.mode} | 推理 {info.inference_steps} 步 | "
+            f"历史 {info.n_obs_steps} 帧 | 预测 {info.future_steps} 步 | 执行 {info.n_action_steps} 步\n"
+            f"输入 {', '.join(info.observation_fields)}",
+            flush=True,
+        )
+        return vision
+
     def start(self) -> None:
         """加载检查点并在连接设备前确定控制周期和必需的观测。"""
         print("正在加载策略模型…", flush=True)
@@ -125,27 +159,11 @@ class PolicySession(ExperimentSession):
         self.check_startup()
         declared_execution = self.runtime.execution
         self.model = PolicyWorker()
-        info = self.model.load(self.policy, service=self.check_startup, **self.model_options)
-        if self.record_raw:
-            validate_task_label(info.task_name)
-        self.runtime = resolve_deployment_config(info, self.runtime)
-        self.inputs = PolicyInputs(info, self.runtime, record_raw=self.record_raw)
-        self.solver = IKSolver(self.runtime) if info.action_mode == "eef" else None
-        vision = prepare_vision(self.inputs, self.task_dir)
-
+        policy = self.model.load(self.policy, service=self.check_startup, **self.model_options)
+        vision = self._prepare_policy(policy)
         if self.output_root is not None:
             self.output_dir = session_directory(self.output_root)
-        execution = {
-            key: value
-            for key, value in asdict(self.runtime.execution).items()
-            if value is not None and (key != "hoi_max_age_s" or self.inputs.hoi)
-        }
-        schedule = " | ".join(f"{key}={value}" for key, value in execution.items() if key != "control_dt_s")
         print(
-            f"{info.checkpoint_path} ({info.weights}) | {info.action_mode} | {info.inference_steps} 步推理 | "
-            f"{self.model_options['device']} | 种子 {self.model_options['seed']}\n"
-            f"{self.runtime.execution.control_hz:g} Hz | {schedule}\n"
-            f"输入 {', '.join(info.observation_fields)} | "
             f"{self.num_episodes or '不限'} 轮 | 每轮 {self.max_duration_s or '不限'} s | 输出 {self.output_dir or '仅终端'}",
             flush=True,
         )
@@ -155,7 +173,7 @@ class PolicySession(ExperimentSession):
             logger.info("V 接管或交还策略。人工控制时按空格离合暂停，按 V 对齐恢复。")
 
         self.recording_dir = self.output_dir if self.record_raw else None
-        self._save_config(declared_execution, execution, vision)
+        self._save_config(policy, declared_execution, vision)
 
         self.check_startup()
         print(
@@ -166,28 +184,19 @@ class PolicySession(ExperimentSession):
     def start_devices(self, vision: VisionSetup) -> None:
         inputs = self.inputs
         runtime = self.runtime
-        if self.dagger_vr_transform is not None:
-            self.teleoperator = VRTeleoperator(
-                runtime,
-                load_vr_transform(self.dagger_vr_transform),
-                control_hz=runtime.execution.control_hz,
-                solver=self.solver,
-            )
         if inputs.camera_config is not None:
             channels = inputs.make_channels(vr=self.teleoperator is not None)
             self.sensors = SensorWorkers(channels, self.check_startup)
         self.check_startup()
-        self.robot.connect(tactile_channels=inputs.tactile_channels)
+        self.robot.connect(tactile_channels=inputs.tactile_channels, record_goals=self.output_dir is not None)
         # 后续初始化可能阻塞超过反馈 TTL；保持停止，由有界观测等待接纳新帧。
-        self.robot.stop()
+        self.robot.stop(mode="standby")
 
         if self.sensors is None:
             return
 
         sensors = self.sensors
-        camera = self.camera_snapshot = sensors.start_camera(
-            runtime.camera, self.camera_calibration_path, extrinsics=inputs.extrinsics
-        )
+        camera = self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
         inputs.configure_camera(camera)
         if not inputs.stream_camera:
             sensors.shutdown(self.motion)
@@ -208,14 +217,16 @@ class PolicySession(ExperimentSession):
         if not self.motion.operation_current(self.startup_epoch):
             raise OperationCancelled("startup cancelled")
 
-    def _save_config(self, declared_execution, execution: dict, vision: VisionSetup) -> None:
+    def _save_config(self, policy, declared_execution, vision: VisionSetup) -> None:
         """设备启动后归档实际标定。Raw 复用同一份生效参数。"""
         if self.output_dir is None:
             return
-        info = self.inputs.info
+        info = policy.info
+        parameters = dict(vars(info), policy_name=policy.config["policy_name"], global_step=policy.global_step)
+        training_processing = parameters.pop("data_processing")
         self.effective_parameters = {
-            "policy": {key: value for key, value in vars(info).items() if key != "data_processing"},
-            "execution": execution,
+            "policy": parameters,
+            "execution": asdict(self.runtime.execution),
             "acquisition": {
                 "rgb": self.inputs.stream_camera,
                 "depth": self.inputs.depth_enabled,
@@ -232,11 +243,11 @@ class PolicySession(ExperimentSession):
         payload = {
             "declared_execution": asdict(declared_execution),
             "effective_parameters": self.effective_parameters,
-            "training_processing": info.data_processing,
+            "training_processing": training_processing,
             "camera_calibration_path": str(self.camera_calibration_path or CAMERAS_PATH) if has_extrinsics else None,
             "effective_camera": camera_metadata(camera) if camera is not None else None,
             "table_plane_path": (
-                str(resolve_table_plane_path(self.runtime.environment.table_plane_path))
+                str(calibration_io.resolve_table_plane_path(self.runtime.environment.table_plane_path))
                 if vision.table_plane is not None
                 else None
             ),
@@ -261,7 +272,11 @@ class PolicySession(ExperimentSession):
                         self.model.collect()
             if episode is not None:
                 with motion.cleanup_stage(errors, "reporting"):
-                    self._settle_episode(episode, closing=True)
+                    try:
+                        episode.collect_model_task()
+                    except BaseException as exc:  # noqa: BLE001 — 模型关闭前的故障仍归属末轮。
+                        episode.fail("episode_finalize", exc)
+                    episode.report()
 
         trial, errors = self.split_errors(errors)
         with motion.cleanup_stage(errors, "reporting"):

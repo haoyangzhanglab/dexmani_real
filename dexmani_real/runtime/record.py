@@ -1,18 +1,19 @@
-"""将同一控制拍的观测和完整提交配对，管理连续段及录制结果。"""
+"""每轮独占一个有界队列。控制线程配对观测与提交，写盘线程独占 RawWriter。"""
 
 from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+import threading
+import time
+from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from dexmani_real.storage.async_writer import AsyncEpisodeWriter
 from dexmani_real.storage.episode_manager import EpisodeFiles
+from dexmani_real.storage.hdf5_writer import RawWriter
 from dexmani_real.storage.schema import camera_metadata
 from dexmani_real.utils.io import write_json
-from dexmani_real.utils.log import error_detail
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -23,27 +24,34 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+RECORDER_START_TIMEOUT_S = 10.0
+RECORDER_STOP_TIMEOUT_S = 60.0
+MAX_PENDING_FRAMES = 16
 CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 
 
-@dataclass(frozen=True)
-class RecordingCompletion:
+class RecordingCompletion(NamedTuple):
     raw: dict
     errors: tuple[tuple[str, BaseException], ...]
 
 
 class EpisodeRecorder:
-    """每个 episode 独占一个 writer。控制线程决定连续段边界和最终处置。"""
-
     def __init__(self, data_dir, *, control_hz: float, tactile_max_age_s: float):
         self.data_dir = Path(data_dir)
-        self.writer = AsyncEpisodeWriter(control_hz=control_hz, tactile_max_age_s=tactile_max_age_s)
         self.files = EpisodeFiles()
         self.collection_source: CollectionSource | None = None
         self.pending_segment_start = True
         self.vr_anchors: list[dict] = []
         self._truncated_reason: str | None = None
         self.completion: RecordingCompletion | None = None
+
+        self._raw = RawWriter(control_hz=control_hz, tactile_max_age_s=tactile_max_age_s)
+        self._frames: deque[tuple[Observation, CommandSubmission | None, bool, bool]] = deque()
+        self._condition = threading.Condition()
+        self._errors: list[tuple[str, BaseException]] = []
+        self._save: bool | None = None
+        self._closed_at = 0.0
+        self.running = False
 
     def truncate(self, reason: str) -> str:
         """只保留首次导致录制中止的原因。"""
@@ -75,11 +83,57 @@ class EpisodeRecorder:
                 "effective_parameters": json.dumps(effective_parameters, allow_nan=False),
             }
             staging = self.files.reserve(self.data_dir, episode_index)
-            self.writer.start(staging, metadata)
+            ready = threading.Event()
+            thread = threading.Thread(
+                target=self._write, args=(staging, metadata, ready), name="episode-writer", daemon=False
+            )
+            self.running = True
+            try:
+                thread.start()
+            except Exception:
+                self.running = False
+                raise
+            if not ready.wait(RECORDER_START_TIMEOUT_S):
+                raise TimeoutError("recording START timed out")
         except BaseException as exc:
-            self.writer.record_error("recording_start", exc)
+            self._errors.append(("recording_start", exc))
             raise
-        self.writer.check_accepting()
+        self.check_accepting()
+
+    def _write(self, staging, metadata, ready: threading.Event) -> None:
+        try:
+            self._raw.open(staging, metadata)
+            ready.set()
+            while True:
+                with self._condition:
+                    self._condition.wait_for(lambda: self._frames or self._save is not None)
+                    if self._save is False:
+                        return
+                    if not self._frames:
+                        break
+                    row, submission, start, resend = self._frames.popleft()
+                self._raw.append_frame(row, submission, segment_start=start, resend=resend)
+                del row, submission
+            self._raw.finish(self._reason, recording_truncated_reason=self._truncated_reason)
+        except BaseException as exc:  # noqa: BLE001 — 后台故障交给控制线程。
+            self._errors.append(("writer", exc))
+            ready.set()
+        finally:
+            try:
+                self._raw.close()
+            except BaseException as exc:  # noqa: BLE001 — 关闭失败时不得发布。
+                self._errors.append(("writer_close", exc))
+            with self._condition:
+                self._frames.clear()
+                self._closed_at = time.monotonic()
+                self.running = False
+                self._condition.notify()
+
+    def check_accepting(self) -> None:
+        if self._errors:
+            raise self._errors[0][1]
+        if self._save is not None:
+            raise RuntimeError("cannot append after recording finish was requested")
 
     def append(
         self,
@@ -91,21 +145,39 @@ class EpisodeRecorder:
     ) -> str | None:
         """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
         if submission is not None:
-            publish_ns, reply_ns = submission.action_timing
-            if publish_ns <= 0 or not row.observation_timestamp_ns <= publish_ns <= reply_ns:
+            published, reply = submission.action_timing
+            if published <= 0 or not row.observation_timestamp_ns <= published <= reply:
                 raise ValueError("Raw action timing requires observation <= arm publication <= hand reply")
-            kind = "resend" if resend else "new"
-        elif self.pending_segment_start:
-            self.writer.check_accepting()
-            return None
-        else:
-            kind = "wait"
-        if not self.writer.try_append(row, submission, self.pending_segment_start, kind):
-            return self.truncate("recording_queue_full")
+        start = self.pending_segment_start
+        with self._condition:
+            self.check_accepting()
+            if submission is None and start:
+                return None
+            if len(self._frames) >= MAX_PENDING_FRAMES:
+                return self.truncate("recording_queue_full")
+            self._frames.append((row, submission, start, resend))
+            self._condition.notify()
         if hand_mapping is not None:
             self.vr_anchors.append({"control_ns": row.control_timestamp_ns, "hand_mapping": hand_mapping})
         self.pending_segment_start = False
         return None
+
+    def _wait_closed(self, service) -> list[tuple[str, BaseException]] | None:
+        """控制线程可先停机，再取回同一次写盘的结果。"""
+        while True:
+            with self._condition:
+                remaining = self._deadline - time.monotonic()
+                if not self.running or remaining <= 0:
+                    errors = self._errors.copy()
+                    # 退出期间可能先停设备，按写盘的实际关闭时间判断超时。
+                    if self.running or self._closed_at >= self._deadline:
+                        errors.append(("recording_stop_wait", TimeoutError("recording writer timed out")))
+                    return errors
+                interval = remaining if service is None else min(remaining, 0.005)
+                if self._condition.wait_for(lambda: not self.running, interval):
+                    continue
+            if service is not None and not service():
+                return None
 
     def finish(
         self,
@@ -119,54 +191,56 @@ class EpisodeRecorder:
         """只接纳第一次决定。段间等待可被退出打断，设备关闭后再调用会接着等。"""
         if self.completion is not None:
             return self.completion
-        request = self.writer.request_finish(save, reason, self._truncated_reason)
+        if self._save is None:
+            with self._condition:
+                self._deadline = time.monotonic() + RECORDER_STOP_TIMEOUT_S
+                self._reason = reason
+                # 唤醒后仍须等本线程放锁。先通知，避免中断后留下没有唤醒的请求。
+                self._condition.notify()
+                self._save = save
         files = self.files
         files.persist_failures(self.collection_source, submission_failures)
-        written = self.writer.wait_closed(service)
-        if written is None:
+        errors = self._wait_closed(service)
+        if errors is None:
             return None
 
-        errors = list(written.errors)
-        report_error = None
+        rows = self._raw.frame_count
+        staging = files.staging
+        # 写盘故障保留暂存目录。仅故障报告写入失败时，明确的丢弃请求仍生效。
+        can_dispose = not errors and (not self._save or files.report_error is None)
         if files.report_error is not None:
-            path, exc = files.report_error
-            errors.append(("submission_failure_write", exc))
-            report_error = {**error_detail("submission_failure_write", exc), "path": str(path)}
-        # 报告失败时保留要保存的数据，明确的丢弃请求仍生效。
-        if not written.errors and files.staging is not None and (not request.save or report_error is None):
+            errors.append(("submission_failure_write", files.report_error))
+        if can_dispose and staging is not None:
             try:
-                publish = request.save and written.row_count > 0
+                publish = self._save and rows > 0
                 if publish and arm_goal_takes:
-                    write_json(arm_goal_takes, files.staging / "arm_goal_takes.json")
+                    write_json(arm_goal_takes, staging / "arm_goal_takes.json")
                 if publish and self.vr_anchors:
-                    write_json(self.vr_anchors, files.staging / "vr_anchors.json")
+                    write_json(self.vr_anchors, staging / "vr_anchors.json")
                 files.dispose(save=publish)
             except BaseException as exc:  # noqa: BLE001 — 发布中断也要报告实际落盘位置。
                 errors.append(("recording_disposition", exc))
 
-        error = errors[0][1] if errors else None
         raw: dict[str, object] = {
             "status": "failed" if errors else "not_published",
-            "path": str(files.published) if files.published else None,
+            "path": files.published.name if files.published else None,
             "staging_path": str(files.staging) if files.staging else None,
-            "row_count": written.row_count,
-            "recording_truncated_reason": request.truncated_reason,
-            "error": (str(error) or type(error).__name__) if error is not None else None,
+            "row_count": rows,
+            "recording_truncated_reason": self._truncated_reason,
             "submission_failure_path": str(files.failure_report) if files.failure_report else None,
-            "submission_persistence_error": report_error,
         }
         if files.published is not None:
-            raw.update(status="published", segment_lengths=list(written.segment_lengths))
+            raw.update(status="published", segment_lengths=self._raw.segment_lengths)
         self.completion = RecordingCompletion(raw, tuple(errors))
 
         if files.published is not None:
             logger.info("Raw 已保存 %s，连续段帧数 %s", files.published, raw["segment_lengths"])
-        elif error is None:
+        elif files.staging is not None:
+            logger.warning("Raw 未发布，暂存于 %s", files.staging)
+        elif not errors:
             logger.info("Raw 已丢弃或无有效帧")
-        if error is not None:
-            logger.error("Raw 收尾异常 %s，%s", files.staging or files.published or self.data_dir, raw["error"])
-        if request.truncated_reason:
-            logger.warning("Raw 截断 %s", request.truncated_reason)
+        if self._truncated_reason:
+            logger.warning("Raw 截断 %s", self._truncated_reason)
         if files.failure_report:
             logger.warning("提交故障记录 %s", files.failure_report)
         return self.completion

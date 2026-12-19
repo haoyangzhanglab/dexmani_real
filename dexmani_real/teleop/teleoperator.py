@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -73,7 +74,8 @@ class VRTeleoperator:
         if self.hand_retargeter is not None:
             self.hand_retargeter.clear()
 
-    def get_action(self, row, shape: HandShape | None, *, control_ns: int, reanchor: bool) -> TeleopAction:
+    def get_action(self, row, shape: HandShape | None, *, reanchor: bool) -> TeleopAction:
+        control_ns = time.monotonic_ns()
         step = self.solver.prepare_step(
             self.ik_reference, row.arm["qpos"][0], control_ns=control_ns, period_s=self.period_s
         )

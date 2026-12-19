@@ -48,7 +48,7 @@ class Episode(ABC):
             raise
         finally:
             with self.motion.cleanup_stage(self.errors, "stop"):
-                self.robot.stop()
+                self.robot.stop(mode="standby")
             for event in self.submission_failures:
                 if published := event.get("arm_published_ns"):
                     event["arm_taken_ns"] = self.robot.arm_goal_takes.get(published)
@@ -135,7 +135,7 @@ class Episode(ABC):
         self.stop(self.duration_detail, reason="duration_complete")
         return True
 
-    def vr_deadline(self, control_ns: int, vr: dict | None = None) -> int | None:
+    def vr_deadline(self, control_ns: int, vr: dict | None) -> int | None:
         """跟踪从最早 VR 分量或控制拍起算。制动独立使用控制拍，不依赖 VR 恢复。"""
         config = self.teleoperator.config
         expires_ns = control_ns + int(config.target_max_age_s * 1e9)
@@ -146,14 +146,8 @@ class Episode(ABC):
         if now >= submit_by:
             self.stop("target_expired")
             return None
-        if vr is not None:
-            # 新目标要允许下一拍续租。旧目标和手部反馈须覆盖本次联合提交。
-            if now + self.teleoperator.renewal_ns >= expires_ns:
-                return None
-            if self.runtime.hand.enabled:
-                submit_by = min(submit_by, self.robot.hand_feedback_deadline_ns())
-                if now + self.runtime.hand.submission_budget_ns >= submit_by:
-                    return None
+        if vr is not None and now + self.teleoperator.renewal_ns >= expires_ns:
+            return None
         return expires_ns
 
     def vr_target_expiring(self) -> bool:
@@ -181,7 +175,7 @@ class Episode(ABC):
 
     def check_recording(self) -> None:
         if self.recorder is not None:
-            self.recorder.writer.check_accepting()
+            self.recorder.check_accepting()
 
     def mark_gap(self) -> None:
         """重复标记只会使下一次完整提交另起一段。"""

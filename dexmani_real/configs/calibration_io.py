@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,7 @@ from dexmani_real.paths import CAMERAS_PATH, PROJECT_DIR
 from dexmani_real.utils.io import write_json
 
 
-def _read_cameras(path: Path, *, missing_ok: bool = False) -> dict:
+def _read_camera_calibrations(path: Path, *, missing_ok: bool) -> dict:
     try:
         cameras = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -23,15 +24,25 @@ def _read_cameras(path: Path, *, missing_ok: bool = False) -> dict:
     return cameras
 
 
-def load_camera_extrinsics(serial: str, path: str | Path | None = None, *, optional: bool = False) -> np.ndarray | None:
-    """可选外参只允许缺少默认文件或其 serial 条目。显式路径和损坏的标定始终报错。"""
-    if not isinstance(serial, str) or not serial.strip():
-        raise ValueError("camera serial must be non-empty")
+def load_camera_transforms(
+    path: str | Path | None, *, serial: str | None = None, optional: bool = False
+) -> Callable[[str], np.ndarray | None]:
+    """一次实验只读一份标定。指定相机时提前核对，自动选相机时等实际序列号。"""
     missing_ok = optional and path is None
-    cameras = _read_cameras(CAMERAS_PATH if path is None else Path(path), missing_ok=missing_ok)
-    if missing_ok and serial not in cameras:
-        return None
-    return validate_rigid_transform(cameras[serial]["T_base_from_camera"], label=f"camera {serial} T_base_from_camera")
+    source = CAMERAS_PATH if path is None else Path(path).expanduser()
+    cameras = _read_camera_calibrations(source, missing_ok=missing_ok)
+
+    @cache
+    def lookup(key: str) -> np.ndarray | None:
+        if missing_ok and key not in cameras:
+            return None
+        return validate_rigid_transform(cameras[key]["T_base_from_camera"], label=f"camera {key} T_base_from_camera")
+
+    if serial is not None:
+        lookup(serial)
+    elif not cameras and not missing_ok:
+        raise ValueError(f"No camera calibrations in {source}")
+    return lookup
 
 
 def save_camera_calibration(
@@ -43,7 +54,7 @@ def save_camera_calibration(
     check_abort: Callable[[], None],
 ) -> None:
     """保存来自已连接相机、经求解器验证的外参及标定信息。"""
-    cameras = _read_cameras(json_path, missing_ok=True)
+    cameras = _read_camera_calibrations(json_path, missing_ok=True)
     cameras[serial] = {"T_base_from_camera": T_base_from_camera.tolist(), "calibration_capture": calibration_capture}
     write_json(cameras, json_path, check_abort=check_abort)
 

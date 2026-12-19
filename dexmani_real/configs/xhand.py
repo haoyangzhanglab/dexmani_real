@@ -8,9 +8,9 @@ import numpy as np
 from dexmani_real.configs.validation import require_integers, require_positive
 from dexmani_real.geometry import robot_model
 
+MAX_COMMAND_HZ = 83
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
-MAX_CRC_RETRIES = 2
 
 
 @dataclass(frozen=True)
@@ -39,7 +39,7 @@ class HandConfig:
 
     # 关节及触觉各自使用主机查询时间判断时效。
     feedback_max_age_s: float = 0.20
-    # 联合提交时，在臂发布前为手部 RPC 和确认留出的时间。按实机高分位延迟调整。
+    # 一次手部收发的预算。臂发布前另计尚未完成的读取和发送间隔。
     submission_budget_s: float = 0.015
     # 目标变化率预算，供重定向、策略与回放共用，单位 rad/s。
     max_joint_speed_rad_s: float = 4.0
@@ -50,8 +50,8 @@ class HandConfig:
     # Aggregate、Dense 的三轴范数上限，使用 SDK 原始单位，需现场核定。
     tactile_contact_limits: tuple[float, float] = (40.0, 40.0)
     tactile_residual_limits: tuple[float, float] = (5.0, 5.0)
+    # 仅用于位置写入和保持时的主动查询。后台采样按原周期继续。
     crc_retries: int = 1
-    crc_retry_interval_s: float = 0.05
     home_tolerance_deg: float = 5.0
 
     def validate(self) -> None:
@@ -89,15 +89,10 @@ class HandConfig:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s:
             raise ValueError("hand.submission_budget_s must be at least 1 ns and below feedback_max_age_s")
-        if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= MAX_CRC_RETRIES:
-            raise ValueError(f"hand crc_retries must be an integer in [0, {MAX_CRC_RETRIES}]")
+        if type(self.crc_retries) is not int or self.crc_retries not in (0, 1):
+            raise ValueError("hand crc_retries must be 0 or 1")
         require_positive(
-            self,
-            "max_joint_speed_rad_s",
-            "crc_retry_interval_s",
-            "tactile_max_age_s",
-            "tactile_calibration_timeout_s",
-            "home_tolerance_deg",
+            self, "max_joint_speed_rad_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg"
         )
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
             pair = getattr(self, name)
@@ -107,6 +102,10 @@ class HandConfig:
     @property
     def submission_budget_ns(self) -> int:
         return round(self.submission_budget_s * 1e9)
+
+    @property
+    def hold_max_age_ns(self) -> int:
+        return min(int(self.feedback_max_age_s * 1e9), 4 * FEEDBACK_PERIOD_NS)
 
     @property
     def home_qpos_rad(self) -> np.ndarray:

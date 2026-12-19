@@ -152,8 +152,10 @@ class ArmProcess:
                 raise OperationCancelled("operation cancelled before preparation")
             if time.monotonic_ns() >= deadline_ns:
                 raise TimeoutError("arm operation deadline expired before preparation")
-            # Owner 接纳请求时清除上一停止周期的确认。
+            # 手部进程可在清除旧停止的同时触发新保护，前后都要核实。
+            self.motion.require_hand_ready()
             self.io.stop.clear()
+            self.motion.require_hand_ready()
 
     def _request(self, request: protocol.PrepareRequest | protocol.HomeRequest, cancel_epoch, service):
         """普通取消确认停止并消费回复后抛出；其他失败关闭 owner。"""
@@ -161,6 +163,7 @@ class ArmProcess:
         reply_pending = False
 
         def check_cancelled():
+            self.motion.require_hand_ready()
             # HOME 成功后 owner 主动置 stop，流式准备成功后则必须仍可接收目标。
             if not self.motion.operation_current(cancel_epoch) or (
                 isinstance(request, protocol.PrepareRequest) and self.io.stop.is_set()

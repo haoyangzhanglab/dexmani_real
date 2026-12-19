@@ -23,7 +23,10 @@ class PredictionRequest:
     first_by_ns: int
     request_cursor: int = 0
     prefix: np.ndarray | None = None
-    delay_steps: int = 0
+
+    @property
+    def delay_steps(self) -> int:
+        return self.handoff_slot - self.slot if self.prefix is not None else 0
 
 
 @dataclass(slots=True)
@@ -60,12 +63,11 @@ class ActionScheduler:
         self, execution: ExecutionConfig, future_steps: int, *, targets: CommandStream, submission_budget_ns: int
     ):
         self.mode = execution.mode
-        dt, steps = execution.control_dt_s, execution.action_steps
-        prefetch = 0 if self.mode == "sync" else execution.prefetch_steps
-        if dt is None or steps is None or prefetch is None:
-            raise ValueError("resolve execution settings with resolve_deployment_config before scheduling")
-        self.action_steps, self.future_steps = steps, future_steps
-        self.prefetch_steps = prefetch
+        # 同步可用当前拍，异步和 RTC 都为交接预留完整一拍。
+        self.handoff_steps = 0 if self.mode == "sync" else 1
+        assert execution.action_steps is not None
+        self.action_steps, self.future_steps = execution.action_steps, future_steps
+        self.prefetch_steps = execution.prefetch_steps or 0
         self.dt_ns = sampling_clock_ns(execution.control_hz)
         self.max_age_ns = round(execution.max_prediction_age_s * 1e9)
         self.submission_budget_ns = submission_budget_ns
@@ -84,9 +86,9 @@ class ActionScheduler:
     def active(self) -> bool:
         return self.plan is not None or self.pending is not None
 
-    def resolve(self, request: PredictionRequest, actions: np.ndarray, *, finished_ns: int) -> None:
-        """只接收当前控制者的有效预测。"""
-        if request is self.pending and finished_ns < min(request.deadline_ns, request.first_by_ns):
+    def resolve(self, request: PredictionRequest, actions: np.ndarray) -> None:
+        """取消后返回的预测不能覆盖新请求。时效以实际交接时刻为准。"""
+        if request is self.pending:
             self._prediction = actions
 
     def _slot_time(self, slot: int) -> int:
@@ -111,8 +113,8 @@ class ActionScheduler:
 
     def select(self, now_ns: int, *, source_ns: int) -> ActionDecision:
         """新请求使用本拍来源时间。预取期间旧动作仍沿用原窗口的时限。"""
-        slot = self.last_slot
-        if now_ns >= self.next_step_ns:
+        slot, next_ns = self.last_slot, self.next_step_ns
+        if now_ns >= next_ns:
             return ActionDecision(window_end=self.window_end(now_ns))
         if not self.active:
             request = self._request(now_ns, source_ns)
@@ -128,13 +130,13 @@ class ActionScheduler:
             return ActionDecision()  # RTC 已提交完整窗口，只等在途的预测。
         request = None
         # 目标租期允许等待下一步，提交窗口则不能越过当前拍或本步的时效预算。
-        expires = min(plan.deadline_ns, self.next_step_ns + self.max_age_ns)
+        expires = min(plan.deadline_ns, next_ns + self.max_age_ns)
         if self.mode == "sync" and index + 1 == plan.stop:
             # 补段用完首步预算时仍留一拍制动。只影响设备租期，不延长任何预测。
-            expires = self.next_step_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
+            expires = next_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
         elif self.mode != "sync" and self.pending is None:
             request = self._request(now_ns, source_ns, index)
-        submit_by = self.targets.limit(min(self.next_step_ns, plan.step_by_ns, plan.deadline_ns))
+        submit_by = self.targets.limit(min(next_ns, plan.step_by_ns, plan.deadline_ns))
         selected = SelectedAction(plan.actions[index], submit_by, expires, plan.request, index)
         return ActionDecision(selected, request)
 
@@ -148,8 +150,7 @@ class ActionScheduler:
                 self.plan = None
 
     def _steps_left(self, deadline_ns: int, slot: int) -> int:
-        # 到期前的最后一个完整槽留给交接，租期末尾的零头不可用。
-        return self._slot_at(deadline_ns) - slot - 1
+        return self._slot_at(deadline_ns) - slot - self.handoff_steps
 
     def _rtc_steps_left(self, plan: ActionChunk, slot: int) -> int:
         """跳槽消耗时间，只有实际提交才消耗前缀。"""
@@ -161,8 +162,10 @@ class ActionScheduler:
             return True
         if self.plan is not None and now_ns >= self.plan.deadline_ns:
             return True
-        reserve = 0 if self.mode == "sync" else self.dt_ns
-        return self.pending is not None and now_ns >= min(self.pending.deadline_ns - reserve, self.pending.first_by_ns)
+        pending = self.pending
+        return pending is not None and now_ns >= min(
+            pending.deadline_ns - self.handoff_steps * self.dt_ns, pending.first_by_ns
+        )
 
     def _request(self, now_ns: int, source_ns: int, index: int = 0) -> PredictionRequest | None:
         """首段与预取都按最早可执行拍判断来源时效。预取来不及时继续用旧段。"""
@@ -170,7 +173,7 @@ class ActionScheduler:
         if plan is None:
             if self.targets.expired(now_ns):
                 return None
-            handoff = slot if self.mode == "sync" else slot + 1
+            handoff = slot + self.handoff_steps
         else:
             remaining = plan.stop - index if self.mode == "async" else self._rtc_steps_left(plan, slot)
             if remaining > self.prefetch_steps:
@@ -179,7 +182,8 @@ class ActionScheduler:
         first_by = source_ns + self.max_age_ns
         if max(now_ns, self._slot_time(handoff)) + self.submission_budget_ns >= first_by:
             return None
-        prefix = plan.actions[index:].copy() if plan is not None and self.mode == "rtc" else None
+        # Policy 只读前缀。提交只推进游标，不改写预测数组。
+        prefix = plan.actions[index:] if plan is not None and self.mode == "rtc" else None
         self.pending = PredictionRequest(
             slot=slot,
             handoff_slot=handoff,
@@ -188,7 +192,6 @@ class ActionScheduler:
             first_by_ns=first_by,
             request_cursor=index if prefix is not None else 0,
             prefix=prefix,
-            delay_steps=handoff - slot if prefix is not None else 0,
         )
         return self.pending
 
@@ -211,9 +214,8 @@ class ActionScheduler:
                 return False
             offset = plan.cursor - pending.request_cursor
 
-        deadline = pending.deadline_ns
-        # 晚接纳不重置预测窗。同步模式末步后的补段无需占用一个交接槽。
-        count = min(self.action_steps, self._steps_left(deadline, slot) + int(self.mode == "sync"))
+        # 晚接纳不延长预测窗。
+        count = min(self.action_steps, self._steps_left(pending.deadline_ns, slot))
         self.plan = ActionChunk(self._prediction, pending, pending.first_by_ns, stop=offset + count, cursor=offset)
         self.pending = None
         self._prediction = None

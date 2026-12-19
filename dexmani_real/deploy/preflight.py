@@ -15,11 +15,11 @@ from dexmani_real.devices.commands import COMMAND_LEASE_NS
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.hoi import load_hoi_task, template_metadata
+from dexmani_real.perception.hoi import load_hoi_task, template_metadata, validate_object_template
 from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
 
 if TYPE_CHECKING:
-    from dexmani_policy.deployment import PolicyInfo
+    from dexmani_policy.deployment import PolicyInfo, PolicyRuntime
 
     from dexmani_real.configs.real import RealConfig
     from dexmani_real.deploy.inputs import PolicyInputs
@@ -48,9 +48,7 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     if not same_control_period(dt, info.control_dt_s):
         logger.warning("控制周期已覆盖，训练为 %g s，部署为 %g s。动作序列的实际时长会改变。", info.control_dt_s, dt)
     positive_seconds("execution.max_prediction_age_s", execution.max_prediction_age_s)
-    steps = info.n_action_steps if execution.action_steps is None else execution.action_steps
-    if type(steps) is not int or not 1 <= steps <= future:
-        raise ValueError(f"execution.action_steps must be an integer in [1, {future}], got {steps!r}")
+    steps = info.n_action_steps
     if mode == "sync":
         if prefetch is not None:
             raise ValueError("sync does not use execution.prefetch_steps")
@@ -64,7 +62,9 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
 
 
-def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConfig:
+def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
+    """Policy 已确定动作步数和输出形状。这里只核对真机能提供的输入、动作布局与时序。"""
+    info = policy.info
     control_dim = {"joint": ARM_DOF + HAND_DOF, "eef": EEF_POSE_DIM + HAND_DOF}.get(info.action_mode)
     if control_dim is None:
         raise ValueError(f"Real deployment does not support action_mode={info.action_mode!r}; use joint or eef")
@@ -73,7 +73,13 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
     execution = _resolve_execution(info, runtime.execution)
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
-    fields = info.observation_fields
+    fields = policy.observation_dims
+    for name, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
+        if (required := fields.get(name, 0)) > available:
+            raise ValueError(f"{name}: model requires {required} channels, Real supplies {available}")
+    hw = policy.calibrated_rgb_hw
+    if hw is not None and hw != runtime.camera.image_shape:
+        raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
     if "object_pointcloud" in fields:
         if "point_cloud" in fields:
             raise ValueError("HOI 与 point_cloud 不支持混合输入")
@@ -83,6 +89,12 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
         if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
             raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
+        # 分块编码器下采样后仍需容纳 FPS 中心和每组邻点。
+        if (patch := policy.config["policy"]["encoder"].get("patch")) is not None:
+            required = max(patch["num_patches"], patch["group_size"])
+            available = min(runtime.pointcloud.num_points, patch["num_points"])
+            if available < required:
+                raise ValueError(f"point_cloud: encoder requires at least {required} points, got {available}")
     runtime.validate_robot(hand_target_hz=execution.control_hz)
     period_ns = sampling_clock_ns(execution.control_hz)
     budget_ns = runtime.hand.submission_budget_ns
@@ -93,8 +105,17 @@ def resolve_deployment_config(info: PolicyInfo, runtime: RealConfig) -> RealConf
         raise ValueError("hand.submission_budget_s must fit inside one policy control period")
     if max_age_ns <= budget_ns:
         raise ValueError("max_prediction_age_s must leave time for hand submission")
-    if execution.prefetch_steps is not None and max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
-        logger.warning("按预取上限等待将耗尽首步提交预算，调度器会缩短预取或保持等待新观测。")
+    if execution.prefetch_steps is not None:
+        if max_age_ns <= period_ns + budget_ns:
+            logger.warning(
+                "%s 首段最早在下一拍执行。按拍点采样时，max_prediction_age_s 需大于 %g 秒（当前 %g 秒）。"
+                "缩短预取不会提前首段执行，请核对观测来源时间或改用 sync。",
+                execution.mode,
+                (period_ns + budget_ns) / 1e9,
+                execution.max_prediction_age_s,
+            )
+        elif max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
+            logger.warning("按预取上限等待将耗尽首步提交预算，调度器会缩短预取或保持等待新观测。")
     return replace(runtime, execution=execution)
 
 
@@ -112,7 +133,10 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
     runtime = inputs.runtime
     plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
     processing = inputs.features.processing_metadata(
-        runtime.pointcloud, plane, eef_action=inputs.info.action_mode == "eef"
+        runtime.pointcloud,
+        plane,
+        rgb_shape=runtime.camera.image_shape if inputs.rgb_fields else None,
+        eef_action=inputs.info.action_mode == "eef",
     )
     hoi = None
     if inputs.hoi:
@@ -143,11 +167,9 @@ def _check_processing(training: dict, actual: dict) -> None:
         expected = training.get(name, {})
         if not isinstance(expected, dict):
             raise TypeError(f"invalid data_processing.{name}")
-        changed = [key for key, value in live.items() if value != expected.get(key)]
         if name == "object_pointcloud":
-            for key in ("template_sha256", "object_names", "num_points"):
-                if key in changed:
-                    raise ValueError(f"object_pointcloud.{key} 缺失或与训练模板不符，请核对检查点和 --task-dir")
+            validate_object_template(expected, live)
+        changed = [key for key, value in live.items() if value != expected.get(key)]
         if changed:
             detail = "。训练启用了离线回补，现场只使用当前及历史观测" if expected.get("repair_gaps") else ""
             logger.warning("%s 训练与现场处理参数不同，请核对 %s%s", name, ", ".join(changed), detail)

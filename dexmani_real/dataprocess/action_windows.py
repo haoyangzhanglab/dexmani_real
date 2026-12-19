@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
+from dexmani_real.dataprocess import SUPERVISION_SOURCES
+from dexmani_real.perception.hoi import validate_object_template
 from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
-    from dexmani_policy.deployment import PolicyInfo
+    from dexmani_policy.deployment import PolicyRuntime
 
 WINDOW_BATCH_SIZE = 8
 
@@ -21,57 +23,62 @@ class ActionWindow(NamedTuple):
     source_row: int  # 最后一帧观测和首个标签在该 Raw 中的行号
     observation: dict[str, np.ndarray]
     targets: np.ndarray  # 只含本段内的真实行，长度可小于 future_steps
-    submitted: np.ndarray  # False 表示本拍沿用上一目标
 
 
-def iter_action_windows(path: str | Path, info: PolicyInfo, *, source_id: str) -> Iterator[ActionWindow]:
+def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: str) -> Iterator[ActionWindow]:
     """沿用检查点的训练窗口和首帧填充，不执行训练增强、RGB 预处理或归一化。"""
-    from dexmani_policy.datasets.episode_store import EpisodeStore
-    from dexmani_policy.datasets.sampler import SequenceSampler
+    from dexmani_policy.datasets.demonstrations import DemonstrationDataset
 
-    action = {"joint": "action", "eef": "action_ee"}.get(info.action_mode)
-    if action is None:
-        raise ValueError(f"No Real action labels for {info.action_mode!r}")
-    store = EpisodeStore(path, keys=(*info.observation_fields, action))
-    selected = np.asarray(store.episode_groups) == source_id
-    segments = np.flatnonzero(selected)
-    if not len(segments):
+    info = policy.info
+    action = policy.config["action_key"]
+    if action not in ("action", "action_ee"):
+        raise ValueError(f"No Real action labels for {action!r}")
+    past = info.n_obs_steps - 1
+    # 只为所有段建索引，不缓存数据、不重新划分留出集。下方只读取指定来源的批次。
+    dataset = DemonstrationDataset(
+        path,
+        sensor_modalities=list(info.observation_fields),
+        action_key=action,
+        pc_dim=policy.config["policy"]["encoder"].get("pc_dim"),
+        horizon=past + info.future_steps,
+        n_obs_steps=info.n_obs_steps,
+        n_action_steps=policy.config["n_action_steps"],  # 部署时的执行步数覆盖不能改变训练窗口。
+        stream_fields=(*info.observation_fields, action),
+        seed=0,
+        val_episodes=0,
+        max_train_episodes=None,
+    )
+    store = dataset.episode_store
+    store.validate_task(info.task_name)
+    segments = [i for i, source in enumerate(store.episode_ids) if source == source_id]
+    if not segments:
         raise ValueError(f"Unknown Raw source: {source_id!r}")
     if not same_control_period(store.attrs["dt"], info.control_dt_s):
         raise ValueError(f"Zarr dt={store.attrs['dt']} differs from checkpoint control_dt_s={info.control_dt_s}")
 
-    past = info.n_obs_steps - 1
-    sampler = SequenceSampler(
-        store,
-        sequence_length=past + info.future_steps,
-        pad_before=past,
-        pad_after=info.n_action_steps - 1,
-        episode_mask=selected,
-        field_horizons=dict.fromkeys(info.observation_fields, info.n_obs_steps),
-    )
-    flags = store.meta.get("action_submitted")
-    if flags is None or flags.dtype != np.bool_ or flags.shape != (store.episode_ends[-1],):
-        raise ValueError(
-            "Expected one boolean per row in meta/action_submitted. Re-export from Raw with submission timestamps."
-        )
-    # 只加载指定来源的提交标记。每个来源的连续段在导出时相邻存放。
-    offset = int(sampler.episode_starts[segments[0]])
-    submitted = flags[offset : store.episode_ends[segments[-1]]]
-    submitted.flags.writeable = False  # 相邻窗口共享标记。
+    hw = policy.calibrated_rgb_hw
+    if hw is not None and store.frame_shapes["rgb"][:2] != hw:
+        raise ValueError(f"Calibrated RGB requires (height, width)={hw}, got {store.frame_shapes['rgb'][:2]}")
+    if "object_pointcloud" in info.observation_fields:
+        expected = (info.data_processing or {}).get("object_pointcloud", {})
+        actual = (store.attrs.get("data_processing") or {}).get("object_pointcloud", {})
+        validate_object_template(expected, actual)
+    if store.frame_shapes[action] != (info.control_action_dim,):
+        raise ValueError(f"{action} requires {info.control_action_dim} values, got {store.frame_shapes[action]}")
+    if store.attrs["supervision"] not in SUPERVISION_SOURCES:
+        raise ValueError("Open-loop targets require human or policy supervision")
     ranges = store.attrs["source_row_ranges"]
-    # 批量读取可以跨段。pad_before=past 让每段的第一个标签正好落在本段首行。
-    indices = range(len(sampler))
-    samples = (
-        sample
-        for start in indices[::WINDOW_BATCH_SIZE]
-        for sample in sampler.sample_batch(list(indices[start : start + WINDOW_BATCH_SIZE]))
-    )
-    for segment in segments.tolist():
-        start = sampler.episode_starts[segment] - offset
-        mask = submitted[start : store.episode_ends[segment] - offset]
-        raw_start = ranges[segment][0]
-        for row in range(sampler.window_counts[segment]):
-            sample = next(samples)
-            window_mask = mask[row : row + info.future_steps]
-            targets = sample.pop(action)[past : past + len(window_mask)]
-            yield ActionWindow(segment, raw_start + row, sample, targets, window_mask)
+    for segment in segments:
+        raw_start, raw_stop = ranges[segment]
+        length = raw_stop - raw_start
+        if raw_start < 0 or length != store.episode_lengths[segment]:
+            raise ValueError(f"source_row_ranges disagrees with segment {segment}")
+        first, stop = dataset.window_offsets[segment : segment + 2]
+        for start in range(first, stop, WINDOW_BATCH_SIZE):
+            indices = np.arange(start, min(start + WINDOW_BATCH_SIZE, stop))
+            batch, local, _ = dataset.read_windows(indices)
+            targets = batch.pop(action)
+            for i, row in enumerate(local[:, past].tolist()):
+                # 当前动作与最后一帧观测同拍。段尾的重复填充不参与评估。
+                observation = {name: values[i] for name, values in batch.items()}
+                yield ActionWindow(segment, raw_start + row, observation, targets[i, past : past + length - row])

@@ -33,19 +33,15 @@ def run_session_cli(run: Callable[[Callable[[], bool]], int | None], *, defer_si
     return result or (128 + interrupted if interrupted else 0)
 
 
-def close_runtime(
-    motion: MotionAuthority, robot=None, *, sensors=None, keyboard=None
-) -> list[tuple[str, BaseException]]:
+def close_runtime(motion: MotionAuthority, robot, *, keyboard, sensors=None) -> list[tuple[str, BaseException]]:
     """请求停止并尝试关闭所有运行资源，按执行顺序返回原始异常。"""
     errors: list[tuple[str, BaseException]] = []
     with motion.cleanup_stage(errors, "shutdown_stop"):
         motion.stop_signal.set()
-    if robot is not None:
-        with motion.cleanup_stage(errors, "robot_close"):
-            robot.close()
-    if keyboard is not None:
-        with motion.cleanup_stage(errors, "keyboard_stop"):
-            keyboard.stop()
+    with motion.cleanup_stage(errors, "robot_close"):
+        robot.close()
+    with motion.cleanup_stage(errors, "keyboard_stop"):
+        keyboard.stop()
     if sensors is not None:
         with motion.cleanup_stage(errors, "sensor_shutdown"):
             sensors.shutdown(motion)

@@ -121,7 +121,7 @@ class RawReader:
             matched = []
             for result in results:
                 raw = result.get("raw")
-                if raw and raw.get("status") == "published" and Path(raw["path"]).resolve() == self.path:
+                if raw and raw["status"] == "published" and raw["path"] == self.path.name:
                     matched.append(result)
         except FileNotFoundError:
             return {}

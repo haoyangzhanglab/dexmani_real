@@ -50,12 +50,7 @@ def run_pointcloud_worker(
 
         cloud = processor.process(data["depth"], data["rgb"])
         valid = len(cloud) > 0
-        shared.pointcloud.write(
-            source_camera_sequence=camera_sequence,
-            valid=valid,
-            point_cloud=cloud if valid else empty_cloud,
-            **{name: data[name] for name in shared.derived_camera_fields},
-        )
+        shared.publish_cloud(result, valid=valid, point_cloud=cloud if valid else empty_cloud)
 
 
 def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> None:
@@ -93,9 +88,4 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
         poses = [scene.poses[name] for name in names]
         points = transform_task_points(task.template, poses, camera.T_xarm_base_from_color)
         # 在途旧结果保留原请求标记，由读取端统一隔离已结束的 episode。
-        shared.hoi.write(
-            request_sequence=request_sequence,
-            source_camera_sequence=last_sequence,
-            object_pointcloud=points,
-            **{name: data[name] for name in shared.derived_camera_fields},
-        )
+        shared.publish_cloud(result, request_sequence=request_sequence, object_pointcloud=points)

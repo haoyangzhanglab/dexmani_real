@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
-from typing import Literal
 
 import numpy as np
 
@@ -65,20 +64,24 @@ def target_speeds(arm, hand) -> np.ndarray:
     return np.repeat([arm.max_joint_velocity_rad_per_s, hand.max_joint_speed_rad_s], [ARM_DOF, HAND_DOF])
 
 
-def check_target_steps(delta: np.ndarray, speeds: np.ndarray, *, dt_s: float, first_row: int | None = None) -> None:
-    """单次联合目标或整段回放的相邻差值。只检查目标变化，不推断实测速度。"""
+def check_target_steps(
+    delta: np.ndarray, speeds: np.ndarray, *, dt_s: float, first_row: int | None = None
+) -> np.ndarray:
+    """核对单步或整段目标，返回各关节的绝对变化量，供下发时刻计算复用。"""
     limits = speeds * dt_s
-    steps = np.abs(np.atleast_2d(delta))
+    steps = np.abs(delta)
     # 只为关节角减法和时钟换算留浮点余量。
     outside = ~np.isfinite(steps) | (steps > limits + 1e-9)
     if outside.any():
-        row, joint = np.unravel_index(outside.argmax(), outside.shape)
+        index = outside.argmax()
+        row, joint = divmod(index, len(speeds))
         name = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)[joint]
         location = "" if first_row is None else f" at row {first_row + row}"
         raise ValueError(
-            f"target step{location}: {name} changed by {steps[row, joint]:.6g} rad, "
+            f"target step{location}: {name} changed by {steps.flat[index]:.6g} rad, "
             f"limit {limits[joint]:.6g} rad in {dt_s * 1000:.3f} ms"
         )
+    return steps
 
 
 @dataclass
@@ -88,14 +91,6 @@ class HandWrite:
     reply_ns: int | None = None
     return_code: int | None = None
     started_ns: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class HoldResult:
-    """手部保持的单次回执。仅正常回执以父进程确认时刻作为恢复下限。"""
-
-    status: Literal["unconfirmed", "overcurrent", "acknowledged"] = "unconfirmed"
-    confirmed_ns: int | None = None
 
 
 @dataclass
@@ -198,6 +193,14 @@ class OperationCancelled(RuntimeError):
 
 class FeedbackUnavailable(OperationCancelled):
     """可信反馈暂不可用，由调用方按当前流程决定等待或停止。"""
+
+
+class HandFeedbackGap(FeedbackUnavailable):
+    """本次写入前出现反馈缺口，在线跟随可等待新反馈重新对齐。"""
+
+
+class HandOvercurrent(FeedbackUnavailable):
+    """手部已触发保护，后续运动需操作者重新授权。"""
 
 
 class HomeTimeout(OperationCancelled):

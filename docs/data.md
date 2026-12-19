@@ -1,27 +1,24 @@
 # 从 Raw 录制到训练与开环评估
 
-**按整份 Raw 划分训练集和验证集，按连续段采样窗口。** 一轮实验最多生成一份 Raw。暂停、跳拍或筛选掉中间的动作，都可能把一轮拆成多个 Zarr episode。把同一轮的片段分到训练集和验证集，会让相近场景同时出现在两边。
+**按整份 Raw 划分训练集与验证集，按连续段采样窗口。** 一轮实验最多保存一份 Raw。暂停、跳拍或筛掉中间动作后，同一份 Raw 可以导出多个 Zarr 段。来自同一轮的片段应放在同一侧，避免相近场景泄漏到验证集。
 
 ## Raw 录制
 
-[录制器](../dexmani_real/runtime/record.py)将观测和同一控制周期的提交结果配成一行。`data.h5` 保存臂手实测、关节目标、触觉、深度和时间表，人工示教还包含 VR 输入。`rgb.mp4` 与录制行一一对应。
+[录制器](../dexmani_real/runtime/record.py)把**动作前的观测**与**同一控制周期的提交结果**配成一行。`data.h5` 保存关节实测、动作目标、触觉、深度和时间信息，`rgb.mp4` 与录制行一一对应。人工示教还包含 VR 输入。
 
-| 来源 | 目录 | 记录范围 |
+| 来源 | 位置 | 记录范围 |
 | --- | --- | --- |
 | `teleop` | `episodes/<任务名>/episode_*` | 普通 VR 示教 |
-| `dagger_intervention` | `session_*/episode_*` | DAgger 的人工跟随片段 |
+| `dagger_intervention` | `session_*/episode_*` | DAgger 人工跟随片段 |
 | `policy_rollout` | `session_*/episode_*` | 评估时加 `--record-raw` 保存的自主轨迹 |
 
-**完整提交**表示机械臂目标已发布，手部写入已在期限内确认，最终运行状态检查通过。判断机器人是否到位，要对照后续的 `arm_qpos` 和 `hand_qpos`。
+`action_events.kind` 区分新目标 `new`、重发 `resend` 和等待 `wait`。等待行只有观测，目标为 NaN。新目标允许与上一拍数值相同。判断机器人是否到位，要查看后续实测关节角。
 
-- `action_events.kind` 区分新目标 `new`、重发 `resend` 和等待 `wait`。等待行只记录观测，Raw 动作目标为 NaN。连续两个新目标可以相同。
-- `timing/rows` 保留每路数据的来源时间、控制时刻和动作提交时间，使用主机单调时钟，单位为纳秒。`timing/segment_starts` 给出各段首行。
-- `vr_anchors.json` 记录建立映射的控制时刻和手形模式。跳拍也会断段，判断是否重新对齐应看锚点记录。`arm_goal_takes.json` 可核对臂进程是否取走目标。
-- 使用物体点云时，[离线标注](object_reconstruction.md#标注与导出)另存为 `hoi.h5`。
+`timing/rows` 保存各路数据的来源时间、控制与提交时刻，单位为纳秒。`timing/segment_starts` 标记段首。需要判断是否重新对齐 VR 时，查看 `vr_anchors.json`，因为跳拍也会断段。
 
 ## 检查与真机回放
 
-将 `episode` 换成实际目录。先用 `--info` 查看来源、结束原因、分段和提交覆盖，再用 Rerun 对照动作与反馈。
+把示例路径换成实际录制目录。先用 `--info` 查看结束原因、段长和提交覆盖，再用 Rerun 对照图像、目标与实测。
 
 ```bash
 episode=episodes/pick_apple/episode_20261209_100000
@@ -29,118 +26,109 @@ python scripts/visualize_episode.py "$episode" --info
 python scripts/visualize_episode.py "$episode" --max-frames 60
 ```
 
-先比较每段的完整提交数和总行数。有等待行的段不能直接回放，导出训练数据时还要检查筛选后的段长。
-
 ### 真机回放
 
-**[回放程序](../dexmani_real/teleop/replay.py)通过检查后立即驱动真机，无需按 B。** 先完成[现场检查](../README.md#标定与真机准备)。段号从 0 开始，多段录制必须指定 `--segment`。
+**[回放程序](../dexmani_real/teleop/replay.py)通过检查后直接驱动真机，无需按 B。** 先完成[现场检查](../README.md#标定与真机准备)，确认起始姿态和运动范围。多段录制必须指定 `--segment`，段号从 0 开始。
 
 ```bash
 python scripts/replay_episode.py "$episode" --segment 0
 ```
 
-选中段必须逐行完整提交，通过关节限位和相邻目标步长检查，且无过流告警或明确未取走的臂目标。当前各关节与首行目标相差不得超过 10°，首步还需满足[单步限速](policy_deployment.md#提交时限与动作连续性)。回放按标称周期发送关节目标，实际运动可能与示教不同。
+回放使用该段逐行提交的关节目标。含等待行、过流或明确未被机械臂取走的目标时，整段拒绝回放。当前各关节与首行目标的偏差不能超过 10°，首步和后续各步还须满足限位与速度约束。实际间隔可能长于录制周期。
 
 **S** 或 **Q** 停止退出，**Esc** 请求软件急停。正常结束并停稳后，可按 **H** 回位退出。
 
 ## 导出训练数据
 
-[导出器](../scripts/export_zarr.py)接受一份 Raw 或直接包含 `episode_*` 的目录。合并的数据应具有相同任务名和控制周期，输出路径需尚不存在。场景点云需要录制时的相机外参，默认去桌面还需要[桌面标定](../README.md#标定与真机准备)。
+[导出器](../scripts/export_zarr.py)接受单份 Raw 或直接包含 `episode_*` 的目录，输出到新路径。合并时任务名与控制周期须一致。导出图像时核对分辨率，导出深度时还要核对深度尺度。场景点云需要录制时的外参，默认去桌面还需要[桌面标定](../README.md#标定与真机准备)。
 
 ```bash
 python scripts/export_zarr.py episodes/pick_apple --preset flowmatch \
   --output datasets/pick_apple.zarr
 ```
 
-| 导出方式 | 用途 |
+### 选择字段
+
+所有预设都包含 `joint_state` 和 `action`。根据模型选择附加观测，或用 `--fields` 显式列出所有需要的字段。
+
+| `--preset` | 附加观测 |
 | --- | --- |
-| `--preset dp3`（默认） | 实测关节 `joint_state`、场景点云 `point_cloud` 和关节动作 `action` |
-| `--preset flowmatch` | 在 DP3 字段上增加 `rgb`、`camera_intrinsic` 和 `camera_extrinsic`，两种策略可共用 |
-| `--preset all` | 导出全部字段，需要触觉和物体标注 |
-| `--fields` | 自选字段。例如 `--fields joint_state point_cloud action action_ee` 可在同一批示教上比较关节与末端策略 |
+| `dp` | RGB |
+| `dp3`（默认）、`maniflow` | 场景点云 |
+| `flowmatch`、`sat`、`dqrise` | 场景点云、RGB 和相机内外参。此组合也能训练 DP、DP3 和 ManiFlow |
+| `cordvip` | 手部和物体点云，需先做[物体标注](object_reconstruction.md#标注与导出) |
+| `all` | [全部字段](#字段与单位)，包括触觉、物体点云和末端动作 |
+
+例如，使用 `--fields joint_state point_cloud action action_ee`，可在同一批示教上比较关节与末端策略。训练时用 `action_key=action` 或 `action_key=action_ee` 选择标签。只导出观测时，不按动作类型筛行。
 
 ### 选择动作监督
 
-`--preset` 或 `--fields` 决定导出哪些字段，`--supervision` 决定哪些行提供动作标签。只导出观测时保留所有符合所选字段要求的行。
+1. **选来源。** `--supervision human` 默认使用普通示教和 DAgger 人工纠正。自主录制需显式选择 `--supervision policy`。用 `--include` 或 `--exclude` 按来源 ID 选取录制。
+2. **核对整轮。** 默认拒收中断、截断、提交故障或无法核实的录制。部署和 DAgger 的 Raw 要连同 `session_result.json` 归档。人工复核后可用 `--allow-interrupted` 放宽整轮筛选。
+3. **选行并断段。** 只保留合格的 `new`，排除过流和明确未被臂进程取走的目标。每个缺口都会断段。放宽整轮筛选也不会把等待或重发变成标签。
 
-| 监督方式 | 入选数据 |
-| --- | --- |
-| `human`（默认） | 普通示教和 DAgger 纠正中的合格新动作 |
-| `policy` | 自主评估中的合格新动作 |
-| `all` | 用于诊断，保留所有来源及等待、重发和告警行。等待行沿用段内上次提交的目标 |
-
-默认筛选先核对整轮是否正常结束、有无截断或提交故障。部署和 DAgger 需保留同目录的 `session_result.json` 供核实。正常结束只说明录制流程完成，任务是否成功仍需人工判断。
-
-`human` 和 `policy` 只保留 `new`，剔除过流和确定未被臂进程取走的目标。缺少取走记录时单列为未知。人工复核后，可加 `--allow-interrupted` 允许从中断或未核实的轮次选取合格新动作。
-
-**每个缺口都会断段。** 例如，一份 32 行的 Raw 原有两段，第一段中间连续出现一次等待和一次重发。其余动作都合格时，默认导出 30 行、3 段，`--supervision all` 保留原来的 32 行、2 段。
+例如，臂目标发布前短暂丢帧，恢复后可另起一段，前面的有效片段仍可导出。若臂目标已发布而手部提交失败，系统会记录部分提交，默认拒收该轮。
 
 ### 核对训练集
 
-先检查 Zarr 根属性 `source_metadata` 和 `rejected_episodes`，确认入选来源、行数和拒收原因。`source_episodes` 与 `source_row_ranges` 将每段映射回 Raw 来源及原始行区间 `[start, stop)`，`meta/episode_ends` 给出各段累计行数。
-
-若可用窗口过少，重点看 `wait` 的比例和筛选后的段长。普通示教可按 VR 供数能力调整 `teleop.control_hz`，DAgger 沿用策略频率。需要严格限定数据集时，用 `--include` 指定来源 ID，或用 `--exclude` 排除已知问题录制。
+查看 Zarr 根属性 `source_metadata` 和 `rejected_episodes`，确认入选来源、行数和拒收原因。`source_episodes` 与 `source_row_ranges` 将每段映射到 Raw 来源及行区间 `[start, stop)`，`meta/episode_ends` 给出累计行数。可用窗口太少时，先检查筛选后的段长和等待行比例。
 
 ## 共用数据集训练 DP3 和 FlowMatch
 
-在 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 训练环境中，从本仓库根目录运行。两仓库并列时，先在 DexMani Policy 根目录执行 `bash scripts/utils/download_pretrained.sh dinov2` 准备 FlowMatch 的图像权重。
-
-下面的 Bash 示例让两种策略使用同一份示教、关节标签和留出集。将 `val` 改为已入选的来源 ID，至少另留一份示教用于训练。
+在 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 环境中，从 Real 仓库根目录运行。以下示例假设两仓库并列，使用上面的 `flowmatch` 数据集，从至少两份入选 Raw 中留出一份。FlowMatch 使用 DINOv3，已有权重时可跳过下载。
 
 ```bash
-val=episode_20261209_100000
+(cd ../dexmani_policy && bash scripts/download_pretrained.sh dinov3)
 data=(task_name=pick_apple zarr_path="$PWD/datasets/pick_apple.zarr" action_key=action
-      dataset.val_episodes=0 "dataset.val_source_episodes=[$val]")
-python -m dexmani_policy.train --config-name=dp3 "${data[@]}"
+      dataset.seed=42 dataset.val_episodes=1)
+root="$PWD/../dexmani_policy/experiments/pick_apple"
+python -m dexmani_policy.train --config-name=dp3 "${data[@]}" hydra.run.dir="$root/dp3"
 python -m dexmani_policy.train --config-name=flowmatch "${data[@]}" \
-  initialization.rgb="$PWD/../dexmani_policy/data/pretrained/dinov2-small"
+  initialization.rgb="$PWD/../dexmani_policy/data/pretrained/dinov3-small" hydra.run.dir="$root/flowmatch"
 ```
 
-只有一份示教时，可去掉 `dataset.val_source_episodes` 做小规模试训，并将 `dataloader.batch_size` 调到不超过可用窗口数。比较 DP3 末端策略时，选择同时导出 `action_ee` 的数据集并改用 `action_key=action_ee`。
+对比模型时固定数据集和划分参数，核对各实验 `config.yaml` 中的 `training_windows.episodes` 与 `validation_episodes`。只有一份示教时，可用 `dataset.val_episodes=0` 试训，并将批大小调到可用窗口数以内。追加纠正数据时，建议[单独保存留出集](dagger.md#跨轮固定验证集)。
+
+若改用 DQ-RISE，先用训练集拟合 [XHand 码本](https://github.com/haoyangzhanglab/dexmani_policy#两阶段训练)。码本训练和选模都应避开主策略的留出示教。
 
 ## 读取开环对照窗口
 
-[iter_action_windows](../dexmani_real/dataprocess/action_windows.py)按检查点读取观测历史和动作标签，段首补齐历史，段尾只返回实际存在的标签。下例计算留出示教上的关节策略首步平均绝对误差。
+[iter_action_windows](../dexmani_real/dataprocess/action_windows.py)按检查点的训练配置建窗。段首重复首帧补齐历史，段尾只返回真实标签。修改部署执行步数不会改变训练窗口。带相机内参的 RGB 要匹配训练分辨率，物体点云要匹配训练模板。
+
+下例计算一份留出示教上，关节策略预测的第一步与示教目标之间的平均绝对误差。
 
 ```python
 import numpy as np
 from dexmani_policy.deployment import load_policy
 from dexmani_real.dataprocess.action_windows import iter_action_windows
 
-policy = load_policy("/path/to/checkpoints/latest.pt", device="cpu", seed=0)
+policy = load_policy("../dexmani_policy/experiments/pick_apple/dp3", device="cpu", seed=0)
+source_id = policy.config["validation_episodes"][0][0]
 errors = []
-try:
-    windows = iter_action_windows(
-        "datasets/pick_apple.zarr", policy.info, source_id="episode_20261209_100000"
-    )
-    for window in windows:
-        if window.submitted[0]:
-            prediction = policy.predict(window.observation)[0]
-            errors.append(np.abs(prediction - window.targets[0]))
-finally:
-    policy.close()
+for window in iter_action_windows("datasets/pick_apple.zarr", policy, source_id=source_id):
+    errors.append(np.abs(policy.predict(window.observation)[0] - window.targets[0]))
 
 print("窗口数", len(errors))
 if errors:
     print("逐关节 MAE (rad)", np.mean(errors, axis=0))
 ```
 
-不同模型可能使用不同窗口长度。逐帧比较时，按来源 ID 和 `window.source_row` 取交集。抓取成功率需通过[真机评估](policy_deployment.md#评测口径)单独统计。
+若留出集单独导出，直接传入其 Zarr 路径和来源 ID。逐帧比较时，按来源 ID 和 `window.source_row` 取交集。抓取成功率需通过[真机评估](policy_deployment.md#评测口径)单独统计。
 
 ## 字段与单位
 
-以下是 Zarr 的 `data/` 单行形状。位置单位为米，关节角为弧度。关节向量先排 xArm7 的 7 轴，再排 XHand 的 12 个 [SDK 关节](../dexmani_real/geometry/robot_model.py)。末端取 `custom_eef_link`，9 维位姿按基座系 XYZ、旋转矩阵第一列和第二列拼接。
+下表为 Zarr 的 `data/` 单行形状。位置以米计，关节角以弧度计。关节向量先排 xArm7 的 7 轴，再排 XHand 的 12 个 [SDK 关节](../dexmani_real/geometry/robot_model.py)。末端取 `custom_eef_link`，9 维位姿依次为基座系 XYZ、旋转矩阵第一列和第二列。
 
 | 字段 | 形状 | 含义 |
 | --- | --- | --- |
 | `joint_state` / `action` | 各 19 | 实测关节角 / 已提交的绝对关节目标 |
-| `eef_pose` / `action_ee` | 9 / 21 | 由实测臂关节计算的末端位姿 / 由臂目标计算的末端位姿与 12 个手部目标角 |
+| `eef_pose` / `action_ee` | 9 / 21 | 实测臂关节对应的末端位姿 / 臂目标对应的末端位姿与 12 个手部目标角 |
 | `fingertip_xyz` | 5 × 3 | 从拇指到小指的基座系指尖位置 |
 | `finger_tactile_force` / `taxel_tactile_force` | 5 × 3 / 5 × 120 × 3 | 每指汇总 / 逐触点三轴读数，按当轮偏置设置处理后除以 255 |
 | `rgb` / `depth` | H × W × 3 / H × W | 针孔图像，分别为 uint8 和 uint16。深度乘 `depth_scale_m_per_unit` 得到米 |
 | `camera_intrinsic` / `camera_extrinsic` | 9 / 12 | 按行展开的 3 × 3 内参 / 3 × 4 基座到彩色相机的变换 |
 | `point_cloud` | N × 6 | 基座系场景 XYZ 和归一化 RGB，默认 1024 点 |
-| `hand_pointcloud` | N × 3 | 由实测关节和手部模板得到的基座系 XYZ，默认 1024 点 |
-| `object_pointcloud` | 1024 × 3 | 所有任务物体合计 1024 点，按模板点序排列的基座系 XYZ |
+| `hand_pointcloud` | N × 3 | 实测关节与手部模板生成的基座系 XYZ，默认 1024 点 |
+| `object_pointcloud` | 1024 × 3 | 所有物体合计 1024 点，按模板点序排列的基座系 XYZ |
 
-**外参方向容易混淆。** Raw 的 `camera_T_xarm_base_from_color` 将彩色相机坐标变换到基座系，Zarr 的 [camera_extrinsic](../dexmani_real/geometry/camera.py) 取其逆变换的前三行。涉及正运动学的字段在 `data_processing` 中记录 URDF 摘要，可用于核对训练和部署的模型。
+**外参方向随用途变化。** Raw 保存彩色相机到基座的变换，用于把点云放到机器人坐标系。策略的 `camera_extrinsic` 使用逆变换，用于将基座系中的点投影到图像。

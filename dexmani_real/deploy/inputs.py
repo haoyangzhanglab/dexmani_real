@@ -41,9 +41,7 @@ class PolicyInputs:
         self.camera_config = runtime.camera if needs_camera else None
         if self.camera_config is not None:
             self.camera_config.validate()
-        self.extrinsics: Literal["required", "optional"] | None = "optional" if record_raw else None
-        if self.cloud_field or "camera_extrinsic" in fields:
-            self.extrinsics = "required"
+        self.needs_extrinsics = self.cloud_field is not None or "camera_extrinsic" in fields
         self.camera_parameters: dict[str, np.ndarray] = {}
 
     def make_channels(self, *, vr: bool) -> SensorChannels:
@@ -75,9 +73,7 @@ class PolicyInputs:
         state = robot.read_state()
         record = self.record_raw and payload == "record"
         visual = payload != "metadata"
-        fields = self.rgb_fields if visual else ()
-        if record:
-            fields = RAW_CAMERA_FIELDS
+        fields = RAW_CAMERA_FIELDS if record else self.rgb_fields if visual else ()
         camera = rgb = cloud = None
         if self.cloud_field:
             cloud = channels.read_cloud(fields=(self.cloud_field, *fields) if visual else ())
@@ -90,27 +86,23 @@ class PolicyInputs:
         elif self.stream_camera:
             camera = channels.read_camera(fields=fields)
 
-        # 准入、等待和人工接管前只检查实时相机。
-        required = camera
-        if self.record_raw and self.cloud_field and (not record or cloud is None):
-            required = channels.read_camera(fields=())
         stamp = time.monotonic_ns()
-        issue = camera_issue(required, self.runtime.camera, now_ns=stamp) if self.record_raw else None
-        # 跟踪器会沿用最后一份完整结果。配套图像过期时等待新结果，另查相机是否停流。
-        if record and self.hoi and cloud is not None and issue:
-            camera = cloud = None
-            required = channels.read_camera(fields=())
-            stamp = time.monotonic_ns()
-            issue = camera_issue(required, self.runtime.camera, now_ns=stamp)
+        issue = None
+        if self.record_raw:
+            if not self.cloud_field or (record and cloud is not None):
+                issue = camera_issue(camera, self.runtime.camera, now_ns=stamp)
+                if self.hoi and issue:
+                    # 跟踪器可能沿用旧结果。丢弃整对，单独确认相机是否停流。
+                    camera = cloud = None
+            if self.cloud_field and (not record or cloud is None):
+                live = channels.read_camera(fields=())
+                stamp = time.monotonic_ns()
+                issue = camera_issue(live, self.runtime.camera, now_ns=stamp)
         if self.rgb_fields and camera is not None:
             rgb = {"timestamp_ns": int(camera["rgb_timestamp_ns"]), "sequence_id": camera["sequence_id"]}
             if visual:
                 rgb["rgb"] = camera["rgb"]
         model = Observation.from_state(state, control_ns, stamp, camera=rgb, cloud=cloud)
-        if issue and required is not None:
-            rgb_ns, depth_ns = int(required["rgb_timestamp_ns"]), int(required["depth_timestamp_ns"])
-            if rgb_ns != depth_ns:
-                issue = "recording_depth_stale" if depth_ns < rgb_ns else "recording_rgb_stale"
         raw = (
             Observation.from_state(state, control_ns, stamp, camera=camera)
             if record and camera is not None and not issue
@@ -145,23 +137,27 @@ class PolicyInputs:
         return stamps
 
     def issue(self, row: Observation, *, now_ns: int | None = None) -> str | None:
-        """整帧按同一时刻检查。必需来源优先于可恢复的物体跟踪中断。"""
+        """按同一时刻检查，触觉或跟踪短时缺失不能掩盖关节、相机或场景点云故障。"""
         now = time.monotonic_ns() if now_ns is None else now_ns
         runtime = self.runtime
         if issue := row.feedback_issue(runtime.arm, runtime.hand, now_ns=now):
+            return issue
+        if self.scene_cloud is not None:
+            if row.cloud is not None and not row.cloud["valid"]:
+                return "pointcloud_invalid"
+            if issue := source_issue("pointcloud", row.cloud, runtime.camera.max_frame_age_s, now):
+                return issue
+        elif self.rgb_fields and not self.hoi and (issue := camera_issue(row.camera, runtime.camera, now_ns=now)):
             return issue
         for channel in self.features.tactile_fields.values():
             valid = tactile_validity(row.hand, channel, max_age_s=runtime.hand.tactile_max_age_s, now_ns=now)
             if not valid.all():
                 return f"hand_tactile_{channel}_unavailable_or_stale: fingers={np.flatnonzero(~valid).tolist()}"
-        if self.scene_cloud is not None:
-            if row.cloud is not None and not row.cloud["valid"]:
-                return "pointcloud_invalid"
-            return source_issue("pointcloud", row.cloud, runtime.camera.max_frame_age_s, now)
-        if self.hoi and (issue := source_issue("hoi", row.cloud, runtime.execution.hoi_max_age_s, now)):
-            return issue
-        if self.rgb_fields and (issue := camera_issue(row.camera, runtime.camera, now_ns=now)):
-            return "hoi_stale" if self.hoi else issue
+        if self.hoi:
+            if issue := source_issue("hoi", row.cloud, runtime.execution.hoi_max_age_s, now):
+                return issue
+            if self.rgb_fields and camera_issue(row.camera, runtime.camera, now_ns=now):
+                return "hoi_stale"
         return None
 
     def stack_history(self, rows) -> dict[str, np.ndarray]:

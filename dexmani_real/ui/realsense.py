@@ -6,7 +6,7 @@ from typing import Literal, cast
 
 import numpy as np
 
-from dexmani_real.configs.calibration_io import load_camera_extrinsics
+from dexmani_real.configs.calibration_io import load_camera_transforms
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.devices.camera import RealSenseCamera
 from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
@@ -36,7 +36,8 @@ class RealSenseViewer:
     @cached_property
     def base_from_color(self) -> np.ndarray:
         self.runtime.pointcloud.validate()
-        return cast(np.ndarray, load_camera_extrinsics(self.camera.active_serial, self.calibration_path))
+        extrinsics = load_camera_transforms(self.calibration_path)
+        return cast(np.ndarray, extrinsics(self.camera.active_serial))
 
     @cached_property
     def processor(self) -> PointCloudProcessor:

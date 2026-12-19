@@ -72,7 +72,7 @@ def next_feedback(
             raise TimeoutError("XHand 动作超时，未确认到位")
         if now >= expires_ns:
             raise FeedbackUnavailable("等待 XHand 新鲜反馈超时")
-        if frame["overcurrent"]:
+        if hand.io.overcurrent_ns.value:
             raise RobotError("XHand 反馈报告过流，停止动作")
         stamp = int(frame["timestamp_ns"])
         if stamp > max(after_ns, hand.feedback_after_ns) and sample_is_fresh(stamp, age, now):
@@ -124,18 +124,14 @@ def run_check(config: HandConfig, actions, finger_id: int | None, cancel_request
             initial = hand.connect(cancel_requested=cancel_requested)[0]
             print_feedback(initial, finger_id)
             if actions:
-                if initial["overcurrent"]:
-                    raise RobotError("XHand 初始反馈报告过流，取消动作")
                 move_hand(hand, actions, cancel_check(cancel_requested), writes)
         except OperationCancelled:
             if not cancel_requested():
                 raise
         finally:
-            # 只读、连接失败和首次写入前取消时均不发送保持命令。
-            if writes:
-                result = hand.hold(mode="hold")
-                if result.status != "acknowledged":
-                    raise RobotError(f"XHand 停机保持异常，状态为 {result.status}")
+            # 过流已禁止继续写入，避免清理保持覆盖原始告警。
+            if writes and not hand.io.overcurrent_ns.value:
+                hand.hold(mode="hold")
                 print("手部实测位置保持已获 SDK 确认")
 
 

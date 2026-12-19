@@ -13,6 +13,7 @@ from dexmani_real.control.homing import home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import (
     COMMAND_LEASE_NS,
+    HandOvercurrent,
     OperationCancelled,
     RobotCommand,
     RobotError,
@@ -110,7 +111,7 @@ class Replay:
             keyboard.check_health()
 
         robot = self.robot = Robot(
-            self.runtime.arm, self.runtime.hand, motion=motion, check_services=check_services, defer_hand_crc=False
+            self.runtime.arm, self.runtime.hand, motion=motion, check_services=check_services, strict_hand_crc=True
         )
         try:
             try:
@@ -122,6 +123,9 @@ class Replay:
                 self.play()
                 robot.stop()
                 self.wait_for_home()
+            except HandOvercurrent:
+                robot.check_health()
+                logger.warning("XHand 过流，本次回放结束。")
             except OperationCancelled:
                 robot.check_health()
                 if motion.estop_request or motion.operation_current(self.epoch):
@@ -148,9 +152,10 @@ class Replay:
             raise OperationCancelled("replay cancelled")
         if stopped:
             self.robot.check_health()
+            motion.require_hand_ready()
             raise RobotError("replay device stopped without operator input")
 
-    def wait_for_feedback(self, deadline_ns: int = 0) -> RobotState:
+    def wait_for_feedback(self, deadline_ns: int) -> RobotState:
         """等待下一行或末行驻留时持续检查输入和反馈，返回最近一次实测。"""
         while True:
             state = self.robot.read_state()
@@ -170,28 +175,27 @@ class Replay:
             logger.error("回放 Raw 行 %d 提交失败，%s", trajectory.raw_start_row + self.sent_count, event)
 
         period_ns = self.robot.targets.period_ns
-        current = self.wait_for_feedback()
-        trajectory.check_start(current)
         arm_max_age_ns = int(self.runtime.arm.feedback_max_age_s * 1e9)
+        next_ns = 0
         for i, target in enumerate(trajectory.targets):
+            command = RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
+            current = self.wait_for_feedback(max(next_ns, self.robot.earliest_submission_ns(command)))
+            if i == 0:
+                trajectory.check_start(current)
             last_row = i == len(trajectory.targets) - 1
             row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
             # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
             submission = self.robot.send_action(
-                RobotCommand(target[:ARM_DOF], target[ARM_DOF:]),
+                command,
                 arm_expires_ns=row_deadline_ns + COMMAND_LEASE_NS,
                 submit_by_ns=int(current.arm["timestamp_ns"][0]) + arm_max_age_ns,
-                initial_state=current if i == 0 else None,
+                initial_state=current,
                 on_failure=log_failure,
             )
             self.sent_count += 1
-            # 末行完整提交后只驻留一次，等待期间持续检查输入和反馈。
-            if last_row:
-                row_deadline_ns = time.monotonic_ns() + ENDPOINT_DWELL_NS
-            else:
-                assert submission.arm_published_ns is not None
-                row_deadline_ns = submission.arm_published_ns + period_ns
-            current = self.wait_for_feedback(row_deadline_ns)
+            assert submission is not None and submission.arm_published_ns is not None
+            next_ns = submission.arm_published_ns + period_ns
+        self.wait_for_feedback(time.monotonic_ns() + ENDPOINT_DWELL_NS)
 
     def wait_for_home(self) -> None:
         """已经停稳。H 只允许一次回位，S/Q/Esc 仍由键盘回调直接取消。"""
@@ -201,6 +205,7 @@ class Replay:
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")
         while True:
             robot.service_idle()
+            motion.require_hand_ready()
             events, _ = keyboard.poll(timeout=0.05)
             if not motion.operation_current(epoch):
                 robot.check_health()

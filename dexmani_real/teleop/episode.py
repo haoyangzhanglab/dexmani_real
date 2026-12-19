@@ -10,6 +10,7 @@ from dexmani_real.devices.commands import (
     CommandExpired,
     FeedbackUnavailable,
     HandCommandUnconfirmed,
+    HandFeedbackGap,
     OperationCancelled,
 )
 from dexmani_real.runtime import observation as obs
@@ -59,14 +60,14 @@ class TeleopEpisode(Episode):
                 # 先传播设备故障，再处理已入队的停止意图。
                 self.robot.check_health()
                 if not self.session.poll_operator() and motion.accepts_operations:
-                    self.stop(self.robot.arm.stop_reason or f"control_interrupted: {exc}")
+                    self.stop(self.robot.stop_reason or f"control_interrupted: {exc}")
 
     def prepare(self) -> None:
         try:
             if self.preparation_interrupted():
                 return
 
-            self.robot.stop()
+            self.robot.stop(mode="standby")
             # 各来源先于 writer 就绪；等待与资源初始化期间设备保持停止。
             if self.wait_for_observation() is None:
                 return
@@ -150,9 +151,7 @@ class TeleopEpisode(Episode):
     def track(self, row: obs.Observation, shape):
         """从新 VR 观测求解目标，计算结束后复核来源和提交期限。"""
         previous = self.targets.last
-        target = self.teleoperator.get_action(
-            row, shape, control_ns=time.monotonic_ns(), reanchor=self.pause is not None
-        )
+        target = self.teleoperator.get_action(row, shape, reanchor=self.pause is not None)
         command = target.command
         initial = self.pause.recheck() if self.pause is not None and command is not None else None
         self.check_recording()
@@ -186,7 +185,15 @@ class TeleopEpisode(Episode):
                 self.pause_tracking("tracking_lost", row.control_timestamp_ns)
                 return
             command, deadline = previous.command, previous.arm_expires_ns
-        submission = self.submit_target(command, arm_expires_ns=deadline, initial_state=initial)
+        try:
+            submission = self.submit_target(command, stream_from=row, arm_expires_ns=deadline, initial_state=initial)
+        except HandFeedbackGap:
+            self.pause_tracking("hand_feedback", row.control_timestamp_ns)
+            return
+        if submission is None:
+            if not self.wait_vr(row, continuous=False):
+                self.pause_tracking("hand_feedback", row.control_timestamp_ns)
+            return
         if not self.commit_teleop_action(row, submission, target):
             return
         if self.pause is not None:
@@ -201,23 +208,21 @@ class TeleopEpisode(Episode):
             return
         # 首次腕姿跳变立即制动。仅手部反馈中断时，不为尚未跟随的臂发布目标。
         if (brake or self.targets.last is not None) and not self.robot.arm_hold_pending:
-            deadline_ns = self.submit_target(ARM_HOLD, arm_expires_ns=deadline_ns).submit_by_ns
+            hold = self.submit_target(ARM_HOLD, arm_expires_ns=deadline_ns)
+            assert hold is not None
+            deadline_ns = hold.submit_by_ns
         else:
             deadline_ns = self.targets.limit(deadline_ns)
         # 手部保持沿用原提交期限，反馈中断后才重新确认。
         assert self.pause is not None
-        if self.pause.confirmed_ns is not None or self.robot.hand_feedback_pending:
+        if self.pause.confirmed_ns is not None:
             return
         if not self.runtime.hand.enabled:
             self.pause.reset(time.monotonic_ns())
             return
-        result = self.robot.hold_hand(deadline_ns=deadline_ns, check_abort=self.robot.check_motion_allowed)
-        if result.status == "unconfirmed":
-            raise FeedbackUnavailable("XHand position hold not confirmed")
-        if result.status == "overcurrent":
-            self.stop("hand_hold_overcurrent")
-            return
-        self.pause.reset(result.confirmed_ns)
+        confirmed = self.robot.hold_hand(deadline_ns=deadline_ns, check_abort=self.robot.check_motion_allowed)
+        if confirmed is not None:
+            self.pause.reset(confirmed)
 
     def command_deadline(self, control_ns: int, vr: dict | None = None) -> int | None:
         """跟踪和保持在提交前都要检查取消、连接和新旧目标的时限。"""
@@ -269,6 +274,8 @@ class TeleopEpisode(Episode):
     def preparation_interrupted(self) -> bool:
         self.robot.check_health()
         self.session.poll_operator()
+        if self.motion.hand_recovery_pending:
+            self.stop(self.robot.stop_reason or "hand_unavailable")
         if not self.finished and not self.motion.operation_current(self.epoch):
             self.stop("preparation_cancelled")
         return self.finished or not self.check_vr_connection()
@@ -318,7 +325,7 @@ class TeleopEpisode(Episode):
             self.stop("operator_cancelled")
         elif stopped:
             self.robot.check_health()
-            self.stop(self.robot.arm.stop_reason or "executor_stopped_unknown")
+            self.stop(self.robot.stop_reason or "executor_stopped_unknown")
         elif motion.quit_requested:
             self.stop("interrupted", reason="quit")
         else:

@@ -24,3 +24,4 @@ __pycache__/
 /.vscode/
 /.claude/settings.local.json
 **/.DS_Store
+/videos/

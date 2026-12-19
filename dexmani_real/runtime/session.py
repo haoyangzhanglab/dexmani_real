@@ -10,7 +10,7 @@ from typing import Any
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.homing import HomeConfigurationError, HomePathRejected, home_robot
 from dexmani_real.devices.authority import MotionAuthority
-from dexmani_real.devices.commands import FeedbackUnavailable, HomeTimeout, OperationCancelled
+from dexmani_real.devices.commands import FeedbackUnavailable, HandOvercurrent, HomeTimeout, OperationCancelled
 from dexmani_real.devices.robot import Robot
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.runtime.episode import EndReason, Episode
@@ -74,6 +74,9 @@ def calibrate_tactile(robot, epoch, poll_operator) -> None:
     logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
     try:
         robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
+    except HandOvercurrent:
+        robot.check_health()
+        logger.warning("触觉校准因过流中止。")
     except OperationCancelled as exc:
         if not robot.operation_cancelled(epoch):
             raise
@@ -206,6 +209,19 @@ class ExperimentSession(ABC):
             key = next((key for key in keys if key in {"b", "h", "t"}), None)
             if key is None or (epoch := self.keyboard.accept_operation()) is None:
                 continue
+            if self.motion.hand_recovery_pending:
+                if key != "b":
+                    logger.warning("XHand 待恢复，禁止回位和校准。请确认物体有支撑且设备保护解除后按 B。")
+                    continue
+                try:
+                    if not self.robot.recover_hand(epoch, self.keyboard.polled_operation_ns):
+                        logger.warning("XHand 保持未确认，仍在保护中。")
+                        continue
+                except OperationCancelled as exc:
+                    self.robot.check_health()
+                    logger.warning("XHand 未恢复，%s", exc)
+                    continue
+                logger.info("XHand 实测位置保持已确认。")
             if key == "b":
                 return epoch
             if key == "t":
@@ -241,7 +257,7 @@ class ExperimentSession(ABC):
             return
         pending = []
         recorder = self.episode.recorder if self.episode is not None else None
-        if recorder is not None and recorder.writer.running:
+        if recorder is not None and recorder.running:
             # 每轮独占一次写盘。线程仍在运行时，只有等待超时才会产生收尾结果。
             if recorder.completion is None:
                 return
