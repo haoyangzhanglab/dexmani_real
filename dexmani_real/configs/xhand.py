@@ -1,11 +1,11 @@
 """XHand 通信、关节范围、增益与回零参数。"""
 
 from dataclasses import dataclass
-from math import inf, isfinite, radians
+from math import inf, radians
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_integers, require_positive
+from dexmani_real.configs.validation import positive_number, require_integers, require_positive
 from dexmani_real.geometry import robot_model
 
 MAX_COMMAND_HZ = 83
@@ -26,16 +26,19 @@ class HandConfig:
 
     # SDK 顺序：拇指 3 轴、食指 3 轴，其余每指 2 轴。
     # 显式 HOME 在操作范围内部留出余量，5° 到位误差不会跨过默认边界。
-    home_qpos_deg: tuple[float, ...] = (30.0, 55.33, 20.0, 0.17, 10.0, 15.0) + (10.0, 15.0) * 3
-    qpos_min_rad: tuple[float, ...] = (0.0, -0.698, radians(10.0), -0.174, 0.0, radians(5.0)) + (0.0, radians(5.0)) * 3
-    qpos_max_rad: tuple[float, ...] = robot_model.XHAND_RATED_QPOS_MAX_RAD
+    home_qpos_deg: tuple[float, ...] | list[float] = (30.0, 55.33, 20.0, 0.17, 10.0, 15.0) + (10.0, 15.0) * 3
+    qpos_min_rad: tuple[float, ...] | list[float] = (0.0, -0.698, radians(10.0), -0.174, 0.0, radians(5.0)) + (
+        0.0,
+        radians(5.0),
+    ) * 3
+    qpos_max_rad: tuple[float, ...] | list[float] = robot_model.XHAND_RATED_QPOS_MAX_RAD
 
-    kp: tuple[int, ...] = (100, 100, 100, 120, 100, 100) + (100, 100) * 3
+    kp: tuple[int, ...] | list[int] = (100, 100, 100, 120, 100, 100) + (100, 100) * 3
     ki: int = 0
     kd: int = 0
 
     # Mode 3 输出范围为 0–400，400 表示 100%，单位不是 mA。
-    tor_max: tuple[int, ...] = (360, 300, 300, 360, 300, 300) + (300, 300) * 3
+    tor_max: tuple[int, ...] | list[int] = (360, 300, 300, 360, 300, 300) + (300, 300) * 3
 
     # 关节及触觉各自使用主机查询时间判断时效。
     feedback_max_age_s: float = 0.20
@@ -48,11 +51,27 @@ class HandConfig:
     # 复位前预检和复位后拟合/验证各使用一次采样预算。
     tactile_calibration_timeout_s: float = 1.0
     # Aggregate、Dense 的三轴范数上限，使用 SDK 原始单位，需现场核定。
-    tactile_contact_limits: tuple[float, float] = (40.0, 40.0)
-    tactile_residual_limits: tuple[float, float] = (5.0, 5.0)
+    tactile_contact_limits: tuple[float, float] | list[float] = (40.0, 40.0)
+    tactile_residual_limits: tuple[float, float] | list[float] = (5.0, 5.0)
     # 仅用于位置写入和保持时的主动查询。后台采样按原周期继续。
     crc_retries: int = 1
     home_tolerance_deg: float = 5.0
+
+    def __post_init__(self) -> None:
+        # 设备选择发生在按需校验参数之前，不能让字符串决定是否启手。
+        if type(self.enabled) is not bool:
+            raise ValueError("hand.enabled must be a bool")
+        for name in (
+            "kp",
+            "tor_max",
+            "home_qpos_deg",
+            "qpos_min_rad",
+            "qpos_max_rad",
+            "tactile_contact_limits",
+            "tactile_residual_limits",
+        ):
+            if isinstance(values := getattr(self, name), list):
+                object.__setattr__(self, name, tuple(values))
 
     def validate(self) -> None:
         if not self.enabled:
@@ -84,8 +103,9 @@ class HandConfig:
                 or len(values) != robot_model.HAND_DOF
                 or not all(type(v) is int and low <= v <= high for v in values)
             ):
-                raise ValueError(f"hand {name} requires a tuple of twelve integers in [{low}, {high}]")
-        if not isfinite(self.feedback_max_age_s) or int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
+                raise ValueError(f"hand {name} requires twelve integers in [{low}, {high}]")
+        require_positive(self, "feedback_max_age_s", "submission_budget_s")
+        if int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s:
             raise ValueError("hand.submission_budget_s must be at least 1 ns and below feedback_max_age_s")
@@ -96,8 +116,10 @@ class HandConfig:
         )
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
             pair = getattr(self, name)
-            if len(pair) != 2 or not all(0 < v < inf for v in pair):
-                raise ValueError(f"hand {name} must contain two finite positive limits")
+            if len(pair) != 2:
+                raise ValueError(f"hand {name} must contain two limits")
+            for value in pair:
+                positive_number(f"hand.{name}", value)
 
     @property
     def submission_budget_ns(self) -> int:

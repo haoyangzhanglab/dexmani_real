@@ -55,7 +55,7 @@ def map_wrist(
     workspace: np.ndarray,
     config: TeleopConfig,
 ) -> WristMapping:
-    stamp = int(vr["wrist_recv_ts_ns"])
+    stamp = vr["wrist_recv_ts_ns"]
     pos = config.vr_pos_scale * calibration.apply(vr["wrist_pos"])
     if not np.isfinite(pos).all():
         raise ValueError("VR mapped position must be finite")

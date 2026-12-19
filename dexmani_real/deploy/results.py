@@ -2,7 +2,6 @@
 
 import logging
 import time
-from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -89,12 +88,5 @@ class SessionResult:
 
     def save(self, directory: Path | None, *, estop: bool) -> None:
         if directory is not None:
-            counts = {
-                "attempts": len(self.episodes),
-                "started": sum(e.started_utc is not None for e in self.episodes),
-                "with_expert": sum(e.expert_submissions > 0 for e in self.episodes),
-                "with_submission_failure": sum(bool(e.submission_failures) for e in self.episodes),
-                "by_termination": dict(Counter(e.termination_reason for e in self.episodes)),
-            }
-            payload = {**asdict(self), "counts": counts, "emergency_stop_requested": estop}
+            payload = {**asdict(self), "emergency_stop_requested": estop}
             write_json(payload, directory / "session_result.json")

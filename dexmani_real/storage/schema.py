@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from fractions import Fraction
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -33,6 +33,9 @@ def raw_input():
         raise RawDataError(str(exc)) from exc
 
 
+RecordingSource = Literal["policy_rollout", "dagger_intervention"]
+CollectionSource = Literal["teleop", RecordingSource]
+
 # 视频使用微秒时间基，HDF5 保留原始纳秒。
 RGB_TIME_BASE = Fraction(1, 1_000_000)
 ACTION_SEMANTICS = {
@@ -44,7 +47,7 @@ JOINT_NAMES = {"arm": robot_model.XARM7_JOINT_NAMES, "hand": robot_model.XHAND_S
 JOINT_COLUMNS = {"arm": ("arm_qpos", "action_arm_joint_target"), "hand": ("hand_qpos", "action_hand_joint_target")}
 JOINT_DEVICE = {column: device for device, columns in JOINT_COLUMNS.items() for column in columns}
 ACTION_TARGET_FIELDS = tuple(target for _, target in JOINT_COLUMNS.values())
-# 与 timing/rows 同行。单独存储，不改变已有时钟列。SDK 重试仍属于同一次目标提交。
+# 与 timing/rows 同行。SDK 重试仍属于同一次目标提交。
 ACTION_EVENT_DTYPE = np.dtype(
     [
         ("kind", "S7"),  # new / resend / wait
@@ -78,12 +81,26 @@ BASE_DATASET_SPECS = {
     "hand_contact": np.dtype((np.float32, feedback.TACTILE_AGGREGATE_SHAPE)),
     "hand_tactile_force": np.dtype((np.float32, feedback.TACTILE_DENSE_SHAPE)),
     "timing/rows": TIMING_ROW_DTYPE,
+    "timing/rgbd": np.dtype([("rgb_ns", "<i8"), ("depth_ns", "<i8")]),
     "action_events": ACTION_EVENT_DTYPE,
 }
-# 重连代数只用于在线跟踪。整包序号由共享快照返回，腕和手的序号来自接收端。
+# 只记录腕部和关键点各自的设备来源，重连代数和共享缓冲区序号只用于在线控制。
 VR_DATASET_SPECS = {f"vr_{name}": VR_DTYPE[name] for name, *_ in VR_FIELDS}
-VR_DATASET_SPECS["vr_sequence_id"] = np.dtype(np.uint64)
 NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
+
+
+def interruption_reason(source: dict) -> str | None:
+    """文件可能先于本轮结束发布。回放和动作监督都要核对最终状态。"""
+    file_end, final = source["termination_reason"], source["final_termination_reason"]
+    truncated = source["recording_truncated_reason"]
+    failed = source["has_submission_failure_report"]
+    stages = source.get("error_stages", [])
+    if file_end in NORMAL_ENDINGS and final in NORMAL_ENDINGS and not truncated and not failed and not stages:
+        return None
+    return (
+        f"interrupted or unverified Raw (file={file_end}, final={final}, "
+        f"truncated={truncated}, submission_failure={failed}, errors={stages})"
+    )
 
 
 def termination_reason(reason: object, path: Path) -> str:

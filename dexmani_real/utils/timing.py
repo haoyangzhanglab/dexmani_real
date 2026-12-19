@@ -2,6 +2,8 @@
 
 import math
 
+from dexmani_real.configs.validation import positive_number
+
 # 首次设备反馈和控制观测的等待预算。
 INITIAL_STATE_TIMEOUT_S = 1.0
 
@@ -18,9 +20,7 @@ def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
 
 def sampling_clock_ns(control_hz: float) -> int:
     """验证采样频率并返回整数纳秒周期。"""
-    if not 0 < control_hz < math.inf:
-        raise ValueError("control_hz must be finite and positive")
-    period_ns = 1e9 / control_hz
+    period_ns = 1e9 / positive_number("control_hz", control_hz)
     if not math.isfinite(period_ns) or (rounded := round(period_ns)) < 1:
         raise ValueError("control period must round to at least one finite nanosecond")
     return rounded

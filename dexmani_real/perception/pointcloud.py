@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 
 from dexmani_real.configs.perception import PointCloudConfig
+from dexmani_real.configs.validation import config_values
 from dexmani_real.geometry.camera import CameraSnapshot, depth_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
 
@@ -159,11 +160,9 @@ def scene_metadata(
     scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None
 ) -> dict[str, Any]:
     """记录场景点云实际使用的投影、裁剪、滤波和采样参数。"""
-    config = asdict(scene)
-    config["workspace"] = list(scene.workspace)
     metadata: dict[str, Any] = {
         "xyz_unit": "m",
-        "config": config,
+        "config": config_values(asdict(scene)),
         "depth_range_m": list(DEPTH_RANGE_M),
         "edge_jump_m": EDGE_JUMP_M,
         "edge_surface_band_m": EDGE_SURFACE_BAND_M,

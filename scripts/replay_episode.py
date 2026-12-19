@@ -10,15 +10,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("episode", help="包含 data.h5 的 Raw 目录")
     parser.add_argument("--config", help="导出 CONFIG 的可信 Python 配置")
     parser.add_argument("--segment", type=int, help="从 0 开始的连续段编号。多段时必填，段内每行都须有完整的臂手目标。")
+    parser.add_argument("--check", action="store_true", help="离线核对来源、目标与实测几何风险，不连接设备。")
     args = parser.parse_args(argv)
 
     from dexmani_real.runtime.lifecycle import run_session_cli
-    from dexmani_real.teleop.replay import Replay
+    from dexmani_real.teleop.replay import Replay, load_trajectory
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()
     try:
-        replay = Replay(load_config(args.config), args.episode, segment=args.segment)
+        runtime = load_config(args.config)
+        if args.check:
+            load_trajectory(args.episode, runtime, segment=args.segment, review=True)
+            return 0
+        replay = Replay(runtime, args.episode, segment=args.segment)
     except (OSError, SyntaxError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 

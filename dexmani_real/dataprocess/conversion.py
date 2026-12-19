@@ -15,7 +15,7 @@ PROCESSING_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FRAMES = 128
 
 
-def read_inputs(reader, timing, features: RobotFeatures, keep):
+def read_inputs(reader, features: RobotFeatures):
     """按所选模态打开列并核对对应来源。仅导出动作时不读实测关节。"""
     fields = features.fields
     columns = {name: reader[name] for name in features.joint_inputs}
@@ -27,7 +27,7 @@ def read_inputs(reader, timing, features: RobotFeatures, keep):
     images = not RGBD_FIELDS.isdisjoint(fields)
     if images or "object_pointcloud" in fields:
         clocks.append("camera_ns")
-    reader.check_source_clocks(timing, clocks, keep=keep)
+    timing = reader.read_timing(source_clocks=clocks)
 
     intrinsic = reader.camera_matrix if "camera_intrinsic" in fields else None
     transform = reader.camera_extrinsic if "camera_extrinsic" in fields else None
@@ -37,10 +37,11 @@ def read_inputs(reader, timing, features: RobotFeatures, keep):
             camera = reader.calibrated_camera
         else:
             camera = reader.read_camera(include_depth="depth" in fields, include_extrinsics=False)
-        _ = camera.color.has_distortion
+        with schema.raw_input():
+            _ = camera.color.has_distortion
     for name, vector in camera_features(intrinsic=intrinsic, base_from_color=transform).items():
         columns[name] = np.broadcast_to(vector, (len(timing), vector.size))
-    return camera, columns
+    return timing, camera, columns
 
 
 def check_finite(name, values, rows, *, error=RawDataError):
@@ -69,35 +70,43 @@ def _training_fields(block, features, rows):
     return output
 
 
-def _camera_rows(reader, timing, keep, camera, fields, processor):
-    """视频逐行核对 PTS。重复来源复用首帧 RGB 和点云，深度按行读取。返回的字典随迭代更新。"""
+def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows):
+    """按视频顺序只转换一次。回补后可能再次用到旧锚点，最后一次引用时释放。"""
     maps = init_undistort_maps(camera.color) if "rgb" in fields or "depth" in fields else None
-    depth = reader["depth"] if "depth" in fields else None
-    frames = None
+    last_use = np.full(len(keep), -1, dtype=np.intp)
+    np.maximum.at(last_use, image_rows[keep], np.flatnonzero(keep))
+    needed = last_use >= 0
     if "rgb" in fields or processor is not None:
-        sequence = timing["camera_sequence"]
-        needed = None if keep.all() else np.isin(sequence, sequence[keep])
-        frames = reader.iter_camera_frames(timing, include_depth=processor is not None, needed=needed)
+        frames = reader.iter_camera_frames(
+            timing, include_depth="depth" in fields or processor is not None, needed=needed
+        )
+    else:
+        depth = reader["depth"]
+        frames = ({"depth": depth[i]} if read else None for i, read in enumerate(needed))
 
-    latest: dict[str, np.ndarray] = {}
-    for i, use in enumerate(keep):
-        frame = next(frames) if frames is not None else None
+    pending = {}
+    for i, frame in enumerate(frames):
+        # 即使过滤了当前控制行也要核对 PTS，它还可能是后续行的配图。
         if frame is not None:
-            latest.clear()
+            image = {}
             if "rgb" in fields:
-                latest["rgb"] = pinhole_rgb(frame["rgb"], maps)
+                image["rgb"] = pinhole_rgb(frame["rgb"], maps)
+            if "depth" in fields:
+                image["depth"] = pinhole_depth(frame["depth"], maps)
             if processor is not None:
                 points = processor.process(frame["depth"], frame["rgb"])
                 if not len(points):
                     raise RawDataError(f"point_cloud unavailable at row {i}")
-                latest["point_cloud"] = points
-        if use and depth is not None:
-            raw = frame["depth"] if frame is not None and processor is not None else depth[i]
-            latest["depth"] = pinhole_depth(raw, maps)
-        yield latest if use else None
+                image["point_cloud"] = points
+            pending[i] = image
+        if keep[i]:
+            src = image_rows[i]
+            yield pending.pop(src) if i == last_use[src] else pending[src]
+        else:
+            yield None
 
 
-def feature_batches(reader, timing, sources, camera, features, pointcloud, table_plane, *, keep, hoi_template=None):
+def feature_batches(reader, timing, sources, camera, features, pointcloud, table_plane, *, keep, hoi, image_rows):
     """逐块产出策略特征。相机输出缓冲仅在下一次迭代前有效。"""
     fields = features.fields
     processor = None
@@ -114,19 +123,19 @@ def feature_batches(reader, timing, sources, camera, features, pointcloud, table
     row_bytes += sum(spec.itemsize for spec in specs.values())
     if "hand_pointcloud" in fields:
         row_bytes += features.points.nbytes
-    if hoi_template is not None:
-        row_bytes += hoi_template["points_local"].nbytes
+    if hoi is not None:
+        row_bytes += hoi.template["points_local"].nbytes
     batch_size = min(len(timing), MAX_BATCH_FRAMES, max(1, PROCESSING_BYTES // row_bytes))
     starts = range(0, len(timing), batch_size)
     # 视频仍按 Raw 行顺序解码，输出缓冲只需容纳一批中最多的入选行。
     capacity = np.add.reduceat(keep, starts).max() if specs else 0
     video = {name: np.empty(capacity, dtype=spec) for name, spec in specs.items()}
-    images = _camera_rows(reader, timing, keep, camera, fields, processor)
+    images = _camera_rows(reader, timing, keep, camera, fields, processor, image_rows)
     for start in starts:
         end = min(len(timing), start + batch_size)
         if video:
             batch = islice(images, end - start)
-            for i, image in enumerate(frame for frame in batch if frame is not None):
+            for i, image in enumerate(filter(None, batch)):
                 for name, buffer in video.items():
                     buffer[i] = image[name]
         selected = keep[start:end]
@@ -137,8 +146,6 @@ def feature_batches(reader, timing, sources, camera, features, pointcloud, table
         if not selected.all():
             block = {name: values[selected] for name, values in block.items()}
         block.update({name: buffer[: len(rows)] for name, buffer in video.items()})
-        if hoi_template is not None:
-            block["object_pointcloud"] = transform_task_points(
-                hoi_template, block.pop("object_pose_camera"), reader.camera_extrinsic
-            )
+        if hoi is not None:
+            block["object_pointcloud"] = transform_task_points(hoi.template, hoi.poses[rows], reader.camera_extrinsic)
         yield len(rows), _training_fields(block, features, rows)

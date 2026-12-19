@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.configs.validation import positive_number
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.perception.hoi import validate_task_template
@@ -21,6 +21,7 @@ class HOIAnnotations:
     template: dict[str, np.ndarray]
     poses: np.ndarray
     complete: np.ndarray
+    source_rows: np.ndarray
     tracking: dict
 
 
@@ -37,11 +38,41 @@ def _tracking_summary(config: dict) -> dict:
         raise ValueError("invalid HOI offline_backtrack")
     return {
         "tracking_config": settings,
-        "hold_max_age_s": positive_seconds("HOI short_hold.max_age_s", hold["max_age_s"]),
+        "hold_max_age_s": positive_number("HOI short_hold.max_age_s", hold["max_age_s"]),
         "held_rows": len(hold["held_rows"]),
         "repair_gaps": "offline_backtrack" in config,
         "backfilled_object_poses": sum(map(len, repaired.values())),
     }
+
+
+def _source_rows(config, timing, starts, poses, complete, max_age_s):
+    """保持记录存的是相机序号。只允许同段、未过期的直接观测作为锚点。"""
+    sequence = timing["camera_sequence"]
+    rows = np.arange(len(sequence))
+    held = config["short_hold"]["held_rows"]
+    if not held:
+        return rows
+    repaired = {seq for seqs in config.get("offline_backtrack", {}).values() for seq in seqs}
+    ttl = int(max_age_s * 1e9)
+    for key, seq in held.items():
+        row = int(key)
+        if str(row) != key or not 0 <= row < len(sequence) or type(seq) is not int:
+            raise ValueError(f"invalid HOI hold mapping {key!r} -> {seq!r}")
+        anchor = int(np.searchsorted(sequence, seq))
+        start = starts[np.searchsorted(starts, row, side="right") - 1]
+        if not (
+            start <= anchor < row
+            and sequence[anchor] == seq
+            and str(anchor) not in held
+            and seq not in repaired
+            and complete[anchor]
+            and complete[row]
+            and 0 <= timing["observation_ns"][row] - timing["camera_ns"][anchor] < ttl
+            and np.array_equal(poses[row], poses[anchor])
+        ):
+            raise ValueError(f"invalid HOI hold at row {row}, source camera sequence {seq}")
+        rows[row] = anchor
+    return rows
 
 
 def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, np.ndarray]:
@@ -129,7 +160,10 @@ def load_hoi(path: Path, raw_timing: np.ndarray, segment_starts: np.ndarray, cam
             poses, valid = _pose_arrays(
                 data["object_pose_camera"], data["object_valid"], len(raw_timing), len(template["object_names"])
             )
-            tracking = _tracking_summary(json.loads(data.attrs["tracking_config"]))
+            config = json.loads(data.attrs["tracking_config"])
+            tracking = _tracking_summary(config)
+            complete = valid.all(axis=1)
+            sources = _source_rows(config, raw_timing, segment_starts, poses, complete, tracking["hold_max_age_s"])
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc
-    return HOIAnnotations(template, poses, valid.all(axis=1), tracking)
+    return HOIAnnotations(template, poses, complete, sources, tracking)

@@ -83,6 +83,8 @@ class SharedSnapshot:
                 if isinstance(value, (np.ndarray, np.void)):
                     # 独占的 bytes 保证发布下一帧后，历史与写盘队列仍能共享不可写的旧帧。
                     value = np.frombuffer(value.tobytes(), self.dtype[name])[0]
+                else:
+                    value = value.item()  # 标量离开共享区即采用 Python 类型，时间差不会发生无符号下溢。
                 data[name] = value
             # 三个槽依次用于当前帧、新发布帧和下一次写入。跨两次发布才可能被覆盖。
             if self.latest_sequence - sequence < self.SLOTS - 1:

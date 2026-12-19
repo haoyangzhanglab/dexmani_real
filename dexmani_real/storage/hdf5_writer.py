@@ -117,6 +117,7 @@ class RawWriter:
             action_timing = submission.action_timing
         for name, key in self.vr_fields.items():
             arrays[name][i] = row.vr[key]
+        arrays["timing/rgbd"][i] = (camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"])
         arrays["timing/rows"][i] = (
             row.observation_timestamp_ns,
             row.control_timestamp_ns,

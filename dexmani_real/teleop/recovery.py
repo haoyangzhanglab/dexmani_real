@@ -78,9 +78,9 @@ class VRAnchorWindow:
         required = ARM_STABLE_SAMPLES if shape is None else HAND_STABLE_INTERVALS + 1
         if self.samples < required:
             return False
-        duration = int(vr["wrist_recv_ts_ns"]) - int(self.first["wrist_recv_ts_ns"])
+        duration = vr["wrist_recv_ts_ns"] - self.first["wrist_recv_ts_ns"]
         if shape is not None:
-            duration = min(duration, int(vr["landmarks_recv_ts_ns"]) - int(self.first["landmarks_recv_ts_ns"]))
+            duration = min(duration, vr["landmarks_recv_ts_ns"] - self.first["landmarks_recv_ts_ns"])
         return duration >= MIN_STABLE_NS
 
 
@@ -112,10 +112,10 @@ class VRRecovery:
             self.hand.reset()
         self.window.reset()
 
-    def observe(self, row: RobotState | None = None) -> RobotState | None:
+    def observe(self, row: RobotState | None = None, *, deadline_ns: int | None = None) -> RobotState | None:
         """拍间或求解后读取新反馈。控制拍可复用已核对时效的快照。"""
         if row is None:
-            row = self.robot.read_state()
+            row = self.robot.read_state(deadline_ns=deadline_ns)
             row.require_feedback(self.robot.arm_config, self.robot.hand_config)
         after = self.confirmed_ns
         if after is None or self.robot.hand_feedback_after_ns > after:
@@ -126,7 +126,7 @@ class VRRecovery:
             return None
         settled = self.arm.observe(row.arm, observed_ns=now)
         first = self.window.first
-        if first is not None and not self.arm.stable_since(int(first["wrist_recv_ts_ns"])):
+        if first is not None and not self.arm.stable_since(first["wrist_recv_ts_ns"]):
             self.window.reset()
             return None
         if self.hand is None:
@@ -146,21 +146,21 @@ class VRRecovery:
         settled = self.observe(row) is not None
         vr = row.vr
         if not row.sampled_since(self.after_ns, hand_enabled=self.hand is not None) or not self.arm.stable_since(
-            int(vr["wrist_recv_ts_ns"])
+            vr["wrist_recv_ts_ns"]
         ):
             self.window.reset()
             return False
         if not self.window.update(vr, shape, fresh=motion == "fresh") or not settled:
             return False
         assert self.window.first is not None
-        start = int(self.window.first["wrist_recv_ts_ns"])
+        start = self.window.first["wrist_recv_ts_ns"]
         if int(row.arm["timestamp_ns"][0]) <= start:
             return False
         return self._hand_start_ready(row)
 
-    def recheck(self) -> RobotState | None:
+    def recheck(self, *, deadline_ns: int) -> RobotState | None:
         """停稳容差内的漂移仍可能跨过操作限位，或让原本分离的手指相交。"""
-        state = self.observe()
+        state = self.observe(deadline_ns=deadline_ns)
         if state is None or not self._hand_start_ready(state):
             self.teleoperator.clear()
             self.window.reset()

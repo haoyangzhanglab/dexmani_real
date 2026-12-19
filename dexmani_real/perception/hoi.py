@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
+from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
-from dexmani_real.geometry.sampling import template_digest, transform_point_segments, validate_point_segments
+from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
@@ -40,30 +41,25 @@ def task_objects(task):
     return objects
 
 
-def load_task_template(task: str | Path) -> dict[str, np.ndarray]:
-    """读取固定点序的任务模板。"""
-    with np.load(Path(task) / "hoi/template.npz", allow_pickle=False) as saved:
+def load_hoi_task(task: str | Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
+    """网格和提示词一律按模板顺序排列，不依赖 task.json 的顺序。"""
+    task = Path(task).expanduser().resolve()
+    with np.load(task / "hoi/template.npz", allow_pickle=False) as saved:
         template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
     validate_task_template(template)
-    return template
-
-
-def load_tracking_inputs(task: Path, names: Sequence[str]) -> tuple[dict[str, Path], dict[str, str]]:
-    """按模板顺序读取跟踪网格与提示词。"""
-    prompts_by_name = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
-    if set(names) != prompts_by_name.keys():
+    names = template["object_names"].tolist()
+    prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
+    if set(names) != prompts.keys():
         raise ValueError("模板对象与任务对象不对应")
-    mesh_paths = {name: tracking_mesh_path(task, name) for name in names}
-    prompts = {name: prompts_by_name[name] for name in names}
-    return mesh_paths, prompts
+    meshes = {name: tracking_mesh_path(task, name) for name in names}
+    return template, meshes, {name: prompts[name] for name in names}
 
 
-def load_hoi_task(task: str | Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
-    """加载已校验的模板及按模板顺序排列的跟踪输入。"""
-    task = Path(task)
-    template = load_task_template(task)
-    mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
-    return template, mesh_paths, prompts
+def tracking_settings(config, prompts: dict[str, str]) -> dict:
+    """记录实际跟踪参数和提示词，供离线标注复用和部署对照。"""
+    from cordvip_geometry.tracking import normalized_prompts
+
+    return asdict(config) | {"prompts": normalized_prompts(prompts)}
 
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
@@ -77,19 +73,11 @@ def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
     )
 
 
-def template_metadata(template) -> dict:
-    names = template["object_names"]
-    return {
-        "object_names": names.tolist(),
-        "template_sha256": template_digest(template["points_local"], names, template["offsets"]),
-    }
-
-
-def validate_object_template(expected: dict, actual: dict) -> None:
-    """训练、开环评估和部署须使用相同的物体顺序及模板点序。"""
-    for key in ("template_sha256", "object_names", "num_points"):
-        if expected.get(key) is None or expected[key] != actual.get(key):
-            raise ValueError(f"object_pointcloud.{key} 缺失或与训练模板不符")
+def check_object_layout(training: dict, current: dict) -> None:
+    """部署和开环评估沿用训练时的物体顺序和总点数。"""
+    for key in ("object_names", "num_points"):
+        if training.get(key) is None or training[key] != current.get(key):
+            raise ValueError(f"object_pointcloud.{key} 缺失或与训练数据不符")
 
 
 def transform_task_points(template, poses_camera, base_from_camera):

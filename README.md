@@ -1,62 +1,62 @@
 # DexMani Real
 
-DexMani Real 用 xArm7、XHand 右手和 RealSense 采集灵巧操作示教，构建训练数据，并在真机上评估和纠正策略。[DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 读取导出的 **Zarr 数据集**进行训练。部署时，Real 通过 Policy 的 `PolicyRuntime` 加载检查点、请求预测并执行动作。
+DexMani Real 用 **xArm7、XHand 右手和 RealSense** 完成灵巧操作的真机实验。操作者用 VR 采集示教，导出 Zarr 交给 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 训练，再用本仓库部署检查点、评估任务表现或采集人工纠正。
 
 ## 实验流程
 
 ```mermaid
 flowchart LR
-    Demo["VR 示教"] --> Raw["Raw 录制"]
-    Raw -->|筛选与分段| Data["Zarr 数据集"]
-    Data --> Train["DexMani Policy 训练"]
+    VR["VR 示教"] --> Raw["Raw 录制"]
+    Raw -->|筛选与分段| Zarr["Zarr 数据集"]
+    Zarr --> Train["DexMani Policy 训练"]
     Train -->|检查点| Run["真机评估"]
     Run -->|DAgger 人工纠正| Raw
-    Raw -->|选取连续段| Replay["轨迹回放"]
+    Raw --> Review["离线检查与分段回放"]
 ```
 
-第一次实验建议先完成[安装](#安装与配置)和[现场准备](#标定与真机准备)，用 `pick_apple` 试录一轮。先对照图像、关节目标和实测轨迹，确认腕部方向、手指开合与接触时刻，再批量采集。
+首次实验建议完成[安装](#安装与配置)和[标定](#标定与真机准备)，再用 `pick_apple` 试录一轮。对照图像、目标关节角和实测轨迹，确认腕部方向、手指开合与接触时刻，再批量采集。
 
-| 想做什么 | 从哪里开始 | 得到什么 |
+| 实验阶段 | 入口 | 结果 |
 | --- | --- | --- |
-| 用 VR 示教 | [校准朝向、录制和换位](docs/hand_retargeting.md) | `episodes/pick_apple/episode_*` 中的原始录制 |
-| 检查一轮动作 | [离线查看与真机回放](docs/data.md#检查与真机回放) | 连续段、目标与实测的对照 |
-| 训练和比较策略 | [导出 Zarr、训练和开环评估](docs/data.md#导出训练数据) | 训练集、检查点和留出示教上的预测误差 |
-| 使用 CordViP | [准备物体模板和位姿标注](docs/object_reconstruction.md) | 固定点序的手部与物体点云 |
-| 评估检查点 | [部署预检、执行模式和评测](docs/policy_deployment.md) | 逐轮结果、执行时序和可选的自主轨迹 |
-| 纠正策略 | [DAgger 接管与交还](docs/dagger.md) | 可合并到下一轮训练集的人工纠正片段 |
+| [VR 示教](docs/hand_retargeting.md) | `scripts/collect_teleop.py` | 原始示教保存在 `episodes/<任务名>/` |
+| [检查与回放](docs/data.md#检查与真机回放) | `scripts/visualize_episode.py`、`scripts/replay_episode.py` | 核对观测与提交结果，可选取一个连续段回放 |
+| [准备手物点云](docs/object_reconstruction.md)（可选） | `scripts/hoi/` | 固定物体模板与每轮的位姿标注 |
+| [导出、训练与开环评估](docs/data.md#导出训练数据) | `scripts/export_zarr.py`、`dexmani_policy.train` | Zarr 数据集、策略检查点、留出示教上的预测误差 |
+| [部署与评估](docs/policy_deployment.md) | `scripts/run_policy.py` | 逐轮评测结果，可选保存自主轨迹 |
+| [DAgger 纠正](docs/dagger.md) | `scripts/run_policy_with_dagger.py` | 人工接管片段，可并入下一轮训练集 |
 
 ## 整体架构
 
-一次[会话](dexmani_real/runtime/session.py)连接设备，可连续进行多轮实验。[每轮](dexmani_real/runtime/episode.py)从采集观测开始，由操作者或策略生成目标，提交给同一套臂手控制接口。回放直接读取录制中的关节目标。
+[会话](dexmani_real/runtime/session.py)连接设备并管理多轮实验。[每一轮](dexmani_real/runtime/episode.py)按控制周期读取观测、选择目标并提交动作。传感器独立采样，模型推理与录制写盘分别运行。控制循环保留各路来源时间，决定本拍是否执行动作。
 
-| 模块 | 核心职责 |
+| 核心模块 | 在实验中的职责 |
 | --- | --- |
-| [devices](dexmani_real/devices/) · [runtime](dexmani_real/runtime/) | 读取臂手、相机和 VR，按控制周期组合观测，保留各自的来源时间 |
-| [teleop](dexmani_real/teleop/) · [deploy](dexmani_real/deploy/) | 将腕姿和手形映射为目标，或从模型预测的动作序列中选取一步。DAgger 在两者间切换 |
-| [control](dexmani_real/control/) · [Robot](dexmani_real/devices/robot.py) | 求解末端目标，检查关节限位、步长和反馈时效，协调臂手提交、保持与停止 |
-| [perception](dexmani_real/perception/) · [geometry](dexmani_real/geometry/) | 在线部署和离线导出共用[特征定义](dexmani_real/perception/features.py)、坐标变换与点云处理 |
-| [storage](dexmani_real/storage/) · [dataprocess](dexmani_real/dataprocess/) | 按轮保存 Raw，按连续段导出训练样本，保留每段的原始来源 |
+| [设备](dexmani_real/devices/) 与 [运行时](dexmani_real/runtime/) | 读取臂手反馈，通过[共享快照](dexmani_real/runtime/streams.py)获取相机、点云和 VR 输入，协调控制权与录制 |
+| [遥操作](dexmani_real/teleop/) 与 [策略部署](dexmani_real/deploy/) | 将腕姿和手形映射成臂手目标，或从预测序列中选择当前动作。DAgger 在两者间交接控制权 |
+| [运动控制](dexmani_real/control/) 与 [Robot](dexmani_real/devices/robot.py) | 求解末端目标，检查反馈与运动约束，协调臂手提交、保持和停止 |
+| [感知](dexmani_real/perception/) 与 [几何](dexmani_real/geometry/) | 在线部署和离线导出共用[特征定义](dexmani_real/perception/features.py)、正运动学、坐标变换与点云处理 |
+| [存储](dexmani_real/storage/) 与 [数据处理](dexmani_real/dataprocess/) | 按轮保存 Raw，按连续段构造训练样本，保留从 Zarr 到原始录制的对应关系 |
 
-**动作目标与实际运动分开记录。** 机械臂目标已发布、手部写入按时确认且状态检查通过，才算一次完整提交。训练标签来自合格的提交目标，机器人是否达到目标要看后续反馈。
+**预测、提交与实测各有用途。** 控制循环从预测序列中选取目标。臂目标已发布、手部写入按时确认且状态检查通过，才算完成臂手联合提交。[训练标签](docs/data.md#选择动作监督)取自合格的提交目标，是否到位要看后续实测反馈。
 
 ### xArm7 末端跟随
 
-VR、[键盘点动](scripts/keyboard_jog.py)和末端策略通过 [Pink 逆运动学](dexmani_real/control/ik.py)跟随基座系下的 `custom_eef_link`。关节策略和回放直接给出关节目标。两条路径都由 [Ruckig 伺服层](dexmani_real/devices/arm/trajectory.py)生成连续关节参考。局部限位和碰撞检查无法保证整条路径无碰撞。
+VR、[键盘点动](scripts/keyboard_jog.py)和末端策略跟随基座系下的 `custom_eef_link` 目标位姿，通过 [Pink 逆运动学](dexmani_real/control/ik.py)求解机械臂关节角。关节策略和轨迹回放直接给出关节目标。两条路径都由 [Ruckig](dexmani_real/devices/arm/trajectory.py)生成连续的机械臂关节参考。
 
 ## 安装与配置
 
-以下命令均从本仓库根目录运行。建议使用 Linux x86_64、Python 3.10 和 C++ 编译器。采集、控制与可视化环境的依赖见 [pyproject.toml](pyproject.toml)。
+推荐 Linux x86_64、Python 3.10 和 C++ 编译器。从仓库根目录安装[采集、控制和可视化依赖](pyproject.toml)。
 
 ```bash
 python -m pip install --config-settings=minimum-version=0.9 ruckig==0.17.3
 python -m pip install -e '.[control,retargeting,geometry,interactive,visualization]'
 ```
 
-- 按设备安装 xArm Python SDK、XHand 的 `xhand_controller`、RealSense 的 `pyrealsense2` 和 [Hand Tracking SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。
-- 在训练或加载检查点的环境中安装 DexMani Policy。两仓库并列时运行 `python -m pip install -e ../dexmani_policy`。采集和导出可独立运行。
-- 需要物体网格或位姿跟踪时，再安装 [cordvip_geometry](third_party/cordvip_geometry/README.md#安装)。
+- **硬件接入**　按设备安装 xArm Python SDK、`xhand_controller`、`pyrealsense2` 和 [Hand Tracking SDK](https://github.com/haoyangzhanglab/hand-tracking-sdk/tree/56483cc3b1283d599d8eaa944cebc88b06e16f33)。
+- **训练与部署**　两仓库并列时，在训练或加载检查点的环境中运行 `python -m pip install -e ../dexmani_policy`。
+- **物体网格与跟踪**　按需安装 [cordvip_geometry](third_party/cordvip_geometry/README.md#安装)。普通场景点云可直接由 RGB-D 生成。
 
-采集、导出和部署可共用 `--config experiment.py`。在可信的 Python 文件中定义 `CONFIG = RealConfig(...)`，从[实验配置](dexmani_real/configs/real.py)选择要调整的字段。以下命令只显示配置，不连接设备。
+采集、导出和部署可通过 `--config experiment.py` 共用[实验配置](dexmani_real/configs/real.py)。在可信的 Python 文件中定义 `CONFIG = RealConfig(...)`，只覆盖[需要调整的参数](docs/policy_deployment.md#执行模式)。以下命令可离线查看默认配置。
 
 ```bash
 python scripts/collect_teleop.py --print-config
@@ -65,13 +65,15 @@ python scripts/run_policy.py --print-config
 
 ## 标定与真机准备
 
-**启动前先清空运动范围，核对关节限位、HOME 姿态和工作空间，确认硬件保护与物理急停可用。** 示教启动时会让已启用的 XHand 回位。策略部署连接后进入待命。真机回放通过检查后直接执行，无需按 B。
+**运行真机前，清空运动范围，核对关节限位、HOME 姿态、工作空间和物理急停。** 示教启动时已启用的 XHand 会自动回位。真机回放通过检查后直接执行，无需按 B。请先做[离线检查](docs/data.md#真机回放)。
 
-| 使用场景 | 准备工作 |
+| 场景 | 准备工作 |
 | --- | --- |
-| 连接臂手 | 核对 [xArm7](dexmani_real/configs/xarm7.py) 和 [XHand](dexmani_real/configs/xhand.py) 配置。`python scripts/tools/check_xhand.py` 默认只读，`--move` 会驱动手指 |
+| 连接臂手 | 核对 [xArm7](dexmani_real/configs/xarm7.py) 和 [XHand](dexmani_real/configs/xhand.py) 配置。[check_xhand.py](scripts/tools/check_xhand.py) 默认检查反馈，`--move` 会驱动手指 |
 | VR 示教或接管 | [标定 VR 朝向](docs/hand_retargeting.md#对齐-vr-朝向)，使操作者正前方对应基座 +X |
-| 场景或物体点云 | 采集前固定末端 ArUco 标记，拆下 XHand 或固定在 HOME。运行 [calibrate_camera.py](scripts/calibrate_camera.py) 点动真机，采集多组位姿求外参 |
-| HOME 路径检查或场景去桌面 | 完成相机标定后清空桌面，运行 [calibrate_table_plane.py](scripts/calibrate_table_plane.py)。用 `python scripts/tools/view_realsense.py --cloud processed` 查看结果 |
+| 使用场景或物体点云 | 采集前固定末端 ArUco 标记，拆下 XHand 或固定在 HOME。用 [calibrate_camera.py](scripts/calibrate_camera.py) 点动真机、采样并求相机外参 |
+| HOME 路径检查或场景去桌面 | 完成外参标定后清空桌面，用 [calibrate_table_plane.py](scripts/calibrate_table_plane.py) 拟合桌面。可用 [view_realsense.py](scripts/tools/view_realsense.py) 加 `--cloud processed` 查看点云 |
 
-设备或安装位置改变后，重新核对[现场标定](dexmani_real/configs/calibration/)。**Esc 请求软件急停，不能撤回已发命令或保证手部卸力。** 遇到过流或保持失败，先确保物体有支撑，再按[异常恢复流程](docs/hand_retargeting.md#过流与通信异常)处理。
+设备安装位置改变后重新核对[标定](dexmani_real/configs/calibration/)。`pointcloud.remove_table` 只影响场景点云，HOME 路径检查使用 `environment.table_plane_path`。局部碰撞检查无法保证整条路径无碰撞。
+
+**Esc 请求软件急停，已发出的目标仍可能施力。** 发生过流或保持失败时，先确保物体有支撑，再按[异常恢复流程](docs/hand_retargeting.md#过流与通信异常)处理。

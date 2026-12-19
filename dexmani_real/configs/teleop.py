@@ -40,11 +40,10 @@ class TeleopConfig:
     def validate(self, *, hand_budget_ns: int = 0) -> int:
         """校验 VR 控制参数并返回实际调度周期（ns）。"""
         require_nonnegative(self, "wrist_position_beta_hz_per_m", "wrist_rotation_beta_hz_per_rad")
-        if not 0 < self.max_rotation_lead_deg < 180:
-            raise ValueError("max_rotation_lead_deg must be in (0, 180)")
         require_positive(
             self,
             "vr_pos_scale",
+            "max_rotation_lead_deg",
             "wrist_min_cutoff_hz",
             "max_position_lead_m",
             "vr_max_pair_skew_s",
@@ -53,6 +52,8 @@ class TeleopConfig:
             "vr_max_wrist_speed_m_s",
             "vr_max_wrist_angular_speed_deg_s",
         )
+        if self.max_rotation_lead_deg >= 180:
+            raise ValueError("max_rotation_lead_deg must be in (0, 180)")
         return _control_period_ns(self.control_hz, self.vr_lifetime_ns, hand_budget_ns)
 
 

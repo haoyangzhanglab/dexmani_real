@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from dexmani_real.calibration.camera import aruco
-from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, solve_hand_eye
+from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, leave_one_out_errors, solve_hand_eye
 from dexmani_real.configs.calibration_io import save_camera_calibration
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.collision import CollisionModel
@@ -223,13 +223,24 @@ class CameraCalibrator(KeyboardJog):
             print("外参质量未达标。按 X 移除最差样本，补采后按 Enter 重算。", flush=True)
             return
 
+        held_out = leave_one_out_errors(eef, markers, check_abort=lambda: self.check_operation(cancel_epoch))
+        if held_out:
+            errors = [item["position_mm"] for item in held_out if "position_mm" in item]
+            print(
+                f"逐组留出成功 {len(errors)}/{len(held_out)}，位置误差最大 {max(errors, default=float('nan')):.2f} mm"
+            )
         intrinsics = self.camera.color_intrinsics
         metadata = {
             "width": intrinsics.width,
             "height": intrinsics.height,
             "intrinsics": intrinsics.matrix().tolist(),
             "distortion": list(intrinsics.distortion_coeffs),
+            "distortion_model": intrinsics.distortion_model,
+            "marker": {"dictionary": aruco.ARUCO_DICT_NAME, "id": aruco.MARKER_ID, "size_m": aruco.MARKER_SIZE_M},
+            "T_base_from_eef": eef.tolist(),
+            "T_camera_from_marker": markers.tolist(),
             "method": result.method,
+            "leave_one_out": held_out,
             "sample_count": len(self.samples),
             "position_rms_mm": result.position_rms_mm,
             "rotation_rms_deg": result.rotation_rms_deg,

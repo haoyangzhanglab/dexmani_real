@@ -55,13 +55,13 @@ def check_excitation(rotations: np.ndarray) -> None:
 
 
 def closed_loop_errors(
-    transform: np.ndarray, eef_inverse: np.ndarray, marker_poses: np.ndarray
+    transform: np.ndarray, eef_inverse: np.ndarray, marker_poses: np.ndarray, *, reference=slice(None)
 ) -> tuple[np.ndarray, np.ndarray]:
     marker_in_eef = eef_inverse @ transform @ marker_poses
     positions = marker_in_eef[:, :3, 3]
-    position_errors = np.linalg.norm(positions - positions.mean(axis=0), axis=1) * 1000
+    position_errors = np.linalg.norm(positions - positions[reference].mean(axis=0), axis=1) * 1000
     rotations = Rotation.from_matrix(marker_in_eef[:, :3, :3])
-    rotation_errors = np.rad2deg((rotations.mean().inv() * rotations).magnitude())
+    rotation_errors = np.rad2deg((rotations[reference].mean().inv() * rotations).magnitude())
     return position_errors, rotation_errors
 
 
@@ -106,3 +106,23 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray) -> HandEyeRe
     if not candidates:
         raise ValueError("no hand-eye candidate produced a valid transform and residuals")
     return min(candidates, key=lambda result: (not result.quality_ok, result.position_rms_mm, result.rotation_rms_deg))
+
+
+def leave_one_out_errors(eef_poses: np.ndarray, marker_poses: np.ndarray, *, check_abort=None) -> list[dict]:
+    """每次用其余姿态重新选解，留出姿态也不参与标记安装位姿的估计。"""
+    if len(eef_poses) <= MIN_SAMPLES:
+        return []
+    results: list[dict] = []
+    inverse = np.linalg.inv(eef_poses)
+    for i in range(len(eef_poses)):
+        if check_abort is not None:
+            check_abort()
+        train = np.arange(len(eef_poses)) != i
+        try:
+            fit = solve_hand_eye(eef_poses[train], marker_poses[train])
+        except ValueError as exc:
+            results.append({"error": str(exc)})
+            continue
+        mm, deg = closed_loop_errors(fit.T_base_from_camera, inverse, marker_poses, reference=train)
+        results.append({"position_mm": float(mm[i]), "rotation_deg": float(deg[i]), "method": fit.method})
+    return results

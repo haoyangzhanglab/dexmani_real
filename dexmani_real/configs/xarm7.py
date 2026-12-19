@@ -1,11 +1,11 @@
 """xArm7 连接、运动限位、伺服与回零参数。"""
 
 from dataclasses import dataclass
-from math import inf, pi, radians
+from math import pi, radians
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_positive
+from dexmani_real.configs.validation import require_nonnegative, require_positive
 from dexmani_real.geometry import robot_model
 from dexmani_real.utils.timing import sampling_clock_ns
 
@@ -77,6 +77,8 @@ class ArmConfig:
         require_positive(
             self,
             "feedback_max_age_s",
+            "max_joint_velocity_deg_per_s",
+            "max_joint_acceleration_deg_per_s2",
             "max_joint_jerk_deg_per_s3",
             "standstill_position_tolerance_rad",
             "standstill_velocity_tolerance_rad_s",
@@ -88,13 +90,12 @@ class ArmConfig:
             raise ValueError("max_joint_velocity_deg_per_s must convert to [0.0001, π] rad/s")
         if not 0.01 <= self.max_joint_acceleration_rad_per_s2 <= 20.0:
             raise ValueError("max_joint_acceleration_deg_per_s2 must convert to [0.01, 20] rad/s²")
-        if not 0 <= self.tcp_load_mass_kg < inf:
-            raise ValueError("tcp_load_mass_kg must be finite and nonnegative")
+        require_nonnegative(self, "tcp_load_mass_kg")
         cog = np.asarray(self.tcp_load_cog_mm, dtype=np.float64)
         if cog.shape != (3,) or not np.isfinite(cog).all():
             raise ValueError("tcp_load_cog_mm must be a finite (3,) vector")
 
-        if not 0.0001 <= radians(self.homing.max_speed_deg_s) < inf:
+        require_positive(self.homing, "max_speed_deg_s", "collision_margin_m")
+        if radians(self.homing.max_speed_deg_s) < 0.0001:
             raise ValueError("homing.max_speed_deg_s must convert to at least 0.0001 rad/s")
-        require_positive(self.homing, "collision_margin_m")
         robot_model.validate_arm_target(self.home_qpos, self.joint_limit_lower, self.joint_limit_upper)

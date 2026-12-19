@@ -4,6 +4,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_MODELS_DIR = Path("third_party/weights")
+DEFAULT_SAM_VARIANT = "small"
+CUTIE_RELEASE = "v1.0"
+FOUNDATIONPOSE_VERSIONS = ("2023-10-28-18-33-37", "2024-01-11-20-02-45")
 GROUNDING_WEIGHTS_DIR = "grounding-dino-base"
 SHAPE_WEIGHTS_DIR = "Hunyuan3D-2.1"
 SHAPE_CONFIG_PATH = "hunyuan3d-dit-v2-1/config.yaml"
@@ -49,11 +52,11 @@ def resolve_sam_model(models_dir, variant=None, checkpoint=None, config=None):
         if variant is not None:
             raise ValueError("自训配对不能同时指定 --sam-variant")
         return Path(checkpoint).expanduser().resolve(), config
-    model = SAM_MODELS[variant or "small"]
+    model = SAM_MODELS[variant or DEFAULT_SAM_VARIANT]
     return Path(models_dir) / model["weight"], model["config"]
 
 
-def download_models(models, models_dir, sam_variant="small"):
+def download_models(models, models_dir, sam_variant=DEFAULT_SAM_VARIANT):
     from huggingface_hub import snapshot_download
 
     for name in models:
@@ -63,7 +66,7 @@ def download_models(models, models_dir, sam_variant="small"):
             destination.parent.mkdir(parents=True, exist_ok=True)
             if not destination.is_file():
                 torch.hub.download_url_to_file(
-                    "https://github.com/hkchengrex/Cutie/releases/download/v1.0/cutie-base-mega.pth",
+                    f"https://github.com/hkchengrex/Cutie/releases/download/{CUTIE_RELEASE}/cutie-base-mega.pth",
                     str(destination),
                 )
             continue

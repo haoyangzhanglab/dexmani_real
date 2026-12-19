@@ -43,18 +43,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="含动作时选择标签来源，human 默认选人工新动作，policy 选自主新动作。",
     )
     add("--allow-interrupted", action="store_true", help="经人工检查后，允许从中断或未核实的轮次选取合格新动作。")
+    add("--split-missing", action="store_true", help="按所选触觉、HOI 或视觉来源的缺失和过期切段。默认拒收整条示教。")
     fields = parser.add_mutually_exclusive_group()
     fields.add_argument(
         "--preset",
         choices=FIELD_PRESETS,
-        help="按策略名选择关节策略字段，默认 dp3。flowmatch 含场景点云、RGB 和相机参数。cordvip 和 all 需要 HOI 标注。",
+        help="默认 dp3。flowmatch 和 all 的 RGB 跟随场景云。cordvip 和 all 需要 HOI 标注。",
     )
     fields.add_argument(
         "--fields",
         nargs="+",
         choices=FEATURE_FIELDS,
         metavar="FIELD",
-        help=f"自定义导出字段，可选 {', '.join(FEATURE_FIELDS)}。",
+        help=f"HOI 配图请同时选 object_pointcloud 和 rgb，省略 point_cloud。可选 {', '.join(FEATURE_FIELDS)}。",
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(

@@ -1,7 +1,5 @@
 """网格表面采样、点云最远点采样与分段模板变换。"""
 
-import hashlib
-import json
 from itertools import pairwise
 
 import numpy as np
@@ -38,14 +36,6 @@ def validate_point_segments(
         or np.any(offsets[1:] <= offsets[:-1])
     ):
         raise ValueError(f"{label}: offsets must be strictly increasing integers from 0 to {num_points}")
-
-
-def template_digest(points: np.ndarray, names: np.ndarray, offsets: np.ndarray) -> str:
-    """连杆或物体的顺序、分段和局部坐标共同决定点序。与 npz 压缩方式无关。"""
-    digest = hashlib.sha256(json.dumps(names.tolist(), ensure_ascii=False, separators=(",", ":")).encode())
-    digest.update(np.asarray(offsets, dtype="<i8").tobytes())
-    digest.update(np.asarray(points, dtype="<f4").tobytes())
-    return digest.hexdigest()
 
 
 def transform_point_segments(points: np.ndarray, offsets: np.ndarray, transforms: np.ndarray) -> np.ndarray:

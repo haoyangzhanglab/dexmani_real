@@ -4,7 +4,8 @@ import math
 import signal
 import time
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -56,13 +57,25 @@ def estimate_heading(forwards: np.ndarray) -> HeadingCalibration:
     return HeadingCalibration(float(np.rad2deg(theta)), float(deviation.std()), len(deviation))
 
 
-def save_vr_transform(calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH) -> Path:
+def save_vr_transform(
+    calibration: HeadingCalibration, path: str | Path = VR_TRANSFORM_PATH, *, source: str, received_ns: np.ndarray
+) -> Path:
     if not 0 <= calibration.std_deg <= MAX_HEADING_STD_DEG:
         raise ValueError(
             f"VR heading spread σ={calibration.std_deg:.2f}° (limit {MAX_HEADING_STD_DEG:g}°). "
             "Calibration unchanged. Hold still and retry."
         )
-    return write_json({"theta_deg": calibration.theta_deg}, path)
+    return write_json(
+        {
+            **asdict(calibration),
+            "source": source,
+            "received_frames": len(received_ns),
+            "unique_receive_times": len(np.unique(received_ns)),
+            "receive_span_s": int(np.ptp(received_ns)) / 1e9,
+            "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
+        },
+        path,
+    )
 
 
 class _ReadDeadline(Exception):
@@ -93,14 +106,14 @@ def _events_until(events, deadline_ns: int):
             yield event
 
 
-def _collect_headings(events, duration_s: float) -> np.ndarray:
+def _collect_headings(events, duration_s: float) -> tuple[np.ndarray, np.ndarray]:
     """摆位和采集共用一条连接，按 SDK 的主机接收时刻截取采样窗口。"""
     from hand_tracking_sdk import TransportDisconnectedError
     from scipy.spatial.transform import Rotation
 
     start_ns = time.monotonic_ns() + int(PREPARE_S * 1e9)
     deadline_ns = start_ns + int(duration_s * 1e9)
-    forwards = []
+    forwards, received = [], []
     last_count = None
     for event in _events_until(events, deadline_ns):
         if isinstance(event, TransportDisconnectedError):
@@ -114,10 +127,13 @@ def _collect_headings(events, duration_s: float) -> np.ndarray:
             continue
         if event.pose_recv_ts_ns <= now_ns:
             forwards.append(Rotation.from_quat(event.quat_wxyz[WXYZ_TO_XYZW]).apply([1, 0, 0]))
-    return np.asarray(forwards, dtype=np.float64).reshape(-1, 3)
+            received.append(event.pose_recv_ts_ns)
+    return np.asarray(forwards, dtype=np.float64).reshape(-1, 3), np.asarray(received, dtype=np.int64)
 
 
-def capture_headings(config: VRConfig, *, source: Literal["head", "wrist"], duration_s: float) -> np.ndarray | None:
+def capture_headings(
+    config: VRConfig, *, source: Literal["head", "wrist"], duration_s: float
+) -> tuple[np.ndarray, np.ndarray] | None:
     """用同一条 HTS 连接等待首个有效姿态、准备并采样。首帧超时返回 None。"""
     with closing(iter_vr_events(config, source=source, running=lambda: True)) as events:
         deadline_ns = time.monotonic_ns() + int(TRACKING_DATA_TIMEOUT_S * 1e9)

@@ -8,6 +8,7 @@ from pathlib import Path
 from dexmani_real.configs.real import load_config
 from dexmani_real.dataprocess.visualize_episode import print_episode_info, show_episode
 from dexmani_real.storage.hdf5_reader import RawReader
+from dexmani_real.storage.schema import RawDataError
 from dexmani_real.utils.log import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -41,4 +42,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except RawDataError as exc:
+        raise SystemExit(str(exc)) from None

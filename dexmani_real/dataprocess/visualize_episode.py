@@ -201,11 +201,13 @@ def show_episode(
 def print_episode_info(reader: RawReader, *, hoi: bool = True) -> None:
     """快速查看数据来源、可用段和标注覆盖，不解码视频。"""
     show_hoi = hoi and (reader.path / "hoi.h5").is_file()
-    timing = reader.read_timing(source_clocks=("camera_ns",) if show_hoi else ())
+    timing = reader.read_timing(source_clocks=("arm_ns", "hand_ns", "camera_ns"))
     source = reader.source_metadata()
     print(f"{reader.path}  ·  {reader.task_label}  ·  {source['collection_source']}")
     print(f"{len(timing)} 行，{reader.control_hz:g} Hz，RGB {'已保存' if reader.rgb_path.is_file() else '缺失'}")
     print(f"文件结束原因 {reader.termination_reason}，最终结果 {source['final_termination_reason'] or '未核实'}")
+    if source["termination_details"] or source["error_stages"]:
+        print(f"停止详情 {source['termination_details']}，错误阶段 {source['error_stages']}")
     print(f"动作统计 {reader.read_action_events(timing).counts()}")
     if reason := source["recording_truncated_reason"]:
         print(f"截断原因 {reason}")

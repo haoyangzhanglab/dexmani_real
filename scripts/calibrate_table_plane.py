@@ -18,7 +18,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     runtime = load_config(args.config)
     runtime.camera.validate()
-    bounds = runtime.pointcloud.validate()
+    xy_bounds = runtime.pointcloud.workspace_bounds(xy_only=True)
     path = resolve_table_plane_path(runtime.environment.table_plane_path)
     extrinsics = load_camera_transforms(args.camera_calibration, serial=runtime.camera.serial)
     configure_logging()
@@ -27,14 +27,14 @@ def main(argv=None) -> int:
     with RealSenseCamera(runtime.camera, prioritize_fps=False).stream() as camera:
         serial = camera.active_serial
         snapshot = CameraSnapshot(serial, camera.color_intrinsics, camera.depth_scale_m, extrinsics(serial))
-        fit = collect_table_plane(camera, snapshot, bounds)
+        fit = collect_table_plane(camera, snapshot, xy_bounds)
 
     a, b, c, d = fit.plane_abcd
     print(f"相机 {serial}  ·  {a:.6f}x {b:+.6f}y {c:+.6f}z {d:+.6f} = 0")
     print(f"内点 {fit.inlier_ratio:.1%}，均方根残差 {fit.rms_residual_m * 1000:.2f} mm，倾角 {fit.tilt_deg:.2f}°")
     print("保存会更新点云去桌面和 HOME 碰撞检查使用的桌面标定。")
     if input(f"写入 {path}？[y/N] ").strip().lower() in {"y", "yes"}:
-        save_table_plane(path, fit)
+        save_table_plane(path, fit, snapshot, xy_bounds)
         print("桌面标定已保存。")
     return 0
 

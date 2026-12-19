@@ -1,8 +1,6 @@
 """XHand 向量与手形联合重定向。求解、滤波和已确认的设备目标分开保存。"""
 
 from dataclasses import asdict, dataclass
-from hashlib import sha256
-from importlib.metadata import version
 from math import isfinite, pi
 
 import nlopt
@@ -60,20 +58,15 @@ class HandRetargeter:
         self.clear()
 
     def recording_parameters(self) -> dict:
-        path = robot_model.XHAND_RIGHT_URDF_PATH
         return {
             "name": "XHand fingertip vectors + distal directions + posture + opposition",
-            "urdf": path.name,
-            "urdf_sha256": sha256(path.read_bytes()).hexdigest(),
+            "urdf": robot_model.XHAND_RIGHT_URDF_PATH.name,
             **asdict(geometry.PARAMS),
             "opposition_axis": geometry.OPPOSITION.tolist(),
             "finger_step_subdivisions": self.fingers.SUBDIVISIONS,
             "tip_response_m": TIP_RESPONSE_M,
             "gap_response_m": GAP_RESPONSE_M,
             "ftol_abs": self.opt.get_ftol_abs(),
-            "hpp_fcl_version": version("hpp-fcl"),
-            "nlopt_version": nlopt.__version__,
-            "pinocchio_version": pin.__version__,
         }
 
     def clear(self) -> None:

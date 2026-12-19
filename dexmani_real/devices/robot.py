@@ -206,12 +206,12 @@ class Robot:
     def hand_feedback_after_ns(self) -> int:
         return self.hand.feedback_after_ns if self.hand is not None else 0
 
-    def read_state(self) -> RobotState:
+    def read_state(self, *, deadline_ns: int | None = None) -> RobotState:
         """消费来源时间不变的反馈缓存，不执行硬件查询。"""
         if not self.connected or self.arm is None:
             raise RobotError("robot is not connected")
         with self.motion.stop_on_error():
-            return RobotState(self.arm.snapshot(), self.read_hand())
+            return RobotState(self.arm.snapshot(deadline_ns=deadline_ns), self.read_hand())
 
     def service_feedback(self, snapshot: RobotState | None = None) -> None:
         """刚读取臂手快照时沿用该帧。拍间只检查臂状态并消费手部反馈。"""
@@ -323,7 +323,9 @@ class Robot:
                     raise OperationCancelled("target step too early for arm or hand speed limit")
                 return
             # 首步和制动后从新鲜实测起算。交接和回放沿用刚核对的起点。
-            state = self.read_state() if initial_state is None else initial_state
+            state = initial_state
+            if state is None:
+                state = self.read_state(deadline_ns=attempt.submit_by_ns - self.hand_config.submission_budget_ns)
             state.require_feedback(self.arm_config, self.hand_config)
             assert state.hand is not None
             delta = attempt.command.joint_delta(state.arm["qpos"][0], state.hand["qpos"][0])

@@ -59,6 +59,17 @@ class FingerCollisions:
             fk.model, fk.data, self.geometry, self.geometry_data, qpos[fk.sdk_to_urdf], True
         )
 
+    def first_intersection(self, qpos: np.ndarray) -> str | None:
+        """只在离线复核时定位首对相交的手指网格。"""
+        if not self.intersects(qpos):
+            return None
+        index = next(i for i, result in enumerate(self.geometry_data.collisionResults) if result.isCollision())
+        pair = self.geometry.collisionPairs[index]
+        names = [
+            self.fk.model.frames[self.geometry.geometryObjects[i].parentFrame].name for i in (pair.first, pair.second)
+        ]
+        return "/".join(names)
+
     def limit_step(
         self, previous: np.ndarray, target: np.ndarray, index_upper: float
     ) -> tuple[np.ndarray, np.ndarray | None]:

@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import time
+from collections.abc import Sequence
 from math import ceil
 from typing import Any
 
@@ -62,10 +63,8 @@ class XHand:
         self.tactile_channels = tactile_channels
         self.io = io
         self.last_write_ns = 0
-        self.last_confirmed_ns = 0
-        self.last_confirmed_target: np.ndarray | None = None
         self._logged_overcurrent_joints = False
-        self.hold_tor_max = config.tor_max
+        self.hold_tor_max: Sequence[int] = config.tor_max
         self.consecutive_read_crc = 0
         self.next_warning_ns: dict[str, int] = {}
         self.control: Any = None
@@ -317,7 +316,7 @@ class XHand:
         warned = warned or bool(overcurrent_joint_mask.any())
         valid = not timed_out and time.monotonic_ns() < expires
         if warned:
-            self._stop_for_overcurrent("read", error.error_message, code, query_started_ns, parsed if valid else None)
+            self._stop_for_overcurrent("read", error.error_message, code, overcurrent_joint_mask if valid else None)
         if not valid:
             return None
         self.consecutive_read_crc = 0
@@ -336,7 +335,7 @@ class XHand:
         return state
 
     def send_position(
-        self, target: np.ndarray, *, tor_max: tuple[int, ...], feedback_timestamp_ns: int, deadline_ns: int, check_abort
+        self, target: np.ndarray, *, tor_max: Sequence[int], feedback_timestamp_ns: int, deadline_ns: int, check_abort
     ) -> int:
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if self.command is None:
@@ -378,9 +377,6 @@ class XHand:
                     f"XHand submission confirmation missed deadline (code={code}, "
                     f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
                 )
-            if code == 0:
-                self.last_confirmed_target = target.copy()
-                self.last_confirmed_ns = write.reply_ns
             if code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 return code
             reserve = max(reserve, write.reply_ns - write.started_ns, MIN_SEND_PERIOD_NS)
@@ -416,38 +412,28 @@ class XHand:
             self.next_warning_ns[key] = now_ns + 1_000_000_000
 
     def _stop_for_overcurrent(
-        self, operation: str, message: str, code=feedback.OVERCURRENT_WARNING_CODE, query_ns=None, sample=None
+        self,
+        operation: str,
+        message: str,
+        code: int = feedback.OVERCURRENT_WARNING_CODE,
+        mask: np.ndarray | None = None,
     ) -> None:
         first = not self.io.overcurrent_ns.value
         self.io.overcurrent_ns.value = time.monotonic_ns()
         self.io.stop.set()
-        if first:
-            self._logged_overcurrent_joints = False
-        if self._logged_overcurrent_joints:
+        # 写入告警可能早于关节板反馈。首次告警立即报告，随后最多补一次关节编号。
+        if not first and (self._logged_overcurrent_joints or mask is None):
             return
-        detail = "joints=unknown"
-        if sample is not None and (ids := np.flatnonzero(sample[2]).tolist()):
-            self._logged_overcurrent_joints = True
-            qpos, joints, _ = sample
-            target = self.last_confirmed_target
-            detail = (
-                f"query_ns={query_ns} joint_code={feedback.OVERCURRENT_BOARD_CODE} joints={ids}"
-                f" torque_raw={[getattr(joints[i], 'torque', None) for i in ids]}"
-                f" temperature_raw={[getattr(joints[i], 'temperature', None) for i in ids]}"
-                f" measured_rad={qpos[ids].round(5).tolist()}"
-                f" confirmed_rad={target[ids].round(5).tolist() if target is not None else None}"
-                f" write_unconfirmed={self.last_write_ns != self.last_confirmed_ns}"
+        joints = np.flatnonzero(mask).tolist() if mask is not None else []
+        if first or joints:
+            self._logged_overcurrent_joints = bool(joints)
+            logger.warning(
+                "XHand 过流告警 %s sdk_code=%d joints=%s %s。已请求停止，请检查物体支撑、堵转与设备保护状态。",
+                operation,
+                code,
+                joints or "unknown",
+                message,
             )
-        elif not first:
-            return
-        logger.warning(
-            "XHand 过流告警 %s sdk_code=%d %s%s%s",
-            operation,
-            code,
-            detail,
-            f" {message}" if message else "",
-            " 已请求停止，请检查物体支撑、堵转与设备保护状态。" if first else "",
-        )
 
     def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
         """用首帧已校验的关节位置初始化命令。"""
@@ -455,9 +441,9 @@ class XHand:
         joints = command.finger_command
         if len(joints) != HAND_DOF:
             raise ValueError(f"XHand SDK command must provide {HAND_DOF} joint slots, got {len(joints)}")
-        for index, (joint, position) in enumerate(zip(joints, qpos, strict=True)):
+        for index, joint in enumerate(joints):
             joint.id = index
-            joint.position = float(position)
+            joint.position = float(qpos[index])
             joint.kp = self.cfg.kp[index]
             joint.ki = self.cfg.ki
             joint.kd = self.cfg.kd

@@ -10,15 +10,11 @@ import numpy as np
 
 from .camera import RGBDFrame, RGBDRectifier, camera_rays
 from .cutie import CutieAdapter
-from .foundationpose import (
-    FoundationPoseTracker,
-    TrackingFailure,
-    track_objects,
-)
+from .foundationpose import FoundationPoseTracker, TrackingFailure, track_objects
 from .kalman import KalmanPose
 from .mesh import MeshRaycaster
 from .segmentation import SAM2Segmenter, normalize_prompt
-from .weights import DEFAULT_MODELS_DIR, GROUNDING_WEIGHTS_DIR, resolve_sam_model
+from .weights import DEFAULT_MODELS_DIR, FOUNDATIONPOSE_VERSIONS, GROUNDING_WEIGHTS_DIR, resolve_sam_model
 
 logger = logging.getLogger(__name__)
 PIXEL_STRIDE = 4
@@ -47,6 +43,8 @@ class TrackingConfig:
     kf_measurement_noise_scale: float = 0.05
     est_refine_iter: int = 3
     track_refine_iter: int = 3
+    # 连续跟踪的对照实验。初次注册和恢复始终要求 VALID。
+    require_valid_tracking: bool = False
 
     def __post_init__(self):
         if not isinstance(self.cutie_checkpoint, str) or not self.cutie_checkpoint.strip():
@@ -65,11 +63,12 @@ class TrackingConfig:
         fractions = ("min_depth_fraction", "min_depth_coverage", "min_precision", "min_recall")
         for name in positive + fractions:
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < np.inf:
+            if isinstance(value, bool) or not isinstance(value, Real) or not 0 < (scalar := float(value)) < np.inf:
                 raise ValueError(f"{name} must be finite and positive")
-            if name in fractions and value > 1:
+            if name in fractions and scalar > 1:
                 raise ValueError(f"{name} must lie in (0, 1]")
-        for name in ("recovery_enabled", "kalman_enabled"):
+            object.__setattr__(self, name, scalar)
+        for name in ("recovery_enabled", "kalman_enabled", "require_valid_tracking"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be bool")
 
@@ -225,9 +224,8 @@ def normalized_prompts(prompts):
     return values
 
 
-def check_tracking_resources(workspace, config, prompts):
+def check_tracking_resources(workspace, config):
     """预检安装脚本固定的源码和权重布局，以及用户选择的 Cutie 权重。"""
-    normalized_prompts(prompts)
     workspace = Path(workspace)
     backend = workspace / "third_party/FoundationPose-plus-plus"
     models = workspace / DEFAULT_MODELS_DIR
@@ -242,7 +240,7 @@ def check_tracking_resources(workspace, config, prompts):
         sam, sam_directory / sam_config,
         grounding / "config.json", grounding / "preprocessor_config.json", grounding / "model.safetensors",
     ]
-    for version in ("2023-10-28-18-33-37", "2024-01-11-20-02-45"):
+    for version in FOUNDATIONPOSE_VERSIONS:
         directory = backend / "FoundationPose/weights" / version
         files.extend((directory / "config.yml", directory / "model_best.pth"))
     if config.kalman_enabled:
@@ -456,7 +454,7 @@ class SceneTracker:
             except TrackingFailure as error:
                 result.failures[name] = str(error)
 
-        def evaluate(name, mask, geometry, *, registering):
+        def evaluate(name, mask, geometry):
             rendered, motion = geometry
             metrics, verdict = pose_quality(
                 mask[PIXEL_GRID], sampled, rendered, self.config,
@@ -468,15 +466,12 @@ class SceneTracker:
                 **motion,
             )
             result.quality[name].update(metrics)
-            # 连续跟踪中的密集几何矛盾仅用于诊断；注册必须建立充分的一致性。
-            if verdict == "VALID" or (not registering and verdict == "LOST"):
-                result.failures.pop(name, None)
-                return True
-            result.failures[name] = (
-                "insufficient geometric evidence" if verdict == "OCCLUDED"
-                else "depth or silhouette disagreement"
-            )
-            return False
+            if verdict != "VALID":
+                result.failures[name] = (
+                    "insufficient geometric evidence" if verdict == "OCCLUDED"
+                    else "depth or silhouette disagreement"
+                )
+            return verdict
 
         def center_matches(name, pose):
             centered = pose @ self.trackers[name].object_from_center
@@ -513,8 +508,9 @@ class SceneTracker:
                 geometry = pose_geometry(name, pose, reference)
                 if geometry is None or (recovering and not center_matches(name, pose)):
                     continue
-                if not evaluate(name, mask, geometry, registering=True):
+                if evaluate(name, mask, geometry) != "VALID":
                     continue
+                result.failures.pop(name, None)
                 if not recovering:
                     self.cutie.initialize(name, mask)
                 else:
@@ -577,18 +573,24 @@ class SceneTracker:
             seed_poses=seeds, iteration=self.config.track_refine_iter,
         ) if seeds else {}
         for name, pose in candidates.items():
-            geometry = pose_geometry(name, pose, self.states[name].last_pose)
-            if geometry is None or not center_matches(name, pose):
-                if self.config.recovery_enabled:
-                    self.states[name].recovering = True
-                    logger.info("%s: TRACKING -> REACQUIRE", name)
-            elif evaluate(name, masks[name], geometry, registering=False):
-                state = self.states[name]
+            state = self.states[name]
+            geometry = pose_geometry(name, pose, state.last_pose)
+            verdict = None
+            if geometry is not None and center_matches(name, pose):
+                verdict = evaluate(name, masks[name], geometry)
+            if verdict == "OCCLUDED":
+                continue
+            # 对照组沿用原行为，连续跟踪中的深度冲突仅作诊断。
+            if verdict == "VALID" or (verdict == "LOST" and not self.config.require_valid_tracking):
+                result.failures.pop(name, None)
                 if state.prior is not None:
                     centered = pose @ self.trackers[name].object_from_center
                     state.prior.accept(centered, self.timestamp_ns, predictions[name])
                 state.last_pose = pose, self.timestamp_ns
                 result.poses[name] = pose
+            elif self.config.recovery_enabled:
+                state.recovering = True
+                logger.info("%s: TRACKING -> REACQUIRE", name)
         # 本帧新失效的对象从下一帧开始尝试恢复。
         for name, mask in recovery_masks.items():
             register(name, mask, recovering=True)

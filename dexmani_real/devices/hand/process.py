@@ -1,11 +1,9 @@
 """父进程独占手部命令通道，按实际 SDK 写入维护反馈和保持状态。"""
 
 import ctypes
-import pickle
 import threading
 import time
 from multiprocessing.process import BaseProcess
-from select import PIPE_BUF
 from typing import Literal
 
 import numpy as np
@@ -224,12 +222,7 @@ class XHandProcess:
                 check_abort()
             if time.monotonic_ns() >= deadline_ns:
                 raise CommandExpired(f"XHand {op} expired before submission")
-            self._request_id += 1
-            packet = pickle.dumps((self._request_id, op, deadline_ns, args))
-            # 单次请求有界，避免 owner 阻塞在 SDK 时父进程又阻塞在发送上。
-            if len(packet) + 4 > PIPE_BUF:
-                raise ValueError("XHand request exceeds fixed-size command payload")
-            return self._exchange(op, packet, deadline_ns, check_abort, writes=writes)
+            return self._exchange(op, args, deadline_ns, check_abort, writes=writes)
 
     def _record_writes(self, code: int | None, writes: list[HandWrite] | None) -> int | None:
         if not self.send_started_ns and code is None:
@@ -253,18 +246,19 @@ class XHandProcess:
         self._unconfirmed_ns = time.monotonic_ns()
         return None
 
-    def _send_and_wait(self, op, packet, deadline_ns, check_abort):
+    def _send_and_wait(self, op, args, deadline_ns, check_abort):
         """取消时通知子进程，仍在剩余时间内回收回执，避免误判已写入的动作。"""
         self.io.cancel.value = False
+        self._request_id += 1
         try:
-            self.pipe.send_bytes(packet)
+            self.pipe.send((self._request_id, op, deadline_ns, args))
         except (BrokenPipeError, ConnectionResetError) as exc:
             raise RobotError(f"XHand owner unavailable during {op}") from exc
         cancelled = None
         while True:
             remaining = (deadline_ns - time.monotonic_ns()) / 1e9
             if self.pipe.poll(min(0.005, max(0, remaining))):
-                return deadline_ns, cancelled
+                return deadline_ns, cancelled, self._receive_reply(op)
             if remaining <= 0:
                 self._raise_timeout(op, cancelled)
             if check_abort is not None and cancelled is None:
@@ -285,7 +279,7 @@ class XHandProcess:
             raise CommandExpired("XHand command expired before SDK submission")
         raise TimeoutError(f"XHand {op} acknowledgement timed out")
 
-    def _exchange(self, op, packet, deadline_ns, check_abort, *, writes):
+    def _exchange(self, op, args, deadline_ns, check_abort, *, writes):
         """在请求锁内核对回包和 SDK 记录。命令过期与通道失去同步分别处理。"""
         position = op in POSITION_COMMANDS
         if position:
@@ -293,8 +287,7 @@ class XHandProcess:
         reply = None
         try:
             try:
-                deadline_ns, cancelled = self._send_and_wait(op, packet, deadline_ns, check_abort)
-                reply = self._receive_reply(op)
+                deadline_ns, cancelled, reply = self._send_and_wait(op, args, deadline_ns, check_abort)
             finally:
                 if reply is None:
                     # 先阻止 Owner 开始下一次写入，再读取可能仍在变化的 SDK 记录。

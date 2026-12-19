@@ -104,12 +104,12 @@ def fit_table_plane(points_base: np.ndarray) -> TablePlaneFit:
 
 
 def fit_table_from_depth(
-    depth_frames: Iterable[np.ndarray], camera: CameraSnapshot, bounds: np.ndarray
+    depth_frames: Iterable[np.ndarray], camera: CameraSnapshot, xy_bounds: np.ndarray
 ) -> TablePlaneFit:
     """反投影已去重的深度帧。每帧等距取点，限制高分辨率图像的计算量。"""
     if camera.depth_scale_m is None or camera.T_xarm_base_from_color is None:
         raise ValueError("table calibration requires camera extrinsics and a depth scale")
-    lower_xy, upper_xy = bounds[:, :2]
+    lower_xy, upper_xy = xy_bounds
     point_batches: list[np.ndarray] = []
     for depth_raw in depth_frames:
         depth_m = depth_raw.astype(np.float32) * camera.depth_scale_m
@@ -124,20 +124,31 @@ def fit_table_from_depth(
     return fit_table_plane(np.concatenate(point_batches))
 
 
-def save_table_plane(path: str | Path, fit: TablePlaneFit) -> None:
+def save_table_plane(path: str | Path, fit: TablePlaneFit, camera: CameraSnapshot, xy_bounds: np.ndarray) -> None:
+    assert camera.T_xarm_base_from_color is not None
     stats = asdict(fit)
     a, b, c, d = stats.pop("plane_abcd")
     write_json(
-        {"a": a, "b": b, "c": c, "d": d, "fit": stats, "calibrated_at_utc": datetime.now(timezone.utc).isoformat()},
+        {
+            "a": a,
+            "b": b,
+            "c": c,
+            "d": d,
+            "fit": stats,
+            "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "camera_serial": camera.serial,
+            "T_base_from_camera": camera.T_xarm_base_from_color.tolist(),
+            "xy_bounds_m": xy_bounds.tolist(),
+        },
         path,
     )
 
 
-def collect_table_plane(camera: RealSenseCamera, snapshot: CameraSnapshot, bounds: np.ndarray) -> TablePlaneFit:
+def collect_table_plane(camera: RealSenseCamera, snapshot: CameraSnapshot, xy_bounds: np.ndarray) -> TablePlaneFit:
     """每个深度源帧只参与一次拟合，即使它与多张彩色图配对。"""
     depth_frames: dict[int, np.ndarray] = {}
     while len(depth_frames) < TABLE_CALIBRATION_FRAMES:
         frame = camera.wait_for_frame()
         assert frame.depth_frame_number is not None and frame.depth is not None
         depth_frames.setdefault(frame.depth_frame_number, frame.depth)
-    return fit_table_from_depth(depth_frames.values(), snapshot, bounds)
+    return fit_table_from_depth(depth_frames.values(), snapshot, xy_bounds)

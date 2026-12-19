@@ -98,10 +98,7 @@ class VRTeleoperator:
                     raise StartPoseRejected(f"手部起点不可用，请核对实测手形和操作限位。{exc}") from exc
             try:
                 hand, estimate = self.hand_retargeter.propose_target(
-                    shape,
-                    source_ns=int(row.vr["landmarks_recv_ts_ns"]),
-                    timestamp_ns=control_ns,
-                    period_s=self.period_s,
+                    shape, source_ns=row.vr["landmarks_recv_ts_ns"], timestamp_ns=control_ns, period_s=self.period_s
                 )
             except HandTargetRejected as exc:
                 return TeleopAction(None, str(exc), wrist, step)

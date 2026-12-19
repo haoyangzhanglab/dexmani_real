@@ -120,7 +120,12 @@ class TeleopEpisode(Episode):
 
         after = pause.after_ns if pause else None
         sampling = pause is None or after is not None
-        row = obs.read_vr_observation(self.channels, self.robot, include_payloads=sampling)
+        row = obs.read_vr_observation(
+            self.channels,
+            self.robot,
+            include_payloads=sampling,
+            deadline_ns=self.control_deadline(self.vr_expiry_ns(now_ns), reserve_hand=True),
+        )
         issue = self.observation_issue(row)
         if not self.check_vr_connection():
             return
@@ -153,7 +158,10 @@ class TeleopEpisode(Episode):
         previous = self.targets.last
         target = self.teleoperator.get_action(row, shape, reanchor=self.pause is not None)
         command = target.command
-        initial = self.pause.recheck() if self.pause is not None and command is not None else None
+        initial = None
+        if self.pause is not None and command is not None:
+            expires = self.vr_expiry_ns(row.control_timestamp_ns, row.vr)
+            initial = self.pause.recheck(deadline_ns=self.control_deadline(expires, reserve_hand=True))
         self.check_recording()
         # 求解过程中可能收到离合或停止，丢弃尚未提交的候选。
         if self.session.poll_operator() or self._apply_clutch():
@@ -186,7 +194,9 @@ class TeleopEpisode(Episode):
                 return
             command, deadline = previous.command, previous.arm_expires_ns
         try:
-            submission = self.submit_target(command, stream_from=row, arm_expires_ns=deadline, initial_state=initial)
+            submission = self.submit_target(
+                command, stream_from=row, arm_expires_ns=deadline, submit_by_ns=self.deadline_ns, initial_state=initial
+            )
         except HandFeedbackGap:
             self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
@@ -297,8 +307,14 @@ class TeleopEpisode(Episode):
         if not motion.estop_request and not self.check_vr_connection():
             return
         try:
-            if self.pause is not None and self.pause.confirmed_ns is not None:
-                state = self.robot.read_state()
+            # 到拍后由 run_control_tick 采样，拍间只为停稳检查读取关节。
+            if (
+                self.pause is not None
+                and self.pause.confirmed_ns is not None
+                and next_control_ns is not None
+                and time.monotonic_ns() < next_control_ns
+            ):
+                state = self.robot.read_state(deadline_ns=self.control_deadline(next_control_ns))
                 self.robot.service_feedback(state)
                 state.require_feedback(self.runtime.arm, self.runtime.hand)
                 if not self.robot.arm_hold_pending:

@@ -51,7 +51,7 @@ class SensorChannels:
         self.vr_connection_epoch = SPAWN.RawValue("Q", 0) if vr else None
         self.is_running = SPAWN.RawValue("b", True)
 
-        # 一次实验只启动一种点云。两者都携带原相机序号、时钟和实际需要的图像。
+        # 点云的 sequence_id 和时钟始终来自原相机帧，独立于点云自身的发布序号。
         self.cloud = self.hoi_request = self.hoi_ready = None
         if hoi:
             fields = [("request_sequence", "u8"), ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3))]
@@ -63,7 +63,7 @@ class SensorChannels:
             return
         assert self.camera is not None
         self.derived_camera_fields = (*self.camera_clocks, *derived_camera_fields)
-        fields.append(("source_camera_sequence", "u8"))
+        fields.append(("sequence_id", "u8"))
         fields.extend((key, self.camera.dtype[key]) for key in self.derived_camera_fields)
         self.cloud = SharedSnapshot(np.dtype(fields, align=True))
 
@@ -80,23 +80,20 @@ class SensorChannels:
             return None
         data, sequence = result
         data["sequence_id"] = sequence
-        data["timestamp_ns"] = int(data["timestamp_ns"])
         return data
 
     def publish_cloud(self, source: tuple[dict, int], **fields) -> None:
         """序号、时钟和配图必须来自计算点云的同一个快照。"""
         frame, sequence = source
         assert self.cloud is not None
-        self.cloud.write(
-            source_camera_sequence=sequence, **{key: frame[key] for key in self.derived_camera_fields}, **fields
-        )
+        self.cloud.write(sequence_id=sequence, **{key: frame[key] for key in self.derived_camera_fields}, **fields)
 
     def read_cloud(self, *, fields: tuple[str, ...] = ()) -> dict | None:
         """场景点云只用最新结果，物体点云只接受当前跟踪请求。元数据轮询不复制图像。"""
         assert self.cloud is not None
         status = "request_sequence" if self.hoi_request is not None else "valid"
         result = self.cloud.read(
-            fields=(status, "source_camera_sequence", *self.camera_clocks, *fields),
+            fields=(status, "sequence_id", *self.camera_clocks, *fields),
             minimum_sequence=self.cloud.latest_sequence if self.hoi_request is None else 1,
         )
         if result is None:

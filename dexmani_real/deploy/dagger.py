@@ -41,7 +41,7 @@ class VRIntervention:
             return "tracking_lost" if self.tracking.started else "wait"
         return None
 
-    def target(self, row, *, active: bool) -> tuple[TeleopAction, RobotState | None] | VRPause:
+    def target(self, row, *, active: bool, deadline_ns: int) -> tuple[TeleopAction, RobotState | None] | VRPause:
         """首个目标必须经过停稳和相对锚定。重复帧不产生新目标。"""
         if issue := self.source_issue(row):
             return issue
@@ -66,5 +66,5 @@ class VRIntervention:
             return "reanchor"
         if active:
             return target, None
-        initial = self.recovery.recheck()
+        initial = self.recovery.recheck(deadline_ns=deadline_ns)
         return (target, initial) if initial is not None else "wait"

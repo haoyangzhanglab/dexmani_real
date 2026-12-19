@@ -19,7 +19,7 @@ from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import CAMERAS_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorWorkers
-from dexmani_real.storage.schema import camera_metadata, validate_task_label
+from dexmani_real.storage.schema import RecordingSource, camera_metadata, validate_task_label
 from dexmani_real.teleop.teleoperator import VRTeleoperator
 from dexmani_real.utils.io import write_yaml
 
@@ -62,8 +62,10 @@ class PolicySession(ExperimentSession):
             Path(camera_calibration_path).expanduser().resolve() if camera_calibration_path is not None else None
         )
         self.dagger_vr_transform = dagger_vr_transform
-        self.record_raw = record_raw or dagger_vr_transform is not None
-        if output_root is None and self.record_raw:
+        self.recording_source: RecordingSource | None = (
+            "dagger_intervention" if dagger_vr_transform is not None else "policy_rollout" if record_raw else None
+        )
+        if output_root is None and self.recording_source:
             output_root = Path.cwd() / "rollouts"
         self.output_root = Path(output_root) if output_root is not None else None
         self.output_dir: Path | None = None
@@ -119,12 +121,12 @@ class PolicySession(ExperimentSession):
 
     def _prepare_policy(self, policy) -> VisionSetup:
         info = policy.info
-        if self.record_raw:
+        if self.recording_source:
             validate_task_label(info.task_name)
         self.runtime = resolve_deployment_config(policy, self.runtime)
-        self.inputs = PolicyInputs(info, self.runtime, record_raw=self.record_raw)
+        self.inputs = PolicyInputs(info, self.runtime, recording_source=self.recording_source)
         self.extrinsics = None
-        if self.inputs.needs_extrinsics or self.record_raw:
+        if self.inputs.needs_extrinsics or self.recording_source:
             serial = self.runtime.camera.serial
             self.extrinsics = calibration_io.load_camera_transforms(
                 self.camera_calibration_path, serial=serial, optional=not self.inputs.needs_extrinsics
@@ -172,7 +174,7 @@ class PolicySession(ExperimentSession):
         if self.teleoperator is not None:
             logger.info("V 接管或交还策略。人工控制时按空格离合暂停，按 V 对齐恢复。")
 
-        self.recording_dir = self.output_dir if self.record_raw else None
+        self.recording_dir = self.output_dir if self.recording_source else None
         self._save_config(policy, declared_execution, vision)
 
         self.check_startup()
@@ -252,7 +254,7 @@ class PolicySession(ExperimentSession):
                 else None
             ),
             "num_episodes": self.num_episodes,
-            "record_raw": self.record_raw,
+            "recording_source": self.recording_source,
             "task_dir": str(vision.hoi.directory) if vision.hoi is not None else None,
         }
         write_yaml(payload, self.output_dir / "run_config.yaml")

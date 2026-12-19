@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.control.homing import home_robot
+from dexmani_real.control.collision import FingerCollisions
+from dexmani_real.control.homing import home_collision_model, home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import (
     COMMAND_LEASE_NS,
@@ -22,9 +23,11 @@ from dexmani_real.devices.commands import (
 )
 from dexmani_real.devices.robot import Robot
 from dexmani_real.devices.state import RobotState
+from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.storage.hdf5_reader import RawReader
+from dexmani_real.storage.schema import interruption_reason
 from dexmani_real.ui.keyboard import Keyboard
 from dexmani_real.utils.timing import sampling_clock_ns
 
@@ -46,14 +49,49 @@ class Trajectory:
             raise ValueError("start differs by more than 10 degrees; position the robot before replay")
 
 
-def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: int | None = None) -> Trajectory:
+def _intervals(mask, start):
+    edges = np.flatnonzero(np.diff(mask, prepend=False, append=False)).reshape(-1, 2)
+    return ", ".join(f"[{a + start}, {b + start})" for a, b in edges)
+
+
+def _review_geometry(runtime: RealConfig, targets, measured, start) -> None:
+    """离散关节样本的风险提示。HOME 裕量和名义工作区不作为关节策略的硬限位。"""
+    fingers, fk = FingerCollisions(HandFK()), ArmFK()
+    margin = runtime.arm.homing.collision_margin_m
+    model = home_collision_model(runtime.environment, margin)
+    bounds = runtime.environment.workspace.as_array()
+    logger.info("离线复核离散姿态，整机采用 HOME 余量 %.1f mm。不能据此判定连续运动安全。", margin * 1000)
+    for label, values in (("提交目标", targets), ("同拍实测", measured)):
+        xyz = fk.forward_batch(values[:, :ARM_DOF])[:, :3, 3]
+        outside = ((xyz < bounds[:, 0]) | (xyz > bounds[:, 1])).any(axis=1)
+        hits = {"末端超出名义工作区": outside}
+        for i, q in enumerate(values):
+            arm, hand = q[:ARM_DOF], q[ARM_DOF:]
+            for reason in (fingers.first_intersection(hand), model.rejection(arm, hand)):
+                if reason:
+                    if reason not in hits:
+                        hits[reason] = np.zeros(len(values), dtype=bool)
+                    hits[reason][i] = True
+        for reason, mask in hits.items():
+            if mask.any():
+                logger.warning("%s · %s · %d 行 %s", label, reason, mask.sum(), _intervals(mask, start))
+    error = np.rad2deg(np.abs(targets - measured))
+    logger.info("目标与同拍实测最大关节差，臂 %.2f°，手 %.2f°", error[:, :ARM_DOF].max(), error[:, ARM_DOF:].max())
+
+
+def load_trajectory(
+    episode_path: str | Path, runtime: RealConfig, *, segment: int | None = None, review: bool = False
+) -> Trajectory:
     """读取整段已提交目标，在连接设备前核对操作限位。"""
     if not runtime.hand.enabled:
         raise ValueError("replay requires XHand")
     with RawReader(episode_path) as reader:
+        source = reader.source_metadata()
+        if issue := interruption_reason(source):
+            raise ValueError(f"{reader.path}: {issue}")
         hz = reader.control_hz
         runtime.validate_robot(hand_target_hz=hz)
-        timing = reader.read_timing()
+        timing = reader.read_timing(source_clocks=("arm_ns", "hand_ns") if review else ())
         segments = reader.segments
         if segment is None and len(segments) == 1:
             segment = 0
@@ -65,6 +103,10 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
         start, end = segments[segment]
         targets, submitted = reader.read_actions(timing, start=start, stop=end)
         events = reader.read_action_events(timing)
+        if review:
+            measured = np.column_stack((reader["arm_qpos"][start:end], reader["hand_qpos"][start:end]))
+            if not np.isfinite(measured).all():
+                raise ValueError("nonfinite measured joints in replay segment")
     missing = np.flatnonzero(~submitted)
     if missing.size:
         raise ValueError(f"replay requires a submitted target at row {start + missing[0]}")
@@ -88,6 +130,24 @@ def load_trajectory(episode_path: str | Path, runtime: RealConfig, *, segment: i
         dt_s=sampling_clock_ns(hz) * 1e-9,
         first_row=start + 1,
     )
+    taken = events.arm_taken_ns[start:end]
+    logger.info(
+        "回放预检 %s · %s/%s · 段 %d 行 [%d, %d) · %.2f Hz · 标称首末间隔 %.3f s · 臂目标已取走 %d，未知 %d",
+        source["collection_source"],
+        source["termination_reason"],
+        source["final_termination_reason"],
+        segment,
+        start,
+        end,
+        hz,
+        (end - start - 1) / hz,
+        (taken > 0).sum(),
+        (taken < 0).sum(),
+    )
+    if review:
+        if (taken < 0).any():
+            logger.info("取走未知的 Raw 行 %s，仅能确认目标已提交", _intervals(taken < 0, start))
+        _review_geometry(runtime, targets, measured, start)
     return Trajectory(hz, targets, start)
 
 

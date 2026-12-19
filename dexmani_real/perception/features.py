@@ -1,17 +1,16 @@
 """导出和部署共用的策略特征；FK 实例归调用方独占。"""
 
 from collections.abc import Collection, Mapping
-from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
-from dexmani_real.geometry import robot_model
+from dexmani_real.configs.real import RealConfig
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.robot_model import ARM_DOF
-from dexmani_real.geometry.sampling import template_digest, transform_point_segments, validate_point_segments
+from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 from dexmani_real.paths import ASSET_DIR
 from dexmani_real.perception.pointcloud import scene_metadata
 
@@ -26,6 +25,17 @@ RGBD_FIELDS = {"rgb", "depth", "point_cloud"}
 VISUAL_FIELDS = ("rgb", "depth", "camera_intrinsic", "camera_extrinsic", "point_cloud", "object_pointcloud")
 FEATURE_FIELDS = ("joint_state", *ACTION_FIELDS, "eef_pose", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
 OBSERVATION_FIELDS = set(FEATURE_FIELDS) - {"depth", *ACTION_FIELDS}
+
+
+def image_source(fields: Collection[str]) -> str:
+    """场景云和图像始终同源。仅物体云配图时才沿用跟踪锚点。"""
+    return "hoi_camera_sequence" if "object_pointcloud" in fields and "point_cloud" not in fields else "camera_sequence"
+
+
+def check_rgb_source(source: str | None, expected: str) -> None:
+    """只有明确记录的配图来源才能用于判断错配。"""
+    if source is not None and source != expected:
+        raise ValueError(f"RGB 来源 {source} 与模型所需 {expected} 不符，请按模型输入用 --fields 单独导出")
 
 
 def hand_template_path(num_points: int, directory: Path = HAND_TEMPLATE_DIR) -> Path:
@@ -43,7 +53,7 @@ def load_hand_template(fk: HandFK, num_points: int):
     frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
     if max(frames) >= fk.model.nframes:
         raise ValueError(f"Hand template names a link missing from the FK model: {path}")
-    return points, offsets, frames, template_digest(points, names, offsets)
+    return points, offsets, frames
 
 
 class RobotFeatures:
@@ -51,47 +61,49 @@ class RobotFeatures:
 
     def __init__(self, fields: Collection[str], hand_num_points: int):
         self.fields = fields
+        self.image_source = image_source(fields)
         self.has_actions = any(name in fields for name in ACTION_FIELDS)
         self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in fields}
-        self.hand_fields = tuple(name for name in HAND_FK_FIELDS if name in fields)
+        self.needs_hand_fk = any(name in fields for name in HAND_FK_FIELDS)
         self.fk_inputs: tuple[str, ...] = ("arm_qpos",) if "eef_pose" in fields else ()
-        if self.hand_fields:
+        if self.needs_hand_fk:
             self.fk_inputs = JOINT_INPUTS
         self.joint_inputs = JOINT_INPUTS if "joint_state" in fields else self.fk_inputs
         # action_ee 用已提交目标单独做 FK，不要求测量关节列。
         if self.fk_inputs or "action_ee" in fields:
             self.arm_fk = ArmFK()
-        if self.hand_fields:
+        if self.needs_hand_fk:
             self.hand_fk = HandFK()
             tips = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in fields else ()
             self.tip_count = len(tips)
             self.frame_ids = tips
             if "hand_pointcloud" in fields:
-                self.points, self.offsets, links, self.hand_digest = load_hand_template(self.hand_fk, hand_num_points)
+                self.points, self.offsets, links = load_hand_template(self.hand_fk, hand_num_points)
                 self.frame_ids += links
 
-    def processing_metadata(self, scene, table_plane, *, rgb_shape=None, eef_action: bool = False) -> dict[str, dict]:
-        """训练只保留所选字段的元数据。部署时动作类型由检查点单独给出。"""
+    def processing_metadata(self, runtime: RealConfig, table_plane, *, rgb_shape=None) -> dict[str, dict]:
+        """训练只保留所选字段的处理参数。"""
         metadata: dict[str, dict] = {}
-        fk_fields = ["eef_pose"] if "eef_pose" in self.fields else []
-        fk_fields.extend(self.hand_fields)
-        if eef_action or "action_ee" in self.fields:
-            fk_fields.append("action_ee")
-        if fk_fields:
-            digest = sha256(robot_model.XARM7_XHAND_RIGHT_URDF_PATH.read_bytes()).hexdigest()
-            metadata = {field: {"urdf_sha256": digest} for field in fk_fields}
-        if self.hand_fields:
-            hand_digest = sha256(robot_model.XHAND_RIGHT_URDF_PATH.read_bytes()).hexdigest()
-            for field in self.hand_fields:
-                metadata[field]["hand_urdf_sha256"] = hand_digest
         if rgb_shape is not None:
-            metadata["rgb"] = {"size": list(rgb_shape), "geometry": "pinhole"}
+            metadata["rgb"] = {
+                "size": list(rgb_shape),
+                "geometry": "pinhole",
+                "source": self.image_source,
+                "max_age_s": float(runtime.camera.max_frame_age_s),
+            }
+        if "depth" in self.fields:
+            held = self.image_source == "hoi_camera_sequence"
+            age = runtime.execution.hoi_max_age_s if held else runtime.camera.max_frame_age_s
+            metadata["depth"] = {"source": self.image_source, "max_age_s": float(age)}
+        for name in self.tactile_fields:
+            metadata[name] = {"max_age_s": float(runtime.hand.tactile_max_age_s)}
         if "point_cloud" in self.fields:
-            metadata["point_cloud"] = scene_metadata(scene, table_plane)
+            metadata["point_cloud"] = scene_metadata(runtime.pointcloud, table_plane)
+            metadata["point_cloud"]["max_age_s"] = float(runtime.camera.max_frame_age_s)
         if "hand_pointcloud" in self.fields:
-            metadata["hand_pointcloud"].update(num_points=len(self.points), template_sha256=self.hand_digest)
+            metadata["hand_pointcloud"] = {"num_points": len(self.points)}
         if "object_pointcloud" in self.fields:
-            metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS}
+            metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS, "max_age_s": runtime.execution.hoi_max_age_s}
         return metadata
 
     def actions(self, targets: np.ndarray) -> dict[str, np.ndarray]:
@@ -114,7 +126,7 @@ class RobotFeatures:
             poses = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in self.fields:
                 result["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
-            if self.hand_fields:
+            if self.needs_hand_fk:
                 result.update(self.hand_geometry(poses, joints["hand_qpos"]))
         return result
 

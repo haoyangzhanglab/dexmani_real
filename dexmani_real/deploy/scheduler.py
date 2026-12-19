@@ -113,13 +113,21 @@ class ActionScheduler:
 
     def select(self, now_ns: int, *, source_ns: int) -> ActionDecision:
         """新请求使用本拍来源时间。预取期间旧动作仍沿用原窗口的时限。"""
-        slot, next_ns = self.last_slot, self.next_step_ns
-        if now_ns >= next_ns:
-            return ActionDecision(window_end=self.window_end(now_ns))
-        if not self.active:
+        if not self.active and now_ns < self.next_step_ns:
             request = self._request(now_ns, source_ns)
             return ActionDecision(request=request) if request else ActionDecision(window_end="prediction_expired")
 
+        decision = self.select_ready(now_ns)
+        if decision.selected is None or self.mode == "sync" or self.pending is not None:
+            return decision
+        request = self._request(now_ns, source_ns, decision.selected.action_index)
+        return decision if request is None else decision._replace(request=request)
+
+    def select_ready(self, now_ns: int) -> ActionDecision:
+        """只接纳已有结果、检查窗口和取当前步，等待结束后不能再发起预测。"""
+        slot, next_ns = self.last_slot, self.next_step_ns
+        if now_ns >= next_ns:
+            return ActionDecision(window_end=self.window_end(now_ns))
         end = None if self._adopt(now_ns) else self.window_end(now_ns)
         plan = self.plan
         if end or plan is None:
@@ -128,17 +136,14 @@ class ActionScheduler:
         index = slot - plan.request.slot if self.mode == "async" else plan.cursor
         if index == plan.stop:
             return ActionDecision()  # RTC 已提交完整窗口，只等在途的预测。
-        request = None
         # 目标租期允许等待下一步，提交窗口则不能越过当前拍或本步的时效预算。
         expires = min(plan.deadline_ns, next_ns + self.max_age_ns)
         if self.mode == "sync" and index + 1 == plan.stop:
             # 补段用完首步预算时仍留一拍制动。只影响设备租期，不延长任何预测。
             expires = next_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
-        elif self.mode != "sync" and self.pending is None:
-            request = self._request(now_ns, source_ns, index)
         submit_by = self.targets.limit(min(next_ns, plan.step_by_ns, plan.deadline_ns))
         selected = SelectedAction(plan.actions[index], submit_by, expires, plan.request, index)
-        return ActionDecision(selected, request)
+        return ActionDecision(selected)
 
     def commit(self) -> None:
         """只消费已完整提交的策略动作。Async 下标由时钟决定。"""

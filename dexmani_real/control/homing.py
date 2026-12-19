@@ -34,6 +34,16 @@ class HomePathRejected(ValueError):
     """机械臂 HOME 轨迹检查失败。"""
 
 
+def home_collision_model(environment, margin_m):
+    """回位与离线几何复核使用相同的工位、网格和距离余量。"""
+    path = environment.table_plane_path
+    try:
+        plane = load_table_plane(path) if path is not None else None
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise HomeConfigurationError(f"无法使用桌面标定 {path}（{exc}）") from exc
+    return CollisionModel(static_boxes=environment.static_boxes, table_plane=plane, margin_m=margin_m)
+
+
 def _plan_home(cfg, q, v, hand_q, collision, check):
     """规划回零轨迹，并按位移上限沿同一曲线采样检查碰撞。"""
     from dexmani_real.devices.arm.trajectory import calculate_home_trajectory, validate_extrema
@@ -210,16 +220,7 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
     try:
         check()
         if robot.home_collision_model is None:
-            path = environment.table_plane_path
-            try:
-                table_plane = load_table_plane(path) if path is not None else None
-            except (OSError, KeyError, TypeError, ValueError) as exc:
-                raise HomeConfigurationError(f"无法使用桌面标定 {path}（{exc}）") from exc
-            robot.home_collision_model = CollisionModel(
-                static_boxes=environment.static_boxes,
-                table_plane=table_plane,
-                margin_m=robot.arm_config.homing.collision_margin_m,
-            )
+            robot.home_collision_model = home_collision_model(environment, robot.arm_config.homing.collision_margin_m)
         hand_anchor = home_hand(robot, check) if robot.hand_config.enabled else robot.hand_home_qpos
         _home_arm(robot, robot.home_collision_model, hand_anchor, cancel_epoch, check)
     except BaseException as exc:

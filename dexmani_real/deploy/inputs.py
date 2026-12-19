@@ -10,6 +10,7 @@ from dexmani_real.geometry.camera import CameraSnapshot, camera_features, init_u
 from dexmani_real.perception.features import OBSERVATION_FIELDS, RobotFeatures
 from dexmani_real.runtime.observation import RAW_CAMERA_FIELDS, Observation, camera_issue, source_issue
 from dexmani_real.runtime.streams import SensorChannels
+from dexmani_real.storage.schema import RecordingSource
 
 
 class PolicySample(NamedTuple):
@@ -21,14 +22,15 @@ class PolicySample(NamedTuple):
 
 
 class PolicyInputs:
-    def __init__(self, info, runtime, *, record_raw: bool = False):
+    def __init__(self, info, runtime, *, recording_source: RecordingSource | None = None):
         self.info, self.runtime = info, runtime
         fields = info.observation_fields
         unknown = set(fields) - OBSERVATION_FIELDS
         if unknown:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
         self.features = RobotFeatures(fields, runtime.hand_num_points)
-        self.record_raw = record_raw
+        self.recording_source = recording_source
+        record_raw = recording_source is not None
         self.rgb_fields: tuple[str, ...] = ("rgb",) if "rgb" in fields else ()
         self.cloud_field = next((name for name in ("object_pointcloud", "point_cloud") if name in fields), None)
         self.hoi = self.cloud_field == "object_pointcloud"
@@ -47,14 +49,14 @@ class PolicyInputs:
     def make_channels(self, *, vr: bool) -> SensorChannels:
         """设备启动时再分配共享内存。录制增加的载荷不改变模型输入。"""
         # DAgger 仅录人工接管，用接管拍的实时相机。自主录制才随点云传递整帧 RGB-D。
-        paired_fields = RAW_CAMERA_FIELDS if self.record_raw and not vr else self.rgb_fields
+        paired_fields = RAW_CAMERA_FIELDS if self.recording_source == "policy_rollout" else self.rgb_fields
         return SensorChannels(
             camera=self.camera_config,
             vr=vr,
             hoi=self.hoi,
             depth_enabled=self.depth_enabled,
             pointcloud_num_points=self.scene_cloud.num_points if self.scene_cloud is not None else None,
-            derived_camera_fields=paired_fields if self.cloud_field else (),
+            derived_camera_fields=paired_fields,
         )
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
@@ -67,47 +69,44 @@ class PolicyInputs:
             base_from_color=camera.T_xarm_base_from_color if "camera_extrinsic" in fields else None,
         )
 
-    def read(self, channels, robot, payload: Literal["metadata", "model", "record"]) -> PolicySample:
-        """共享一次关节采样。模型历史不持有深度，写盘队列不持有点云。"""
+    def read(
+        self, channels, robot, payload: Literal["metadata", "model", "control"], *, deadline_ns: int | None = None
+    ) -> PolicySample:
+        """实测关节只读一次。派生帧的配图随模型来源，实时相机另行检查停流。"""
         control_ns = time.monotonic_ns()
-        state = robot.read_state()
-        record = self.record_raw and payload == "record"
+        state = robot.read_state(deadline_ns=deadline_ns)
+        record = payload == "control" and self.recording_source == "policy_rollout"
         visual = payload != "metadata"
         fields = RAW_CAMERA_FIELDS if record else self.rgb_fields if visual else ()
-        camera = rgb = cloud = None
         if self.cloud_field:
-            cloud = channels.read_cloud(fields=(self.cloud_field, *fields) if visual else ())
-            if cloud is not None and (self.rgb_fields or record):
-                # 只拆分引用。模型的 RGB 和录制的 RGB-D 都取生成点云的那一帧。
-                camera = {key: cloud[key] for key in channels.camera_clocks}
-                camera["sequence_id"] = int(cloud["source_camera_sequence"])
-                for name in fields:
-                    camera[name] = cloud.pop(name)
-        elif self.stream_camera:
-            camera = channels.read_camera(fields=fields)
+            cloud = frame = channels.read_cloud(fields=(self.cloud_field, *fields) if visual else ())
+            live = channels.read_camera(fields=()) if self.recording_source else None
+            if frame is not None and fields:
+                # 只有配图或录制时才拆包，避免历史和写盘队列互相留存载荷。
+                cloud = {
+                    "timestamp_ns": frame["timestamp_ns"],
+                    "sequence_id": frame["sequence_id"],
+                    self.cloud_field: frame.pop(self.cloud_field),
+                }
+                if not self.hoi:
+                    cloud["valid"] = frame.pop("valid")
+        else:
+            cloud = None
+            frame = live = channels.read_camera(fields=fields) if self.stream_camera else None
 
         stamp = time.monotonic_ns()
-        issue = None
-        if self.record_raw:
-            if not self.cloud_field or (record and cloud is not None):
-                issue = camera_issue(camera, self.runtime.camera, now_ns=stamp)
-                if self.hoi and issue:
-                    # 跟踪器可能沿用旧结果。丢弃整对，单独确认相机是否停流。
-                    camera = cloud = None
-            if self.cloud_field and (not record or cloud is None):
-                live = channels.read_camera(fields=())
-                stamp = time.monotonic_ns()
-                issue = camera_issue(live, self.runtime.camera, now_ns=stamp)
-        if self.rgb_fields and camera is not None:
-            rgb = {"timestamp_ns": int(camera["rgb_timestamp_ns"]), "sequence_id": camera["sequence_id"]}
+        issue = camera_issue(live, self.runtime.camera, now_ns=stamp) if self.recording_source else None
+        raw = rgb = None
+        if record and frame is not None and not issue:
+            if any(frame.get(key) is None for key in RAW_CAMERA_FIELDS):
+                issue = "recording_camera_payload_missing"
+            else:
+                raw = Observation.from_state(state, control_ns, stamp, camera=frame)
+        if self.rgb_fields and frame is not None and not issue:
+            rgb = {"timestamp_ns": frame["rgb_timestamp_ns"], "sequence_id": frame["sequence_id"]}
             if visual:
-                rgb["rgb"] = camera["rgb"]
+                rgb["rgb"] = frame["rgb"]
         model = Observation.from_state(state, control_ns, stamp, camera=rgb, cloud=cloud)
-        raw = (
-            Observation.from_state(state, control_ns, stamp, camera=camera)
-            if record and camera is not None and not issue
-            else None
-        )
         return PolicySample(model, raw, issue)
 
     def tracking_unavailable(self, channels) -> bool:
@@ -130,10 +129,10 @@ class PolicyInputs:
             stamps[channel] = int(row.hand[f"tactile_{channel}_timestamp_ns"].min())
         if self.rgb_fields:
             assert row.camera is not None
-            stamps["rgb"] = int(row.camera["timestamp_ns"])
+            stamps["rgb"] = row.camera["timestamp_ns"]
         if self.cloud_field:
             assert row.cloud is not None
-            stamps[self.cloud_field] = int(row.cloud["timestamp_ns"])
+            stamps[self.cloud_field] = row.cloud["timestamp_ns"]
         return stamps
 
     def issue(self, row: Observation, *, now_ns: int | None = None) -> str | None:

@@ -1,15 +1,14 @@
 """按 Raw 相机来源跟踪，并在同一连续段内保持或修补短缺口。"""
 
 from collections.abc import Iterable
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.configs.deploy import ExecutionConfig
-from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.configs.validation import positive_number
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.hoi import load_task_template, load_tracking_inputs
+from dexmani_real.perception.hoi import load_hoi_task, tracking_settings
 from dexmani_real.storage.hdf5_reader import RawReader
 from dexmani_real.storage.hoi_annotations import write_hoi
 from dexmani_real.storage.schema import RawDataError
@@ -124,13 +123,12 @@ def annotate_episodes(
     repair_gaps: bool = False,
     hoi_max_age_s: float = ExecutionConfig().hoi_max_age_s,
 ) -> None:
-    positive_seconds("hoi_max_age_s", hoi_max_age_s)
+    hoi_max_age_s = positive_number("hoi_max_age_s", hoi_max_age_s)
     from cordvip_geometry import RGBDFrame, SceneTracker, TrackingConfig
 
-    task = Path(task).expanduser().resolve()
-    template = load_task_template(task)
+    template, mesh_paths, prompts = load_hoi_task(task)
     config = tracking_config or TrackingConfig()
-    settings = asdict(config)
+    settings = tracking_settings(config, prompts)
     expected = {"tracking_config": settings, "hold_max_age_s": hoi_max_age_s, "repair_gaps": repair_gaps}
     tracker = None
 
@@ -149,10 +147,9 @@ def annotate_episodes(
             camera = reader.calibrated_camera
             rows = reader.iter_camera_frames(timing)
             if tracker is None:
-                mesh_paths, prompts = load_tracking_inputs(task, template["object_names"].tolist())
                 from cordvip_geometry.tracking import check_tracking_resources
 
-                check_tracking_resources(PROJECT_DIR, config, prompts)
+                check_tracking_resources(PROJECT_DIR, config)
                 tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
             print(f"标注 {reader.path}")
             frames = (

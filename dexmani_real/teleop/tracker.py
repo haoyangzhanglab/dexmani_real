@@ -44,12 +44,9 @@ class VRMotionTracker:
     def update(self, row, *, after_ns: int | None = None) -> tuple[VRUpdate, HandShape | None]:
         """返回本拍状态和新手形。短暂等包时仍检查单路运动，只有完整配对才推进跟踪时钟。"""
         vr = row.vr
-        source_ns = int(vr["recv_ts_ns"])
+        source_ns = vr["recv_ts_ns"]
         previous = self._pair
-        if (
-            previous is not None
-            and row.control_timestamp_ns - int(previous["recv_ts_ns"]) >= self.config.vr_lifetime_ns
-        ):
+        if previous is not None and row.control_timestamp_ns - previous["recv_ts_ns"] >= self.config.vr_lifetime_ns:
             return "tracking_lost", None
         before_anchor = after_ns is not None and source_ns <= after_ns
         if before_anchor and self._wrist is None:
@@ -69,7 +66,7 @@ class VRMotionTracker:
             return "gap", None
         shape = None
         if self.hand_enabled:
-            skew = int(vr["wrist_recv_ts_ns"]) - int(vr["landmarks_recv_ts_ns"])
+            skew = vr["wrist_recv_ts_ns"] - vr["landmarks_recv_ts_ns"]
             if abs(skew) > self.config.vr_max_pair_skew_s * 1e9:
                 return "gap", None
             if previous is None or vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]:
@@ -78,7 +75,7 @@ class VRMotionTracker:
                 except HandTargetRejected:
                     return "invalid", None
 
-        if previous is None or (after_ns is not None and int(previous["recv_ts_ns"]) <= after_ns):
+        if previous is None or (after_ns is not None and previous["recv_ts_ns"] <= after_ns):
             self._pair = vr
             return "gap", None
         if any(vr[seq] <= previous[seq] or vr[stamp] <= previous[stamp] for seq, stamp in self.fields):
@@ -89,7 +86,7 @@ class VRMotionTracker:
     def _wrist_pose_jumped(self, previous, row) -> bool:
         vr = row.vr
         control_interval_ns = row.control_timestamp_ns - self.wrist_control_ns
-        wrist_interval_ns = int(vr["wrist_recv_ts_ns"]) - int(previous["wrist_recv_ts_ns"])
+        wrist_interval_ns = vr["wrist_recv_ts_ns"] - previous["wrist_recv_ts_ns"]
         # TCP 可成批到包，两次新腕包的控制间隔和接收间隔共用同一单步上限。
         budget_s = min(max(control_interval_ns, wrist_interval_ns), self.max_interval_ns) / 1e9
         displacement_m, rotation_deg = wrist_delta(previous, vr)

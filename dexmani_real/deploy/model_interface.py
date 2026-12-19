@@ -113,7 +113,7 @@ class PolicyWorker:
         """提交前冻结本窗的快照引用。组帧与推理都在模型线程完成。"""
         rows = tuple(history)
 
-        def predict_window() -> tuple[np.ndarray, int, int]:
+        def predict_window() -> tuple[np.ndarray, int]:
             started_ns = time.monotonic_ns()
             observation = inputs.stack_history(rows)
             model = self.model
@@ -124,8 +124,7 @@ class PolicyWorker:
                 delay_steps=request.delay_steps,
                 rtc_guidance_cap=inputs.runtime.execution.rtc_guidance_cap if request.prefix is not None else 0.0,
             )
-            finished_ns = time.monotonic_ns()
-            return actions, finished_ns, finished_ns - started_ns
+            return actions, time.monotonic_ns() - started_ns
 
         self._submit(predict_window, request)
 

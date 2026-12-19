@@ -1,9 +1,10 @@
 """策略部署的执行参数与默认实验预算。"""
 
 from dataclasses import dataclass
+from numbers import Real
 from typing import Literal
 
-from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.configs.validation import positive_number
 
 DEFAULT_NUM_EPISODES = 20
 DEFAULT_MAX_DURATION_S = 60.0
@@ -13,7 +14,7 @@ def resolve_budget(num_episodes: int | None, max_duration_s: float | None) -> tu
     if num_episodes is not None and (type(num_episodes) is not int or num_episodes < 1):
         raise ValueError("num_episodes must be a positive integer or None")
     if max_duration_s is not None:
-        max_duration_s = positive_seconds("max_duration_s", max_duration_s)
+        max_duration_s = positive_number("max_duration_s", max_duration_s)
     return num_episodes, max_duration_s
 
 
@@ -33,6 +34,13 @@ class ExecutionConfig:
     max_prediction_age_s: float = 0.25
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25
+
+    def __post_init__(self) -> None:
+        # 声明值和预检后的生效值都会归档。连续量统一为 Python float，按模式校验仍留在预检。
+        for name in ("control_dt_s", "rtc_guidance_cap", "max_prediction_age_s", "hoi_max_age_s"):
+            value = getattr(self, name)
+            if isinstance(value, Real) and not isinstance(value, bool):
+                object.__setattr__(self, name, float(value))
 
     @property
     def control_hz(self) -> float:

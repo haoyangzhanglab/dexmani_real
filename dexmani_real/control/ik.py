@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from hashlib import sha256
-from importlib.metadata import version
 from math import expm1, isfinite, sqrt
 from typing import TYPE_CHECKING
 
@@ -68,19 +66,12 @@ IK = _IKParameters()
 
 
 def ik_recording_parameters() -> dict:
-    path = robot_model.XARM7_XHAND_RIGHT_URDF_PATH
     return {
         "name": "Pink",
-        "pink_version": pink.__version__,
-        "qpsolvers_version": version("qpsolvers"),
         "qp_solver": QP_SOLVER,
         "redundancy": "fixed_arm_wrist_coordinate",
         **asdict(IK),
-        "urdf": path.name,
-        "urdf_sha256": sha256(path.read_bytes()).hexdigest(),
-        "pinocchio_version": version("pin"),
-        "numpy_version": np.__version__,
-        f"{QP_SOLVER}_version": version(QP_SOLVER),
+        "urdf": robot_model.XARM7_XHAND_RIGHT_URDF_PATH.name,
     }
 
 

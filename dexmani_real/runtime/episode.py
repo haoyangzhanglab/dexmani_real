@@ -7,7 +7,8 @@ from functools import partial
 from typing import Literal
 
 from dexmani_real.runtime.observation import Observation
-from dexmani_real.runtime.record import CollectionSource, EpisodeRecorder
+from dexmani_real.runtime.record import EpisodeRecorder
+from dexmani_real.storage.schema import CollectionSource
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
@@ -127,6 +128,15 @@ class Episode(ABC):
             self.deadline_ns = started_ns + int(session.max_duration_s * 1e9)
         return started_ns
 
+    def control_deadline(self, until_ns: int, *, reserve_hand: bool = False) -> int:
+        """等待受旧目标和本轮时限约束。只有本拍可能发手部指令时才预留收发时间。"""
+        deadline = self.targets.limit(until_ns)
+        if self.deadline_ns is not None:
+            deadline = min(deadline, self.deadline_ns)
+        if reserve_hand and self.runtime.hand.enabled:
+            deadline -= self.runtime.hand.submission_budget_ns
+        return deadline
+
     def duration_expired(self, now_ns: int | None = None) -> bool:
         if self.deadline_ns is None or self.finished:
             return False
@@ -135,12 +145,16 @@ class Episode(ABC):
         self.stop(self.duration_detail, reason="duration_complete")
         return True
 
-    def vr_deadline(self, control_ns: int, vr: dict | None) -> int | None:
+    def vr_expiry_ns(self, control_ns: int, vr: dict | None = None) -> int:
         """跟踪从最早 VR 分量或控制拍起算。制动独立使用控制拍，不依赖 VR 恢复。"""
         config = self.teleoperator.config
         expires_ns = control_ns + int(config.target_max_age_s * 1e9)
         if vr is not None:
-            expires_ns = min(expires_ns, int(vr["recv_ts_ns"]) + config.vr_lifetime_ns)
+            expires_ns = min(expires_ns, vr["recv_ts_ns"] + config.vr_lifetime_ns)
+        return expires_ns
+
+    def vr_deadline(self, control_ns: int, vr: dict | None) -> int | None:
+        expires_ns = self.vr_expiry_ns(control_ns, vr)
         now = time.monotonic_ns()
         submit_by = self.targets.limit(expires_ns)
         if now >= submit_by:

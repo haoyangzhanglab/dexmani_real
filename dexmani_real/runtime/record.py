@@ -8,11 +8,11 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from dexmani_real.storage.episode_manager import EpisodeFiles
 from dexmani_real.storage.hdf5_writer import RawWriter
-from dexmani_real.storage.schema import camera_metadata
+from dexmani_real.storage.schema import CollectionSource, camera_metadata
 from dexmani_real.utils.io import write_json
 
 if TYPE_CHECKING:
@@ -27,7 +27,6 @@ logger = logging.getLogger(__name__)
 RECORDER_START_TIMEOUT_S = 10.0
 RECORDER_STOP_TIMEOUT_S = 60.0
 MAX_PENDING_FRAMES = 16
-CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 
 
 class RecordingCompletion(NamedTuple):

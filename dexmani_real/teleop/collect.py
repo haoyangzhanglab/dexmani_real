@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dexmani_real.configs.calibration_io import load_camera_transforms, load_vr_transform
 from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
-from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.configs.validation import positive_number
 from dexmani_real.control.homing import home_hand
 from dexmani_real.devices.commands import HandOvercurrent, OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
@@ -44,7 +44,7 @@ class TeleopSession(ExperimentSession):
                 raise ValueError("task_name must be one safe directory component")
             if not isinstance(episodes_dir, str) or not episodes_dir.strip():
                 raise ValueError("episodes_dir must be non-empty")
-            max_duration_s = positive_seconds("max_duration_s", max_duration_s)
+            max_duration_s = positive_number("max_duration_s", max_duration_s)
             runtime.camera.validate()
             recording_dir = Path(episodes_dir).expanduser().resolve() / task_name
             if not runtime.hand.enabled:

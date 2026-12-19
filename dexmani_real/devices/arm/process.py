@@ -128,9 +128,12 @@ class ArmProcess:
         if not self.is_connected:
             raise RobotError("arm owner unavailable")
 
-    def snapshot(self):
+    def snapshot(self, *, deadline_ns: int | None = None):
         self._require_connected()
-        return self.io.read_status(timeout_s=self.cfg.feedback_max_age_s)
+        timeout = self.cfg.feedback_max_age_s
+        if deadline_ns is not None:
+            timeout = min(timeout, max(0, deadline_ns - time.monotonic_ns()) / 1e9)
+        return self.io.read_status(timeout_s=timeout)
 
     def submit(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
         self._require_connected()

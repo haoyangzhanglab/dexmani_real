@@ -59,8 +59,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: HTS SDK unavailable or incomplete. Install the SDK linked in README.md. {exc}", file=sys.stderr)
         return 2
     try:
-        forwards = capture_headings(vr_config, source=args.ref, duration_s=args.duration)
-        if forwards is None:
+        samples = capture_headings(vr_config, source=args.ref, duration_s=args.duration)
+        if samples is None:
             print(f"等待有效的 {args.ref} 位姿超时，请检查 HTS 连接和追踪模式。", file=sys.stderr)
             return 1
     except TransportDisconnectedError as exc:
@@ -71,8 +71,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
+        forwards, received_ns = samples
         calibration = estimate_heading(forwards)
-        output_path = save_vr_transform(calibration, args.output)
+        output_path = save_vr_transform(calibration, args.output, source=args.ref, received_ns=received_ns)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

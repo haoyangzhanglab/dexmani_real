@@ -24,16 +24,15 @@ class Observation(RobotState):
         return cls(state.arm, state.hand, camera, vr, cloud, observed_ns, control_ns)
 
 
-def read_vr_observation(channels, robot, *, include_payloads: bool) -> Observation:
+def read_vr_observation(channels, robot, *, include_payloads: bool, deadline_ns: int | None = None) -> Observation:
     """示教和 DAgger 共用同一拍臂手、录制相机和 VR 输入。"""
     control_ns = time.monotonic_ns()
-    state = robot.read_state()
-    camera = vr = None
+    state = robot.read_state(deadline_ns=deadline_ns)
+    camera = None
     if channels.camera is not None:
         camera = channels.read_camera(fields=RAW_CAMERA_FIELDS if include_payloads else ())
-    if (packet := channels.vr.read()) is not None:
-        vr, sequence = packet
-        vr["sequence_id"] = sequence
+    packet = channels.vr.read()
+    vr = packet[0] if packet is not None else None
     return Observation.from_state(state, control_ns, time.monotonic_ns(), camera=camera, vr=vr)
 
 

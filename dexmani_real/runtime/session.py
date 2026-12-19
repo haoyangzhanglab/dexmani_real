@@ -8,6 +8,7 @@ from dataclasses import asdict
 from typing import Any
 
 from dexmani_real.configs.real import RealConfig
+from dexmani_real.configs.validation import config_values
 from dexmani_real.control.homing import HomeConfigurationError, HomePathRejected, home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import FeedbackUnavailable, HandOvercurrent, HomeTimeout, OperationCancelled
@@ -137,7 +138,7 @@ class ExperimentSession(ABC):
                 self.robot.check_health()
         except (Exception, KeyboardInterrupt, SystemExit) as exc:
             motion.stop_signal.set()
-            self.record_failure(errors, "session", exc)
+            self.record_failure(errors, exc)
             if isinstance(exc, SystemExit):
                 raise
         finally:
@@ -164,13 +165,13 @@ class ExperimentSession(ABC):
             parameters["camera_config"] = asdict(runtime.camera)
         if self.teleoperator is not None:
             parameters.update(self.teleoperator.recording_parameters(), vr=asdict(runtime.vr))
-        return parameters
+        return config_values(parameters)
 
-    def record_failure(self, errors, stage: str, exc: BaseException) -> None:
+    def record_failure(self, errors, exc: BaseException) -> None:
         """迟到的异常归入尚未结算的试次，已处理的主异常保留原始归因。"""
         episode = self.episode
         if episode is None:
-            self.motion.record_error(errors, stage, exc)
+            self.motion.record_error(errors, "session", exc)
         else:
             episode.fail("episode_finalize", exc)
 

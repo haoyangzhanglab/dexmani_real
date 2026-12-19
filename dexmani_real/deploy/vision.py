@@ -70,13 +70,13 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
         if request_sequence != active_request:
             active_request = request_sequence
             initialize = True
-            last_sequence = int(command["after_sequence"])
+            last_sequence = command["after_sequence"]
         result = shared.camera.read(minimum_sequence=last_sequence + 1)
         if result is None:
             time.sleep(0.001)
             continue
         data, last_sequence = result
-        if int(data["timestamp_ns"]) <= int(command["after_ns"]):
+        if data["timestamp_ns"] <= command["after_ns"]:
             continue
         # 共享快照只读。跟踪器用 torch.as_tensor 接管 RGB，需要独立可写的数组。
         frame = RGBDFrame.from_camera(camera, {**data, "rgb": data["rgb"].copy()}, source_sequence=last_sequence)

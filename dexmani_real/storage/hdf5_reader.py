@@ -63,6 +63,23 @@ def numeric_metadata_scalar(meta, key):
     return float(value)
 
 
+def _session_results(path: Path) -> dict[str, dict]:
+    """仅采用能够唯一对应到已发布 Raw 目录的轮次结果。"""
+    entries: dict[str, dict] = {}
+    try:
+        for episode in json.loads(path.read_text(encoding="utf-8"))["episodes"]:
+            raw = episode.get("raw")
+            if raw and raw["status"] == "published":
+                name = raw["path"]
+                entries[name] = {} if name in entries else episode
+    except FileNotFoundError:
+        return {}
+    except (KeyError, AttributeError, TypeError, ValueError) as exc:
+        logger.warning("无法核实 %s 中的轮次结果，%s", path, exc)
+        return {}
+    return entries
+
+
 class RawReader:
     def __init__(self, episode_path: str | Path):
         self.path = published_raw_path(Path(episode_path).expanduser())
@@ -73,7 +90,7 @@ class RawReader:
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
             rows = self.data_file["timing/rows"]
             if not isinstance(rows, h5py.Dataset) or rows.ndim != 1 or rows.dtype != schema.TIMING_ROW_DTYPE:
-                raise RawDataError(f"Raw {self.path}: expected 1-D timing/rows of dtype {schema.TIMING_ROW_DTYPE}")
+                raise RawDataError(f"Raw {self.path}: timing/rows 格式不符，需使用包含臂发布和手回包时间的当前格式")
             self.num_frames = len(rows)
             if not self.num_frames:
                 raise RawDataError("episode contains no rows")
@@ -81,19 +98,21 @@ class RawReader:
             self._files = files.pop_all()
 
     @cached_property
+    @schema.raw_input()
     def control_hz(self):
         hz = numeric_metadata_scalar(self.meta, "control_hz")
         sampling_clock_ns(hz)
         return hz
 
     @cached_property
+    @schema.raw_input()
     def task_label(self) -> str:
         name = self.meta["task_label"]
         schema.validate_task_label(name)
         return name
 
-    def source_metadata(self) -> dict:
-        """离线查看与导出共用采集来源、分段和结束记录。"""
+    def source_metadata(self, sessions: dict[Path, dict] | None = None) -> dict:
+        """导出时按会话共享同一份结束记录，单独查看和回放读取当前文件。"""
         source = self.meta.get("collection_source")
         truncated = self.meta.get("recording_truncated_reason")
         if not isinstance(source, str) or not source:
@@ -101,40 +120,35 @@ class RawReader:
         if truncated is not None and not isinstance(truncated, str):
             raise RawDataError("Raw recording_truncated_reason must be a string")
         lengths = [end - start for start, end in self.segments]
-        result = self._rollout_result(lengths) if source != "teleop" else {}
+        result, raw = {}, {}
+        if source != "teleop":
+            path = self.path.parent / "session_result.json"
+            if sessions is None:
+                sessions = {}
+            if path not in sessions:
+                sessions[path] = _session_results(path)
+            result = sessions[path].get(self.path.name, {})
+            raw = result.get("raw", {})
+            if result and (raw.get("row_count") != self.num_frames or raw.get("segment_lengths") != lengths):
+                logger.warning("%s 的轮次结果与 Raw 行数或分段不符", self.path)
+                result, raw = {}, {}
         final = self.termination_reason if source == "teleop" else result.get("termination_reason")
+        errors = result.get("errors", [])
+        if not isinstance(errors, list) or any(not isinstance(item, dict) for item in errors):
+            raise RawDataError(f"{self.path}: malformed rollout errors")
         return {
             "collection_source": source,
             "termination_reason": self.termination_reason,
             "final_termination_reason": final if isinstance(final, str) else None,
-            "recording_truncated_reason": truncated,
+            "termination_details": result.get("termination_details"),
+            "error_stages": [item.get("stage") for item in errors],
+            "recording_truncated_reason": truncated or raw.get("recording_truncated_reason"),
             "segment_lengths": lengths,
-            "has_submission_failure_report": bool(result.get("submission_failures"))
+            "has_submission_failure_report": bool(
+                result.get("submission_failures") or raw.get("submission_failure_path")
+            )
             or submission_failure_path(self.path).is_file(),
         }
-
-    def _rollout_result(self, lengths: list[int]) -> dict:
-        """发布后仍可能收到推理故障。路径须唯一，行数与段边界须对应同一份录制。"""
-        path = self.path.parent / "session_result.json"
-        try:
-            results = json.loads(path.read_text(encoding="utf-8"))["episodes"]
-            matched = []
-            for result in results:
-                raw = result.get("raw")
-                if raw and raw["status"] == "published" and raw["path"] == self.path.name:
-                    matched.append(result)
-        except FileNotFoundError:
-            return {}
-        except (KeyError, AttributeError, TypeError, ValueError) as exc:
-            logger.warning("无法核实 %s 中的轮次结果，%s", path, exc)
-            return {}
-        if len(matched) != 1:
-            return {}
-        raw = matched[0]["raw"]
-        if raw.get("row_count") != self.num_frames or raw.get("segment_lengths") != lengths:
-            logger.warning("%s 的轮次结果与 Raw 行数或分段不符", self.path)
-            return {}
-        return matched[0]
 
     def read_action_events(self, timing: np.ndarray) -> ActionEvents:
         """动作类型以写入事件为准，回执必须与同一行的提交时钟一致。"""
@@ -158,7 +172,8 @@ class RawReader:
         taken = np.full(len(timing), -1, dtype=np.int64)
         path = self.path / "arm_goal_takes.json"
         if path.is_file():
-            takes = json.loads(path.read_text(encoding="utf-8"))
+            with schema.raw_input():
+                takes = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(takes, dict):
                 raise RawDataError(f"invalid goal take records in {path}")
             indices = np.flatnonzero(submitted)
@@ -190,27 +205,38 @@ class RawReader:
         ):
             if bad.any():
                 raise RawDataError(f"{path}: {detail} at row {bad.argmax() + offset}")
-        self.check_source_clocks(rows, source_clocks)
+        for key in source_clocks:
+            if key == "camera_ns":
+                self._check_rgbd(rows)
+                continue
+            stamps = rows[key]
+            invalid = (stamps <= 0) | (stamps > observation)
+            if key.startswith("tactile_"):
+                # 触觉缺指记为 0，下一次有效采样仍不得回退。
+                invalid |= stamps < np.maximum.accumulate(stamps)
+                invalid &= stamps != 0
+            else:
+                invalid[1:] |= stamps[1:] < stamps[:-1]
+            if invalid.any():
+                raise RawDataError(f"{path}: invalid source timestamp: {key} at row {invalid.argmax()}")
         return rows
 
-    def check_source_clocks(
-        self, rows: np.ndarray, source_clocks: Iterable[str], *, keep: np.ndarray | None = None
-    ) -> None:
-        """所有来源仍须有序。未入选的触觉行允许缺指时钟 0，保留行必须五指齐全。"""
-        for key in source_clocks:
-            stamps = rows[key]
-            invalid = (stamps <= 0) | (stamps > rows["observation_ns"]) | (stamps < np.maximum.accumulate(stamps))
-            if keep is not None and key.startswith("tactile_"):
-                invalid &= keep | (stamps != 0)
-            if key == "camera_ns":
-                sequence = rows["camera_sequence"]
-                invalid |= sequence <= 0
-                invalid[1:] |= (sequence[1:] < sequence[:-1]) | (
-                    (sequence[1:] == sequence[:-1]) & (stamps[1:] != stamps[:-1])
-                )
-            if invalid.any():
-                source = "camera sequence or timestamp" if key == "camera_ns" else f"source timestamp: {key}"
-                raise RawDataError(f"{self.path}: invalid {source} at row {invalid.argmax()}")
+    def _check_rgbd(self, rows: np.ndarray) -> None:
+        sequence = rows["camera_sequence"]
+        clocks = self.rgbd_timing[: len(rows)]
+        rgb, depth = clocks["rgb_ns"], clocks["depth_ns"]
+        # 两路单调且匹配较早者，组合时钟也必然单调。
+        bad = (sequence <= 0) | (rows["camera_ns"] <= 0)
+        bad |= (np.minimum(rgb, depth) != rows["camera_ns"]) | (np.maximum(rgb, depth) > rows["observation_ns"])
+        bad[1:] |= (sequence[1:] < sequence[:-1]) | (rgb[1:] < rgb[:-1]) | (depth[1:] < depth[:-1])
+        bad[1:] |= (sequence[1:] == sequence[:-1]) & (clocks[1:] != clocks[:-1])
+        if bad.any():
+            raise RawDataError(f"{self.path}: inconsistent timing/rgbd at row {bad.argmax()}")
+
+    @cached_property
+    def rgbd_timing(self) -> np.ndarray:
+        """相机校验和 RGB-D 选行共用首次接收时刻。"""
+        return self["timing/rgbd"][:]
 
     def read_actions(
         self, timing: np.ndarray, *, start: int = 0, stop: int | None = None
@@ -226,7 +252,7 @@ class RawReader:
 
     @cached_property
     def segment_starts(self) -> np.ndarray:
-        starts = self.data_file["timing/segment_starts"]
+        starts = self.data_file.get("timing/segment_starts")
         if not (
             isinstance(starts, h5py.Dataset)
             and starts.ndim == 1
@@ -262,6 +288,7 @@ class RawReader:
         self.dataset_cache[name] = array
         return array
 
+    @schema.raw_input()
     def _check_column_metadata(self, name: str) -> None:
         # 同一只读文件中，每组列共用的元数据只在首次读取时检查。
         cached = self.dataset_cache.keys()
@@ -287,6 +314,7 @@ class RawReader:
                     raise RawDataError(f"Raw {key}: expected {schema.ACTION_SEMANTICS[key]}, got {actual!r}")
 
     @cached_property
+    @schema.raw_input()
     def image_shape(self) -> tuple[int, int]:
         height = np.asarray(self.meta["camera_color_height"]).item()
         width = np.asarray(self.meta["camera_color_width"]).item()
@@ -295,14 +323,17 @@ class RawReader:
         return height, width
 
     @cached_property
+    @schema.raw_input()
     def camera_matrix(self) -> np.ndarray:
         return parse_camera_matrix(self.meta["camera_color_intrinsics"])
 
     @cached_property
+    @schema.raw_input()
     def camera_extrinsic(self) -> np.ndarray:
         key = "camera_T_xarm_base_from_color"
         return validate_rigid_transform(np.asarray(self.meta[key]).reshape(4, 4), label=key)
 
+    @schema.raw_input()
     def read_camera(self, *, include_depth: bool = True, include_extrinsics: bool = True) -> CameraSnapshot:
         meta = self.meta
         model = meta["camera_color_distortion_model"]
@@ -333,6 +364,8 @@ class RawReader:
     def read_hoi(self, timing: np.ndarray, *, expected_template: dict[str, np.ndarray] | None = None) -> HOIAnnotations:
         """由调用方传入已核对相机时钟的完整 Raw 时间表。"""
         path = self.path / "hoi.h5"
+        if not path.is_file():
+            raise RawDataError(f"missing HOI annotations: {path}")
         annotations = load_hoi(path, timing, self.segment_starts, self.calibrated_camera)
         if expected_template is not None:
             for name, values in annotations.template.items():
@@ -353,8 +386,7 @@ class RawReader:
 
     def iter_camera_frames(self, timing: np.ndarray, *, include_depth: bool = True, needed: np.ndarray | None = None):
         """所有帧都核对 PTS。重复或未用的来源返回 None，跳过颜色转换和深度解压。"""
-        with schema.raw_input():
-            depth = self["depth"] if include_depth else None
+        depth = self["depth"] if include_depth else None
         frames = self._decode_camera_frames(timing, depth, needed)
         self._files.callback(frames.close)
         return frames

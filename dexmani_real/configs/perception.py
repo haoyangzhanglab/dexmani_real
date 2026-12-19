@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_integers
+from dexmani_real.configs.validation import require_integers, require_nonnegative
 
 DEFAULT_HAND_NUM_POINTS = 1024
 HOI_NUM_POINTS = 1024
@@ -21,16 +21,24 @@ class PointCloudConfig:
     # None 仅做半径密度筛选，跳过连通图。
     min_component_points: int | None = 10
 
-    def validate(self) -> np.ndarray:
-        """启用点云时校验一次，返回工作空间的 XYZ 下界和上界。"""
+    def validate(self) -> None:
         require_integers(self, "num_points", minimum=1)
         if self.min_component_points is not None:
             require_integers(self, "min_component_points", minimum=2)
         if type(self.remove_table) is not bool:
             raise TypeError("remove_table must be bool")
-        if self.remove_table and (not np.isfinite(self.table_margin_m) or self.table_margin_m < 0):
-            raise ValueError("table_margin_m must be finite and nonnegative")
+        if self.remove_table:
+            require_nonnegative(self, "table_margin_m")
+        self.workspace_bounds()
+
+    def workspace_bounds(self, *, xy_only: bool = False) -> np.ndarray:
+        """桌面标定只需要 XY，不能用场景云的 Z 边界裁掉桌面。"""
         workspace = np.asarray(self.workspace, dtype=np.float64)
-        if workspace.shape != (6,) or not np.isfinite(workspace).all() or np.any(workspace[:3] >= workspace[3:]):
-            raise ValueError("workspace must contain finite ordered xyz lower/upper bounds")
-        return workspace.reshape(2, 3)
+        if workspace.shape != (6,):
+            raise ValueError("workspace must contain xyz lower and upper bounds")
+        bounds = workspace.reshape(2, 3)
+        if xy_only:
+            bounds = bounds[:, :2]
+        if not np.isfinite(bounds).all() or np.any(bounds[0] >= bounds[1]):
+            raise ValueError("workspace bounds must be finite and ordered")
+        return bounds

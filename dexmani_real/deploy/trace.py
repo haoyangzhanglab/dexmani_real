@@ -1,5 +1,6 @@
 """只在指定输出目录时记录推理与提交。control_ns 对齐同轮 Raw。"""
 
+from dataclasses import asdict
 from pathlib import Path
 
 from dexmani_real.deploy.results import RolloutResult
@@ -14,33 +15,26 @@ class PolicyTrace:
         self.requests: dict[int, dict] = {}
         self.steps: list[dict] = []
 
-    def requested(self, request: PredictionRequest, inputs, rows) -> None:
+    def requested(self, request: PredictionRequest, row, sources: dict[str, int]) -> None:
+        """记录本次预测实际使用的最新一拍，历史窗口不重复展开。"""
         if self.path is None:
             return
-        history = []
-        for row in rows:
-            item = {"control_ns": row.control_timestamp_ns, "source_ns": inputs.source_times(row)}
-            if row.camera is not None:
-                item["rgb_sequence"] = int(row.camera["sequence_id"])
-            if row.cloud is not None:
-                item["cloud_camera_sequence"] = int(row.cloud["source_camera_sequence"])
-            for channel in inputs.features.tactile_fields.values():
-                item[f"{channel}_finger_ns"] = row.hand[f"tactile_{channel}_timestamp_ns"][0].tolist()
-            history.append(item)
-        self.requests[request.slot] = {
+        item = {
             "request_slot": request.slot,
+            "control_ns": row.control_timestamp_ns,
+            "observation_ns": row.observation_timestamp_ns,
             "source_ns": request.source_ns,
+            "sources": sources,
             "handoff_slot": request.handoff_slot,
             "first_by_ns": request.first_by_ns,
-            "deadline_ns": request.deadline_ns,
-            "delay_steps": request.delay_steps,
-            "history": history,
-            "pad_left": inputs.info.n_obs_steps - len(rows),
         }
+        if frame := row.cloud or row.camera:
+            item["camera_sequence"] = frame["sequence_id"]
+        self.requests[request.slot] = item
 
-    def predicted(self, request: PredictionRequest, finished_ns: int, duration_ns: int) -> None:
+    def predicted(self, request: PredictionRequest, inference_ns: int) -> None:
         if item := self.requests.get(request.slot):
-            item.update(finished_ns=finished_ns, inference_ns=duration_ns)
+            item["inference_ns"] = inference_ns
 
     def submitted(
         self, submission: CommandSubmission, slot: int, control_ns: int, selected: SelectedAction | None = None
@@ -61,6 +55,8 @@ class PolicyTrace:
                 "submit_by_ns": submission.submit_by_ns,
             }
         )
+        if len(submission.hand_writes) > 1:
+            self.steps[-1]["hand_writes"] = [asdict(write) for write in submission.hand_writes]
 
     def finish(self, result: RolloutResult, arm_takes: dict[int, int]) -> None:
         if self.path is None or result.discard_requested or not (self.requests or self.steps):

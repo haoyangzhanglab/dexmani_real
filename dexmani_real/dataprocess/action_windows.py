@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from dexmani_real.dataprocess import SUPERVISION_SOURCES
-from dexmani_real.perception.hoi import validate_object_template
+from dexmani_real.deploy.preflight import check_policy_layout
+from dexmani_real.perception.features import ACTION_FIELDS, check_rgb_source, image_source
+from dexmani_real.perception.hoi import check_object_layout
 from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
@@ -31,7 +33,7 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
 
     info = policy.info
     action = policy.config["action_key"]
-    if action not in ("action", "action_ee"):
+    if action not in ACTION_FIELDS:
         raise ValueError(f"No Real action labels for {action!r}")
     past = info.n_obs_steps - 1
     # 只为所有段建索引，不缓存数据、不重新划分留出集。下方只读取指定来源的批次。
@@ -50,6 +52,7 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
     )
     store = dataset.episode_store
     store.validate_task(info.task_name)
+    check_policy_layout(policy, frame_shapes=store.frame_shapes)
     segments = [i for i, source in enumerate(store.episode_ids) if source == source_id]
     if not segments:
         raise ValueError(f"Unknown Raw source: {source_id!r}")
@@ -59,10 +62,14 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
     hw = policy.calibrated_rgb_hw
     if hw is not None and store.frame_shapes["rgb"][:2] != hw:
         raise ValueError(f"Calibrated RGB requires (height, width)={hw}, got {store.frame_shapes['rgb'][:2]}")
+    training = info.data_processing or {}
+    processing = store.attrs.get("data_processing") or {}
+    if "rgb" in info.observation_fields:
+        expected = image_source(info.observation_fields)
+        check_rgb_source(training.get("rgb", {}).get("source"), expected)
+        check_rgb_source(processing.get("rgb", {}).get("source"), expected)
     if "object_pointcloud" in info.observation_fields:
-        expected = (info.data_processing or {}).get("object_pointcloud", {})
-        actual = (store.attrs.get("data_processing") or {}).get("object_pointcloud", {})
-        validate_object_template(expected, actual)
+        check_object_layout(training.get("object_pointcloud", {}), processing.get("object_pointcloud", {}))
     if store.frame_shapes[action] != (info.control_action_dim,):
         raise ValueError(f"{action} requires {info.control_action_dim} values, got {store.frame_shapes[action]}")
     if store.attrs["supervision"] not in SUPERVISION_SOURCES:

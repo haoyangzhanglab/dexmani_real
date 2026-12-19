@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexmani_real.configs.deploy import ExecutionConfig
-from dexmani_real.configs.validation import positive_seconds
+from dexmani_real.configs.perception import HOI_NUM_POINTS
+from dexmani_real.configs.validation import positive_number
 from dexmani_real.deploy.vision import HOITrackingTask
 from dexmani_real.devices.commands import COMMAND_LEASE_NS
+from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE
 from dexmani_real.geometry.pose import EEF_POSE_DIM
-from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF
+from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.hoi import load_hoi_task, template_metadata, validate_object_template
+from dexmani_real.perception.features import TACTILE_CHANNEL_BY_FIELD, check_rgb_source
+from dexmani_real.perception.hoi import check_object_layout, load_hoi_task, tracking_settings
 from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
 
 if TYPE_CHECKING:
@@ -47,7 +51,7 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
         raise ValueError(f"execution.control_dt_s must be finite and at least 1 ns, got {dt!r}")
     if not same_control_period(dt, info.control_dt_s):
         logger.warning("控制周期已覆盖，训练为 %g s，部署为 %g s。动作序列的实际时长会改变。", info.control_dt_s, dt)
-    positive_seconds("execution.max_prediction_age_s", execution.max_prediction_age_s)
+    positive_number("execution.max_prediction_age_s", execution.max_prediction_age_s)
     steps = info.n_action_steps
     if mode == "sync":
         if prefetch is not None:
@@ -62,28 +66,58 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
 
 
-def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
-    """Policy 已确定动作步数和输出形状。这里只核对真机能提供的输入、动作布局与时序。"""
+def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tuple] | None = None) -> None:
+    """部署和开环共用单帧布局。RGB 可缩放，场景和手部点云允许改变点数。"""
+    from dexmani_policy.common.observations import FIXED_OBSERVATION_SHAPES
+
     info = policy.info
     control_dim = {"joint": ARM_DOF + HAND_DOF, "eef": EEF_POSE_DIM + HAND_DOF}.get(info.action_mode)
     if control_dim is None:
-        raise ValueError(f"Real deployment does not support action_mode={info.action_mode!r}; use joint or eef")
+        raise ValueError(f"Real does not support action_mode={info.action_mode!r}; use joint or eef")
     if info.control_action_dim != control_dim:
-        raise ValueError(f"Real {info.action_mode} deployment requires control_action_dim={control_dim}")
+        raise ValueError(f"Real {info.action_mode} requires control_action_dim={control_dim}")
+
+    fixed = {
+        **FIXED_OBSERVATION_SHAPES,
+        "eef_pose": (EEF_POSE_DIM,),
+        "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
+        "object_pointcloud": (HOI_NUM_POINTS, 3),
+        **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
+    }
+    fields = policy.observation_dims
+    for name, expected in fixed.items():
+        if name not in fields:
+            continue
+        declared = tuple(policy.config["shape_meta"][name])
+        if declared != expected:
+            raise ValueError(f"{name}: checkpoint {declared}, Real {expected}")
+        # EpisodeStore 已核对策略库内置的固定字段。
+        if frame_shapes is not None and name not in FIXED_OBSERVATION_SHAPES and frame_shapes[name] != expected:
+            raise ValueError(f"{name}: Zarr {frame_shapes[name]}, Real {expected}")
+    for name, available in (("point_cloud", 6), ("hand_pointcloud", 3)):
+        if name not in fields:
+            continue
+        if frame_shapes is not None:
+            available = min(available, frame_shapes[name][-1])
+        if fields[name] > available:
+            raise ValueError(f"{name}: model requires {fields[name]} channels, got {available}")
+
+
+def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
+    """Policy 已确定动作步数和输出形状。这里只核对真机能提供的输入、动作布局与时序。"""
+    check_policy_layout(policy)
+    info = policy.info
     execution = _resolve_execution(info, runtime.execution)
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
     fields = policy.observation_dims
-    for name, available in (("point_cloud", 6), ("hand_pointcloud", 3), ("object_pointcloud", 3)):
-        if (required := fields.get(name, 0)) > available:
-            raise ValueError(f"{name}: model requires {required} channels, Real supplies {available}")
     hw = policy.calibrated_rgb_hw
     if hw is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
     if "object_pointcloud" in fields:
         if "point_cloud" in fields:
             raise ValueError("HOI 与 point_cloud 不支持混合输入")
-        positive_seconds("hoi_max_age_s", execution.hoi_max_age_s)
+        positive_number("hoi_max_age_s", execution.hoi_max_age_s)
     elif "point_cloud" in fields:
         cloud = (info.data_processing or {}).get("point_cloud")
         if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
@@ -129,14 +163,11 @@ class VisionSetup:
 
 
 def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionSetup:
-    """只加载模型所需的标定与模板，先核对训练点序，再检查跟踪后端。"""
+    """只加载模型所需的标定与模板，先核对物体顺序和点数，再检查跟踪后端。"""
     runtime = inputs.runtime
     plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
     processing = inputs.features.processing_metadata(
-        runtime.pointcloud,
-        plane,
-        rgb_shape=runtime.camera.image_shape if inputs.rgb_fields else None,
-        eef_action=inputs.info.action_mode == "eef",
+        runtime, plane, rgb_shape=runtime.camera.image_shape if inputs.rgb_fields else None
     )
     hoi = None
     if inputs.hoi:
@@ -148,8 +179,8 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
         template, meshes, prompts = load_hoi_task(directory)
         hoi = HOITrackingTask(directory, template, meshes, prompts, runtime.hoi_tracking or TrackingConfig())
         processing["object_pointcloud"].update(
-            **template_metadata(template),
-            tracking_config=asdict(hoi.config),
+            object_names=template["object_names"].tolist(),
+            tracking_config=tracking_settings(hoi.config, prompts),
             hold_max_age_s=runtime.execution.hoi_max_age_s,
             repair_gaps=False,
         )
@@ -157,18 +188,20 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
     if hoi is not None:
         from cordvip_geometry.tracking import check_tracking_resources
 
-        check_tracking_resources(PROJECT_DIR, hoi.config, hoi.prompts)
+        check_tracking_resources(PROJECT_DIR, hoi.config)
     return VisionSetup(plane, hoi, processing)
 
 
 def _check_processing(training: dict, actual: dict) -> None:
-    """物体模板必须一致。其余差异提示字段，完整参数随实验归档。"""
+    """物体顺序、点数和已知的配图来源必须一致。其余差异提示字段。"""
     for name, live in actual.items():
         expected = training.get(name, {})
         if not isinstance(expected, dict):
             raise TypeError(f"invalid data_processing.{name}")
         if name == "object_pointcloud":
-            validate_object_template(expected, live)
+            check_object_layout(expected, live)
+        if name == "rgb":
+            check_rgb_source(expected.get("source"), live["source"])
         changed = [key for key, value in live.items() if value != expected.get(key)]
         if changed:
             detail = "。训练启用了离线回补，现场只使用当前及历史观测" if expected.get("repair_gaps") else ""
