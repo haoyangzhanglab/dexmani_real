@@ -26,7 +26,7 @@ class HOIAnnotations:
 
 
 def _tracking_summary(config: dict) -> dict:
-    """将逐行保持和回补记录汇总为导出和复用所需的设置与计数。"""
+    """提取导出和复用所需的跟踪设置。"""
     if not isinstance(config, dict):
         raise TypeError("HOI tracking_config must be a JSON object")
     settings = config.copy()
@@ -39,9 +39,7 @@ def _tracking_summary(config: dict) -> dict:
     return {
         "tracking_config": settings,
         "hold_max_age_s": positive_number("HOI short_hold.max_age_s", hold["max_age_s"]),
-        "held_rows": len(hold["held_rows"]),
         "repair_gaps": "offline_backtrack" in config,
-        "backfilled_object_poses": sum(map(len, repaired.values())),
     }
 
 

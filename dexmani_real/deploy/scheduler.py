@@ -88,7 +88,13 @@ class ActionScheduler:
 
     def resolve(self, request: PredictionRequest, actions: np.ndarray) -> None:
         """取消后返回的预测不能覆盖新请求。时效以实际交接时刻为准。"""
-        if request is self.pending:
+        if request is not self.pending:
+            return
+        if self.mode == "sync":
+            # 同步没有交接或预取。窗口截止时间仍以请求拍为准。
+            self.plan = ActionChunk(actions, request, request.first_by_ns, self.action_steps, 0)
+            self.pending = None
+        else:
             self._prediction = actions
 
     def _slot_time(self, slot: int) -> int:
@@ -118,7 +124,7 @@ class ActionScheduler:
             return ActionDecision(request=request) if request else ActionDecision(window_end="prediction_expired")
 
         decision = self.select_ready(now_ns)
-        if decision.selected is None or self.mode == "sync" or self.pending is not None:
+        if self.mode == "sync" or self.pending is not None or decision.selected is None:
             return decision
         request = self._request(now_ns, source_ns, decision.selected.action_index)
         return decision if request is None else decision._replace(request=request)
@@ -128,11 +134,16 @@ class ActionScheduler:
         slot, next_ns = self.last_slot, self.next_step_ns
         if now_ns >= next_ns:
             return ActionDecision(window_end=self.window_end(now_ns))
-        end = None if self._adopt(now_ns) else self.window_end(now_ns)
+        if self.mode != "sync":
+            self._adopt(now_ns)
+        end = self.window_end(now_ns)
         plan = self.plan
         if end or plan is None:
             return ActionDecision(window_end=end)
 
+        if self.mode == "sync":
+            # 未提交的拍也消耗窗口时间，最后一个可用槽必须留出交接租期。
+            plan.stop = min(plan.stop, plan.cursor + self._steps_left(plan.deadline_ns, slot))
         index = slot - plan.request.slot if self.mode == "async" else plan.cursor
         if index == plan.stop:
             return ActionDecision()  # RTC 已提交完整窗口，只等在途的预测。
@@ -208,13 +219,13 @@ class ActionScheduler:
         if slot < pending.handoff_slot or self._prediction_expired(now_ns):
             return False
 
-        # Sync 从序列首步开始。Async 扣除经过的拍数，RTC 只扣除已完整提交的前缀。
+        # Async 扣除经过的拍数，RTC 只扣除已完整提交的前缀。
         offset = 0
         if self.mode == "async":
             if plan is not None and slot > pending.handoff_slot:
                 return False
             offset = slot - pending.slot
-        elif self.mode == "rtc" and plan is not None:
+        elif plan is not None:
             if self._rtc_steps_left(plan, slot) > 0:
                 return False
             offset = plan.cursor - pending.request_cursor

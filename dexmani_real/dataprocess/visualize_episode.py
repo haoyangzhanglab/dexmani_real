@@ -7,6 +7,7 @@ from typing import cast
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
+from dexmani_real.devices.hand.feedback import tactile_validity
 from dexmani_real.geometry.camera import CameraSnapshot, init_undistort_maps, pinhole_depth, pinhole_rgb
 from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.perception.features import RobotFeatures
@@ -139,9 +140,13 @@ def show_episode(
     """低维曲线按列发送，图像和点云只保留当前帧。"""
     if max_frames is not None and max_frames <= 0:
         raise ValueError("max_frames must be positive")
+    if not reader.camera_enabled or not reader.hand_enabled:
+        raise ValueError("3D viewer requires RGB-D and XHand. Use --info for reduced recordings.")
     # HOI 与整份 Raw 对齐，预览时仅截取已核对的时间表。
     show_hoi = hoi and (reader.path / "hoi.h5").is_file()
-    timing = reader.read_timing(stop=None if show_hoi else max_frames, source_clocks=("camera_ns",))
+    timing = reader.read_timing(
+        stop=None if show_hoi else max_frames, source_clocks=("camera_ns", "tactile_aggregate_ns")
+    )
     annotations = reader.read_hoi(timing) if show_hoi else None
     timing = timing[:max_frames]
     n = len(timing)
@@ -164,6 +169,10 @@ def show_episode(
     arm, hand = reader["arm_qpos"][:n], reader["hand_qpos"][:n]
     targets, submitted = reader.read_actions(timing)
     contact = reader["hand_contact"][:n]
+    stamps = timing["tactile_aggregate_ns"]
+    contact[
+        ~tactile_validity(stamps, now_ns=timing["observation_ns"][:, None], max_age_s=runtime.hand.tactile_max_age_s)
+    ] = np.nan
 
     import rerun as rr
 
@@ -201,18 +210,24 @@ def show_episode(
 def print_episode_info(reader: RawReader, *, hoi: bool = True) -> None:
     """快速查看数据来源、可用段和标注覆盖，不解码视频。"""
     show_hoi = hoi and (reader.path / "hoi.h5").is_file()
-    timing = reader.read_timing(source_clocks=("arm_ns", "hand_ns", "camera_ns"))
+    clocks = ["arm_ns"]
+    if reader.hand_enabled:
+        clocks.append("hand_ns")
+    if reader.camera_enabled:
+        clocks.append("camera_ns")
+    timing = reader.read_timing(source_clocks=clocks)
     source = reader.source_metadata()
     print(f"{reader.path}  ·  {reader.task_label}  ·  {source['collection_source']}")
-    print(f"{len(timing)} 行，{reader.control_hz:g} Hz，RGB {'已保存' if reader.rgb_path.is_file() else '缺失'}")
-    print(f"文件结束原因 {reader.termination_reason}，最终结果 {source['final_termination_reason'] or '未核实'}")
+    rgb = ("已保存" if reader.rgb_path.is_file() else "缺失") if reader.camera_enabled else "未启用"
+    print(f"{len(timing)} 行，{reader.control_hz:g} Hz，RGB {rgb}")
+    print(f"文件结束原因 {reader.termination_reason}，最终结果 {source['final_termination_reason']}")
     if source["termination_details"] or source["error_stages"]:
         print(f"停止详情 {source['termination_details']}，错误阶段 {source['error_stages']}")
-    print(f"动作统计 {reader.read_action_events(timing).counts()}")
+    reader.read_action_events(timing)
     if reason := source["recording_truncated_reason"]:
         print(f"截断原因 {reason}")
     if source["has_submission_failure_report"]:
-        print("存在提交故障记录，请核对同名的 .submission-failures.json 或 session_result.json")
+        print("存在提交故障记录，请核对 episode.json")
     submitted = timing["action_arm_publish_ns"] > 0
     for index, (start, stop) in enumerate(reader.segments):
         print(f"段 {index}  [{start}, {stop})，完整提交 {submitted[start:stop].sum()}/{stop - start}")

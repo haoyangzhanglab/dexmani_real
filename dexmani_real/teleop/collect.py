@@ -7,8 +7,7 @@ from pathlib import Path
 from dexmani_real.configs.calibration_io import load_camera_transforms, load_vr_transform
 from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
 from dexmani_real.configs.validation import positive_number
-from dexmani_real.control.homing import home_hand
-from dexmani_real.devices.commands import HandOvercurrent, OperationCancelled
+from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import VR_TRANSFORM_PATH
@@ -32,11 +31,13 @@ class TeleopSession(ExperimentSession):
         record: bool,
         episodes_dir: str,
         max_duration_s: float,
+        record_rgbd=True,
         task_name=DEFAULT_TASK_NAME,
         vr_transform_path=VR_TRANSFORM_PATH,
         camera_calibration_path=None,
     ):
         runtime.validate_robot(hand_target_hz=runtime.teleop.control_hz)
+        self.record_rgbd = record and record_rgbd
         recording_dir = None
         if record:
             validate_task_label(task_name)
@@ -45,10 +46,9 @@ class TeleopSession(ExperimentSession):
             if not isinstance(episodes_dir, str) or not episodes_dir.strip():
                 raise ValueError("episodes_dir must be non-empty")
             max_duration_s = positive_number("max_duration_s", max_duration_s)
-            runtime.camera.validate()
+            if self.record_rgbd:
+                runtime.camera.validate()
             recording_dir = Path(episodes_dir).expanduser().resolve() / task_name
-            if not runtime.hand.enabled:
-                raise ValueError("hand-disabled operation cannot record episodes")
         vr_to_robot_rotation = load_vr_transform(vr_transform_path)
         super().__init__(runtime)
         self.audio = AudioFeedback()
@@ -56,21 +56,17 @@ class TeleopSession(ExperimentSession):
         self.max_duration_s = max_duration_s if record else None
         self.extrinsics = (
             load_camera_transforms(camera_calibration_path, serial=runtime.camera.serial, optional=True)
-            if record
+            if self.record_rgbd
             else None
         )
         self.teleoperator = VRTeleoperator(runtime, vr_to_robot_rotation)
 
     def start(self):
-        """连接与回位沿用同一次启动授权。"""
+        """连接后待命，回位需要独立的操作请求。"""
         robot, runtime = self.robot, self.runtime
         motion, cancel_epoch = self.motion, self.startup_epoch
         record = self.recording_dir is not None
-        channels = SensorChannels(camera=runtime.camera if record else None, vr=True)
-
-        def check_home():
-            if robot.operation_cancelled(cancel_epoch, self.poll_operator):
-                raise OperationCancelled("XHand startup HOME cancelled")
+        channels = SensorChannels(camera=runtime.camera if self.record_rgbd else None, vr=True)
 
         def check_startup():
             robot.service_idle()
@@ -81,16 +77,8 @@ class TeleopSession(ExperimentSession):
         self.audio.start()
         self.keyboard.start()
         robot.connect(tactile_channels=TACTILE_CHANNELS if record else (), record_goals=record)
-        if runtime.hand.enabled:
-            motion.stop_signal.set()
-            logger.info("XHand 启动回位。")
-            try:
-                home_hand(robot, check_home)
-            except HandOvercurrent:
-                logger.warning("启动回位已取消，XHand 过流保护中。")
-        # 相机和 VR 初始化期间保持停止，不撤销操作者的启动意图。
         robot.stop(mode="standby")
-        if record:
+        if self.record_rgbd:
             self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
         sensors.start("vr", run_vr, runtime.vr, hand_enabled=runtime.hand.enabled)
         if record:

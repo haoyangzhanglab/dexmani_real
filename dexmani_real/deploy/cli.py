@@ -27,7 +27,7 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
     description = (
         "按 V 请求人工接管，只录制人工干预段。"
         if dagger
-        else "评估策略，默认只输出到终端。用 --output 保存结果或 --record-raw 录制轨迹。"
+        else "评估策略，默认保存运行配置和逐轮结果。用 --trace 记录预测与提交，--record-raw 录制轨迹。"
     )
     parser = argparse.ArgumentParser(description=description)
     add = parser.add_argument
@@ -47,7 +47,14 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
     inspect.add_argument("--check", action="store_true", help="加载策略并检查部署配置，不连接设备或执行动作")
 
     add_data = parser.add_argument_group("数据与标定").add_argument
-    add_data("--output", dest="output_root", type=Path, metavar="DIR", help="输出目录，录制默认 ./rollouts")
+    add_data(
+        "--record-rgbd",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Raw 是否录制 RGB-D，模型需要的视觉输入不变",
+    )
+    add_data("--trace", action="store_true", help="记录预测序列、实际提交的动作下标和时间")
+    add_data("--output", dest="output_root", type=Path, metavar="DIR", help="输出目录，默认 ./rollouts")
     add_data("--camera-calibration", dest="camera_calibration_path", type=Path, metavar="JSON", help="相机外参")
     add_data("--task-dir", type=Path, metavar="DIR", help="HOI 策略所需的任务资产目录")
     if dagger:

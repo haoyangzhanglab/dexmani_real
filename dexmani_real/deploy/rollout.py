@@ -6,7 +6,7 @@ from collections import deque
 from typing import Literal, cast
 
 from dexmani_real.control.ik import IKReference, IKReferenceError
-from dexmani_real.deploy.actions import ActionRejected, decode_action
+from dexmani_real.deploy.actions import ActionRejected, correct_model_step, decode_action
 from dexmani_real.deploy.dagger import VRIntervention, VRPause
 from dexmani_real.deploy.results import RolloutResult, utc_now
 from dexmani_real.deploy.scheduler import ActionScheduler, SelectedAction, WindowEnd
@@ -48,7 +48,7 @@ class PolicyRollout(Episode):
         super().__init__(session, epoch)
         self.channels = session.sensors.channels if session.sensors is not None else None
         self.model, self.inputs = session.model, session.inputs
-        self.result = RolloutResult(index, submission_failures=self.submission_failures)
+        self.result = RolloutResult(index)
         info = self.inputs.info
         self.scheduler = ActionScheduler(
             self.runtime.execution,
@@ -58,7 +58,7 @@ class PolicyRollout(Episode):
         )
         # 设备快照有独立的只读载荷，历史窗口只持有引用，组帧交给模型线程。
         self.history: deque[obs.Observation] = deque(maxlen=info.n_obs_steps)
-        self.trace = PolicyTrace(session.output_dir, index)
+        self.trace = PolicyTrace(session.output_dir if session.trace_enabled else None, index)
         self.intervention = None
         if self.teleoperator is not None:
             self.intervention = VRIntervention(self.robot, self.teleoperator, self.channels)
@@ -149,7 +149,6 @@ class PolicyRollout(Episode):
         skipped = self.scheduler.advance(time.monotonic_ns())
         if skipped:
             self.history.clear()
-            self.result.skipped_slots += skipped
             self.mark_gap()
         try:
             if self.phase in HUMAN_PHASES:
@@ -215,7 +214,12 @@ class PolicyRollout(Episode):
             return
         if sample.raw is not None and not self.record_frame(sample.raw, submission):
             return
-        if submission is None or self.duration_expired():
+        if self.duration_expired():
+            return
+        if submission is None:
+            # 末槽没能提交时，趁上一目标仍有效请求保持，不能等到下一拍才发现租期已过。
+            if self.phase == "RUNNING" and self.targets.expired(self.scheduler.next_step_ns):
+                self._finish_expired_window("prediction_expired")
             return
         if step is not None:
             self.ik_reference = step.commit(submission)
@@ -227,13 +231,11 @@ class PolicyRollout(Episode):
         if self.duration_expired():
             return None
         scheduler = self.scheduler
-        sources = self.inputs.source_times(row)
-        decision = scheduler.select(
-            time.monotonic_ns(), source_ns=min(sources.values(), default=row.observation_timestamp_ns)
-        )
+        source_ns = self.inputs.source_time(row)
+        decision = scheduler.select(time.monotonic_ns(), source_ns=source_ns)
         if request := decision.request:
             self.model.predict(self.inputs, self.history, request)
-            self.trace.requested(request, row, sources)
+            self.trace.requested(request, row)
         # 拍内等待可能转交控制权。只接纳仍属当前请求的结果。
         pending = scheduler.pending
         if (
@@ -241,7 +243,8 @@ class PolicyRollout(Episode):
             and decision.window_end is None
             and pending is not None
             and self.collect_model_task(self._service_sync_wait)
-            and scheduler.pending is pending
+            and scheduler.plan is not None
+            and scheduler.plan.request is pending
         ):
             decision = scheduler.select_ready(time.monotonic_ns())
         if decision.window_end is not None:
@@ -254,7 +257,6 @@ class PolicyRollout(Episode):
             selected = selected._replace(submit_by_ns=self.deadline_ns)
         # 本拍已无联合提交余量时跳过解码和 IK。
         if not self.robot.hand_submission_fits(selected.submit_by_ns):
-            self.result.insufficient_budget_slots += 1
             return None
         return selected
 
@@ -292,11 +294,30 @@ class PolicyRollout(Episode):
             self._finish_expired_window(end)
             return None
         if max(now, due) >= latest:
-            self.result.insufficient_budget_slots += 1
             return None
         try:
+            if self.targets.last is None or self.targets.last.command.hand_qpos is None:
+                if initial is None:
+                    initial = self.robot.read_state(deadline_ns=latest)
+                initial.require_feedback(self.runtime.arm, self.runtime.hand)
+                assert initial.hand is not None
+                command = correct_model_step(
+                    command.arm_qpos,
+                    command.hand_qpos,
+                    self.robot,
+                    initial.arm["qpos"][0],
+                    initial.hand["qpos"][0],
+                    joint=self.session.solver is None,
+                )
+                if (
+                    self._control_changed()
+                    or self.duration_expired()
+                    or not self._model_input_valid(row, before_submission=True)
+                ):
+                    return None
             submission = self.submit_target(
                 command,
+                source="policy",
                 stream_from=row,
                 arm_expires_ns=min(now + COMMAND_LEASE_NS, selected.arm_expires_ns),
                 submit_by_ns=submit_by,
@@ -306,14 +327,11 @@ class PolicyRollout(Episode):
             self._begin_hold()
             return None
         if submission is None:
-            self.result.insufficient_budget_slots += 1
             return None
-        self.scheduler.commit()
-        self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns, selected)
-        if self.phase == "RETURNING":
-            self.result.policy_returns += 1
-        self.phase = "RUNNING"
         self.result.policy_submissions += 1
+        self.scheduler.commit()
+        self.phase = "RUNNING"
+        self.trace.submitted(submission, self.scheduler.last_slot, row, selected)
         return submission
 
     def collect_model_task(self, service=None) -> bool:
@@ -333,7 +351,7 @@ class PolicyRollout(Episode):
         if request is not None and result is not None:
             actions, inference_ns = result
             self.scheduler.resolve(request, actions)
-            self.trace.predicted(request, inference_ns)
+            self.trace.predicted(request, inference_ns, actions)
         return self.model.idle and not self.finished
 
     def _finish_expired_window(self, end: WindowEnd) -> None:
@@ -344,12 +362,8 @@ class PolicyRollout(Episode):
         if self.targets.expired(now):
             self.stop("target_expired")
             return
-        if end == "prediction_expired":
-            self.result.prediction_expirations += 1
-        elif self.scheduler.adopt_at_time(now):
+        if end == "handoff_missed" and self.scheduler.adopt_at_time(now):
             return
-        else:
-            self.result.handoff_misses += 1
         self._begin_hold()
 
     def _pause_if_interrupted(self, *, check_tracking: bool = True) -> bool:
@@ -420,8 +434,6 @@ class PolicyRollout(Episode):
         if self.motion.stop_signal.is_set() or self.duration_expired():
             return
         if self.phase not in HUMAN_PHASES or self.phase == "EXPERT_PAUSED":
-            if self.phase != "EXPERT_PAUSED":
-                self.result.takeover_requests += 1
             self.tactile_wait_until_ns = None
             self.intervention.begin()
             self._begin_hold("TAKEOVER_PENDING")
@@ -440,7 +452,9 @@ class PolicyRollout(Episode):
 
     def _expert_sample_valid(self, row) -> bool:
         row.require_feedback(self.runtime.arm, self.runtime.hand)
-        if issue := obs.camera_issue(row.camera, self.runtime.camera, now_ns=time.monotonic_ns()):
+        if self.inputs.record_rgbd and (
+            issue := obs.camera_issue(row.camera, self.runtime.camera, now_ns=time.monotonic_ns())
+        ):
             self._truncate_recording(issue)
             return False
         return True
@@ -474,7 +488,9 @@ class PolicyRollout(Episode):
         if not vr.tracking.started and (not sampling or self.robot.arm_hold_pending):
             return
         deadline = self.control_deadline(next_step, reserve_hand=sampling)
-        row = obs.read_vr_observation(self.channels, self.robot, include_payloads=sampling, deadline_ns=deadline)
+        row = obs.read_vr_observation(
+            self.channels, self.robot, include_payloads=sampling and self.inputs.record_rgbd, deadline_ns=deadline
+        )
         if not self._expert_sample_valid(row):
             return
         if not active and sampling:
@@ -503,10 +519,11 @@ class PolicyRollout(Episode):
             return
 
         target, initial = decision
-        assert target.command is not None
         try:
+            assert target.command is not None
             submission = self.submit_target(
                 target.command,
+                source="expert",
                 stream_from=row,
                 arm_expires_ns=expires,
                 submit_by_ns=self.deadline_ns,
@@ -516,15 +533,14 @@ class PolicyRollout(Episode):
             self._begin_hold("TAKEOVER_PENDING")
             return
         if submission is None:
-            self.result.insufficient_budget_slots += 1
             if not self.wait_vr(row, continuous=False) and not self._expert_expired():
                 self._begin_hold("TAKEOVER_PENDING")
             return
-        self.trace.submitted(submission, self.scheduler.last_slot, row.control_timestamp_ns)
         self.result.expert_submissions += 1
-        if self.commit_teleop_action(row, submission, target) and not active:
+        self.trace.submitted(submission, self.scheduler.last_slot, row)
+        self.commit_vr_action(row, submission, target)
+        if not self.finished and not active:
             self.phase = "EXPERT"
-            self.result.expert_entries += 1
             logger.info("人工控制已接管。")
 
     def _control_changed(self) -> bool:
@@ -615,7 +631,7 @@ class PolicyRollout(Episode):
         else:
             self.reason = reason
             self.result.duration_s = (ended_ns - started_ns) / 1e9
-        self.result.termination_details = detail
+        self.termination_details = detail
         self._clear_policy_context()
         if self.inputs.hoi:
             assert self.channels is not None
@@ -630,9 +646,12 @@ class PolicyRollout(Episode):
     def report(self) -> None:
         """写盘和在途推理都收尾后，补齐已登记的试次结果。"""
         self.result.termination_reason = self.reason
+        self.result.termination_details = self.termination_details
         self.result.discard_requested = self.save_recording is False
         if self.recorder is not None:
             self.result.raw = self.recorder.result()
+        self.result.record_failures(self.submission_failures)
         self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
-        self.trace.finish(self.result, self.robot.arm_goal_takes)
+        if not self.result.discard_requested:
+            self.result.trace_path = self.trace.finish(self.robot.arm_goal_takes)
         self.result.log()

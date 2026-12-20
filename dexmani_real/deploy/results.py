@@ -40,31 +40,36 @@ class RolloutResult:
     raw: dict | None = None
     tactile_calibration: dict[str, bool | None] | None = None
     submission_failures: list[dict] = field(default_factory=list)
-    skipped_slots: int = 0
-    handoff_misses: int = 0
-    prediction_expirations: int = 0
-    insufficient_budget_slots: int = 0
     policy_submissions: int = 0
-    takeover_requests: int = 0
-    expert_entries: int = 0
     expert_submissions: int = 0
-    policy_returns: int = 0
+    success: bool | None = None
+    assisted: bool | None = False
     trace_path: str | None = None
     discard_requested: bool = False
 
+    def record_failures(self, failures):
+        """人工目标已发布即算辅助。无法判断是否发布时，留待人工复核。"""
+        self.assisted = self.expert_submissions > 0
+        archived = self.raw and (self.raw.get("path") or self.raw.get("submission_failure_path"))
+        for event in failures:
+            if event["source"] == "expert" and not self.assisted:
+                if event["arm_published_ns"] is not None:
+                    self.assisted = True
+                elif event["outcome"] == "submission_unknown":
+                    self.assisted = None
+        self.submission_failures = (
+            [{k: event[k] for k in ("source", "outcome")} for event in failures] if archived else failures
+        )
+
     def log(self) -> None:
         logger.info(
-            "第 %03d 轮 %s（%s），%.1f s，策略 %d 步，人工 %d 步，跳拍 %d，错过交接 %d，预测过期 %d，余量不足 %d",
+            "第 %03d 轮 %s（%s），%.1f s，策略 %d 步，人工 %d 步",
             self.index,
             self.termination_reason,
             self.termination_details,
             self.duration_s,
             self.policy_submissions,
             self.expert_submissions,
-            self.skipped_slots,
-            self.handoff_misses,
-            self.prediction_expirations,
-            self.insufficient_budget_slots,
         )
 
 

@@ -165,10 +165,6 @@ class XHandFeedback:
         frame["timestamp_ns"] = state.timestamp_ns
 
 
-def tactile_validity(frame, channel, *, max_age_s, now_ns):
-    """返回当前时刻的五指有效性，完整模态要求五指均有效。"""
-    if frame is None:
-        return np.zeros(FINGER_COUNT, dtype=bool)
-    stamps = frame[f"tactile_{channel}_timestamp_ns"][0]
-    oldest_ns = max(0, now_ns - int(max_age_s * 1e9))
-    return (stamps > oldest_ns) & (stamps <= now_ns)
+def tactile_validity(stamps, *, max_age_s, now_ns):
+    """按指判断单帧或整段的采样时效。0 表示尚未采样。"""
+    return (stamps > 0) & (stamps <= now_ns) & (stamps > now_ns - int(max_age_s * 1e9))

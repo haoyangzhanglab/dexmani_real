@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add = parser.add_argument
-    add("episode", type=Path, help="含 data.h5 与 rgb.mp4 的 Raw 目录")
+    add("episode", type=Path, help="含 data.h5 和 episode.json 的 Raw 目录，未录制 RGB-D 时使用 --info")
     add("--max-frames", type=int, help="最多显示的帧数")
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
     add("--info", action="store_true", help="只打印来源、连续段、提交与标注覆盖，不启动 Rerun")

@@ -24,6 +24,17 @@ def _correct_roundoff(values, lower, upper, tolerance):
     return np.where(near, np.clip(values, lower, upper), values)
 
 
+def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
+    """连续限速时前次修正会传递。仅吸收各设备量程内的 float32 舍入误差。"""
+    limits = robot.target_speeds * (robot.targets.period_ns * 1e-9)
+    if joint:
+        step = limits[:ARM_DOF]
+        arm = _correct_roundoff(arm, previous_arm - step, previous_arm + step, MODEL_ARM_ROUNDOFF_RAD)
+    step = limits[ARM_DOF:]
+    hand = _correct_roundoff(hand, previous_hand - step, previous_hand + step, MODEL_HAND_ROUNDOFF_RAD)
+    return RobotCommand(arm, hand)
+
+
 def decode_action(
     action: np.ndarray, robot, *, solver: IKSolver | None, measured: np.ndarray, reference: IKReference | None
 ) -> tuple[RobotCommand, IKStep | None]:
@@ -47,4 +58,9 @@ def decode_action(
         arm = result.qpos
 
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
+    last = robot.targets.last
+    if last is not None and last.command.hand_qpos is not None:
+        return correct_model_step(
+            arm, hand, robot, last.command.arm_qpos, last.command.hand_qpos, joint=solver is None
+        ), step
     return RobotCommand(arm, hand), step

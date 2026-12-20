@@ -9,6 +9,7 @@ from dexmani_real.configs.validation import positive_number, require_integers, r
 from dexmani_real.geometry import robot_model
 
 MAX_COMMAND_HZ = 83
+MAX_CRC_RETRIES = 1
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
 
@@ -54,7 +55,7 @@ class HandConfig:
     tactile_contact_limits: tuple[float, float] | list[float] = (40.0, 40.0)
     tactile_residual_limits: tuple[float, float] | list[float] = (5.0, 5.0)
     # 仅用于位置写入和保持时的主动查询。后台采样按原周期继续。
-    crc_retries: int = 1
+    crc_retries: int = MAX_CRC_RETRIES
     home_tolerance_deg: float = 5.0
 
     def __post_init__(self) -> None:
@@ -109,8 +110,8 @@ class HandConfig:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s:
             raise ValueError("hand.submission_budget_s must be at least 1 ns and below feedback_max_age_s")
-        if type(self.crc_retries) is not int or self.crc_retries not in (0, 1):
-            raise ValueError("hand crc_retries must be 0 or 1")
+        if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= MAX_CRC_RETRIES:
+            raise ValueError(f"hand crc_retries must be in [0, {MAX_CRC_RETRIES}]")
         require_positive(
             self, "max_joint_speed_rad_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg"
         )

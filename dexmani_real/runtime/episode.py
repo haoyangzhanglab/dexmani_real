@@ -3,7 +3,6 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from functools import partial
 from typing import Literal
 
 from dexmani_real.runtime.observation import Observation
@@ -31,8 +30,8 @@ class Episode(ABC):
         self.save_recording: bool | None = None
         self.errors: list[tuple[str, BaseException]] = []
         self.submission_failures: list[dict] = []
-        self.submit_target = partial(self.robot.send_action, on_failure=self.submission_failures.append)
         self.reason: str | None = None
+        self.termination_details: str | None = None
         self.deadline_ns: int | None = None
         self.targets = self.robot.targets
 
@@ -99,18 +98,23 @@ class Episode(ABC):
         session = self.session
         if session.recording_dir is not None:
             # 先交给本轮持有，启动被中断时仍能收尾。
-            self.recorder = EpisodeRecorder(
-                session.recording_dir, control_hz=control_hz, tactile_max_age_s=self.runtime.hand.tactile_max_age_s
-            )
+            self.recorder = EpisodeRecorder(session.recording_dir, control_hz=control_hz)
             self.recorder.start(
                 task_label=task,
                 collection_source=self.collection_source,
                 episode_index=index,
-                camera_snapshot=session.camera_snapshot,
+                camera_snapshot=session.camera_snapshot if session.record_rgbd else None,
+                hand_enabled=self.runtime.hand.enabled,
                 effective_parameters={
                     **session.effective_parameters,
-                    "tactile_reset": self.robot.hand.tactile_reset_metadata,
-                    "tactile_calibration": self.robot.hand.tactile_calibration_metadata,
+                    **(
+                        {
+                            "tactile_reset": self.robot.hand.tactile_reset_metadata,
+                            "tactile_calibration": self.robot.hand.tactile_calibration_metadata,
+                        }
+                        if self.robot.hand is not None
+                        else {}
+                    ),
                 },
             )
             if self.wait_for_observation(after_ns=time.monotonic_ns()) is None:
@@ -191,6 +195,13 @@ class Episode(ABC):
         if self.recorder is not None:
             self.recorder.check_accepting()
 
+    def submit_target(self, command, *, source="teleop", **kwargs):
+        def failed(event):
+            event["source"] = "hold" if event["arm_hold"] else source
+            self.submission_failures.append(event)
+
+        return self.robot.send_action(command, on_failure=failed, **kwargs)
+
     def mark_gap(self) -> None:
         """重复标记只会使下一次完整提交另起一段。"""
         if self.recorder is not None:
@@ -205,12 +216,10 @@ class Episode(ABC):
             return False
         return True
 
-    def commit_teleop_action(self, row, submission, target) -> bool:
-        """示教和接管都先保存提交事实，再更新映射。"""
-        if not self.record_frame(row, submission, resend=target.command is None, hand_mapping=target.anchor_mode):
-            return False
-        self.teleoperator.commit(submission, target)
-        return True
+    def commit_vr_action(self, row, submission, target):
+        """只用完整提交更新录制和遥操作参考。普通示教拒解时可重发上一目标。"""
+        if self.record_frame(row, submission, resend=target.command is None, hand_mapping=target.anchor_mode):
+            self.teleoperator.commit(submission, target)
 
     def service_between_episodes(self) -> bool:
         """写盘和在途推理共用段间服务。退出或急停时先关设备。"""
@@ -241,6 +250,8 @@ class Episode(ABC):
             save=save,
             reason=self.reason,
             submission_failures=self.submission_failures,
+            error_stages=[stage for stage, _ in self.errors],
+            details=self.termination_details,
             arm_goal_takes=self.robot.arm_goal_takes,
             service=None if closing else self.service_between_episodes,
         )

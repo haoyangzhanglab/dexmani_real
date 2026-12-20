@@ -70,7 +70,7 @@ def _training_fields(block, features, rows):
     return output
 
 
-def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows):
+def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows, *, strict):
     """按视频顺序只转换一次。回补后可能再次用到旧锚点，最后一次引用时释放。"""
     maps = init_undistort_maps(camera.color) if "rgb" in fields or "depth" in fields else None
     last_use = np.full(len(keep), -1, dtype=np.intp)
@@ -84,7 +84,7 @@ def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows):
         depth = reader["depth"]
         frames = ({"depth": depth[i]} if read else None for i, read in enumerate(needed))
 
-    pending = {}
+    pending: dict[int, dict] = {}
     for i, frame in enumerate(frames):
         # 即使过滤了当前控制行也要核对 PTS，它还可能是后续行的配图。
         if frame is not None:
@@ -95,19 +95,24 @@ def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows):
                 image["depth"] = pinhole_depth(frame["depth"], maps)
             if processor is not None:
                 points = processor.process(frame["depth"], frame["rgb"])
-                if not len(points):
+                if len(points):
+                    image["point_cloud"] = points
+                elif strict:
                     raise RawDataError(f"point_cloud unavailable at row {i}")
-                image["point_cloud"] = points
+                else:
+                    image.clear()
             pending[i] = image
-        if keep[i]:
-            src = image_rows[i]
-            yield pending.pop(src) if i == last_use[src] else pending[src]
-        else:
+        if not keep[i]:
             yield None
+            continue
+        src = image_rows[i]
+        yield pending.pop(src) if i == last_use[src] else pending[src]
 
 
-def feature_batches(reader, timing, sources, camera, features, pointcloud, table_plane, *, keep, hoi, image_rows):
-    """逐块产出策略特征。相机输出缓冲仅在下一次迭代前有效。"""
+def feature_batches(
+    reader, timing, sources, camera, features, pointcloud, table_plane, *, keep, hoi, image_rows, strict=False
+):
+    """逐块返回实际写入的 Raw 行号与特征。相机缓冲在下一次迭代前有效。"""
     fields = features.fields
     processor = None
     specs: dict[str, np.dtype] = {}
@@ -128,17 +133,20 @@ def feature_batches(reader, timing, sources, camera, features, pointcloud, table
     batch_size = min(len(timing), MAX_BATCH_FRAMES, max(1, PROCESSING_BYTES // row_bytes))
     starts = range(0, len(timing), batch_size)
     # 视频仍按 Raw 行顺序解码，输出缓冲只需容纳一批中最多的入选行。
-    capacity = np.add.reduceat(keep, starts).max() if specs else 0
-    video = {name: np.empty(capacity, dtype=spec) for name, spec in specs.items()}
-    images = _camera_rows(reader, timing, keep, camera, fields, processor, image_rows)
+    video = {name: np.empty(batch_size, dtype=spec) for name, spec in specs.items()}
+    images = _camera_rows(reader, timing, keep, camera, fields, processor, image_rows, strict=strict)
     for start in starts:
         end = min(len(timing), start + batch_size)
-        if video:
-            batch = islice(images, end - start)
-            for i, image in enumerate(filter(None, batch)):
-                for name, buffer in video.items():
-                    buffer[i] = image[name]
         selected = keep[start:end]
+        if video:
+            selected = np.zeros(end - start, dtype=bool)
+            count = 0
+            for i, image in enumerate(islice(images, end - start)):
+                if image:
+                    selected[i] = True
+                    for name, buffer in video.items():
+                        buffer[count] = image[name]
+                    count += 1
         rows = start + np.flatnonzero(selected)
         if not len(rows):
             continue
@@ -148,4 +156,4 @@ def feature_batches(reader, timing, sources, camera, features, pointcloud, table
         block.update({name: buffer[: len(rows)] for name, buffer in video.items()})
         if hoi is not None:
             block["object_pointcloud"] = transform_task_points(hoi.template, hoi.poses[rows], reader.camera_extrinsic)
-        yield len(rows), _training_fields(block, features, rows)
+        yield rows, _training_fields(block, features, rows)

@@ -1,18 +1,15 @@
-"""Raw 目录的占用、发布、丢弃与发现。故障报告独立于示教保存。"""
+"""Raw 目录的占用、发布、丢弃与发现。未发布的故障记录独立占用段名。"""
 
-import logging
 import os
 import shutil
 import time
-from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 from dexmani_real.storage.schema import RawDataError
-from dexmani_real.utils.io import publish, write_json
+from dexmani_real.utils.io import publish
 
-logger = logging.getLogger(__name__)
 STAGING_PREFIX = ".tmp_"
 
 
@@ -48,8 +45,6 @@ class EpisodeFiles:
 
     staging: Path | None = None
     published: Path | None = None
-    failure_report: Path | None = None
-    report_error: Exception | None = None
 
     def reserve(self, directory: Path, index: int | None) -> Path:
         """以暂存目录占用段名。自动命名允许加后缀，指定编号必须原样使用。"""
@@ -78,19 +73,6 @@ class EpisodeFiles:
     def destination(self) -> Path:
         assert self.staging is not None
         return self.staging.with_name(self.staging.name.removeprefix(STAGING_PREFIX))
-
-    def persist_failures(self, source: str | None, events: Sequence[dict]) -> None:
-        if not events or self.failure_report or self.report_error:
-            return
-        episode = self.destination
-        path = submission_failure_path(episode)
-        try:
-            self.failure_report = write_json(
-                {"episode": episode.name, "collection_source": source, "events": events}, path, overwrite=False
-            )
-        except Exception as exc:  # noqa: BLE001 — 交给本轮收尾，仍需等写盘线程关闭。
-            self.report_error = exc
-            logger.error("未能保存提交故障到 %s，事件 %s", path, events)
 
     def dispose(self, *, save: bool) -> None:
         """只处置已成功关闭的录制。发布中断时按 inode 认领，不能误认同名目标。"""

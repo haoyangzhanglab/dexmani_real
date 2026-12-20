@@ -19,7 +19,7 @@ from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.perception.features import TACTILE_CHANNEL_BY_FIELD, check_rgb_source
-from dexmani_real.perception.hoi import check_object_layout, load_hoi_task, tracking_settings
+from dexmani_real.perception.hoi import check_object_layout, load_hoi_task, object_layout, tracking_settings
 from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
 
 if TYPE_CHECKING:
@@ -84,11 +84,11 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
         "object_pointcloud": (HOI_NUM_POINTS, 3),
         **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
     }
-    fields = policy.observation_dims
+    fields = policy.observation_shapes
     for name, expected in fixed.items():
         if name not in fields:
             continue
-        declared = tuple(policy.config["shape_meta"][name])
+        declared = fields[name]
         if declared != expected:
             raise ValueError(f"{name}: checkpoint {declared}, Real {expected}")
         # EpisodeStore 已核对策略库内置的固定字段。
@@ -99,8 +99,11 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
             continue
         if frame_shapes is not None:
             available = min(available, frame_shapes[name][-1])
-        if fields[name] > available:
-            raise ValueError(f"{name}: model requires {fields[name]} channels, got {available}")
+        width = fields[name][-1]
+        if width > available:
+            raise ValueError(f"{name}: model requires {width} channels, got {available}")
+    if frame_shapes is not None and "point_cloud" in fields:
+        policy.check_point_count(frame_shapes["point_cloud"][0])
 
 
 def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
@@ -110,7 +113,7 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
     execution = _resolve_execution(info, runtime.execution)
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
-    fields = policy.observation_dims
+    fields = policy.observation_shapes
     hw = policy.calibrated_rgb_hw
     if hw is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
@@ -123,12 +126,7 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
         if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
             raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
-        # 分块编码器下采样后仍需容纳 FPS 中心和每组邻点。
-        if (patch := policy.config["policy"]["encoder"].get("patch")) is not None:
-            required = max(patch["num_patches"], patch["group_size"])
-            available = min(runtime.pointcloud.num_points, patch["num_points"])
-            if available < required:
-                raise ValueError(f"point_cloud: encoder requires at least {required} points, got {available}")
+        policy.check_point_count(runtime.pointcloud.num_points)
     runtime.validate_robot(hand_target_hz=execution.control_hz)
     period_ns = sampling_clock_ns(execution.control_hz)
     budget_ns = runtime.hand.submission_budget_ns
@@ -179,7 +177,7 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
         template, meshes, prompts = load_hoi_task(directory)
         hoi = HOITrackingTask(directory, template, meshes, prompts, runtime.hoi_tracking or TrackingConfig())
         processing["object_pointcloud"].update(
-            object_names=template["object_names"].tolist(),
+            **object_layout(template),
             tracking_config=tracking_settings(hoi.config, prompts),
             hold_max_age_s=runtime.execution.hoi_max_age_s,
             repair_gaps=False,

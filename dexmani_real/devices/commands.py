@@ -109,13 +109,15 @@ class CommandSubmission:
 
     @cached_property
     def action_timing(self) -> tuple[int, int]:
-        """完整提交后回执不再变化。跟随、录制和策略日志共用核对过的时间对。"""
+        """位置目标提交后的臂发布时间与手部回包时间。纯臂命令没有手部回包。"""
         published = self.arm_published_ns
+        if self.stage != "complete" or self.command.arm_hold or published is None or published <= 0:
+            raise ValueError("action timing requires a completed position command")
+        if self.command.hand_qpos is None:
+            return published, 0
         reply = self.hand_writes[-1].reply_ns if self.hand_writes else None
-        if self.stage != "complete" or self.command.hand_qpos is None or self.hand_confirmed_ns is None:
-            raise ValueError("action timing requires a complete arm and hand submission")
-        if published is None or reply is None:
-            raise ValueError("missing arm publication or hand SDK reply timestamp")
+        if reply is None or self.hand_confirmed_ns is None or not published <= reply <= self.hand_confirmed_ns:
+            raise ValueError("invalid hand SDK reply or confirmation time")
         return published, reply
 
     def _arm_status(self, error: BaseException) -> str | None:

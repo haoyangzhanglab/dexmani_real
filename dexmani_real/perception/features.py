@@ -7,6 +7,7 @@ import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.configs.real import RealConfig
+from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.robot_model import ARM_DOF
@@ -96,7 +97,7 @@ class RobotFeatures:
             age = runtime.execution.hoi_max_age_s if held else runtime.camera.max_frame_age_s
             metadata["depth"] = {"source": self.image_source, "max_age_s": float(age)}
         for name in self.tactile_fields:
-            metadata[name] = {"max_age_s": float(runtime.hand.tactile_max_age_s)}
+            metadata[name] = {"max_age_s": runtime.hand.tactile_max_age_s, "scale_divisor": TACTILE_SCALE_DIVISOR}
         if "point_cloud" in self.fields:
             metadata["point_cloud"] = scene_metadata(runtime.pointcloud, table_plane)
             metadata["point_cloud"]["max_age_s"] = float(runtime.camera.max_frame_age_s)

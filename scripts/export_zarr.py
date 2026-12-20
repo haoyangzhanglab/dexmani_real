@@ -35,6 +35,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="按顺序追加命名会话，可重复指定。会话内的来源 ID 为 NAME/episode_*。",
     )
     add("--output", type=Path, help="默认 datasets/<任务目录名>.zarr，单条 Raw 取父目录名")
+    add("--holdout", type=Path, help="固定留出集 Zarr，按录制身份排除全部相关片段")
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置。")
     add(
         "--supervision",
@@ -42,8 +43,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="human",
         help="含动作时选择标签来源，human 默认选人工新动作，policy 选自主新动作。",
     )
-    add("--allow-interrupted", action="store_true", help="经人工检查后，允许从中断或未核实的轮次选取合格新动作。")
-    add("--split-missing", action="store_true", help="按所选触觉、HOI 或视觉来源的缺失和过期切段。默认拒收整条示教。")
+    add(
+        "--reviewed-prefix",
+        dest="reviewed_prefixes",
+        action="append",
+        nargs=2,
+        metavar=("SOURCE_ID", "STOP"),
+        help="中断录制只允许使用人工复核过的 [0, STOP) 行，含纯观测导出，可重复",
+    )
+    add("--strict-missing", action="store_true", help="必需观测缺失时拒收整份 Raw，默认切段")
+    add("--repaired-hoi", action="store_true", help="单独导出开启离线回补的 HOI 数据")
     fields = parser.add_mutually_exclusive_group()
     fields.add_argument(
         "--preset",
@@ -68,6 +77,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--exclude", action="append", default=[], metavar="SOURCE_ID", help="按完整来源 ID 排除示教，可重复指定。"
     )
     options = vars(parser.parse_args(argv))
+    prefixes = options["reviewed_prefixes"] or ()
+    if len({name for name, _ in prefixes}) != len(prefixes):
+        parser.error("同一来源只能指定一个复核区间")
+    try:
+        options["reviewed_prefixes"] = {name: int(stop) for name, stop in prefixes}
+    except ValueError:
+        parser.error("STOP 必须为整数")
     root, sessions = options["input_root"], options["sessions"]
     if root is None and not sessions:
         parser.error("需要基础示范目录或 --session NAME DIR")

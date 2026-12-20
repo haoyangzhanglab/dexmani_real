@@ -204,7 +204,8 @@ class TeleopEpisode(Episode):
             if not self.wait_vr(row, continuous=False):
                 self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
-        if not self.commit_teleop_action(row, submission, target):
+        self.commit_vr_action(row, submission, target)
+        if self.finished:
             return
         if self.pause is not None:
             self.pause = None
@@ -352,5 +353,7 @@ class TeleopEpisode(Episode):
         self.motion.stop_signal.set()
         if self.finished and (reason != "failed" or self.reason == "failed"):
             return
+        if not self.finished:
+            self.termination_details = detail
         self.reason = reason
         logger.info("请求结束本段：%s（%s）。", reason, detail)

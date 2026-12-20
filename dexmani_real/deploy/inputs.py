@@ -22,7 +22,7 @@ class PolicySample(NamedTuple):
 
 
 class PolicyInputs:
-    def __init__(self, info, runtime, *, recording_source: RecordingSource | None = None):
+    def __init__(self, info, runtime, *, recording_source: RecordingSource | None = None, record_rgbd: bool = False):
         self.info, self.runtime = info, runtime
         fields = info.observation_fields
         unknown = set(fields) - OBSERVATION_FIELDS
@@ -30,14 +30,14 @@ class PolicyInputs:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
         self.features = RobotFeatures(fields, runtime.hand_num_points)
         self.recording_source = recording_source
-        record_raw = recording_source is not None
+        self.record_rgbd = record_rgbd
         self.rgb_fields: tuple[str, ...] = ("rgb",) if "rgb" in fields else ()
         self.cloud_field = next((name for name in ("object_pointcloud", "point_cloud") if name in fields), None)
         self.hoi = self.cloud_field == "object_pointcloud"
         self.scene_cloud = runtime.pointcloud if self.cloud_field == "point_cloud" else None
-        self.tactile_channels = TACTILE_CHANNELS if record_raw else tuple(self.features.tactile_fields.values())
+        self.tactile_channels = TACTILE_CHANNELS if recording_source else tuple(self.features.tactile_fields.values())
         # 仅需固定内外参且不录制时，启动后即可关闭相机。
-        self.depth_enabled = record_raw or self.cloud_field is not None
+        self.depth_enabled = self.record_rgbd or self.cloud_field is not None
         self.stream_camera = self.depth_enabled or bool(self.rgb_fields)
         needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
         self.camera_config = runtime.camera if needs_camera else None
@@ -49,7 +49,9 @@ class PolicyInputs:
     def make_channels(self, *, vr: bool) -> SensorChannels:
         """设备启动时再分配共享内存。录制增加的载荷不改变模型输入。"""
         # DAgger 仅录人工接管，用接管拍的实时相机。自主录制才随点云传递整帧 RGB-D。
-        paired_fields = RAW_CAMERA_FIELDS if self.recording_source == "policy_rollout" else self.rgb_fields
+        paired_fields = (
+            RAW_CAMERA_FIELDS if self.record_rgbd and self.recording_source == "policy_rollout" else self.rgb_fields
+        )
         return SensorChannels(
             camera=self.camera_config,
             vr=vr,
@@ -77,10 +79,10 @@ class PolicyInputs:
         state = robot.read_state(deadline_ns=deadline_ns)
         record = payload == "control" and self.recording_source == "policy_rollout"
         visual = payload != "metadata"
-        fields = RAW_CAMERA_FIELDS if record else self.rgb_fields if visual else ()
+        fields = RAW_CAMERA_FIELDS if record and self.record_rgbd else self.rgb_fields if visual else ()
         if self.cloud_field:
             cloud = frame = channels.read_cloud(fields=(self.cloud_field, *fields) if visual else ())
-            live = channels.read_camera(fields=()) if self.recording_source else None
+            live = channels.read_camera(fields=()) if self.record_rgbd else None
             if frame is not None and fields:
                 # 只有配图或录制时才拆包，避免历史和写盘队列互相留存载荷。
                 cloud = {
@@ -95,9 +97,11 @@ class PolicyInputs:
             frame = live = channels.read_camera(fields=fields) if self.stream_camera else None
 
         stamp = time.monotonic_ns()
-        issue = camera_issue(live, self.runtime.camera, now_ns=stamp) if self.recording_source else None
+        issue = camera_issue(live, self.runtime.camera, now_ns=stamp) if self.record_rgbd else None
         raw = rgb = None
-        if record and frame is not None and not issue:
+        if record and not self.record_rgbd:
+            raw = Observation.from_state(state, control_ns, stamp)
+        elif record and frame is not None and not issue:
             if any(frame.get(key) is None for key in RAW_CAMERA_FIELDS):
                 issue = "recording_camera_payload_missing"
             else:
@@ -116,24 +120,24 @@ class PolicyInputs:
         packet = channels.read_cloud()
         return source_issue("hoi", packet, self.runtime.execution.hoi_max_age_s, time.monotonic_ns()) is not None
 
-    def source_times(self, row: Observation) -> dict[str, int]:
-        """最新一行实际参与模型的动态来源。FK 沿用实测关节时间，录制附加字段不参与。"""
-        stamps = {}
+    def source_time(self, row: Observation) -> int:
+        """最新一拍模型输入中最早的采样时间。录制附加字段不参与。"""
+        stamp = row.observation_timestamp_ns
         if "arm_qpos" in self.features.joint_inputs:
-            stamps["arm"] = int(row.arm["timestamp_ns"][0])
+            stamp = min(stamp, int(row.arm["timestamp_ns"][0]))
         if "hand_qpos" in self.features.joint_inputs:
             assert row.hand is not None
-            stamps["hand"] = int(row.hand["timestamp_ns"][0])
+            stamp = min(stamp, int(row.hand["timestamp_ns"][0]))
         for channel in self.features.tactile_fields.values():
             assert row.hand is not None
-            stamps[channel] = int(row.hand[f"tactile_{channel}_timestamp_ns"].min())
+            stamp = min(stamp, int(row.hand[f"tactile_{channel}_timestamp_ns"].min()))
         if self.rgb_fields:
             assert row.camera is not None
-            stamps["rgb"] = row.camera["timestamp_ns"]
+            stamp = min(stamp, row.camera["timestamp_ns"])
         if self.cloud_field:
             assert row.cloud is not None
-            stamps[self.cloud_field] = row.cloud["timestamp_ns"]
-        return stamps
+            stamp = min(stamp, row.cloud["timestamp_ns"])
+        return stamp
 
     def issue(self, row: Observation, *, now_ns: int | None = None) -> str | None:
         """按同一时刻检查，触觉或跟踪短时缺失不能掩盖关节、相机或场景点云故障。"""
@@ -149,7 +153,9 @@ class PolicyInputs:
         elif self.rgb_fields and not self.hoi and (issue := camera_issue(row.camera, runtime.camera, now_ns=now)):
             return issue
         for channel in self.features.tactile_fields.values():
-            valid = tactile_validity(row.hand, channel, max_age_s=runtime.hand.tactile_max_age_s, now_ns=now)
+            assert row.hand is not None
+            stamps = row.hand[f"tactile_{channel}_timestamp_ns"][0]
+            valid = tactile_validity(stamps, max_age_s=runtime.hand.tactile_max_age_s, now_ns=now)
             if not valid.all():
                 return f"hand_tactile_{channel}_unavailable_or_stale: fingers={np.flatnonzero(~valid).tolist()}"
         if self.hoi:

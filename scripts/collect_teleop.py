@@ -13,6 +13,7 @@ def main(argv: list[str] | None = None) -> int:
     add = parser.add_argument
     add("task_name", metavar="TASK", nargs="?", default=DEFAULT_TASK_NAME, help="任务及子目录名（默认 %(default)s）")
     add("--record", action=argparse.BooleanOptionalAction, default=True, help="--no-record 关闭录制和相机，仍控制真机")
+    add("--record-rgbd", action=argparse.BooleanOptionalAction, default=True, help="--no-record-rgbd 仅录低维信号")
     add("--episodes-dir", default="episodes", help="录制根目录（默认 %(default)s）")
     add("--max-duration", dest="max_duration_s", type=float, default=60.0, help="录制单段秒数上限（默认 %(default)g）")
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
@@ -24,7 +25,9 @@ def main(argv: list[str] | None = None) -> int:
         runtime = load_config(options.pop("config"))
         if options.pop("print_config"):
             sections = ("teleop", "vr", "arm", "hand", "motion", "environment", "hand_retargeting")
-            print_config(runtime, options, sections + (("camera",) if options["record"] else ()))
+            print_config(
+                runtime, options, sections + (("camera",) if options["record"] and options["record_rgbd"] else ())
+            )
             return 0
 
         from dexmani_real.teleop.collect import TeleopSession

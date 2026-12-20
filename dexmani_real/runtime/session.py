@@ -222,7 +222,8 @@ class ExperimentSession(ABC):
                     self.robot.check_health()
                     logger.warning("XHand 未恢复，%s", exc)
                     continue
-                logger.info("XHand 实测位置保持已确认。")
+                logger.info("XHand 实测位置保持已确认。再次按 B 开始。")
+                continue
             if key == "b":
                 return epoch
             if key == "t":
@@ -231,13 +232,13 @@ class ExperimentSession(ABC):
                 operator_home(self.robot, self.runtime.environment, epoch, poll_operator=poll_operator, audio=audio)
         return None
 
-    def close_session(self, errors: list[tuple[str, BaseException]]) -> bool:
+    def close_session(self, errors: list[tuple[str, BaseException]], *, defer_recording=False) -> bool:
         """先关设备，再等待最后一段写盘。返回设备是否全部关闭。"""
         try:
             device_errors = close_runtime(self.motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
             errors.extend(device_errors)
         finally:
-            if self.episode is not None:
+            if self.episode is not None and not defer_recording:
                 self.episode.close_recording(errors)
         return not device_errors
 
@@ -258,7 +259,7 @@ class ExperimentSession(ABC):
             return
         pending = []
         recorder = self.episode.recorder if self.episode is not None else None
-        if recorder is not None and recorder.running:
+        if recorder is not None and not recorder.closed.is_set():
             # 每轮独占一次写盘。线程仍在运行时，只有等待超时才会产生收尾结果。
             if recorder.completion is None:
                 return

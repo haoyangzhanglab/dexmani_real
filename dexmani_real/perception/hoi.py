@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -73,9 +74,25 @@ def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
     )
 
 
+def geometry_id(*arrays: np.ndarray) -> str:
+    """只标识可独立重算的几何数据，忽略文件封装差异。"""
+    digest = hashlib.sha256()
+    for array in arrays:
+        digest.update(np.ascontiguousarray(array).data)
+    return digest.hexdigest()
+
+
+def object_layout(template: Mapping[str, np.ndarray]) -> dict:
+    """训练与部署共用模板的对象顺序、分段和点序。"""
+    return {
+        "object_names": template["object_names"].tolist(),
+        "template_id": geometry_id(template["offsets"].astype("<i8", copy=False), template["points_local"]),
+    }
+
+
 def check_object_layout(training: dict, current: dict) -> None:
     """部署和开环评估沿用训练时的物体顺序和总点数。"""
-    for key in ("object_names", "num_points"):
+    for key in ("object_names", "num_points", "template_id"):
         if training.get(key) is None or training[key] != current.get(key):
             raise ValueError(f"object_pointcloud.{key} 缺失或与训练数据不符")
 

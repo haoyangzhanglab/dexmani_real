@@ -6,11 +6,14 @@ from dexmani_real.configs.real import load_config
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("episode", help="包含 data.h5 的 Raw 目录")
     parser.add_argument("--config", help="导出 CONFIG 的可信 Python 配置")
-    parser.add_argument("--segment", type=int, help="从 0 开始的连续段编号。多段时必填，段内每行都须有完整的臂手目标。")
-    parser.add_argument("--check", action="store_true", help="离线核对来源、目标与实测几何风险，不连接设备。")
+    parser.add_argument("--segment", type=int, help="从 0 开始的连续段编号。也可以用 --rows 选取段内连续区间。")
+    parser.add_argument("--rows", type=int, nargs=2, metavar=("START", "STOP"), help="原始行区间，左闭右开")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="执行所选轨迹，默认只做离线检查")
+    mode.add_argument("--check", action="store_true", help="离线核对来源、目标与实测几何风险，不连接设备。")
     args = parser.parse_args(argv)
 
     from dexmani_real.runtime.lifecycle import run_session_cli
@@ -20,10 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     try:
         runtime = load_config(args.config)
-        if args.check:
-            load_trajectory(args.episode, runtime, segment=args.segment, review=True)
+        if not args.execute:
+            load_trajectory(args.episode, runtime, segment=args.segment, rows=args.rows, review=True)
             return 0
-        replay = Replay(runtime, args.episode, segment=args.segment)
+        replay = Replay(runtime, args.episode, segment=args.segment, rows=args.rows)
     except (OSError, SyntaxError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
 

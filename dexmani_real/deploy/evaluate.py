@@ -43,6 +43,8 @@ class PolicySession(ExperimentSession):
         max_duration_s: float | None = DEFAULT_MAX_DURATION_S,
         num_episodes=DEFAULT_NUM_EPISODES,
         record_raw=False,
+        record_rgbd=True,
+        trace=False,
         camera_calibration_path=None,
         task_dir=None,
         dagger_vr_transform: str | Path | None = None,
@@ -65,9 +67,9 @@ class PolicySession(ExperimentSession):
         self.recording_source: RecordingSource | None = (
             "dagger_intervention" if dagger_vr_transform is not None else "policy_rollout" if record_raw else None
         )
-        if output_root is None and self.recording_source:
-            output_root = Path.cwd() / "rollouts"
-        self.output_root = Path(output_root) if output_root is not None else None
+        self.record_rgbd = record_rgbd and self.recording_source is not None
+        self.trace_enabled = trace
+        self.output_root = Path(output_root) if output_root is not None else Path.cwd() / "rollouts"
         self.output_dir: Path | None = None
 
         self.model: PolicyWorker | None = None
@@ -75,6 +77,7 @@ class PolicySession(ExperimentSession):
 
     def run_episodes(self):
         motion = self.motion
+        assert self.model is not None
         remaining = self.num_episodes
         while (epoch := self.wait_for_start()) is not None:
             episode = PolicyRollout(self, index=len(self.result.episodes) + 1, epoch=epoch)
@@ -88,9 +91,9 @@ class PolicySession(ExperimentSession):
                 if remaining == 0:
                     motion.request_quit()
                     break
-            if not episode.finish_recording():
-                break
             episode.collect_model_task(episode.service_between_episodes)
+            if not self.model.idle or not episode.finish_recording():
+                break
             self.poll_operator()
             if not motion.accepts_operations:
                 break
@@ -124,9 +127,11 @@ class PolicySession(ExperimentSession):
         if self.recording_source:
             validate_task_label(info.task_name)
         self.runtime = resolve_deployment_config(policy, self.runtime)
-        self.inputs = PolicyInputs(info, self.runtime, recording_source=self.recording_source)
+        self.inputs = PolicyInputs(
+            info, self.runtime, recording_source=self.recording_source, record_rgbd=self.record_rgbd
+        )
         self.extrinsics = None
-        if self.inputs.needs_extrinsics or self.recording_source:
+        if self.inputs.needs_extrinsics or self.record_rgbd:
             serial = self.runtime.camera.serial
             self.extrinsics = calibration_io.load_camera_transforms(
                 self.camera_calibration_path, serial=serial, optional=not self.inputs.needs_extrinsics
@@ -163,10 +168,9 @@ class PolicySession(ExperimentSession):
         self.model = PolicyWorker()
         policy = self.model.load(self.policy, service=self.check_startup, **self.model_options)
         vision = self._prepare_policy(policy)
-        if self.output_root is not None:
-            self.output_dir = session_directory(self.output_root)
+        self.output_dir = session_directory(self.output_root)
         print(
-            f"{self.num_episodes or '不限'} 轮 | 每轮 {self.max_duration_s or '不限'} s | 输出 {self.output_dir or '仅终端'}",
+            f"{self.num_episodes or '不限'} 轮 | 每轮 {self.max_duration_s or '不限'} s | 输出 {self.output_dir}",
             flush=True,
         )
 
@@ -175,7 +179,7 @@ class PolicySession(ExperimentSession):
             logger.info("V 接管或交还策略。人工控制时按空格离合暂停，按 V 对齐恢复。")
 
         self.recording_dir = self.output_dir if self.recording_source else None
-        self._save_config(policy, declared_execution, vision)
+        write_yaml(self._run_config(policy, declared_execution, vision), self.output_dir / "run_config.yaml")
 
         self.check_startup()
         print(
@@ -186,11 +190,14 @@ class PolicySession(ExperimentSession):
     def start_devices(self, vision: VisionSetup) -> None:
         inputs = self.inputs
         runtime = self.runtime
-        if inputs.camera_config is not None:
+        if inputs.camera_config is not None or self.teleoperator is not None:
             channels = inputs.make_channels(vr=self.teleoperator is not None)
             self.sensors = SensorWorkers(channels, self.check_startup)
         self.check_startup()
-        self.robot.connect(tactile_channels=inputs.tactile_channels, record_goals=self.output_dir is not None)
+        self.robot.connect(
+            tactile_channels=inputs.tactile_channels,
+            record_goals=self.trace_enabled or self.recording_source is not None,
+        )
         # 后续初始化可能阻塞超过反馈 TTL；保持停止，由有界观测等待接纳新帧。
         self.robot.stop(mode="standby")
 
@@ -198,12 +205,13 @@ class PolicySession(ExperimentSession):
             return
 
         sensors = self.sensors
-        camera = self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
-        inputs.configure_camera(camera)
-        if not inputs.stream_camera:
-            sensors.shutdown(self.motion)
-            self.sensors = None
-            return
+        if inputs.camera_config is not None:
+            camera = self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
+            inputs.configure_camera(camera)
+            if not inputs.stream_camera and self.teleoperator is None:
+                sensors.shutdown(self.motion)
+                self.sensors = None
+                return
         if vision.hoi is not None:
             sensors.start("hoi", run_hoi_worker, camera, vision.hoi)
         elif inputs.scene_cloud is not None:
@@ -219,12 +227,15 @@ class PolicySession(ExperimentSession):
         if not self.motion.operation_current(self.startup_epoch):
             raise OperationCancelled("startup cancelled")
 
-    def _save_config(self, policy, declared_execution, vision: VisionSetup) -> None:
+    def _run_config(self, policy, declared_execution, vision: VisionSetup) -> dict:
         """设备启动后归档实际标定。Raw 复用同一份生效参数。"""
-        if self.output_dir is None:
-            return
         info = policy.info
-        parameters = dict(vars(info), policy_name=policy.config["policy_name"], global_step=policy.global_step)
+        parameters = dict(
+            vars(info),
+            policy_name=policy.policy_name,
+            training_action_steps=policy.training_action_steps,
+            global_step=policy.global_step,
+        )
         training_processing = parameters.pop("data_processing")
         self.effective_parameters = {
             "policy": parameters,
@@ -242,7 +253,7 @@ class PolicySession(ExperimentSession):
         }
         camera = self.camera_snapshot
         has_extrinsics = camera is not None and camera.T_xarm_base_from_color is not None
-        payload = {
+        return {
             "declared_execution": asdict(declared_execution),
             "effective_parameters": self.effective_parameters,
             "training_processing": training_processing,
@@ -255,16 +266,17 @@ class PolicySession(ExperimentSession):
             ),
             "num_episodes": self.num_episodes,
             "recording_source": self.recording_source,
+            "record_rgbd": self.record_rgbd,
+            "trace": self.trace_enabled,
             "task_dir": str(vision.hoi.directory) if vision.hoi is not None else None,
         }
-        write_yaml(payload, self.output_dir / "run_config.yaml")
 
     def close(self, errors):
         motion = self.motion
         episode = self.episode
 
         try:
-            devices_closed = self.close_session(errors)
+            devices_closed = self.close_session(errors, defer_recording=True)
         finally:
             if self.model is not None:
                 with motion.cleanup_stage(errors, "model_close"):
@@ -278,6 +290,9 @@ class PolicySession(ExperimentSession):
                         episode.collect_model_task()
                     except BaseException as exc:  # noqa: BLE001 — 模型关闭前的故障仍归属末轮。
                         episode.fail("episode_finalize", exc)
+                    if self.model is not None and not self.model.idle:
+                        episode.fail("model_pending", RuntimeError("model still running at shutdown"))
+                    episode.close_recording(errors)
                     episode.report()
 
         trial, errors = self.split_errors(errors)
