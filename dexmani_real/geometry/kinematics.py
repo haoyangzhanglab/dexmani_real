@@ -7,18 +7,15 @@ import numpy as np
 from dexmani_real.geometry import robot_model
 
 
-def xhand_joint_indices(model, *, with_arm: bool = False) -> np.ndarray:
-    """将独立手或臂手模型的标量关节映射到 SDK 顺序，并核对手部额定限位。"""
+def xhand_joint_indices(model) -> np.ndarray:
+    """将独立手模型的标量关节映射到 SDK 顺序，并核对手部额定限位。"""
     names = robot_model.XHAND_SDK_JOINT_NAMES
-    if with_arm:
-        names = robot_model.XARM7_JOINT_NAMES + names
     if not (model.nq == model.nv == model.njoints - 1 == len(names) and set(model.names[1:]) == set(names)):
         raise ValueError("loaded model joints do not match the SDK joint names and dimensions")
     indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
-    hand = indices[-robot_model.HAND_DOF :]
     if not (
-        np.array_equal(model.lowerPositionLimit[hand], robot_model.XHAND_RATED_QPOS_MIN_RAD)
-        and np.array_equal(model.upperPositionLimit[hand], robot_model.XHAND_RATED_QPOS_MAX_RAD)
+        np.array_equal(model.lowerPositionLimit[indices], robot_model.XHAND_RATED_QPOS_MIN_RAD)
+        and np.array_equal(model.upperPositionLimit[indices], robot_model.XHAND_RATED_QPOS_MAX_RAD)
     ):
         raise ValueError("loaded XHand model limits differ from rated SDK limits")
     return indices

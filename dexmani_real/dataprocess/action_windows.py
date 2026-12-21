@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from dexmani_real.dataprocess import SUPERVISION_SOURCES
-from dexmani_real.deploy.preflight import check_policy_layout
+from dexmani_real.deploy.preflight import check_depth_geometry, check_policy_layout
 from dexmani_real.perception.features import ACTION_FIELDS, check_rgb_source
 from dexmani_real.perception.hoi import check_object_layout
 from dexmani_real.utils.timing import same_control_period
@@ -42,6 +42,7 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
         raise ValueError(f"Calibrated RGB requires (height, width)={hw}, got {store.frame_shapes['rgb'][:2]}")
     training = info.data_processing or {}
     processing = store.attrs.get("data_processing") or {}
+    check_depth_geometry(info.observation_fields, processing, source="Zarr")
     if "rgb" in info.observation_fields:
         check_rgb_source(training.get("rgb", {}).get("source"), processing["rgb"]["source"])
     if "object_pointcloud" in info.observation_fields:

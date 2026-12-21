@@ -1,4 +1,4 @@
-"""对齐 RGB-D 到 xArm 基座系的 float32[N,6] XYZRGB；无有效点时返回 (0,6)。"""
+"""原生 RGB-D 到 xArm 基座系的 float32[N,6] XYZRGB；无有效点时返回 (0,6)。"""
 
 from dataclasses import asdict
 from typing import Any
@@ -7,7 +7,7 @@ import numpy as np
 
 from dexmani_real.configs.perception import PointCloudConfig
 from dexmani_real.configs.validation import config_values
-from dexmani_real.geometry.camera import CameraSnapshot, depth_rays
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, DepthProjection, DepthProjector, pinhole_rgb
 from dexmani_real.geometry.sampling import farthest_point_indices
 
 DEPTH_RANGE_M = (0.30, 1.50)
@@ -107,13 +107,11 @@ class PointCloudProcessor:
         config: PointCloudConfig,
         table_plane_abcd: tuple[float, float, float, float] | None,
     ):
-        transform = camera.T_xarm_base_from_color
-        if transform is None or camera.depth_scale_m is None:
-            raise ValueError("pointcloud requires camera extrinsics and a depth scale")
+        transform = camera.T_xarm_base_from_depth
+        self.projector = DepthProjector(camera)
         self.config = config
-        self.depth_scale = np.float32(camera.depth_scale_m)
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
-        rays = depth_rays(camera.color)
+        rays = self.projector.rays
         # [3, H, W] 让各轴在内存中连续，裁剪和取点共用同一次投影。
         rotated = rays @ transform[:3, :3].T
         self.rays_base = np.ascontiguousarray(np.moveaxis(rotated, -1, 0), dtype=np.float32)
@@ -121,13 +119,17 @@ class PointCloudProcessor:
         if config.remove_table:
             if table_plane_abcd is None:
                 raise ValueError("remove_table=True requires a calibrated table plane")
-            plane_color = transform.T @ table_plane_abcd
-            self.table_height_per_depth = rays @ plane_color[:3]
-            self.table_offset = plane_color[3]
+            plane_depth = transform.T @ table_plane_abcd
+            self.table_height_per_depth = rays @ plane_depth[:3]
+            self.table_offset = plane_depth[3]
 
     def process(self, depth_raw: np.ndarray, color: np.ndarray) -> np.ndarray:
-        """由对齐的 RGB-D 生成基座系 XYZRGB，点数不足时按原顺序循环补齐。"""
-        depth_m = np.multiply(depth_raw, self.depth_scale, dtype=np.float32)
+        """由原生 RGB-D 生成基座系 XYZRGB，点数不足时按原顺序循环补齐。"""
+        return self.process_projected(self.projector.project(depth_raw), pinhole_rgb(color, self.projector.maps))
+
+    def process_projected(self, projection: DepthProjection, rectified_rgb: np.ndarray) -> np.ndarray:
+        """导出图像和点云时，共用同一帧的颜色矫正及遮挡判断。"""
+        depth_m = projection.native_m
         valid = filter_depth(depth_m)
         if self.config.remove_table:
             # 桌面沿标定射线判断，保留平面距离的计算精度。
@@ -138,11 +140,10 @@ class PointCloudProcessor:
         xyz += self.translation
         for axis, lower, upper in zip(xyz, self.lower, self.upper):
             valid &= (axis >= lower) & (axis <= upper)
-        pixels = np.flatnonzero(valid)
+        pixels, colors = projection.color_samples(rectified_rgb, valid)
         if not len(pixels):
             return np.empty((0, 6), dtype=np.float32)
         points = xyz.reshape(3, -1).take(pixels, axis=1).T
-        colors = np.divide(color.reshape(-1, 3).take(pixels, axis=0), 255.0, dtype=np.float32)
         points, colors = voxel_downsample(points, colors)
         indices = np.flatnonzero(radius_inliers(points, self.config.min_component_points))
 
@@ -162,6 +163,7 @@ def scene_metadata(
     """记录场景点云实际使用的投影、裁剪、滤波和采样参数。"""
     metadata: dict[str, Any] = {
         "xyz_unit": "m",
+        "depth_geometry": NATIVE_RGBD,
         "config": config_values(asdict(scene)),
         "depth_range_m": list(DEPTH_RANGE_M),
         "edge_jump_m": EDGE_JUMP_M,

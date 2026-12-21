@@ -1,14 +1,11 @@
-"""先回位 XHand，再对 xArm HOME 轨迹采样检查碰撞并执行。"""
+"""先手后臂回位，核对关节限位、反馈时效和实测停稳。"""
 
 import logging
 import time
 from collections.abc import Callable
-from math import ceil
 
 import numpy as np
 
-from dexmani_real.configs.calibration_io import load_table_plane
-from dexmani_real.control.collision import CollisionModel
 from dexmani_real.devices.arm.protocol import HOME_POSITION_TOLERANCE_RAD
 from dexmani_real.devices.commands import (
     FeedbackUnavailable,
@@ -26,33 +23,17 @@ ARM_HOME_TIMEOUT_S = 60.0
 HAND_HOME_TIMEOUT_S = 10.0
 
 
-class HomeConfigurationError(ValueError):
-    """HOME 配置尚未具备准入条件。"""
-
-
 class HomePathRejected(ValueError):
-    """机械臂 HOME 轨迹检查失败。"""
+    """机械臂回位轨迹超出运动约束。"""
 
 
-def home_collision_model(environment, margin_m):
-    """回位与离线几何复核使用相同的工位、网格和距离余量。"""
-    path = environment.table_plane_path
-    try:
-        plane = load_table_plane(path) if path is not None else None
-    except (OSError, KeyError, TypeError, ValueError) as exc:
-        raise HomeConfigurationError(f"无法使用桌面标定 {path}（{exc}）") from exc
-    return CollisionModel(static_boxes=environment.static_boxes, table_plane=plane, margin_m=margin_m)
-
-
-def _plan_home(cfg, q, v, hand_q, collision, check):
-    """规划回零轨迹，并按位移上限沿同一曲线采样检查碰撞。"""
+def _plan_home(cfg, q, v, check):
+    """检查回位轨迹的关节位置极值，按伺服周期生成参考点。"""
     from dexmani_real.devices.arm.trajectory import calculate_home_trajectory, validate_extrema
 
     check()
-    max_speed = cfg.home_speed_rad_per_s
-    if np.any(np.abs(v) > max_speed):
+    if np.any(np.abs(v) > cfg.home_speed_rad_per_s):
         raise HomePathRejected("HOME initial velocity exceeds its motion limit")
-    home = np.asarray(cfg.home_qpos)
     trajectory = calculate_home_trajectory(cfg, q, v)
     check()
     if trajectory.duration > ARM_HOME_TIMEOUT_S:
@@ -62,29 +43,11 @@ def _plan_home(cfg, q, v, hand_q, collision, check):
     except PositionLimitError as exc:
         raise HomePathRejected(str(exc)) from exc
 
-    def check_collision(point):
-        check()
-        reason = collision.rejection(point, hand_q)
-        if reason:
-            raise HomePathRejected(reason)
-
     count = round(trajectory.duration * cfg.servo_hz)
-    period = 1 / cfg.servo_hz
-    states = [trajectory.at_time(i / cfg.servo_hz)[:2] for i in range(count + 1)]
-    samples = np.array([state[0] for state in states])
-    samples[-1] = home
-
-    # 任一时刻距最近伺服采样至多半个周期，用加速度估计采样间的速度上界。
-    peak_speed = np.max(np.abs([state[1] for state in states]), axis=0)
-    speed_bound = np.minimum(max_speed, peak_speed + cfg.max_joint_acceleration_rad_per_s2 * period / 2)
-    relative_travel = 2 * np.dot(collision.arm_radii, speed_bound) * period
-    substeps = max(1, ceil(relative_travel / (cfg.homing.collision_margin_m / 2)))
-    for i, point in enumerate(samples[:-1]):
-        check_collision(point)
-        for j in range(1, substeps):
-            check_collision(trajectory.at_time((i + j / substeps) * period)[0])
-    check_collision(home)
-    logger.info("HOME 轨迹通过模型检查，共 %d 个伺服参考点。", len(samples))
+    samples = np.array([trajectory.at_time(i / cfg.servo_hz)[0] for i in range(count + 1)])
+    samples[-1] = cfg.home_qpos
+    check()
+    logger.info("HOME 轨迹已生成，共 %d 个伺服参考点。", len(samples))
     return samples
 
 
@@ -98,6 +61,17 @@ def _hand_sample(robot):
     if frame["overcurrent"][0]:
         raise HandOvercurrent("hand_home_overcurrent")
     return frame[0]
+
+
+def _stopped_arm(robot):
+    cfg = robot.arm_config
+    row = robot.arm.snapshot()[0]
+    q = arm_reference_from_feedback(row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper)
+    if not sample_is_fresh(row["timestamp_ns"], cfg.feedback_max_age_s, time.monotonic_ns()):
+        raise FeedbackUnavailable("HOME arm feedback stale")
+    if not cfg.within_standstill_speed(row["qvel"]):
+        raise OperationCancelled("arm moved after standstill")
+    return q, row["qvel"]
 
 
 def home_hand(robot, check) -> np.ndarray:
@@ -131,6 +105,7 @@ def home_hand(robot, check) -> np.ndarray:
             else:
                 tracker.reset()
             if tracker.samples < HAND_STABLE_SAMPLES:
+                _stopped_arm(robot)
                 robot.send_hand_home(feedback_timestamp_ns=stamp, deadline_ns=deadline, check_abort=check)
                 if first_home_ns is None:
                     first_home_ns = time.monotonic_ns()
@@ -138,60 +113,49 @@ def home_hand(robot, check) -> np.ndarray:
         time.sleep(0.005)
 
 
-def _home_arm(robot, model, hand_anchor, cancel_epoch, check):
-    """用同一手部姿态检查并执行机械臂轨迹，最后核实位置和速度。"""
+def _home_arm(robot, hand_anchor, cancel_epoch, check):
+    """机械臂回位期间监测手部保持状态，最后核实机械臂位置和速度。"""
     cfg, hand_cfg = robot.arm_config, robot.hand_config
-    hand_enabled = hand_cfg.enabled
     deadline = time.monotonic_ns() + int(ARM_HOME_TIMEOUT_S * 1e9)
     published_hand_stamp = 0
 
-    def check_path():
+    def check_motion():
         nonlocal published_hand_stamp
         check()
         if time.monotonic_ns() >= deadline:
             raise HomeTimeout("arm HOME budget exhausted")
-        if hand_enabled:
+        if hand_anchor is not None:
             sample = _hand_sample(robot)
             if int(sample["timestamp_ns"]) <= robot.hand.strict_after_ns:
                 raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
             if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
-                raise FeedbackUnavailable("hand moved from the pose used for HOME collision checks")
+                raise FeedbackUnavailable("hand moved from its settled pose during arm HOME")
             stamp = int(sample["timestamp_ns"])
             if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
                 robot.arm.publish_home_hand_stamp(stamp)
                 published_hand_stamp = stamp
 
-    check_path()
-    row = robot.arm.snapshot()[0]
-    q = arm_reference_from_feedback(row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper)
-    if not sample_is_fresh(row["timestamp_ns"], cfg.feedback_max_age_s, time.monotonic_ns()):
-        raise FeedbackUnavailable("HOME arm feedback stale")
-    if not cfg.within_standstill_speed(row["qvel"]):
-        raise OperationCancelled("arm moved after standstill")
-
+    check_motion()
+    q, v = _stopped_arm(robot)
     home = np.asarray(cfg.home_qpos)
-    if np.max(np.abs(q - home)) <= HOME_POSITION_TOLERANCE_RAD:
-        reason = model.rejection(q, hand_anchor)
-        if reason:
-            raise HomePathRejected(reason)
-    else:
-        samples = _plan_home(cfg, q, row["qvel"], hand_anchor, model, check_path)
+    if np.max(np.abs(q - home)) > HOME_POSITION_TOLERANCE_RAD:
+        samples = _plan_home(cfg, q, v, check_motion)
 
         def execution_service():
             # 取消收尾时只服务反馈和设备故障。
             if robot.motion.stop_signal.is_set():
                 robot.service_feedback()
             else:
-                check_path()
+                check_motion()
 
         robot.arm.home(
             cancel_epoch,
             samples=samples,
-            hand_max_age_s=hand_cfg.feedback_max_age_s if hand_enabled else None,
+            hand_max_age_s=hand_cfg.feedback_max_age_s if hand_anchor is not None else None,
             service=execution_service,
             deadline_ns=deadline,
         )
-    check_path()
+    check_motion()
     current = robot.arm.snapshot()[0]
     check()
     now_ns = time.monotonic_ns()
@@ -205,7 +169,7 @@ def _home_arm(robot, model, hand_anchor, cancel_epoch, check):
         raise FeedbackUnavailable("arm HOME position/standstill not confirmed")
 
 
-def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
+def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
     """先确认初始停稳，回位期间轮询运动授权，退出时确认最终停止。"""
 
     def check():
@@ -219,12 +183,10 @@ def home_robot(robot, *, environment, cancel_epoch: int, poll_operator: Callable
     fatal = False
     try:
         check()
-        if robot.home_collision_model is None:
-            robot.home_collision_model = home_collision_model(environment, robot.arm_config.homing.collision_margin_m)
-        hand_anchor = home_hand(robot, check) if robot.hand_config.enabled else robot.hand_home_qpos
-        _home_arm(robot, robot.home_collision_model, hand_anchor, cancel_epoch, check)
+        hand_anchor = home_hand(robot, check) if robot.hand_config.enabled else None
+        _home_arm(robot, hand_anchor, cancel_epoch, check)
     except BaseException as exc:
-        fatal = not isinstance(exc, (OperationCancelled, HomeConfigurationError, HomePathRejected))
+        fatal = not isinstance(exc, (OperationCancelled, HomePathRejected))
         if isinstance(exc, KeyboardInterrupt):
             robot.motion.request_emergency_stop()
         raise

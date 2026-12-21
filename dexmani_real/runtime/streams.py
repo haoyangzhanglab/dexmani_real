@@ -4,6 +4,7 @@ import logging
 import signal
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from multiprocessing.process import BaseProcess
 from typing import Literal, cast
 
@@ -121,9 +122,9 @@ class SensorWorkers:
         with reader:
             with writer:
                 self.start("camera", run_camera, config, writer)
-            serial, color, scale = reader.recv()
-        transform = extrinsics(serial) if extrinsics is not None else None
-        return CameraSnapshot(serial, color, scale, transform)
+            camera: CameraSnapshot = reader.recv()
+        transform = extrinsics(camera.serial) if extrinsics is not None else None
+        return replace(camera, T_xarm_base_from_color=transform)
 
     def start(self, name: Literal["camera", "pointcloud", "hoi", "vr"], target, *args, **kwargs) -> None:
         """相机、点云和 VR 等首帧。HOI 必须先等模型就绪，开始试次后才会有帧。"""

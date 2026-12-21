@@ -31,8 +31,7 @@ class HandStandstillTracker:
             return False
         self._last_ns = stamp
         q = sample["qpos"]
-        # overcurrent 已由 SDK 汇总代码和各关节板告警共同确定。
-        if stamp <= after_ns or sample["overcurrent"] or not np.isfinite(q).all():
+        if stamp <= after_ns or not np.isfinite(q).all():
             self.reset()
             return False
         if self._anchor_ns <= after_ns:

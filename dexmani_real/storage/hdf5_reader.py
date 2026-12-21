@@ -19,7 +19,13 @@ from dexmani_real.devices.hand.feedback import (
     OVERCURRENT_WARNING_CODE,
     TACTILE_SCALE_DIVISOR,
 )
-from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot, parse_camera_matrix
+from dexmani_real.geometry.camera import (
+    NATIVE_RGBD,
+    CameraIntrinsics,
+    CameraSnapshot,
+    DepthCalibration,
+    parse_camera_matrix,
+)
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.storage import schema
 from dexmani_real.storage.episode_manager import published_raw_path
@@ -242,7 +248,12 @@ class RawReader:
         if not isinstance(array, h5py.Dataset):
             raise RawDataError(f"Raw {name}: expected a dataset")
         self._check_column_metadata(name)
-        dtype = np.dtype((np.uint16, self.image_shape)) if name == "depth" else ROW_SPECS[name]
+        dtype: np.dtype
+        if name == "depth":
+            k = self.depth_calibration.intrinsics
+            dtype = np.dtype((np.uint16, (k.height, k.width)))
+        else:
+            dtype = ROW_SPECS[name]
         expected = (self.num_frames, *dtype.shape)
         if array.shape != expected or array.dtype != dtype.base:
             raise RawDataError(
@@ -296,25 +307,40 @@ class RawReader:
         key = "camera_T_xarm_base_from_color"
         return validate_rigid_transform(np.asarray(self.meta[key]).reshape(4, 4), label=key)
 
+    @cached_property
+    @schema.raw_input()
+    def depth_calibration(self) -> DepthCalibration:
+        meta = self.meta
+        mode = meta["camera_payload_mode"]
+        if not isinstance(mode, str) or mode != NATIVE_RGBD:
+            raise RawDataError(f"Raw {self.path}: expected {NATIVE_RGBD}, got {mode!r}; native depth required")
+        (fx, _, cx), (_, fy, cy), _ = parse_camera_matrix(meta["camera_depth_intrinsics"]).tolist()
+        intr = CameraIntrinsics(
+            np.asarray(meta["camera_depth_width"]).item(),
+            np.asarray(meta["camera_depth_height"]).item(),
+            fx,
+            fy,
+            cx,
+            cy,
+            meta["camera_depth_distortion_model"],
+            meta["camera_depth_distortion_coeffs"],
+        )
+        _ = intr.has_distortion
+        transform = np.asarray(meta["camera_T_color_from_depth"]).reshape(4, 4)
+        return DepthCalibration(intr, numeric_metadata_scalar(meta, "depth_scale"), transform)
+
     @schema.raw_input()
     def read_camera(self, *, include_depth: bool = True, include_extrinsics: bool = True) -> CameraSnapshot:
         meta = self.meta
         model = meta["camera_color_distortion_model"]
-        if not isinstance(model, str):
-            raise RawDataError("Raw camera_color_distortion_model must be a string")
         (fx, _, cx), (_, fy, cy), _ = self.camera_matrix.tolist()
         height, width = self.image_shape
         color = CameraIntrinsics(width, height, fx, fy, cx, cy, model, meta["camera_color_distortion_coeffs"])
         transform = None
         if include_extrinsics and "camera_T_xarm_base_from_color" in meta:
             transform = self.camera_extrinsic
-        scale = None
-        if include_depth:
-            mode = meta["camera_payload_mode"]
-            if not isinstance(mode, str) or mode != "depth_to_color_aligned_rgbd":
-                raise RawDataError(f"Raw camera_payload_mode must be depth_to_color_aligned_rgbd, got {mode!r}")
-            scale = numeric_metadata_scalar(meta, "depth_scale")
-        return CameraSnapshot(meta["camera_serial"], color, scale, transform)
+        depth = self.depth_calibration if include_depth else None
+        return CameraSnapshot(meta["camera_serial"], color, depth, transform)
 
     @cached_property
     def calibrated_camera(self) -> CameraSnapshot:

@@ -14,7 +14,6 @@ from dexmani_real.calibration.camera import aruco
 from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, leave_one_out_errors, solve_hand_eye
 from dexmani_real.configs.calibration_io import save_camera_calibration
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.control.collision import CollisionModel
 from dexmani_real.devices.camera import RealSenseCamera
 from dexmani_real.devices.commands import FeedbackUnavailable, OperationCancelled
 from dexmani_real.teleop.jog import JOG_MOTION_KEYS, KeyboardJog
@@ -67,9 +66,6 @@ class CameraCalibrator(KeyboardJog):
         return exit_code
 
     def start(self) -> None:
-        hand_qpos = self.runtime.hand.home_qpos_rad
-        collision = CollisionModel(static_boxes=self.runtime.environment.static_boxes, margin_m=0.0)
-        self.target_rejection = lambda qpos: collision.rejection(qpos, hand_qpos)
         print(f"ArUco {aruco.ARUCO_DICT_NAME}, ID={aruco.MARKER_ID}, 边长 {aruco.MARKER_SIZE_M * 1000:.1f} mm")
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")
         print("Space 停稳采样，Enter 求解，Backspace 撤销，X 剔除最差样本。")

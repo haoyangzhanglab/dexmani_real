@@ -61,7 +61,7 @@ class RelativeAnchor:
         fk = model.fk
         tips, directions, _ = fk.fingertip_poses(qpos)
         self.hand = hand
-        self.posture = qpos[2:]
+        self.posture = qpos[2:].copy()
         self.thumb = tips[0]
         self.thumb_origin = hand.thumb_vector(model.thumb_length)
         axes = zip(hand.directions, directions, strict=True)

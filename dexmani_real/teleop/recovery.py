@@ -11,10 +11,8 @@ from dexmani_real.devices.hand.standstill import HAND_STANDSTILL_DWELL_NS, HandS
 from dexmani_real.devices.state import RobotState
 from dexmani_real.geometry.robot_model import (
     FEEDBACK_POSITION_ROUNDOFF_RAD,
-    XHAND_RATED_LIMITS,
-    XHAND_SDK_JOINT_NAMES,
     HandTargetRejected,
-    hand_reference_from_feedback,
+    hand_target_from_feedback,
 )
 from dexmani_real.teleop.retargeting.landmarks import HandShape
 from dexmani_real.teleop.tracker import VRUpdate, wrist_delta
@@ -33,6 +31,7 @@ HAND_STABLE_INTERVALS = 3
 
 def anchor_parameters() -> dict:
     return {
+        "joint_roundoff_rad": FEEDBACK_POSITION_ROUNDOFF_RAD,
         "max_tip_displacement_m": TIP_STABILITY_M,
         "max_posture_change_rad": HAND_STABILITY_RAD,
         "max_direction_change_rad": HAND_STABILITY_RAD,
@@ -159,34 +158,33 @@ class VRRecovery:
         return self._hand_start_ready(row)
 
     def recheck(self, *, deadline_ns: int) -> RobotState | None:
-        """停稳容差内的漂移仍可能跨过操作限位，或让原本分离的手指相交。"""
+        """停稳容差内的漂移仍可能跨过操作限位。"""
         state = self.observe(deadline_ns=deadline_ns)
         if state is None or not self._hand_start_ready(state):
             self.teleoperator.clear()
             self.window.reset()
             return None
-        if self.hand is not None:
-            assert state.hand is not None
-            if self.teleoperator.hand_retargeter.fingers.intersects(state.hand["qpos"][0]):
-                raise StartPoseRejected("重新锚定期间实测手指网格相交，请核对抓握姿态")
         return state
 
     def _hand_start_ready(self, row: RobotState) -> bool:
-        """已停稳且无告警。实测超出操作范围时只等新反馈，不将裁剪值作为抓握锚点。"""
+        """已停稳。实测超出操作范围时只等新反馈，不将裁剪值作为抓握锚点。"""
         if self.hand is None:
             return True
         assert row.hand is not None
-        q = row.hand["qpos"][0]
-        deviation = np.maximum(self.robot.hand_lower - q, q - self.robot.hand_upper)
-        if deviation.max() <= FEEDBACK_POSITION_ROUNDOFF_RAD:
+        try:
+            hand_target_from_feedback(
+                row.hand["qpos"][0],
+                self.robot.hand_lower,
+                self.robot.hand_upper,
+                max_step_rad=FEEDBACK_POSITION_ROUNDOFF_RAD,
+            )
+        except HandTargetRejected as exc:
+            detail = str(exc)
+        except ValueError as exc:
+            raise StartPoseRejected(str(exc)) from exc
+        else:
             self.hand_wait_until_ns = None
             return True
-        try:
-            hand_reference_from_feedback(q, *XHAND_RATED_LIMITS)
-        except HandTargetRejected as exc:
-            raise StartPoseRejected(str(exc)) from exc
-        joint = int(np.argmax(deviation))
-        detail = f"{XHAND_SDK_JOINT_NAMES[joint]} 超出操作范围 {np.rad2deg(deviation[joint]):.3f}°"
         now = time.monotonic_ns()
         if self.hand_wait_until_ns is None:
             self.hand_wait_until_ns = now + HAND_STANDSTILL_DWELL_NS

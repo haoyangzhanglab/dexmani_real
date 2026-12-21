@@ -1,6 +1,5 @@
 """xArm7 与 XHand 的模型文件、SDK 关节顺序和位置限位。"""
 
-from functools import partial
 from itertools import accumulate, pairwise
 from math import pi
 
@@ -57,6 +56,9 @@ XHAND_RATED_QPOS_MAX_RAD = (1.832, 1.745, 1.745, 0.174, 1.919, 1.919) + (1.919, 
 
 XHAND_RATED_LIMITS = XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD
 
+# 沿用 XHand 保持时允许的模型边界读数偏差。仅用于判断实测是否可信，不扩展下发范围。
+XHAND_FEEDBACK_TOLERANCE_RAD = 0.02
+
 # 当前关节范围内 float32 反馈的位置舍入容差（rad），不适用于外部目标。
 FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6
 
@@ -104,6 +106,19 @@ def validate_hand_qpos(qpos) -> np.ndarray:
     return target
 
 
+def validate_hand_feedback(qpos) -> np.ndarray:
+    """按模型范围检查反馈，保留原读数供速度检查、抓握锚定和记录使用。"""
+    measured = validate_hand_qpos(qpos)
+    deviation = np.maximum(XHAND_RATED_QPOS_MIN_RAD - measured, measured - XHAND_RATED_QPOS_MAX_RAD)
+    if deviation.max() > XHAND_FEEDBACK_TOLERANCE_RAD:
+        joint = int(deviation.argmax())
+        raise ValueError(
+            f"XHand 实测 {XHAND_SDK_JOINT_NAMES[joint]}={measured[joint]:.6g} rad "
+            f"超出模型范围 {deviation[joint]:.6g} rad"
+        )
+    return measured
+
+
 def validate_hand_target(qpos, lower, upper) -> np.ndarray:
     try:
         target = validate_hand_qpos(qpos)
@@ -119,13 +134,23 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
     return target
 
 
-def _feedback_reference(validate_target, qpos, lower, upper) -> np.ndarray:
+def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.ndarray:
+    """取离实测最近的合法位置。任一关节够不到边界时，本拍没有可行目标。"""
+    measured = validate_hand_feedback(qpos)
+    target = np.clip(measured, lower, upper)
+    delta = np.abs(target - measured)
+    if delta.max() > max_step_rad:
+        joint = int(delta.argmax())
+        raise HandTargetRejected(
+            f"{XHAND_SDK_JOINT_NAMES[joint]} 进入操作范围至少需移动 {np.rad2deg(delta[joint]):.3f}°，"
+            f"首步最多允许 {np.rad2deg(max_step_rad):.3f}°"
+        )
+    return target
+
+
+def arm_reference_from_feedback(qpos, lower, upper) -> np.ndarray:
     """从实测值生成规划起点，只容许边界附近的舍入误差。原始反馈和下发限位均保持不变。"""
     lower, upper = np.asarray(lower), np.asarray(upper)
     tolerance = FEEDBACK_POSITION_ROUNDOFF_RAD
-    feedback = validate_target(qpos, lower - tolerance, upper + tolerance)
+    feedback = validate_arm_target(qpos, lower - tolerance, upper + tolerance)
     return np.clip(feedback, lower, upper)
-
-
-arm_reference_from_feedback = partial(_feedback_reference, validate_arm_target)
-hand_reference_from_feedback = partial(_feedback_reference, validate_hand_target)

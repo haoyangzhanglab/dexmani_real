@@ -118,8 +118,6 @@ class XArm7:
         configure(self.api.set_mode, 1)
         configure(self.api.set_state, 0)
         if not self._motion_configured:
-            if self.cfg.collision_sensitivity is not None:
-                configure(self.api.set_collision_sensitivity, self.cfg.collision_sensitivity)
             configure(
                 self.api.set_tcp_load,
                 weight=self.cfg.tcp_load_mass_kg,

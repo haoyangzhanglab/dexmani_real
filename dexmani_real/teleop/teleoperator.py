@@ -86,22 +86,25 @@ class VRTeleoperator:
         anchor_mode: Literal["absolute", "relative"] | None = None
         if self.hand_retargeter is not None:
             assert shape is not None
+            source_ns = row.vr["landmarks_recv_ts_ns"]
             if self.wrist is None:
                 anchor_mode = "relative" if reanchor else "absolute"
                 try:
-                    self.hand_retargeter.reset(
+                    hand, estimate = self.hand_retargeter.propose_start(
                         row.hand["qpos"][0],
-                        timestamp_ns=row.observation_timestamp_ns,
+                        source_ns=source_ns,
+                        period_s=self.period_s,
                         anchor=shape if reanchor else None,
                     )
+                except ValueError as exc:
+                    raise StartPoseRejected(f"手部起点不可用，{exc}") from exc
+            else:
+                try:
+                    hand, estimate = self.hand_retargeter.propose_target(
+                        shape, source_ns=source_ns, timestamp_ns=control_ns, period_s=self.period_s
+                    )
                 except HandTargetRejected as exc:
-                    raise StartPoseRejected(f"手部起点不可用，请核对实测手形和操作限位。{exc}") from exc
-            try:
-                hand, estimate = self.hand_retargeter.propose_target(
-                    shape, source_ns=row.vr["landmarks_recv_ts_ns"], timestamp_ns=control_ns, period_s=self.period_s
-                )
-            except HandTargetRejected as exc:
-                return TeleopAction(None, str(exc), wrist, step)
+                    return TeleopAction(None, str(exc), wrist, step)
 
         # 锚定首帧已经检查关节反馈和末端起点，直接保持实测臂姿。
         arm = step.command

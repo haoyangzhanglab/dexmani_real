@@ -23,12 +23,11 @@ interactive = ["pynput>=1.7.7"]
 control = [
     "ruckig==0.17.3",
     "pin==2.7.0",
-    "hpp-fcl==2.4.4",
     "pin-pink==4.2.0",
     "qpsolvers==4.12.0",
     "daqp==0.8.7",
 ]
-retargeting = ["nlopt==2.7.1", "pin==2.7.0", "hpp-fcl==2.4.4"]
+retargeting = ["nlopt==2.7.1", "pin==2.7.0"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
     "open3d==0.19.0",
@@ -50,6 +49,8 @@ include = ["dexmani_real*", "assets.robots.*", "assets.pointcloud_template.hand"
 "assets.robots.xarm7.meshes.visual" = ["*.glb"]
 "assets.robots.xhand" = ["*.urdf", "*.srdf"]
 "assets.robots.xhand.meshes" = ["*.STL"]
+"assets.robots.xhand.meshes.collision" = ["*.STL"]
+"assets.robots.xhand.meshes.mount" = ["*.STL"]
 "assets.pointcloud_template.hand" = ["hand_*.npz"]
 "assets.audio" = ["*.wav"]
 

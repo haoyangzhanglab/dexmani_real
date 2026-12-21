@@ -17,21 +17,6 @@ class RGBDFrame:
     source_sequence: int
     timestamp_ns: int
 
-    @classmethod
-    def from_camera(cls, camera, camera_row, *, source_sequence):
-        """复用 CameraSnapshot 标定，将运行时相机行转为米制帧。"""
-        return cls(
-            rgb=camera_row["rgb"],
-            depth_m=np.multiply(
-                camera_row["depth"], camera.depth_scale_m, dtype=np.float32
-            ),
-            K=camera.color.matrix(),
-            distortion_model=camera.color.distortion_model,
-            distortion_coeffs=camera.color.distortion_coeffs,
-            source_sequence=source_sequence,
-            timestamp_ns=camera_row["timestamp_ns"],
-        )
-
 
 def camera_rays(shape, intrinsics, pixel_stride):
     """固定采样网格；Z=1 使射线参数等于相机深度。"""

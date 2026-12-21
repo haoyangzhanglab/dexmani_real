@@ -231,7 +231,7 @@ class ZarrExporter:
         if task_label != attrs["task_name"] or not same_control_period(1 / hz, attrs["dt"]):
             raise RawDataError("task_label or dt mismatch")
         if "depth" in self.arrays and not math.isclose(
-            camera.depth_scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6
+            camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6
         ):
             raise RawDataError("depth_scale_m_per_unit must be uniform")
         for name in self.arrays.keys() & {"rgb", "depth"}:
@@ -252,7 +252,7 @@ class ZarrExporter:
         if "rgb" in fields or "depth" in fields:
             attrs["image_geometry"] = "pinhole"
         if "depth" in fields:
-            attrs["depth_scale_m_per_unit"] = camera.depth_scale_m
+            attrs["depth_scale_m_per_unit"] = camera.require_depth().scale_m
         root.attrs.update(attrs)
         data = root.create_group("data")
         self.arrays = {}

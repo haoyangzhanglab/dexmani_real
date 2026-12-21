@@ -8,6 +8,7 @@ import numpy as np
 from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
+from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.kinematics import ArmFK, HandFK
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.robot_model import ARM_DOF
@@ -95,7 +96,12 @@ class RobotFeatures:
         if "depth" in self.fields:
             held = self.image_source == "hoi_camera_sequence"
             age = runtime.execution.hoi_max_age_s if held else runtime.camera.max_frame_age_s
-            metadata["depth"] = {"source": self.image_source, "max_age_s": float(age)}
+            metadata["depth"] = {
+                "source": self.image_source,
+                "max_age_s": float(age),
+                "geometry": "color_pinhole_z",
+                "depth_geometry": NATIVE_RGBD,
+            }
         for name in self.tactile_fields:
             metadata[name] = {"max_age_s": runtime.hand.tactile_max_age_s, "scale_divisor": TACTILE_SCALE_DIVISOR}
         if "point_cloud" in self.fields:
@@ -104,7 +110,11 @@ class RobotFeatures:
         if "hand_pointcloud" in self.fields:
             metadata["hand_pointcloud"] = {"num_points": len(self.points)}
         if "object_pointcloud" in self.fields:
-            metadata["object_pointcloud"] = {"num_points": HOI_NUM_POINTS, "max_age_s": runtime.execution.hoi_max_age_s}
+            metadata["object_pointcloud"] = {
+                "depth_geometry": NATIVE_RGBD,
+                "num_points": HOI_NUM_POINTS,
+                "max_age_s": runtime.execution.hoi_max_age_s,
+            }
         return metadata
 
     def actions(self, targets: np.ndarray) -> dict[str, np.ndarray]:

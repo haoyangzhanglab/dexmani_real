@@ -13,13 +13,11 @@ from dexmani_real.utils.timing import sampling_clock_ns
 @dataclass(frozen=True)
 class HomingConfig:
     max_speed_deg_s: float = 45.0
-    collision_margin_m: float = 0.02
 
 
 @dataclass(frozen=True)
 class ArmConfig:
     ip: str = "192.168.1.111"
-    collision_sensitivity: int | None = None  # None 保留控制器设置，显式 0 关闭碰撞检测。
     tcp_load_mass_kg: float = 1.1
     tcp_load_cog_mm: tuple[float, float, float] = (16.3, 7.9, 109.5)
 
@@ -71,9 +69,6 @@ class ArmConfig:
         )
         if not isinstance(self.ip, str) or not self.ip.strip():
             raise ValueError("arm ip must be non-empty")
-        sensitivity = self.collision_sensitivity
-        if sensitivity is not None and (type(sensitivity) is not int or not 0 <= sensitivity <= 5):
-            raise ValueError("arm collision_sensitivity must be None or an integer in [0, 5]")
         require_positive(
             self,
             "feedback_max_age_s",
@@ -95,7 +90,7 @@ class ArmConfig:
         if cog.shape != (3,) or not np.isfinite(cog).all():
             raise ValueError("tcp_load_cog_mm must be a finite (3,) vector")
 
-        require_positive(self.homing, "max_speed_deg_s", "collision_margin_m")
+        require_positive(self.homing, "max_speed_deg_s")
         if radians(self.homing.max_speed_deg_s) < 0.0001:
             raise ValueError("homing.max_speed_deg_s must convert to at least 0.0001 rad/s")
         robot_model.validate_arm_target(self.home_qpos, self.joint_limit_lower, self.joint_limit_upper)

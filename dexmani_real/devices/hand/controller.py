@@ -13,9 +13,9 @@ from dexmani_real.devices.commands import (
     OperationCancelled,
 )
 from dexmani_real.devices.hand.feedback import XHandFeedback
-from dexmani_real.devices.hand.standstill import HAND_HOLD_TOLERANCE_RAD, HandStandstillTracker
+from dexmani_real.devices.hand.standstill import HandStandstillTracker
 from dexmani_real.devices.hand.xhand import XHand
-from dexmani_real.geometry.robot_model import XHAND_RATED_LIMITS
+from dexmani_real.geometry.robot_model import XHAND_RATED_LIMITS, validate_hand_feedback
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.timing import next_tick_ns
 
@@ -49,14 +49,18 @@ class HandController:
             return None
         self.cache.consume(state)
         recovery = self.io.recovery_after_ns
-        if recovery:
+        if recovery and state.overcurrent:
+            # 人工恢复仍需连续无告警的停稳样本，普通离合与接管只检查实测运动。
+            self.standstill.reset()
+            self.stable_since_ns = 0
+        elif recovery:
             stable = self.standstill.observe(self.cache.frame[0], after_ns=recovery, observed_ns=finished)
             self.stable_since_ns = (self.stable_since_ns or finished) if stable else 0
         self.io.feedback.write(frame=self.cache.frame)
         return self.cache.frame[0]
 
     def hold(self, deadline_ns, check_abort, *, requested_ns=None):
-        """保持只使用本进程的最新实测。过流或保持失败后须在稳定后重新按 B。"""
+        """保持只使用本进程的最新实测。过流停机或保持失败后须在稳定后重新按 B。"""
         hand, io = self.hand, self.io
         cfg = hand.cfg
         sample = self.cache.frame[0]
@@ -96,10 +100,12 @@ class HandController:
                 raise FeedbackUnavailable("fresh XHand hold feedback unavailable")
             stamp = int(sample["timestamp_ns"])
 
-        # 允许模型边界处的微小读数偏差，不能用限位点代替明显越界的实测姿态。
-        target = np.clip(sample["qpos"], *XHAND_RATED_LIMITS)
-        if np.max(np.abs(target - sample["qpos"])) > HAND_HOLD_TOLERANCE_RAD:
-            raise FeedbackUnavailable("XHand 实测位置超出模型范围，拒绝保持，请检查手部姿态和限位")
+        # 保持只回到模型边界，不主动弯曲手指以进入流式指令范围。
+        try:
+            measured = validate_hand_feedback(sample["qpos"])
+        except ValueError as exc:
+            raise FeedbackUnavailable(f"XHand 拒绝保持，{exc}") from exc
+        target = np.clip(measured, *XHAND_RATED_LIMITS)
         code = hand.send_position(
             target,
             tor_max=hand.hold_tor_max,

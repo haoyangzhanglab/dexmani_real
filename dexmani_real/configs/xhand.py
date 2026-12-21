@@ -76,8 +76,6 @@ class HandConfig:
 
     def validate(self) -> None:
         if not self.enabled:
-            # 禁用手部通信时，组合碰撞模型仍使用固定的手部 HOME 姿态。
-            robot_model.validate_hand_target(self.home_qpos_rad, *robot_model.XHAND_RATED_LIMITS)
             return
 
         limits = self.qpos_min_rad, self.qpos_max_rad

@@ -1,4 +1,4 @@
-"""RealSense 采集与对齐。每个图像通道保留首次接收时间。"""
+"""RealSense 原生 RGB-D 采集。每个图像通道保留首次接收时间。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from dexmani_real.configs.sensor import CameraConfig
-from dexmani_real.geometry.camera import CameraIntrinsics
+from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot, DepthCalibration
 from dexmani_real.utils.log import configure_logging
 
 if TYPE_CHECKING:
@@ -45,12 +45,19 @@ class CameraFrame:
         )
 
 
+def _intrinsics(stream) -> CameraIntrinsics:
+    intr = stream.as_video_stream_profile().get_intrinsics()
+    return CameraIntrinsics(
+        intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy, str(intr.model), tuple(intr.coeffs)
+    )
+
+
 class RealSenseCamera:
     def __init__(self, config: CameraConfig, *, depth_enabled: bool = True, prioritize_fps: bool = True):
         self.config = config
         self.depth_enabled = depth_enabled
         self.prioritize_fps = prioritize_fps
-        self.depth_scale_m: float | None = None
+        self.depth_calibration: DepthCalibration | None = None
         self.active_serial: str
         self.pipeline: rs.pipeline | None = None
         self.condition = threading.Condition()
@@ -78,7 +85,7 @@ class RealSenseCamera:
             profile = self.pipeline.start(config, self.receive_frame)
             device = profile.get_device()
             if self.depth_enabled:
-                self._configure_depth(device)
+                self._configure_depth(profile, device)
             self._configure_color(profile, device)
             for _ in range(WARMUP_FRAMES):
                 self.read()
@@ -128,14 +135,14 @@ class RealSenseCamera:
             if color_sensor.supports(option):
                 color_sensor.set_option(option, 0.0)
 
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().get_intrinsics()
-        self.color_intrinsics = CameraIntrinsics(
-            intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy, str(intr.model), tuple(intr.coeffs)
-        )
-        if (intr.height, intr.width) != self.config.image_shape:
+        self.color_intrinsics = _intrinsics(profile.get_stream(rs.stream.color))
+        if (self.color_intrinsics.height, self.color_intrinsics.width) != self.config.image_shape:
             raise ValueError("RealSense color profile differs from the configured image shape")
 
-    def _configure_depth(self, device):
+    def snapshot(self, base_from_color: np.ndarray | None = None) -> CameraSnapshot:
+        return CameraSnapshot(self.active_serial, self.color_intrinsics, self.depth_calibration, base_from_color)
+
+    def _configure_depth(self, profile, device):
         import pyrealsense2 as rs
 
         depth_sensor = device.first_depth_sensor()
@@ -153,10 +160,16 @@ class RealSenseCamera:
             for option, value in ((rs.option.emitter_enabled, 1.0), (rs.option.visual_preset, 3.0)):
                 if depth_sensor.supports(option):
                     depth_sensor.set_option(option, value)
-        self.depth_scale_m = float(depth_sensor.get_depth_scale())
-        if not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0:
-            raise ValueError("RealSense depth scale must be finite and positive")
-        self.aligner = rs.align(rs.stream.color)
+        stream = profile.get_stream(rs.stream.depth)
+        intr = _intrinsics(stream)
+        if (intr.height, intr.width) != self.config.image_shape:
+            raise ValueError("RealSense depth profile differs from the configured image shape")
+        extr = stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
+        transform = np.eye(4)
+        # librealsense 按列存储旋转矩阵，平移单位为米。
+        transform[:3, :3] = np.asarray(extr.rotation).reshape(3, 3, order="F")
+        transform[:3, 3] = extr.translation
+        self.depth_calibration = DepthCalibration(intr, float(depth_sensor.get_depth_scale()), transform)
 
     def receive_frame(self, queued):
         """SDK 回调入口；帧和首次主机接收时间一起进入有界最新帧槽。"""
@@ -215,12 +228,9 @@ class RealSenseCamera:
             raise ValueError("camera color must be uint8 [H,W,3] matching color intrinsics")
         depth = None
         if self.depth_enabled:
-            aligned = self.aligner.process(frames).get_depth_frame()
-            if not aligned:
-                raise RuntimeError("Failed to align RealSense depth to color")
-            depth = np.asarray(aligned.get_data())
+            depth = np.asarray(frames.get_depth_frame().get_data())
             if depth.dtype != np.uint16 or depth.shape != shape:
-                raise ValueError("aligned camera depth must be uint16 [H,W] matching color intrinsics")
+                raise ValueError("native camera depth must be uint16 [H,W] matching depth intrinsics")
             depth = depth.copy()
         # SDK 缓冲在返回后可能复用；只复制实际采集的图像。
         return CameraFrame(
@@ -246,7 +256,7 @@ def run_camera(shared, config: CameraConfig, metadata):
     camera = RealSenseCamera(config, depth_enabled="depth" in shared.camera.field_names)
     with camera.stream():
         with metadata:
-            metadata.send((camera.active_serial.strip(), camera.color_intrinsics, camera.depth_scale_m))
+            metadata.send(camera.snapshot())
         while shared.is_running.value:
             frame = camera.read()
             if frame is None:

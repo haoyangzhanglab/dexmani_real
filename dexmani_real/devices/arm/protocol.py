@@ -44,7 +44,7 @@ class PhysicalStopRequest:
 class HomeRequest:
     deadline_ns: int
     samples: np.ndarray
-    hand_max_age_s: float | None  # 使用实测手部姿态规划时才需要反馈时效。
+    hand_max_age_s: float | None  # 启用手部时，臂回位期间持续核对手部反馈时效。
 
 
 class ArmChannels:

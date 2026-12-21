@@ -2,13 +2,12 @@
 
 import logging
 import time
-from typing import cast
 
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.devices.hand.feedback import tactile_validity
-from dexmani_real.geometry.camera import CameraSnapshot, init_undistort_maps, pinhole_depth, pinhole_rgb
+from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
 from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.perception.features import RobotFeatures
 from dexmani_real.perception.hoi import transform_task_points
@@ -155,8 +154,7 @@ def show_episode(
         raise FileNotFoundError(reader.rgb_path)
     frames = reader.iter_camera_frames(timing)
     camera = reader.calibrated_camera if show_hoi else reader.read_camera()
-    maps = init_undistort_maps(camera.color)
-    scale = cast(float, camera.depth_scale_m)
+    scale = camera.require_depth().scale_m
     transform = camera.T_xarm_base_from_color
     processor = None
     if point_cloud and transform is None:
@@ -165,6 +163,7 @@ def show_episode(
         config = runtime.pointcloud
         config.validate()
         processor = PointCloudProcessor(camera, config, runtime.load_pointcloud_plane())
+    projector = processor.projector if processor is not None else DepthProjector(camera)
     geometry = RobotFeatures(("fingertip_xyz", "hand_pointcloud"), runtime.hand_num_points)
     arm, hand = reader["arm_qpos"][:n], reader["hand_qpos"][:n]
     targets, submitted = reader.read_actions(timing)
@@ -188,13 +187,14 @@ def show_episode(
             rr.set_time_sequence("step", step)
             rr.set_time_nanos("time", int(elapsed_ns[step]))
             if frame is not None:
-                rgb, raw = frame["rgb"], frame["depth"]
-                rr.log("camera/color/rgb", rr.Image(pinhole_rgb(rgb, maps), color_model="RGB"))
+                rgb = pinhole_rgb(frame["rgb"], projector.maps)
+                projection = projector.project(frame["depth"])
+                rr.log("camera/color/rgb", rr.Image(rgb, color_model="RGB"))
                 rr.log(
-                    "depth/image", rr.DepthImage(pinhole_depth(raw, maps), meter=1.0 / scale, depth_range=(0, 10000))
+                    "depth/image", rr.DepthImage(projection.color_counts(), meter=1.0 / scale, depth_range=(0, 10000))
                 )
                 if processor is not None:
-                    log_points("pcd", processor.process(raw, rgb))
+                    log_points("pcd", processor.process_projected(projection, rgb))
             log_hand(geometry, arm[step], hand[step])
             if annotations is not None:
                 points = None

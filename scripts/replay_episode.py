@@ -13,7 +13,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rows", type=int, nargs=2, metavar=("START", "STOP"), help="原始行区间，左闭右开")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--execute", action="store_true", help="执行所选轨迹，默认只做离线检查")
-    mode.add_argument("--check", action="store_true", help="离线核对来源、目标与实测几何风险，不连接设备。")
+    mode.add_argument("--check", action="store_true", help="离线核对来源、目标限位和步长，提示末端越界，不连接设备。")
     args = parser.parse_args(argv)
 
     from dexmani_real.runtime.lifecycle import run_session_cli

@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
+from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.storage import schema
 from dexmani_real.storage.schema import rgb_pts, termination_reason
 
@@ -64,7 +65,9 @@ class RawWriter:
             return
         import av
 
-        height, width = metadata["camera_color_height"], metadata["camera_color_width"]
+        if metadata["camera_payload_mode"] != NATIVE_RGBD:
+            raise ValueError("RGB-D recording requires native depth")
+        height, width = metadata["camera_depth_height"], metadata["camera_depth_width"]
         self.depth = self.data.create_dataset(
             "observations/depth",
             shape=(0, height, width),
@@ -78,7 +81,7 @@ class RawWriter:
         self.video = self.files.enter_context(av.open(str(path / "rgb.mp4"), "w", format="mp4"))
         rate = Fraction(str(self.control_hz)).limit_denominator(1_000_000)
         self.stream = self.video.add_stream("libx264", rate=rate)
-        self.stream.width, self.stream.height = width, height
+        self.stream.width, self.stream.height = metadata["camera_color_width"], metadata["camera_color_height"]
         self.stream.pix_fmt = "yuv444p"
         self.stream.options = {"crf": "18", "preset": "ultrafast"}
         self.stream.codec_context.thread_count = 1
@@ -154,6 +157,11 @@ class RawWriter:
     def write_camera(self, camera, control_ns, index, i):
         import av
 
+        depth = camera["depth"]
+        if depth.dtype != np.uint16 or depth.shape != self.depth.shape[1:]:
+            raise ValueError("Raw depth must be native uint16 matching depth intrinsics")
+        if camera["rgb"].shape != (self.stream.height, self.stream.width, 3):
+            raise ValueError("Raw RGB must match color intrinsics")
         if self.first_control_ns is None:
             self.first_control_ns = control_ns
         pts = rgb_pts(control_ns - self.first_control_ns)
@@ -168,7 +176,7 @@ class RawWriter:
         # 只按块扩展 HDF5，深度仍逐帧写入，无需缓存整块图像。
         if i == 0:
             self.depth.resize(index + CHUNK_ROWS, axis=0)
-        self.depth[index] = camera["depth"]
+        self.depth[index] = depth
 
     def _write_columns(self):
         if not self._buffered:

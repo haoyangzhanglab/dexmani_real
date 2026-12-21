@@ -7,8 +7,9 @@ import numpy as np
 
 from dexmani_real.configs.deploy import ExecutionConfig
 from dexmani_real.configs.validation import positive_number
+from dexmani_real.geometry.camera import DepthProjector
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.hoi import load_hoi_task, tracking_settings
+from dexmani_real.perception.hoi import load_hoi_task, tracking_frame, tracking_settings
 from dexmani_real.storage.hdf5_reader import RawReader
 from dexmani_real.storage.hoi_annotations import write_hoi
 from dexmani_real.storage.schema import RawDataError
@@ -124,7 +125,7 @@ def annotate_episodes(
     hoi_max_age_s: float = ExecutionConfig().hoi_max_age_s,
 ) -> None:
     hoi_max_age_s = positive_number("hoi_max_age_s", hoi_max_age_s)
-    from cordvip_geometry import RGBDFrame, SceneTracker, TrackingConfig
+    from cordvip_geometry import SceneTracker, TrackingConfig
 
     template, mesh_paths, prompts = load_hoi_task(task)
     config = tracking_config or TrackingConfig()
@@ -145,6 +146,7 @@ def annotate_episodes(
                 continue
             segment_starts = reader.segment_starts
             camera = reader.calibrated_camera
+            projector = DepthProjector(camera)
             rows = reader.iter_camera_frames(timing)
             if tracker is None:
                 from cordvip_geometry.tracking import check_tracking_resources
@@ -153,7 +155,7 @@ def annotate_episodes(
                 tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
             print(f"标注 {reader.path}")
             frames = (
-                None if row is None else RGBDFrame.from_camera(camera, row, source_sequence=row["sequence_id"])
+                None if row is None else tracking_frame(projector, row, source_sequence=row["sequence_id"])
                 for row in rows
             )
             poses, valid, provenance = annotate_episode(

@@ -22,7 +22,7 @@ class RobotState:
         return sample_is_fresh(self.arm["timestamp_ns"][0], config.feedback_max_age_s, now_ns)
 
     def feedback_issue(self, arm: ArmConfig, hand: HandConfig, *, now_ns: int | None = None) -> str | None:
-        """按同一检查时刻核对设备各自的来源时间。长计算后可用新的时刻复核。"""
+        """按同一时刻核对来源时间。过流由设备进程按操作处置，不改变实测帧的时效。"""
         now = time.monotonic_ns() if now_ns is None else now_ns
         if not self.arm_fresh(arm, now):
             return "arm_feedback_stale"
@@ -31,8 +31,6 @@ class RobotState:
                 return "hand_feedback_unavailable"
             if not sample_is_fresh(self.hand["timestamp_ns"][0], hand.feedback_max_age_s, now):
                 return "hand_timestamp_ns_unavailable_or_stale"
-            if self.hand["overcurrent"][0]:
-                return "hand_overcurrent"
         return None
 
     def require_feedback(self, arm: ArmConfig, hand: HandConfig, *, stage="device feedback") -> None:

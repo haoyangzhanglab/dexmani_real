@@ -11,10 +11,27 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
+from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
+
+
+def tracking_frame(projector: DepthProjector, row, *, source_sequence: int):
+    """离线标注和在线跟踪共用彩色针孔网格，深度为米制 Z_c。"""
+    from cordvip_geometry import RGBDFrame
+
+    rgb = pinhole_rgb(row["rgb"], projector.maps)
+    return RGBDFrame(
+        rgb=rgb if rgb.flags.writeable else rgb.copy(),
+        depth_m=projector.project(row["depth"]).color_z_m,
+        K=projector.color.matrix(),
+        distortion_model="distortion.none",
+        distortion_coeffs=(0.0,) * 5,
+        source_sequence=source_sequence,
+        timestamp_ns=row["timestamp_ns"],
+    )
 
 
 def tracking_mesh_path(task: Path, name: str) -> Path:

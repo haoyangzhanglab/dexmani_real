@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from dexmani_real.configs.perception import PointCloudConfig
-from dexmani_real.geometry.camera import CameraSnapshot
+from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.hoi import transform_task_points
+from dexmani_real.perception.hoi import tracking_frame, transform_task_points
 from dexmani_real.perception.pointcloud import PointCloudProcessor
 
 if TYPE_CHECKING:
@@ -54,8 +54,9 @@ def run_pointcloud_worker(
 
 
 def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> None:
-    from cordvip_geometry import RGBDFrame, SceneTracker
+    from cordvip_geometry import SceneTracker
 
+    projector = DepthProjector(camera)
     names = task.template["object_names"].tolist()
     active_request = last_sequence = 0
     initialize = True
@@ -78,8 +79,7 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
         data, last_sequence = result
         if data["timestamp_ns"] <= command["after_ns"]:
             continue
-        # 共享快照只读。跟踪器用 torch.as_tensor 接管 RGB，需要独立可写的数组。
-        frame = RGBDFrame.from_camera(camera, {**data, "rgb": data["rgb"].copy()}, source_sequence=last_sequence)
+        frame = tracking_frame(projector, data, source_sequence=last_sequence)
         scene = tracker.initialize(frame, task.prompts) if initialize else tracker.track(frame)
         initialize = False
         if len(scene.poses) != len(names):

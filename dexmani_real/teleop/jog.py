@@ -38,7 +38,6 @@ class KeyboardJog:
         self.period_ns = config.validate()
         self.target_max_age_ns = int(config.target_max_age_s * 1e9)
         self.solver = IKSolver(runtime)
-        self.target_rejection: Callable[[np.ndarray], str | None] | None = None
         self.ik_reference: IKReference | None = None
         self.rejection_reason: str | None = None
         self._tracking_stop: ArmStandstillTracker | None = None
@@ -114,14 +113,16 @@ class KeyboardJog:
         cancel_epoch = self.keys.accept_operation()
         if cancel_epoch is None:
             return True
-        operator_home(self.robot, self.runtime.environment, cancel_epoch)
+        operator_home(self.robot, cancel_epoch)
         if self.motion.operation_current(cancel_epoch):
             self.prepare_jog(cancel_epoch)
         return True
 
-    def send_target(self, target: np.ndarray | None):
+    def send_target(self, target: np.ndarray | None, state=None):
         command = ARM_HOLD if target is None else RobotCommand(target)
-        return self.robot.send_action(command, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns)
+        return self.robot.send_action(
+            command, initial_state=state, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns
+        )
 
     def step(self) -> None:
         """仅在目标提交后推进 IK 参考，松键或拒解时减速保持。"""
@@ -144,7 +145,6 @@ class KeyboardJog:
                 logger.info("机械臂已停稳，可重新按键点动。")
             self.send_target(None)
             return
-        target = None
         rejection_reason = None
         delta = jog_delta(pressed_keys, runtime.jog.delta_pos_m, runtime.jog.delta_rpy_rad)
         if delta is not None:
@@ -154,20 +154,19 @@ class KeyboardJog:
             pose = jog_pose(step.eef_pose, *delta, self.solver.inner_workspace)
             result = self.solver.solve(pose, step)
             target, rejection_reason = result.qpos, result.reason
-            if target is not None and self.target_rejection is not None:
-                rejection_reason = self.target_rejection(target)
-            if rejection_reason is not None or keys.snapshot() & JOG_CONTROL_KEYS != pressed_keys:
-                target = None
+            if target is not None and keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
+                submission = self.send_target(target, row)
+                self.ik_reference = step.commit(submission)
+                self.rejection_reason = None
+                return
         if rejection_reason == "ik_tracking_limit":
             logger.warning("触发关节跟踪保护，请松开点动键并等待停稳。")
             self._tracking_stop = ArmStandstillTracker(runtime.arm)
         elif rejection_reason is not None and rejection_reason != self.rejection_reason:
             logger.warning("Jog target rejected; braking and holding: %s", rejection_reason)
         self.rejection_reason = rejection_reason
-        if target is not None:
-            row.require_feedback(runtime.arm, runtime.hand, stage="jog mapping sources expired")
-        submission = self.send_target(target)
-        self.ik_reference = step.commit(submission) if target is not None else None
+        self.send_target(None)
+        self.ik_reference = None
 
 
 def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:

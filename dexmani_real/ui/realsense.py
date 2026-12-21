@@ -9,7 +9,7 @@ import numpy as np
 from dexmani_real.configs.calibration_io import load_camera_transforms
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.devices.camera import RealSenseCamera
-from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
+from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
 from dexmani_real.perception.pointcloud import DEPTH_RANGE_M, PointCloudProcessor
 from dexmani_real.ui.image import ImageViewer, rgbd_panel
 from dexmani_real.ui.pointcloud import PointCloudViewer
@@ -40,12 +40,12 @@ class RealSenseViewer:
         return cast(np.ndarray, extrinsics(self.camera.active_serial))
 
     @cached_property
+    def snapshot(self) -> CameraSnapshot:
+        return self.camera.snapshot(self.base_from_color)
+
+    @cached_property
     def processor(self) -> PointCloudProcessor:
-        camera = self.camera
-        snapshot = CameraSnapshot(
-            camera.active_serial, camera.color_intrinsics, camera.depth_scale_m, self.base_from_color
-        )
-        return PointCloudProcessor(snapshot, self.runtime.pointcloud, self.runtime.load_pointcloud_plane())
+        return PointCloudProcessor(self.snapshot, self.runtime.pointcloud, self.runtime.load_pointcloud_plane())
 
     def _update_windows(self, image_viewer: ImageViewer) -> bool:
         events = image_viewer.poll_events()
@@ -79,7 +79,7 @@ class RealSenseViewer:
 
     def capture(self, image_viewer: ImageViewer) -> None:
         print("P=开关点云 S=切换 raw/processed Q/Esc=退出；关闭点云窗口后 RGB-D 预览继续。")
-        depth_scale_m = cast(float, self.camera.depth_scale_m)
+        projector = DepthProjector(self.camera.snapshot())
         try:
             if self.show_cloud_on_start:
                 self._toggle_cloud()
@@ -88,18 +88,19 @@ class RealSenseViewer:
                 if frame is None:
                     continue
                 depth = cast(np.ndarray, frame.depth)
-                depth_m = depth.astype(np.float32) * depth_scale_m
+                projection = projector.project(depth)
+                rectified = pinhole_rgb(frame.rgb, projector.maps)
                 if self.cloud_viewer is not None:
                     if self.mode == "processed":
-                        cloud = self.processor.process(depth, frame.rgb)
+                        cloud = self.processor.process_projected(projection, rectified)
                     else:
-                        xyz, rows, columns = depth_points_in_base(
-                            depth_m, depth > 0, self.camera.color_intrinsics, self.base_from_color
-                        )
-                        rgb = frame.rgb[rows, columns].astype(np.float32) / 255.0
+                        pixels, rgb = projection.color_samples(rectified, depth > 0)
+                        transform = self.snapshot.T_xarm_base_from_depth
+                        points = projector.rays.reshape(-1, 3)[pixels] * projection.native_m.ravel()[pixels, None]
+                        xyz = points @ transform[:3, :3].T + transform[:3, 3]
                         cloud = np.column_stack((xyz, rgb))
                     self.cloud_viewer.update(cloud)
-                image_viewer.show(rgbd_panel(frame.rgb, depth_m, depth_range_m=DEPTH_RANGE_M))
+                image_viewer.show(rgbd_panel(rectified, projection.color_z_m, depth_range_m=DEPTH_RANGE_M))
         finally:
             if self.cloud_viewer is not None:
                 self.cloud_viewer.close()

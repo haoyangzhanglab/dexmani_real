@@ -15,6 +15,7 @@ from dexmani_real.configs.validation import positive_number
 from dexmani_real.deploy.vision import HOITrackingTask
 from dexmani_real.devices.commands import COMMAND_LEASE_NS
 from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE
+from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.paths import PROJECT_DIR
@@ -66,6 +67,15 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
 
 
+def check_depth_geometry(fields, processing: Mapping, *, source: str) -> None:
+    """点云模型、开环数据集和实时处理共用原生深度定义。"""
+    for name in ("point_cloud", "object_pointcloud"):
+        if name in fields:
+            field = processing.get(name)
+            if not isinstance(field, dict) or field.get("depth_geometry") != NATIVE_RGBD:
+                raise ValueError(f"{source} {name} requires native depth geometry; re-export and retrain")
+
+
 def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tuple] | None = None) -> None:
     """部署和开环共用单帧布局。RGB 可缩放，场景和手部点云允许改变点数。"""
     from dexmani_policy.common.observations import FIXED_OBSERVATION_SHAPES
@@ -85,6 +95,7 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
         **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
     }
     fields = policy.observation_shapes
+    check_depth_geometry(fields, info.data_processing or {}, source="checkpoint")
     for name, expected in fixed.items():
         if name not in fields:
             continue

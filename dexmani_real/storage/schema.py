@@ -12,6 +12,7 @@ from dexmani_real.configs.xhand import MAX_CRC_RETRIES
 from dexmani_real.devices.hand import feedback
 from dexmani_real.devices.vr.preprocessor import VR_DTYPE, VR_FIELDS
 from dexmani_real.geometry import robot_model
+from dexmani_real.geometry.camera import NATIVE_RGBD
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -141,18 +142,21 @@ def tactile_calibration_flags(metadata: dict) -> dict[str, bool | None]:
 
 
 def camera_metadata(camera: CameraSnapshot) -> dict[str, str | float | list[float]]:
-    color = camera.color
     values: dict[str, str | float | list[float]] = {
         "camera_serial": camera.serial,
-        "camera_payload_mode": "rgb" if camera.depth_scale_m is None else "depth_to_color_aligned_rgbd",
-        "camera_color_width": color.width,
-        "camera_color_height": color.height,
-        "camera_color_intrinsics": color.matrix().reshape(-1).tolist(),
-        "camera_color_distortion_model": color.distortion_model,
-        "camera_color_distortion_coeffs": list(color.distortion_coeffs),
+        "camera_payload_mode": "rgb" if camera.depth is None else NATIVE_RGBD,
     }
-    if camera.depth_scale_m is not None:
-        values["depth_scale"] = camera.depth_scale_m
+    streams = {"color": camera.color}
+    if camera.depth is not None:
+        streams["depth"] = camera.depth.intrinsics
+        values["depth_scale"] = camera.depth.scale_m
+        values["camera_T_color_from_depth"] = camera.depth.T_color_from_depth.reshape(-1).tolist()
+    for name, k in streams.items():
+        values[f"camera_{name}_width"] = k.width
+        values[f"camera_{name}_height"] = k.height
+        values[f"camera_{name}_intrinsics"] = k.matrix().reshape(-1).tolist()
+        values[f"camera_{name}_distortion_model"] = k.distortion_model
+        values[f"camera_{name}_distortion_coeffs"] = list(k.distortion_coeffs)
     if camera.T_xarm_base_from_color is not None:
         values["camera_T_xarm_base_from_color"] = camera.T_xarm_base_from_color.reshape(-1).tolist()
     return values

@@ -17,7 +17,9 @@ class MotionAuthority:
         self.cancel_epoch = 1
         self.stop_signal = SPAWN.Event()
         self.emergency_signal = SPAWN.Event()
-        # 仅手部进程写入，正常反馈和普通停止均不能解除保护。
+        # 父进程按当前操作选择告警处置。切换操作不能解除已经锁存的停止。
+        self.hand_overcurrent_warn_only = SPAWN.RawValue("b", False)
+        # 仅手部进程写入，记录需要人工恢复的过流停止。
         self.hand_overcurrent_ns = SPAWN.RawValue("q", 0)
         # 父进程核实保持回执，手部进程从失败后重新累计停稳时间。
         self.hand_hold_failed_ns = SPAWN.RawValue("q", 0)

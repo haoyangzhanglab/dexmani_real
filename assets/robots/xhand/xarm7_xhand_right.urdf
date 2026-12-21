@@ -214,7 +214,41 @@
     <parent link="link7_axis" />
     <child link="link7" />
   </joint>
-  <link name="link_eef" />
+  <!-- Mount in flange coordinates. The tab points along -X, the cable slot along +X. -->
+  <link name="link_eef">
+    <visual>
+      <origin xyz="0 0 0" rpy="0 0 3.141592653589793" />
+      <geometry>
+        <mesh filename="meshes/mount/1.STL" />
+      </geometry>
+      <material name="Mount_White">
+        <color rgba="0.94 0.93 0.90 1" />
+      </material>
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.005" rpy="0 0 0" />
+      <geometry>
+        <mesh filename="meshes/mount/2.STL" />
+      </geometry>
+      <material name="Mount_White" />
+    </visual>
+    <visual>
+      <origin xyz="0 0 0.028" rpy="0 0 -0.7853981633974483" />
+      <geometry>
+        <mesh filename="meshes/mount/3.STL" />
+      </geometry>
+      <material name="Mount_Aluminium">
+        <color rgba="0.74 0.76 0.78 1" />
+      </material>
+    </visual>
+    <collision>
+      <!-- The bolt circle is centred at (0, 0.362645, 0) mm in assembly.STL. -->
+      <origin xyz="0.000362645 0 0" rpy="0 0 1.5707963267948966" />
+      <geometry>
+        <mesh filename="meshes/mount/assembly.STL" />
+      </geometry>
+    </collision>
+  </link>
   <joint name="joint_eef" type="fixed">
     <origin rpy="0 0 0" xyz="0 0 0" />
     <parent link="link7" />
@@ -224,14 +258,15 @@
   <link name="custom_eef_link" />
 
   <joint name="flange_joint2" type="fixed">
-    <origin rpy="0 -1.5708 0" xyz="0.002256 0.001696 0.036836" />
+    <origin rpy="0 -1.5708 0" xyz="0 0 0.033" />
     <parent link="link_eef" />
     <child link="custom_eef_link" />
   </joint>
 
+  <!-- 5 mm plate + 23 mm support + 18 mm ring - 13 mm insertion into the hand. -->
   <joint name="right_hand_mount_joint" type="fixed">
-    <origin rpy="1.571271552827574 1.563066864254346 1.571271538631554" xyz="-0.00373951615419555 -0.000261202388666808 -0.0006334298766977275" />
-    <parent link="custom_eef_link" />
+    <origin xyz="0 0 0.033" rpy="0 0 0" />
+    <parent link="link_eef" />
     <child link="right_hand_link" />
   </joint>
 
@@ -253,7 +288,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_link.STL" />
+        <mesh filename="meshes/collision/right_hand_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -304,7 +339,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_back_link.STL" />
+        <mesh filename="meshes/collision/right_hand_back_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -333,7 +368,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_thumb_bend_link.STL" />
+        <mesh filename="meshes/collision/right_hand_thumb_bend_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -393,7 +428,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_thumb_rotaback_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_thumb_rotaback_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -422,7 +457,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_thumb_rota_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_thumb_rota_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -510,7 +545,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_bend_link.STL" />
+        <mesh filename="meshes/collision/right_hand_index_bend_link.STL" />
       </geometry>
     </collision>
   </link>
@@ -540,7 +575,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_rota_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_index_rota_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -570,7 +605,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_rotaback_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_index_rotaback_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -599,7 +634,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_rota_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_index_rota_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -629,7 +664,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_rotaback_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_index_rotaback_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -687,7 +722,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_mid_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_mid_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -717,7 +752,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_midback_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_midback_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -746,7 +781,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_mid_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_mid_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -776,7 +811,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_midback_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_midback_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -834,7 +869,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_ring_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_ring_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -864,7 +899,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_ringback_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_ringback_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -893,7 +928,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_ring_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_ring_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -923,7 +958,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_ringback_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_ringback_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -981,7 +1016,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_pinky_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_pinky_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -1011,7 +1046,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_pinkyback_link1.STL" />
+        <mesh filename="meshes/collision/right_hand_pinkyback_link1.STL" />
       </geometry>
     </collision>
   </link>
@@ -1040,7 +1075,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_pinky_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_pinky_link2.STL" />
       </geometry>
     </collision>
   </link>
@@ -1070,7 +1105,7 @@
     <collision>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_pinkyback_link2.STL" />
+        <mesh filename="meshes/collision/right_hand_pinkyback_link2.STL" />
       </geometry>
     </collision>
   </link>

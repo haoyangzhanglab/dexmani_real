@@ -28,11 +28,17 @@ from dexmani_real.utils.log import raise_cleanup_errors
 
 STARTUP_TIMEOUT_S = CONNECT_TIMEOUT_S + 3.0  # Spawn/import and open precede driver discovery.
 SHUTDOWN_TIMEOUT_S = 1.0
+# 原生 SDK 1.4.2 的 close_device() 会等串口读线程，单次等待读取就可能用满 1 秒。
+# 另留时间让 owner 发回断开结果并退出，不延长在途命令的取消期限。
+SERIAL_DISCONNECT_TIMEOUT_S = 2.0
 
 
 class _HandIO:
     def __init__(self, cfg, motion, strict_crc):
         self.stop = motion.stop_signal if motion is not None else SPAWN.Event()
+        self.overcurrent_warn_only = (
+            motion.hand_overcurrent_warn_only if motion is not None else SPAWN.RawValue("b", False)
+        )
         self.overcurrent_ns = motion.hand_overcurrent_ns if motion is not None else SPAWN.RawValue("q", 0)
         self.hold_failed_ns = motion.hand_hold_failed_ns if motion is not None else SPAWN.RawValue("q", 0)
         self.strict_crc = strict_crc or motion is None
@@ -183,9 +189,7 @@ class XHandProcess:
         deadline = time.monotonic_ns() + self.cfg.hold_max_age_ns
         if deadline_ns is not None:
             deadline = min(deadline, deadline_ns)
-        code = self._rpc("stream_hold" if mode == "stream" else "hold", deadline, check_abort=check_abort)
-        if code == OVERCURRENT_WARNING_CODE:
-            raise HandOvercurrent("hand_hold_overcurrent")
+        self._rpc("stream_hold" if mode == "stream" else "hold", deadline, check_abort=check_abort)
         assert self.hold_confirmed_ns is not None
         return self.hold_confirmed_ns
 
@@ -314,7 +318,13 @@ class XHandProcess:
                 if op == "stream" and result == 0 and reply_ns is not None and reply_ns < deadline_ns:
                     raise HandReplyLate(now, deadline_ns) from cancelled
                 self._raise_timeout(op, cancelled)
-            if op in HOLD_COMMANDS and result == 0:
+            if op in HOLD_COMMANDS:
+                # 普通保持记录按时收到的 SDK 回执。人工恢复仍要求无告警的成功回执。
+                if result == OVERCURRENT_WARNING_CODE:
+                    if op == "recover":
+                        return result
+                    if not self.io.overcurrent_warn_only.value:
+                        raise HandOvercurrent("hand_hold_overcurrent")
                 self.hold_confirmed_ns = now
                 self.unconfirmed_hold = None
                 self.io.hold_failed_ns.value = 0
@@ -361,13 +371,14 @@ class XHandProcess:
         process = self.process if self.process and self.process.pid is not None else None
         if process is not None:
             # 先让 owner 自行断开。终端信号已屏蔽，超时后只剩强制退出。
-            for stop in (None, process.kill):
+            grace_s = SERIAL_DISCONNECT_TIMEOUT_S if self.cfg.comm_type == "serial" else SHUTDOWN_TIMEOUT_S
+            for stop, timeout_s in ((None, grace_s), (process.kill, SHUTDOWN_TIMEOUT_S)):
                 if not process.is_alive():
                     break
                 if stop is not None:
                     stop()
                 try:
-                    process.join(SHUTDOWN_TIMEOUT_S)
+                    process.join(timeout_s)
                 except KeyboardInterrupt as exc:
                     errors.append(("join", exc))
             if process.is_alive():
@@ -384,7 +395,8 @@ class XHandProcess:
                     if issue is not None:
                         errors.append(("disconnect" if closed else "owner", issue))
                 if not errors and (process.exitcode != 0 or not closed):
-                    error = RobotError(f"XHand owner exited ({process.exitcode}), SDK disconnect unconfirmed")
+                    status = "confirmed" if closed else "unconfirmed"
+                    error = RobotError(f"XHand owner exited ({process.exitcode}), SDK disconnect {status}")
                     errors.append(("disconnect", error))
             if self.process is not None:
                 self.process.close()

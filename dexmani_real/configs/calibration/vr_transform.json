@@ -1,3 +1,10 @@
 {
-  "theta_deg": 75.45964023196044
+  "theta_deg": 76.08123322032998,
+  "std_deg": 0.3967919927010435,
+  "frames": 706,
+  "source": "head",
+  "received_frames": 720,
+  "unique_receive_times": 720,
+  "receive_span_s": 9.986016319,
+  "calibrated_at_utc": "2026-12-21T11:31:28.772811+00:00"
 }

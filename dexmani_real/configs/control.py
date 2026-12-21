@@ -1,4 +1,4 @@
-"""运动约束、工作空间与环境碰撞配置。"""
+"""运动约束、工作空间与桌面标定配置。"""
 
 from dataclasses import dataclass
 
@@ -54,20 +54,9 @@ class WorkspaceBounds:
 
 
 @dataclass(frozen=True)
-class StaticCollisionBox:
-    """基座系轴对齐静态盒体；尺寸为沿 X/Y/Z 轴的完整边长，单位米。"""
-
-    center_xyz_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    size_xyz_m: tuple[float, float, float] = (1.0, 1.0, 1.0)
-
-
-@dataclass(frozen=True)
 class EnvironmentConfig:
     workspace: WorkspaceBounds = WorkspaceBounds()
     # 末端策略请求和已有越界起点的最大容差。IK 不允许从名义工作区向外越界。
     eef_workspace_tolerance_m: float = 0.005
-    # HOME 使用的已标定静态障碍物。
-    static_boxes: tuple[StaticCollisionBox, ...] = ()
-
-    # HOME 碰撞检查和点云去桌面共用的标定。
+    # 供桌面标定和场景点云去桌面使用。
     table_plane_path: str | None = TABLE_PLANE_RELATIVE_PATH

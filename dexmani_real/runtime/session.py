@@ -9,7 +9,7 @@ from typing import Any
 
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.configs.validation import config_values
-from dexmani_real.control.homing import HomeConfigurationError, HomePathRejected, home_robot
+from dexmani_real.control.homing import HomePathRejected, home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import FeedbackUnavailable, HandOvercurrent, HomeTimeout, OperationCancelled
 from dexmani_real.devices.robot import Robot
@@ -39,7 +39,7 @@ def terminal_action(keys: Sequence[str]) -> tuple[EndReason, str] | None:
     return None
 
 
-def operator_home(robot, environment, epoch, *, poll_operator=None, audio=None) -> None:
+def operator_home(robot, epoch, *, poll_operator=None, audio=None) -> None:
     """待命和点动共用回位授权。仅在确认停机且设备健康时允许继续。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
@@ -51,8 +51,8 @@ def operator_home(robot, environment, epoch, *, poll_operator=None, audio=None) 
     if audio is not None:
         audio.play("home")
     try:
-        home_robot(robot, environment=environment, cancel_epoch=epoch, poll_operator=poll_operator)
-    except (HomeConfigurationError, HomePathRejected, FeedbackUnavailable, HomeTimeout) as exc:
+        home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)
+    except (HomePathRejected, FeedbackUnavailable, HomeTimeout) as exc:
         robot.check_health()
         logger.warning("本次 HOME 未完成：%s", exc)
     except OperationCancelled as exc:
@@ -92,6 +92,8 @@ class ExperimentSession(ABC):
     def __init__(self, runtime: RealConfig):
         self.runtime = runtime
         self.motion = motion = MotionAuthority()
+        # 采集、策略推理及人工接管只提示过流。独立回放、点动和设备检查沿用停机保护。
+        motion.hand_overcurrent_warn_only.value = True
         self.startup_epoch = motion.cancel_epoch
         bindings = {
             "s": motion.request_stop,
@@ -226,10 +228,15 @@ class ExperimentSession(ABC):
                 continue
             if key == "b":
                 return epoch
-            if key == "t":
-                calibrate_tactile(self.robot, epoch, poll_operator)
-            else:
-                operator_home(self.robot, self.runtime.environment, epoch, poll_operator=poll_operator, audio=audio)
+            # 回位和触觉校准都是独立操作，期间仍须立即响应过流。
+            self.motion.hand_overcurrent_warn_only.value = False
+            try:
+                if key == "t":
+                    calibrate_tactile(self.robot, epoch, poll_operator)
+                else:
+                    operator_home(self.robot, epoch, poll_operator=poll_operator, audio=audio)
+            finally:
+                self.motion.hand_overcurrent_warn_only.value = True
         return None
 
     def close_session(self, errors: list[tuple[str, BaseException]], *, defer_recording=False) -> bool:

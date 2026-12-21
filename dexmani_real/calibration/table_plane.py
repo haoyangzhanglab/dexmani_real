@@ -1,4 +1,4 @@
-"""基座系桌面标定。RANSAC 选内点，最小二乘拟合，结果同时用于 HOME 和场景点云。"""
+"""基座系桌面标定。RANSAC 选内点，最小二乘拟合，结果用于场景点云去桌面。"""
 
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
@@ -8,11 +8,11 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.devices.camera import RealSenseCamera
-from dexmani_real.geometry.camera import CameraSnapshot, depth_points_in_base
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, depth_rays
 from dexmani_real.perception.pointcloud import filter_depth
 from dexmani_real.utils.io import write_json
 
-TABLE_CALIBRATION_FRAMES = 5
+TABLE_CALIBRATION_FRAMES = 30
 INLIER_DISTANCE_M = 0.006
 MAX_TILT_DEG = 20.0
 MIN_INLIER_POINTS = 1000
@@ -107,13 +107,15 @@ def fit_table_from_depth(
     depth_frames: Iterable[np.ndarray], camera: CameraSnapshot, xy_bounds: np.ndarray
 ) -> TablePlaneFit:
     """反投影已去重的深度帧。每帧等距取点，限制高分辨率图像的计算量。"""
-    if camera.depth_scale_m is None or camera.T_xarm_base_from_color is None:
-        raise ValueError("table calibration requires camera extrinsics and a depth scale")
+    depth = camera.require_depth()
+    transform = camera.T_xarm_base_from_depth
+    rays = depth_rays(depth.intrinsics)
     lower_xy, upper_xy = xy_bounds
     point_batches: list[np.ndarray] = []
     for depth_raw in depth_frames:
-        depth_m = depth_raw.astype(np.float32) * camera.depth_scale_m
-        points, _, _ = depth_points_in_base(depth_m, filter_depth(depth_m), camera.color, camera.T_xarm_base_from_color)
+        depth_m = depth.meters(depth_raw)
+        valid = filter_depth(depth_m)
+        points = (rays[valid] * depth_m[valid, None]) @ transform[:3, :3].T + transform[:3, 3]
         # 标定仅限制 XY；Z 边界会单侧截断桌面噪声并偏移拟合高度。
         xy = points[:, :2]
         points = points[np.all((xy >= lower_xy) & (xy <= upper_xy), axis=1)]
@@ -126,6 +128,7 @@ def fit_table_from_depth(
 
 def save_table_plane(path: str | Path, fit: TablePlaneFit, camera: CameraSnapshot, xy_bounds: np.ndarray) -> None:
     assert camera.T_xarm_base_from_color is not None
+    depth = camera.require_depth()
     stats = asdict(fit)
     a, b, c, d = stats.pop("plane_abcd")
     write_json(
@@ -137,6 +140,10 @@ def save_table_plane(path: str | Path, fit: TablePlaneFit, camera: CameraSnapsho
             "fit": stats,
             "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
             "camera_serial": camera.serial,
+            "depth_geometry": NATIVE_RGBD,
+            "depth_intrinsics": asdict(depth.intrinsics),
+            "depth_scale_m": depth.scale_m,
+            "T_color_from_depth": depth.T_color_from_depth.tolist(),
             "T_base_from_camera": camera.T_xarm_base_from_color.tolist(),
             "xy_bounds_m": xy_bounds.tolist(),
         },

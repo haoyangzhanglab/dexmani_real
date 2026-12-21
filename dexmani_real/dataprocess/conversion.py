@@ -4,7 +4,7 @@ from itertools import islice
 
 import numpy as np
 
-from dexmani_real.geometry.camera import camera_features, init_undistort_maps, pinhole_depth, pinhole_rgb
+from dexmani_real.geometry.camera import DepthProjector, camera_features, init_undistort_maps, pinhole_rgb
 from dexmani_real.perception.features import RGBD_FIELDS, RobotFeatures
 from dexmani_real.perception.hoi import transform_task_points
 from dexmani_real.perception.pointcloud import PointCloudProcessor
@@ -72,14 +72,16 @@ def _training_fields(block, features, rows):
 
 def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows, *, strict):
     """按视频顺序只转换一次。回补后可能再次用到旧锚点，最后一次引用时释放。"""
-    maps = init_undistort_maps(camera.color) if "rgb" in fields or "depth" in fields else None
+    need_rgb = "rgb" in fields or processor is not None
+    maps = init_undistort_maps(camera.color) if need_rgb else None
+    projector = processor.projector if processor is not None else None
+    if projector is None and "depth" in fields:
+        projector = DepthProjector(camera)
     last_use = np.full(len(keep), -1, dtype=np.intp)
     np.maximum.at(last_use, image_rows[keep], np.flatnonzero(keep))
     needed = last_use >= 0
-    if "rgb" in fields or processor is not None:
-        frames = reader.iter_camera_frames(
-            timing, include_depth="depth" in fields or processor is not None, needed=needed
-        )
+    if need_rgb:
+        frames = reader.iter_camera_frames(timing, include_depth=projector is not None, needed=needed)
     else:
         depth = reader["depth"]
         frames = ({"depth": depth[i]} if read else None for i, read in enumerate(needed))
@@ -89,18 +91,22 @@ def _camera_rows(reader, timing, keep, camera, fields, processor, image_rows, *,
         # 即使过滤了当前控制行也要核对 PTS，它还可能是后续行的配图。
         if frame is not None:
             image = {}
-            if "rgb" in fields:
-                image["rgb"] = pinhole_rgb(frame["rgb"], maps)
-            if "depth" in fields:
-                image["depth"] = pinhole_depth(frame["depth"], maps)
-            if processor is not None:
-                points = processor.process(frame["depth"], frame["rgb"])
-                if len(points):
-                    image["point_cloud"] = points
-                elif strict:
-                    raise RawDataError(f"point_cloud unavailable at row {i}")
-                else:
-                    image.clear()
+            if need_rgb:
+                rgb = pinhole_rgb(frame["rgb"], maps)
+                if "rgb" in fields:
+                    image["rgb"] = rgb
+            if projector is not None:
+                projection = projector.project(frame["depth"])
+                if "depth" in fields:
+                    image["depth"] = projection.color_counts()
+                if processor is not None:
+                    points = processor.process_projected(projection, rgb)
+                    if len(points):
+                        image["point_cloud"] = points
+                    elif strict:
+                        raise RawDataError(f"point_cloud unavailable at row {i}")
+                    else:
+                        image.clear()
             pending[i] = image
         if not keep[i]:
             yield None

@@ -9,8 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.control.collision import FingerCollisions
-from dexmani_real.control.homing import home_collision_model, home_robot
+from dexmani_real.control.homing import home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import (
     COMMAND_LEASE_NS,
@@ -23,7 +22,7 @@ from dexmani_real.devices.commands import (
 )
 from dexmani_real.devices.robot import Robot
 from dexmani_real.devices.state import RobotState
-from dexmani_real.geometry.kinematics import ArmFK, HandFK
+from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.storage.hdf5_reader import RawReader
@@ -53,27 +52,16 @@ def _format_ranges(ranges):
     return ", ".join(f"[{a}, {b})" for a, b in ranges) or "无"
 
 
-def _review_geometry(runtime: RealConfig, targets, measured, start) -> None:
-    """离散关节样本的风险提示。HOME 裕量和名义工作区不作为关节策略的硬限位。"""
-    fingers, fk = FingerCollisions(HandFK()), ArmFK()
-    margin = runtime.arm.homing.collision_margin_m
-    model = home_collision_model(runtime.environment, margin)
+def _review_workspace(runtime: RealConfig, trajectory: Trajectory, measured: np.ndarray) -> None:
+    """提示离散样本的末端越界区间，名义工作区不作为关节回放的硬限位。"""
+    fk = ArmFK()
     bounds = runtime.environment.workspace.as_array()
-    logger.info("离线复核离散姿态，整机采用 HOME 余量 %.1f mm。不能据此判定连续运动安全。", margin * 1000)
-    for label, values in (("提交目标", targets), ("同拍实测", measured)):
+    for label, values in (("提交目标", trajectory.targets), ("同拍实测", measured)):
         xyz = fk.forward_batch(values[:, :ARM_DOF])[:, :3, 3]
         outside = ((xyz < bounds[:, 0]) | (xyz > bounds[:, 1])).any(axis=1)
-        hits = {"末端超出名义工作区": outside}
-        for i, q in enumerate(values):
-            arm, hand = q[:ARM_DOF], q[ARM_DOF:]
-            for reason in (fingers.first_intersection(hand), model.rejection(arm, hand)):
-                if reason:
-                    if reason not in hits:
-                        hits[reason] = np.zeros(len(values), dtype=bool)
-                    hits[reason][i] = True
-        for reason, mask in hits.items():
-            if mask.any():
-                logger.warning("%s · %s · %s", label, reason, _format_ranges(row_ranges(mask, start)))
+        if outside.any():
+            ranges = row_ranges(outside, trajectory.raw_start_row)
+            logger.warning("%s · 末端超出名义工作区 · %s", label, _format_ranges(ranges))
 
 
 def load_trajectory(
@@ -140,9 +128,10 @@ def load_trajectory(
         hz,
         (end - start - 1) / hz,
     )
+    trajectory = Trajectory(hz, targets, start)
     if review:
-        _review_geometry(runtime, targets, measured, start)
-    return Trajectory(hz, targets, start)
+        _review_workspace(runtime, trajectory, measured)
+    return trajectory
 
 
 class Replay:
@@ -266,6 +255,6 @@ class Replay:
                 return
             if "h" in events and keyboard.accept_operation() == epoch:
                 logger.info("正在回初始位…")
-                home_robot(robot, environment=self.runtime.environment, cancel_epoch=epoch)
+                home_robot(robot, cancel_epoch=epoch)
                 logger.info("已回初始位。")
                 return

@@ -9,7 +9,6 @@ import pinocchio as pin
 
 from dexmani_real.configs.teleop import HandRetargetingConfig
 from dexmani_real.configs.xhand import HandConfig
-from dexmani_real.control.collision import FingerCollisions
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.kinematics import HandFK
 from dexmani_real.geometry.robot_model import HandTargetRejected
@@ -26,12 +25,21 @@ VECTOR_MAP = np.vstack((_TIPS, _TIPS[0] - _TIPS[1:]))
 
 @dataclass(frozen=True, slots=True)
 class HandEstimate:
-    """SDK 顺序的求解与滤波状态。候选保留原始解和跨指保护影响的关节，设备目标另存。"""
+    """求解、滤波和相对映射的候选状态。首帧用起点初始化两条关节历史。"""
 
     raw_qpos: np.ndarray
     filtered_qpos: np.ndarray
     source_ns: int
-    blocked: np.ndarray | None = None
+    anchor: geometry.RelativeAnchor | None
+
+
+@dataclass(frozen=True, slots=True)
+class HandReference:
+    """已提交目标按 SDK 回包计时，手形估计按 VR 样本计时。"""
+
+    command: np.ndarray
+    reply_ns: int
+    estimate: HandEstimate
 
 
 class HandRetargeter:
@@ -48,41 +56,38 @@ class HandRetargeter:
             joint = robot_model.XHAND_SDK_JOINT_NAMES[empty.argmax()]
             raise ValueError(f"joint_margin_rad leaves no retargeting range for {joint}")
         self.fk = HandFK()
-        self.fingers = FingerCollisions(self.fk)
         self.geometry = geometry.XHandGeometry(self.fk, self.limits, pinch_enabled=config.pinch_weight > 0)
         self.direction_weight = config.direction_weight * self.fk.distal_lengths[:, None] ** 2
         self.opt = nlopt.opt(nlopt.LD_SLSQP, robot_model.HAND_DOF)
         self.opt.set_ftol_abs(1e-8)
         self.opt.set_maxeval(config.max_evaluations)
         self.opt.set_maxtime(config.max_solve_time_s)
-        self.clear()
+        self.reference: HandReference | None = None
 
     def recording_parameters(self) -> dict:
         return {
             "name": "XHand fingertip vectors + distal directions + posture + opposition",
             "urdf": robot_model.XHAND_RIGHT_URDF_PATH.name,
+            "absolute_initial_target": "nearest_command_within_one_step",
+            "feedback_tolerance_rad": robot_model.XHAND_FEEDBACK_TOLERANCE_RAD,
             **asdict(geometry.PARAMS),
             "opposition_axis": geometry.OPPOSITION.tolist(),
-            "finger_step_subdivisions": self.fingers.SUBDIVISIONS,
             "tip_response_m": TIP_RESPONSE_M,
             "gap_response_m": GAP_RESPONSE_M,
             "ftol_abs": self.opt.get_ftol_abs(),
         }
 
     def clear(self) -> None:
-        self.reference: tuple[np.ndarray, int] | None = None
-        self.previous: HandEstimate | None = None
-        self.relative: geometry.RelativeAnchor | None = None
+        self.reference = None
 
-    def reset(self, initial_qpos: np.ndarray, *, timestamp_ns: int, anchor: geometry.HandShape | None = None) -> None:
-        """普通示教跟随绝对手形。接管时用本帧手形和实测抓握建立相对零点。"""
-        self.clear()
-        qpos = robot_model.hand_reference_from_feedback(initial_qpos, *self.limits.T)
-        if self.fingers.intersects(qpos):
-            raise HandTargetRejected("XHand fingers intersect at start")
-        if anchor is not None:
-            self.relative = geometry.RelativeAnchor(self.geometry, anchor, qpos)
-        self.reference = qpos, timestamp_ns
+    def propose_start(
+        self, measured: np.ndarray, *, source_ns: int, period_s: float, anchor: geometry.HandShape | None = None
+    ) -> tuple[np.ndarray, HandEstimate]:
+        """首拍只建立起点。普通示教允许一拍内就位，接管必须能原位保持实测抓握。"""
+        budget = self.max_joint_speed_rad_s * period_s if anchor is None else robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD
+        target = robot_model.hand_target_from_feedback(measured, *self.limits.T, max_step_rad=budget)
+        relative = geometry.RelativeAnchor(self.geometry, anchor, measured) if anchor is not None else None
+        return target, HandEstimate(target, target, source_ns, relative)
 
     def _solve(self, shape: geometry.HandTargets, seed: np.ndarray) -> np.ndarray:
         """匹配指尖位置、对指向量和末节方向，同时约束关节姿态与帧间变化。"""
@@ -151,55 +156,42 @@ class HandRetargeter:
         self, hand: geometry.HandShape, *, source_ns: int, timestamp_ns: int, period_s: float
     ) -> tuple[np.ndarray, HandEstimate]:
         """从已校验的人手观测求解。候选解只有在联合提交成功后才进入滤波历史。"""
-        if self.reference is None:
-            raise RuntimeError("hand retargeting requires a reset pose")
-        q_prev, reference_ns = self.reference
-        if timestamp_ns < reference_ns:
+        reference = self.reference
+        if reference is None:
+            raise RuntimeError("hand tracking requires a committed start")
+        q_prev, previous = reference.command, reference.estimate
+        if timestamp_ns < reference.reply_ns:
             raise ValueError("hand computation time moved backwards")
-        previous = self.previous
-        if previous is not None and source_ns <= previous.source_ns:
+        if source_ns <= previous.source_ns:
             raise ValueError("landmark sample time must advance")
-        if self.relative is not None and previous is None:
-            # 接管首帧直接保持已检查过限位和跨指相交的实测抓握。
-            return q_prev, HandEstimate(q_prev, q_prev, source_ns)
 
-        # 接管时允许保持余量区内的抓握。每次只按已提交位置放宽，退回后不能再次越过。
+        # 只允许保持或退出已提交位置所在的余量区，退回后不能再次越过。
         lower = np.minimum(q_prev, self.inner_lower)
         upper = np.maximum(q_prev, self.inner_upper)
         self.opt.set_lower_bounds(lower)
         self.opt.set_upper_bounds(upper)
-        seed = q_prev if previous is None else np.clip(previous.raw_qpos, lower, upper)
-        shape = self.geometry.targets(hand, self.relative)
+        seed = np.clip(previous.raw_qpos, lower, upper)
+        shape = self.geometry.targets(hand, previous.anchor)
         solution = self._solve(shape, seed)
-        filtered = solution
-        if previous is not None:
-            dt = (source_ns - previous.source_ns) * 1e-9
-            filtered = self._filter(previous, solution, shape.pinch, dt)
+        dt = (source_ns - previous.source_ns) * 1e-9
+        filtered = self._filter(previous, solution, shape.pinch, dt)
 
         # 每指按最大关节增量等比限速。tanh 在速度边界前平滑减速，丢帧不积攒预算。
-        step = self.max_joint_speed_rad_s * min(period_s, (timestamp_ns - reference_ns) * 1e-9)
+        step = self.max_joint_speed_rad_s * min(period_s, (timestamp_ns - reference.reply_ns) * 1e-9)
         change = filtered - q_prev
         peak = np.maximum.reduceat(np.abs(change), FINGER_STARTS)
         gain = np.zeros_like(peak)
         if step > 0:
             np.divide(step * np.tanh(peak / step), peak, out=gain, where=peak > 0)
-        requested = np.clip(q_prev + gain[JOINT_FINGER] * change, lower, upper)
-        index_upper = min(upper[3], q_prev[3] + step)
-        target, blocked = self.fingers.limit_step(q_prev, requested, index_upper)
-        return target, HandEstimate(solution, filtered, source_ns, blocked)
+        target = np.clip(q_prev + gain[JOINT_FINGER] * change, lower, upper)
+        return target, HandEstimate(solution, filtered, source_ns, previous.anchor)
 
     def commit(self, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None) -> None:
-        if self.reference is None or timestamp_ns < self.reference[1]:
-            raise ValueError("committed hand time moved backwards or reset is missing")
-        # 拒解后重发只推进设备参考，沿用上次完整提交的优化和滤波状态。
-        self.reference = qpos, timestamp_ns
+        if self.reference is not None and timestamp_ns < self.reference.reply_ns:
+            raise ValueError("committed hand time moved backwards")
         if estimate is None:
-            return
-        # 跨指保护挡住的手指不能继续积累闭合量。提交成功后从已提交角度重新跟随，松手时即可反向。
-        if estimate.blocked is not None:
-            estimate = HandEstimate(
-                np.where(estimate.blocked, qpos, estimate.raw_qpos),
-                np.where(estimate.blocked, qpos, estimate.filtered_qpos),
-                estimate.source_ns,
-            )
-        self.previous = estimate
+            # 拒解后重发只推进设备时间，不能把拒解的 VR 样本写入滤波历史。
+            if self.reference is None:
+                raise ValueError("cannot resend before a committed hand target")
+            estimate = self.reference.estimate
+        self.reference = HandReference(qpos, timestamp_ns, estimate)

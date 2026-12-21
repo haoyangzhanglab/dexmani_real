@@ -8,8 +8,6 @@ from pathlib import Path
 from pprint import pprint
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from dexmani_real.configs.calibration_io import load_table_plane
 from dexmani_real.configs.control import EnvironmentConfig, MotionConfig
 from dexmani_real.configs.deploy import ExecutionConfig
@@ -44,13 +42,9 @@ class RealConfig:
         return load_table_plane(self.environment.table_plane_path) if self.pointcloud.remove_table else None
 
     def validate_robot(self, *, hand_target_hz: float | None = None) -> None:
-        """连接前检查设备和 HOME 环境。仅连续下发手部目标的模式传入频率。"""
+        """连接前检查设备配置。仅连续下发手部目标的模式传入频率。"""
         self.arm.validate()
         self.hand.validate()
-        for box in self.environment.static_boxes:
-            vectors = np.asarray((box.center_xyz_m, box.size_xyz_m), dtype=float)
-            if vectors.shape != (2, 3) or not np.isfinite(vectors).all() or np.any(vectors[1] <= 0):
-                raise ValueError("static collision boxes require finite XYZ centers and positive XYZ sizes")
         if self.hand.enabled and hand_target_hz is not None and hand_target_hz > MAX_COMMAND_HZ:
             raise ValueError(f"XHand targets exceed the documented {MAX_COMMAND_HZ} Hz upper bound")
 

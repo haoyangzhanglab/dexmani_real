@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.paths import CAMERAS_PATH, PROJECT_DIR
 from dexmani_real.utils.io import write_json
@@ -73,6 +74,8 @@ def resolve_table_plane_path(value: str | Path | None) -> Path:
 def load_table_plane(path: str | Path | None) -> tuple[float, float, float, float]:
     plane_path = resolve_table_plane_path(path)
     data = json.loads(plane_path.read_text(encoding="utf-8"))
+    if data.get("depth_geometry") != NATIVE_RGBD:
+        raise ValueError(f"{plane_path}: native depth required, rerun scripts/calibrate_table_plane.py")
     plane = np.asarray([data[k] for k in "abcd"], dtype=np.float64)
     if plane.shape != (4,) or not np.isfinite(plane).all():
         raise ValueError("table plane must contain four finite coefficients")

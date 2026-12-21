@@ -7,7 +7,6 @@ from dexmani_real.calibration.table_plane import collect_table_plane, save_table
 from dexmani_real.configs.calibration_io import load_camera_transforms, resolve_table_plane_path
 from dexmani_real.configs.real import load_config
 from dexmani_real.devices.camera import RealSenseCamera
-from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.utils.log import configure_logging
 
 
@@ -26,13 +25,13 @@ def main(argv=None) -> int:
     input("请清空桌面，按 Enter 采集深度。")
     with RealSenseCamera(runtime.camera, prioritize_fps=False).stream() as camera:
         serial = camera.active_serial
-        snapshot = CameraSnapshot(serial, camera.color_intrinsics, camera.depth_scale_m, extrinsics(serial))
+        snapshot = camera.snapshot(extrinsics(serial))
         fit = collect_table_plane(camera, snapshot, xy_bounds)
 
     a, b, c, d = fit.plane_abcd
     print(f"相机 {serial}  ·  {a:.6f}x {b:+.6f}y {c:+.6f}z {d:+.6f} = 0")
     print(f"内点 {fit.inlier_ratio:.1%}，均方根残差 {fit.rms_residual_m * 1000:.2f} mm，倾角 {fit.tilt_deg:.2f}°")
-    print("保存会更新点云去桌面和 HOME 碰撞检查使用的桌面标定。")
+    print("保存会更新场景点云去桌面使用的标定。")
     if input(f"写入 {path}？[y/N] ").strip().lower() in {"y", "yes"}:
         save_table_plane(path, fit, snapshot, xy_bounds)
         print("桌面标定已保存。")

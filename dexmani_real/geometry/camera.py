@@ -1,17 +1,21 @@
 """相机参数、针孔图像矫正与原始 RGB-D 反投影。"""
 
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
 
 import cv2
 import numpy as np
+
+from dexmani_real.geometry.pose import validate_rigid_transform
+
+NATIVE_RGBD = "native_depth_rgbd"
 
 
 def parse_camera_matrix(values) -> np.ndarray:
     """读取 pinhole K；容纳序列化误差并规范为 float64 矩阵。"""
     values = np.asarray(values)
     if values.dtype.kind not in "fiu":
-        raise ValueError("camera_color_intrinsics must contain numeric values")
+        raise ValueError("camera intrinsics must contain numeric values")
     matrix = values.astype(np.float64).reshape(3, 3)
     pinhole = np.array([[matrix[0, 0], 0, matrix[0, 2]], [0, matrix[1, 1], matrix[1, 2]], [0, 0, 1]])
     if (
@@ -19,7 +23,7 @@ def parse_camera_matrix(values) -> np.ndarray:
         or min(matrix[0, 0], matrix[1, 1]) <= 0
         or not np.allclose(matrix, pinhole, rtol=0, atol=1e-9)
     ):
-        raise ValueError("camera_color_intrinsics must be a finite pinhole matrix")
+        raise ValueError("camera intrinsics must be a finite pinhole matrix")
     return pinhole
 
 
@@ -39,6 +43,8 @@ class CameraIntrinsics:
             raise ValueError("camera width and height must be positive integers")
         if not np.isfinite((self.fx, self.fy, self.ppx, self.ppy)).all() or min(self.fx, self.fy) <= 0:
             raise ValueError("camera intrinsics must be finite with positive focal lengths")
+        if not isinstance(self.distortion_model, str) or not self.distortion_model:
+            raise ValueError("camera distortion model must be a nonempty string")
         coeffs = np.asarray(self.distortion_coeffs)
         if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu" or not np.isfinite(coeffs).all():
             raise ValueError("distortion_coeffs must contain five finite values")
@@ -57,23 +63,54 @@ class CameraIntrinsics:
 
 
 @dataclass(frozen=True)
+class DepthCalibration:
+    """原生 Z16 深度流。尺度为米/计数，刚体变换的平移为米。"""
+
+    intrinsics: CameraIntrinsics
+    scale_m: float
+    T_color_from_depth: np.ndarray
+
+    def __post_init__(self) -> None:
+        if not np.isfinite(self.scale_m) or self.scale_m <= 0:
+            raise ValueError("depth scale must be finite and positive")
+        transform = validate_rigid_transform(self.T_color_from_depth, label="T_color_from_depth")
+        transform.setflags(write=False)
+        object.__setattr__(self, "T_color_from_depth", transform)
+
+    def meters(self, raw: np.ndarray) -> np.ndarray:
+        k = self.intrinsics
+        if raw.dtype != np.uint16 or raw.shape != (k.height, k.width):
+            raise ValueError("expected native uint16 depth matching depth intrinsics")
+        return np.multiply(raw, self.scale_m, dtype=np.float32)
+
+
+@dataclass(frozen=True)
 class CameraSnapshot:
-    """使用实际连接的相机序列号。无深度时无尺度，变换为 color optical→xArm base（米）。"""
+    """相机固定参数。纯 RGB 模式没有深度标定，未标定手眼时仍可投影到彩色系。"""
 
     serial: str
     color: CameraIntrinsics
-    depth_scale_m: float | None
+    depth: DepthCalibration | None
     T_xarm_base_from_color: np.ndarray | None
 
     def __post_init__(self):
         if not isinstance(self.serial, str) or not self.serial.strip():
             raise ValueError("camera serial must be nonempty")
-        if self.depth_scale_m is not None and (not np.isfinite(self.depth_scale_m) or self.depth_scale_m <= 0):
-            raise ValueError("depth_scale_m must be finite and positive")
         if self.T_xarm_base_from_color is not None:
-            transform = np.array(self.T_xarm_base_from_color, dtype=np.float64, copy=True)
+            transform = validate_rigid_transform(self.T_xarm_base_from_color, label="T_xarm_base_from_color")
             transform.setflags(write=False)
             object.__setattr__(self, "T_xarm_base_from_color", transform)
+
+    def require_depth(self) -> DepthCalibration:
+        if self.depth is None:
+            raise ValueError("native depth calibration required")
+        return self.depth
+
+    @property
+    def T_xarm_base_from_depth(self) -> np.ndarray:
+        if self.T_xarm_base_from_color is None:
+            raise ValueError("depth in base requires camera extrinsics")
+        return self.T_xarm_base_from_color @ self.require_depth().T_color_from_depth
 
 
 @lru_cache(maxsize=1)
@@ -99,11 +136,6 @@ def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> 
     return rgb if maps is None else cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
 
 
-def pinhole_depth(depth: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
-    """按最近邻保留原始 uint16 计数。"""
-    return depth if maps is None else cv2.remap(depth, *maps, interpolation=cv2.INTER_NEAREST)
-
-
 def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None) -> dict[str, np.ndarray]:
     values = {}
     if intrinsic is not None:
@@ -119,7 +151,7 @@ def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray
     return values
 
 
-@lru_cache(maxsize=1)
+@lru_cache(maxsize=2)
 def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
     """用一行横坐标和一列纵坐标生成当前相机的单位深度射线。"""
     width, height = intrinsics.width, intrinsics.height
@@ -143,12 +175,108 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
     return rays
 
 
-def depth_points_in_base(
-    depth_m: np.ndarray, valid: np.ndarray, intrinsics: CameraIntrinsics, base_from_color: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """对齐深度按调用方的掩码反投影，保留原像素索引供 RGB 取色。"""
-    rows, columns = np.nonzero(valid)
-    rays = depth_rays(intrinsics)[rows, columns]
-    points = rays * depth_m[rows, columns, None]
-    xyz = points @ base_from_color[:3, :3].T + base_from_color[:3, 3]
-    return xyz.astype(np.float32), rows, columns
+@dataclass(frozen=True)
+class DepthProjection:
+    """同一帧的原生深度、彩色光轴深度，以及在两个网格上对应的可见像素。"""
+
+    native_m: np.ndarray
+    color_z_m: np.ndarray
+    scale_m: float
+    depth_pixels: np.ndarray
+    color_pixels: np.ndarray
+
+    def color_counts(self) -> np.ndarray:
+        """Zarr 保留 uint16 和原计数尺度，无效或不可表示的深度写零。"""
+        counts = np.rint(self.color_z_m / self.scale_m)
+        counts[counts > np.iinfo(np.uint16).max] = 0
+        return counts.astype(np.uint16)
+
+    def color_samples(self, rectified_rgb: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """在深度网格上筛选，在彩色针孔网格上取色。"""
+        if rectified_rgb.shape != (*self.color_z_m.shape, 3) or rectified_rgb.dtype != np.uint8:
+            raise ValueError("expected uint8 RGB matching color intrinsics")
+        keep = valid.ravel()[self.depth_pixels]
+        colors = rectified_rgb.reshape(-1, 3)[self.color_pixels[keep]]
+        return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
+
+
+class DepthProjector:
+    """预计算原生深度射线。三维坐标始终来自深度网格，仅配色和针孔深度图需要栅格化。"""
+
+    def __init__(self, camera: CameraSnapshot):
+        self.depth = camera.require_depth()
+        self.color = camera.color
+        self.maps = init_undistort_maps(camera.color)
+        self.outside_color = None
+        if self.maps is not None:
+            mx, my = self.maps
+            self.outside_color = (
+                (mx < 0) | (mx > self.color.width - 1) | (my < 0) | (my > self.color.height - 1)
+            ).ravel()
+        self.rays = depth_rays(self.depth.intrinsics)
+        # K_c (R_cd ray_d Z_d + t_cd)，第三行给出彩色光轴深度 Z_c。
+        self.proj = camera.color.matrix() @ self.depth.T_color_from_depth[:3]
+        self.uvw = self._rotate(self.rays)
+        self.offset = self.proj[:, 3, None, None].astype(np.float32)
+
+    def _rotate(self, rays: np.ndarray) -> np.ndarray:
+        rotated = rays @ self.proj[:, :3].T
+        return np.ascontiguousarray(np.moveaxis(rotated, -1, 0), dtype=np.float32)
+
+    @cached_property
+    def _corners(self) -> np.ndarray:
+        # 相邻深度像素共享角射线，各自使用自己的 Z_d。
+        k = self.depth.intrinsics
+        grid = replace(k, width=k.width + 1, height=k.height + 1, ppx=k.ppx + 0.5, ppy=k.ppy + 0.5)
+        return self._rotate(depth_rays(grid))
+
+    def project(self, raw: np.ndarray) -> DepthProjection:
+        """先在整帧判断遮挡，再由调用方裁剪工作区和桌面。"""
+        k = self.color
+        depth_m = self.depth.meters(raw)
+        coords = self.uvw * depth_m
+        coords += self.offset
+        u, v, z = coords
+        valid = (depth_m > 0) & (z > 0)
+        np.divide(u, z, out=u, where=valid)
+        np.divide(v, z, out=v, where=valid)
+        np.rint(u, out=u)
+        np.rint(v, out=v)
+        valid &= (u >= 0) & (u < k.width) & (v >= 0) & (v < k.height)
+        # 用投影四角的包围盒近似像素覆盖范围，不跨深度边缘插值。
+        height, width = depth_m.shape
+        lo = np.full((2, height, width), np.inf, dtype=np.float32)
+        hi = -lo
+        for dy, dx in ((0, 0), (0, 1), (1, 0), (1, 1)):
+            corner = self._corners[:, dy : dy + height, dx : dx + width] * depth_m
+            corner += self.offset
+            valid &= corner[2] > 0
+            np.divide(corner[:2], corner[2], out=corner[:2], where=valid)
+            np.minimum(lo, corner[:2], out=lo)
+            np.maximum(hi, corner[:2], out=hi)
+        # 缩小时仍保留中心采样。投影重叠时取离彩色相机最近的表面。
+        left = np.minimum(np.ceil(lo[0]), u).clip(0, k.width - 1)[valid].astype(np.intp)
+        right = np.maximum(np.floor(hi[0]), u).clip(0, k.width - 1)[valid].astype(np.intp)
+        top = np.minimum(np.ceil(lo[1]), v).clip(0, k.height - 1)[valid].astype(np.intp)
+        bottom = np.maximum(np.floor(hi[1]), v).clip(0, k.height - 1)[valid].astype(np.intp)
+        nearest = np.full(k.height * k.width, np.inf, dtype=np.float32)
+        depths = z[valid]
+        max_width = 1 + (right - left).max(initial=-1)
+        max_height = 1 + (bottom - top).max(initial=-1)
+        for dy in range(max_height):
+            for dx in range(max_width):
+                keep = (top + dy <= bottom) & (left + dx <= right)
+                dst = (top[keep] + dy) * k.width + left[keep] + dx
+                np.minimum.at(nearest, dst, depths[keep])
+        nearest[~np.isfinite(nearest)] = 0
+        if self.outside_color is not None:
+            nearest[self.outside_color] = 0
+        dst = v[valid].astype(np.intp) * k.width + u[valid].astype(np.intp)
+        visible = depths == nearest[dst]
+        return DepthProjection(
+            depth_m,
+            nearest.reshape(k.height, k.width),
+            self.depth.scale_m,
+            np.flatnonzero(valid)[visible],
+            dst[visible],
+        )
