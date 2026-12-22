@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -35,6 +36,9 @@ class CameraFrame:
     color_frame_number: int
     rgb_timestamp_ns: int
     depth_timestamp_ns: int | None
+    color_drops: int
+    depth_drops: int
+    queue_drops: int
 
     @property
     def timestamp_ns(self) -> int:
@@ -61,7 +65,9 @@ class RealSenseCamera:
         self.active_serial: str
         self.pipeline: rs.pipeline | None = None
         self.condition = threading.Condition()
-        self.pending_frame: rs.composite_frame | None = None
+        self.pending: deque = deque(maxlen=3)
+        self.queue_drops = 0
+        self.drops = [0, 0]
         self.callback_error: Exception | None = None
         self.last_identity: tuple[int, ...] = ()
         self.received_ns = [0, 0] if depth_enabled else [0]
@@ -76,7 +82,10 @@ class RealSenseCamera:
         context = rs.context()
         config = self._stream_config(context)
         # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
-        self.pending_frame = self.callback_error = None
+        self.pending.clear()
+        self.queue_drops = 0
+        self.drops = [0, 0]
+        self.callback_error = None
         self.last_identity = ()
         self.received_ns = [time.monotonic_ns()] * len(self.received_ns)
         self.pipeline = rs.pipeline(context)
@@ -100,7 +109,8 @@ class RealSenseCamera:
                     raise
                 logger.exception("RealSense shutdown also failed")
             else:
-                self.pipeline = self.pending_frame = None
+                self.pipeline = None
+                self.pending.clear()
 
     def _stream_config(self, context):
         import pyrealsense2 as rs
@@ -172,7 +182,7 @@ class RealSenseCamera:
         self.depth_calibration = DepthCalibration(intr, float(depth_sensor.get_depth_scale()), transform)
 
     def receive_frame(self, queued):
-        """SDK 回调入口；帧和首次主机接收时间一起进入有界最新帧槽。"""
+        """SDK 回调入口；按到达顺序保留最近三组，满时自动淘汰最旧的未读帧。"""
         try:
             received = time.monotonic_ns()
             frames = queued.as_frameset()
@@ -192,35 +202,33 @@ class RealSenseCamera:
                         name = "RGB" if i == 0 else "depth"
                         raise RuntimeError(f"RealSense {name} frame identity is invalid or moved backward")
                     if number != previous:
+                        if previous >= 0:
+                            self.drops[i] += number - previous - 1
                         self.received_ns[i] = received
                 frames.keep()
-                self.pending_frame, self.last_identity = frames, identity
+                self.last_identity = identity
+                if len(self.pending) == self.pending.maxlen:
+                    self.queue_drops += 1
+                self.pending.append((frames, identity, tuple(self.received_ns), tuple(self.drops), self.queue_drops))
                 self.condition.notify()
         except Exception as error:  # noqa: BLE001 — SDK 回调须唤醒读端，由 read() 传播首个异常。
             with self.condition:
                 if self.callback_error is None:
                     self.callback_error = error
-                    self.pending_frame = None
+                    self.pending.clear()
                     self.condition.notify()
 
     def read(self, *, timeout_s: float = 0.3) -> CameraFrame | None:
         with self.condition:
-            self.condition.wait_for(
-                lambda: self.pending_frame is not None or self.callback_error is not None, timeout=timeout_s
-            )
+            self.condition.wait_for(lambda: self.pending or self.callback_error, timeout=timeout_s)
             if self.callback_error is not None:
                 raise self.callback_error
-            # 帧、序号和各通道时刻共用同一把锁。保留最早的接收时刻，重复帧不能续期。
-            frames, self.pending_frame = self.pending_frame, None
-            identity = self.last_identity
-            rgb_ns = self.received_ns[0]
-            depth_ns = self.received_ns[1] if self.depth_enabled else None
-            timestamp_ns = min(self.received_ns)
-            if time.monotonic_ns() - timestamp_ns >= SOURCE_STALL_TIMEOUT_NS:
-                name = "RGB" if timestamp_ns == self.received_ns[0] else "depth"
+            if time.monotonic_ns() - min(self.received_ns) >= SOURCE_STALL_TIMEOUT_NS:
+                name = "RGB" if min(self.received_ns) == self.received_ns[0] else "depth"
                 raise TimeoutError(f"RealSense stopped producing new {name}")
-            if frames is None:
+            if not self.pending:
                 return None
+            frames, identity, stamps, drops, queue_drops = self.pending.popleft()
 
         bgr = np.asarray(frames.get_color_frame().get_data())
         shape = self.config.image_shape
@@ -238,8 +246,11 @@ class RealSenseCamera:
             depth=depth,
             color_frame_number=identity[0],
             depth_frame_number=identity[1] if self.depth_enabled else None,
-            rgb_timestamp_ns=rgb_ns,
-            depth_timestamp_ns=depth_ns,
+            rgb_timestamp_ns=stamps[0],
+            depth_timestamp_ns=stamps[1] if self.depth_enabled else None,
+            color_drops=drops[0],
+            depth_drops=drops[1],
+            queue_drops=queue_drops,
         )
 
     def wait_for_frame(self) -> CameraFrame:
@@ -262,8 +273,21 @@ def run_camera(shared, config: CameraConfig, metadata):
             if frame is None:
                 continue
             depth = (
-                {} if frame.depth is None else {"depth": frame.depth, "depth_timestamp_ns": frame.depth_timestamp_ns}
+                {}
+                if frame.depth is None
+                else {
+                    "depth": frame.depth,
+                    "depth_timestamp_ns": frame.depth_timestamp_ns,
+                    "depth_frame_number": frame.depth_frame_number,
+                }
             )
             shared.camera.write(
-                timestamp_ns=frame.timestamp_ns, rgb_timestamp_ns=frame.rgb_timestamp_ns, rgb=frame.rgb, **depth
+                timestamp_ns=frame.timestamp_ns,
+                rgb_timestamp_ns=frame.rgb_timestamp_ns,
+                rgb=frame.rgb,
+                color_frame_number=frame.color_frame_number,
+                color_drops=frame.color_drops,
+                depth_drops=frame.depth_drops,
+                queue_drops=frame.queue_drops,
+                **depth,
             )

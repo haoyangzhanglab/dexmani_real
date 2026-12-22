@@ -26,7 +26,7 @@ from dexmani_real.geometry.kinematics import ArmFK
 from dexmani_real.geometry.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.runtime.lifecycle import close_runtime
 from dexmani_real.storage.hdf5_reader import RawReader
-from dexmani_real.storage.schema import interruption_reason, row_ranges, selected_ranges
+from dexmani_real.storage.schema import interruption_reason, row_ranges
 from dexmani_real.ui.keyboard import Keyboard
 from dexmani_real.utils.timing import sampling_clock_ns
 
@@ -78,10 +78,7 @@ def load_trajectory(
         runtime.validate_robot(hand_target_hz=hz)
         if not reader.hand_enabled:
             raise ValueError("replay requires recorded XHand targets")
-        timing = reader.read_timing(source_clocks=("arm_ns", "hand_ns"))
-        segments = reader.segments
-        events = reader.read_action_events(timing)
-        ranges = selected_ranges(segments, events.usable(replay=True))
+        segments = reader.replay_ranges
         if rows is not None:
             start, end = rows
             if segment is not None:
@@ -91,14 +88,14 @@ def load_trajectory(
         elif segment is None and len(segments) == 1:
             start, end = segments[0]
         else:
-            raise ValueError(f"select a continuous range with --rows START STOP: {_format_ranges(ranges)}")
-        if not any(a <= start < end <= b for a, b in ranges):
+            raise ValueError(f"select a continuous range with --rows START STOP: {_format_ranges(segments)}")
+        if not any(a <= start < end <= b for a, b in segments):
             raise ValueError(
-                f"replay cannot cross gaps or unconfirmed actions. Use --rows START STOP: {_format_ranges(ranges)}"
+                f"replay cannot cross gaps or unconfirmed actions. Use --rows START STOP: {_format_ranges(segments)}"
             )
         segment = next(i for i, (a, b) in enumerate(segments) if a <= start < end <= b)
-        targets, _ = reader.read_actions(timing, start=start, stop=end)
-        measured = np.column_stack((reader["arm_qpos"][start:end], reader["hand_qpos"][start:end]))
+        targets = reader.targets[start:end]
+        measured = np.column_stack([reader.latest(name)["qpos"][start:end] for name in ("arm", "hand")])
         if not np.isfinite(measured).all():
             raise ValueError("nonfinite measured joints in replay segment")
     lower = np.r_[runtime.arm.joint_limit_lower, runtime.hand.qpos_min_rad]

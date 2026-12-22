@@ -10,11 +10,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.configs.perception import PointCloudConfig
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector
 from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.perception.alignment import rgbd_in_sync
 from dexmani_real.perception.hoi import tracking_frame, transform_task_points
-from dexmani_real.perception.pointcloud import PointCloudProcessor
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -31,39 +30,18 @@ class HOITrackingTask:
     config: TrackingConfig
 
 
-def run_pointcloud_worker(
-    shared,
-    pointcloud: PointCloudConfig,
-    camera: CameraSnapshot,
-    table_plane_abcd: tuple[float, float, float, float] | None,
-) -> None:
-    processor = PointCloudProcessor(camera, pointcloud, table_plane_abcd)
-    camera_sequence = 0
-
-    empty_cloud = np.full((pointcloud.num_points, 6), np.nan, dtype=np.float32)
-    while shared.is_running.value:
-        result = shared.camera.read(minimum_sequence=camera_sequence + 1)
-        if result is None:
-            time.sleep(0.001)
-            continue
-        data, camera_sequence = result
-
-        cloud = processor.process(data["depth"], data["rgb"])
-        valid = len(cloud) > 0
-        shared.publish_cloud(result, valid=valid, point_cloud=cloud if valid else empty_cloud)
-
-
-def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> None:
+def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: int) -> None:
     from cordvip_geometry import SceneTracker
 
     projector = DepthProjector(camera)
+    period = round(1e9 / fps)
     names = task.template["object_names"].tolist()
     active_request = last_sequence = 0
     initialize = True
     tracker = SceneTracker(task.mesh_paths, workspace=PROJECT_DIR, config=task.config)
     shared.hoi_ready.value = True
     while shared.is_running.value:
-        request = shared.hoi_request.read()
+        request = shared.hoi_request.latest()
         if request is None or not request[0]["active"]:
             time.sleep(0.005)
             continue
@@ -72,12 +50,12 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask) -> Non
             active_request = request_sequence
             initialize = True
             last_sequence = command["after_sequence"]
-        result = shared.camera.read(minimum_sequence=last_sequence + 1)
+        result = shared.camera.latest(minimum_sequence=last_sequence + 1)
         if result is None:
             time.sleep(0.001)
             continue
         data, last_sequence = result
-        if data["timestamp_ns"] <= command["after_ns"]:
+        if data["timestamp_ns"] <= command["after_ns"] or not rgbd_in_sync(data, period):
             continue
         frame = tracking_frame(projector, data, source_sequence=last_sequence)
         scene = tracker.initialize(frame, task.prompts) if initialize else tracker.track(frame)

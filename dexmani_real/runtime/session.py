@@ -147,7 +147,7 @@ class ExperimentSession(ABC):
             exit_code = self.close(errors)
         return exit_code
 
-    def recording_parameters(self, action_mode: str) -> dict:
+    def recording_parameters(self, action_mode: str, *, table_plane=None) -> dict:
         # 关节策略在 VR 接管时同样会使用 IK 和手形重定向。
         runtime = self.runtime
         hand = asdict(runtime.hand)
@@ -165,6 +165,13 @@ class ExperimentSession(ABC):
             }
         if self.camera_snapshot is not None:
             parameters["camera_config"] = asdict(runtime.camera)
+            if self.camera_snapshot.T_xarm_base_from_color is not None and runtime.environment.table_plane_path:
+                try:
+                    parameters["table_plane_abcd"] = (
+                        table_plane if table_plane is not None else runtime.load_pointcloud_plane()
+                    )
+                except FileNotFoundError:
+                    logger.warning("未找到桌面标定。本轮不能导出需要去桌面的点云。")
         if self.teleoperator is not None:
             parameters.update(self.teleoperator.recording_parameters(), vr=asdict(runtime.vr))
         return config_values(parameters)
@@ -260,7 +267,9 @@ class ExperimentSession(ABC):
                 seen.add(id(exc))
         return trial, session
 
-    def check_background_shutdown(self, devices_closed: bool, errors, *, model_close: Future | None = None) -> None:
+    def check_background_shutdown(
+        self, devices_closed: bool, errors, *, model_close: Future | None = None, scene_task: Future | None = None
+    ) -> None:
         """设备已关闭且录制完成或超时，才允许 CLI 放弃仍未退出的后台线程。"""
         if not devices_closed:
             return
@@ -273,5 +282,7 @@ class ExperimentSession(ABC):
             pending.append("recording writer")
         if model_close is not None and not model_close.done():
             pending.append("policy model")
+        if scene_task is not None and not scene_task.done():
+            pending.append("scene projection")
         if pending:
             raise BackgroundShutdownTimeout(f"still active: {', '.join(pending)}") from errors[0][1]

@@ -51,13 +51,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=("SOURCE_ID", "STOP"),
         help="中断录制只允许使用人工复核过的 [0, STOP) 行，含纯观测导出，可重复",
     )
+    add("--min-window-frames", type=int, metavar="N", help="统计段内连续 N 帧的窗口数，不过滤短段")
     add("--strict-missing", action="store_true", help="必需观测缺失时拒收整份 Raw，默认切段")
     add("--repaired-hoi", action="store_true", help="单独导出开启离线回补的 HOI 数据")
     fields = parser.add_mutually_exclusive_group()
     fields.add_argument(
-        "--preset",
-        choices=FIELD_PRESETS,
-        help="默认 dp3。flowmatch 和 all 的 RGB 跟随场景云。cordvip 和 all 需要 HOI 标注。",
+        "--preset", choices=FIELD_PRESETS, help="默认 dp3。flowmatch 的 RGB 跟随场景云。cordvip 需要物体跟踪结果。"
     )
     fields.add_argument(
         "--fields",

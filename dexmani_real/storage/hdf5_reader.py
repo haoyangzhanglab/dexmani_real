@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
 from functools import cached_property
 from itertools import pairwise
 from pathlib import Path
@@ -14,11 +12,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from dexmani_real.devices.hand.feedback import (
-    COMMUNICATION_CRC_ERROR_CODE,
-    OVERCURRENT_WARNING_CODE,
-    TACTILE_SCALE_DIVISOR,
-)
+from dexmani_real.devices.hand.feedback import COMMUNICATION_CRC_ERROR_CODE, OVERCURRENT_WARNING_CODE
 from dexmani_real.geometry.camera import (
     NATIVE_RGBD,
     CameraIntrinsics,
@@ -34,22 +28,6 @@ from dexmani_real.storage.schema import RawDataError, rgb_pts, tactile_calibrati
 from dexmani_real.utils.timing import sampling_clock_ns
 
 logger = logging.getLogger(__name__)
-ROW_SPECS = schema.BASE_DATASET_SPECS | schema.VR_DATASET_SPECS | {"timestamps/arm_taken_ns": np.dtype("<i8")}
-
-
-@dataclass(frozen=True)
-class ActionEvents:
-    rows: np.ndarray
-    arm_taken_ns: np.ndarray  # 正值为取走时间，0 为确定未取走，-1 为无记录。
-
-    def usable(self, *, replay: bool) -> np.ndarray:
-        overcurrent = (
-            self.rows["overcurrent"]
-            | self.rows["overcurrent_joint_mask"].any(axis=1)
-            | (self.rows["sdk_codes"] == OVERCURRENT_WARNING_CODE).any(axis=1)
-        )
-        kinds = (b"new", b"resend") if replay else (b"new",)
-        return np.isin(self.rows["kind"], kinds) & ~overcurrent & (self.arm_taken_ns > 0)
 
 
 def numeric_metadata_scalar(meta, key):
@@ -66,18 +44,23 @@ class RawReader:
         with schema.raw_input(), ExitStack() as files:
             self.data_file = files.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = self.data_file["meta"].attrs
+            if "control/ticks" not in self.data_file or self.data_file["control/ticks"].dtype != schema.TICK_DTYPE:
+                raise RawDataError(f"{self.path}: 旧版 Raw 仅归档，请重新采集")
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
-            if "episode_id" not in self.meta:
-                raise RawDataError(f"{self.path}: archive-only recording without episode_id")
             self.hand_enabled = bool(self.meta["hand_enabled"])
             self.camera_enabled = "camera_color_width" in self.meta
-            rows = self.data_file["timestamps/rows"]
-            if not isinstance(rows, h5py.Dataset) or rows.ndim != 1 or rows.dtype != schema.TIMING_ROW_DTYPE:
-                raise RawDataError(f"Raw {self.path}: timestamps/rows 格式不符，需使用包含臂发布和手回包时间的当前格式")
-            self.num_frames = len(rows)
-            if not self.num_frames:
-                raise RawDataError("episode contains no rows")
-            self.dataset_cache: dict[str, h5py.Dataset] = {"timestamps/rows": rows}
+            self.ticks = self.data_file["control/ticks"][:]
+            self.commands = self.data_file["control/commands"][:]
+            self.events = self.data_file["control/events"][:]
+            self.num_ticks = len(self.ticks)
+            if not self.num_ticks or self.commands.dtype != schema.COMMAND_DTYPE:
+                raise RawDataError("invalid control log")
+            if (np.diff(self.ticks["control_ns"]) <= 0).any() or (
+                self.ticks["cutoff_ns"] < self.ticks["control_ns"]
+            ).any():
+                raise RawDataError("invalid tick clocks")
+            self.parameters = json.loads(self.meta["effective_parameters"])
+            self.streams: dict[str, np.ndarray] = {}
             self._files = files.pop_all()
 
     @cached_property
@@ -116,176 +99,196 @@ class RawReader:
             "error_stages": result["error_stages"],
             "recording_truncated_reason": self.meta.get("recording_truncated_reason"),
             "has_submission_failure_report": bool(result["submission_failures"]),
+            "failure_tick": min((max(0, event["tick"]) for event in result["submission_failures"]), default=None),
         }
 
-    def read_action_events(self, timing: np.ndarray) -> ActionEvents:
-        """动作类型以写入事件为准，回执必须与同一行的提交时钟一致。"""
-        events = self["events"][: len(timing)]
-        published = timing["action_arm_publish_ns"]
-        submitted = published > 0
-        kinds, codes = events["kind"], events["sdk_codes"]
-        valid = np.where(submitted, np.isin(kinds, (b"new", b"resend")), kinds == b"wait")
-        starts, confirmations = events["sdk_started_ns"], events["hand_confirmed_ns"]
-        replies = timing["action_hand_sdk_reply_ns"]
-        # 非空 SDK 序列必须以成功或过流回执结束，之前只允许 CRC 重试。
-        last = np.count_nonzero(codes != -1, axis=1) - 1
-        done = np.isin(codes[np.arange(len(events)), last], (0, OVERCURRENT_WARNING_CODE))
-        retries = np.arange(codes.shape[1]) < last[:, None]
-        valid &= (~retries | (codes == COMMUNICATION_CRC_ERROR_CODE)).all(axis=1)
-        valid &= np.where(
-            submitted & self.hand_enabled,
-            done & (published <= starts) & (starts <= replies) & (replies <= confirmations),
-            (last < 0) & (starts == 0) & (confirmations == 0),
+    @schema.raw_input()
+    def stream(self, name, *, tactile=()):
+        """默认不读大块触觉载荷。按需选取触觉通道，同轮复用已读列。"""
+        rows = self.streams.get(name)
+        channels = (
+            [f"tactile_{channel}{suffix}" for channel in tactile for suffix in ("", "_timestamp_ns")]
+            if name == "hand"
+            else []
         )
-        valid[:-1] &= confirmations[:-1] <= timing["control_ns"][1:]
-        if not valid.all():
-            raise RawDataError(f"Raw events disagree with submission at row {valid.argmin()}")
-
-        taken = self["timestamps/arm_taken_ns"][: len(timing)]
-        indices = np.flatnonzero(submitted)
-        stamps = taken[indices]
-        latest = np.r_[published[indices[1:]], np.iinfo(np.int64).max]
-        if (
-            (taken < -1).any()
-            or (taken[~submitted] != -1).any()
-            or ((stamps > 0) & ((stamps < published[indices]) | (stamps > latest))).any()
-        ):
-            raise RawDataError("invalid arm goal take time")
-        return ActionEvents(events, taken)
-
-    def read_timing(self, stop: int | None = None, *, source_clocks: Iterable[str] = ()) -> np.ndarray:
-        """正式 Raw 始终校验联合提交回执，包括未选择动作字段的导出。"""
-        rows = self["timestamps/rows"][:stop]
-        path = self.data_file.filename
-        control, observation = rows["control_ns"], rows["observation_ns"]
-        arm, hand = rows["action_arm_publish_ns"], rows["action_hand_sdk_reply_ns"]
-        for bad, detail, offset in (
-            ((control < 0) | (observation < control), "invalid_control_or_observation_clock", 0),
-            (control[1:] <= control[:-1], "control_clock_not_increasing", 1),
-            (observation[1:] <= observation[:-1], "observation_clock_not_increasing", 1),
-            (((arm == 0) != (hand == 0)) if self.hand_enabled else hand != 0, "incomplete_action_timing", 0),
-            ((arm != 0) & (arm < observation), "action_before_observation", 0),
-            ((hand < arm) if self.hand_enabled else arm < 0, "hand_reply_before_arm_publication", 0),
-            (
-                control[1:] < np.maximum(observation[:-1], np.maximum(arm[:-1], hand[:-1])),
-                "overlapping_control_rows",
-                1,
-            ),
-        ):
-            if bad.any():
-                raise RawDataError(f"{path}: {detail} at row {bad.argmax() + offset}")
-        for key in source_clocks:
-            if key == "camera_ns":
-                self._check_rgbd(rows)
-                continue
-            stamps = rows[key]
-            invalid = (stamps <= 0) | (stamps > (observation[:, None] if stamps.ndim == 2 else observation))
-            if key.startswith("tactile_"):
-                # 触觉缺指记为 0，下一次有效采样仍不得回退。
-                invalid |= stamps < np.maximum.accumulate(stamps)
-                invalid = (invalid & (stamps != 0)).any(axis=1)
-            else:
-                invalid[1:] |= stamps[1:] < stamps[:-1]
-            if invalid.any():
-                raise RawDataError(f"{path}: invalid source timestamp: {key} at row {invalid.argmax()}")
+        if rows is not None and set(channels).issubset(rows.dtype.names):
+            return rows
+        ds = self.data_file["streams"][name]
+        if name == "hand":
+            fields = (
+                rows.dtype.names
+                if rows is not None
+                else [key for key in ds.dtype.names if not key.startswith("tactile_")]
+            )
+            rows = ds.fields(list(dict.fromkeys([*fields, *channels])))[:]
+        else:
+            rows = ds[:]
+        self._validate_stream(name, rows)
+        self.streams[name] = rows
         return rows
 
-    def _check_rgbd(self, rows: np.ndarray) -> None:
-        sequence = rows["camera_sequence"]
-        clocks = self.rgbd_timing[: len(rows)]
-        rgb, depth = clocks["rgb_ns"], clocks["depth_ns"]
-        # 两路单调且匹配较早者，组合时钟也必然单调。
-        bad = (sequence <= 0) | (rows["camera_ns"] <= 0)
-        bad |= (np.minimum(rgb, depth) != rows["camera_ns"]) | (np.maximum(rgb, depth) > rows["observation_ns"])
-        bad[1:] |= (sequence[1:] < sequence[:-1]) | (rgb[1:] < rgb[:-1]) | (depth[1:] < depth[:-1])
-        bad[1:] |= (sequence[1:] == sequence[:-1]) & (clocks[1:] != clocks[:-1])
-        if bad.any():
-            raise RawDataError(f"{self.path}: inconsistent timestamps/rgbd at row {bad.argmax()}")
-
-    @cached_property
-    def rgbd_timing(self) -> np.ndarray:
-        """相机校验和 RGB-D 选行共用首次接收时刻。"""
-        return self["timestamps/rgbd"][:]
-
-    def read_actions(
-        self, timing: np.ndarray, *, start: int = 0, stop: int | None = None
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """按已核对的时间表返回关节目标和逐行提交掩码。未提交的行保留全 NaN。"""
-        submitted = timing["action_arm_publish_ns"][start:stop] != 0
-        rows = slice(start, start + len(submitted))
-        targets = np.concatenate([self[name][rows] for name in schema.ACTION_TARGET_FIELDS], axis=1)
-        valid = np.where(submitted, np.isfinite(targets).all(axis=1), np.isnan(targets).all(axis=1))
-        if not valid.all():
-            raise RawDataError(f"Raw joint targets disagree with submission timing at row {start + valid.argmin()}")
-        return targets, submitted
-
-    @cached_property
-    def segment_starts(self) -> np.ndarray:
-        starts = self.data_file.get("segment_starts")
-        if not (
-            isinstance(starts, h5py.Dataset)
-            and starts.ndim == 1
-            and starts.dtype == np.int64
-            and 0 < len(starts) <= self.num_frames
+    def _validate_stream(self, name, rows):
+        clock = "recv_ts_ns" if name == "vr" else "timestamp_ns"
+        stamps = rows[clock].astype(np.int64)
+        if (
+            not len(rows)
+            or not (np.diff(rows["sequence"]) == 1).all()
+            or (np.diff(stamps) < 0).any()
+            or (stamps <= 0).any()
+            or (stamps > rows["available_ns"]).any()
+            or (np.diff(rows["available_ns"]) < 0).any()
         ):
-            raise RawDataError(f"{self.path}: expected nonempty 1-D int64 segment_starts")
-        values = starts[:]
-        if values[0] != 0 or values[-1] >= self.num_frames or np.any(values[1:] <= values[:-1]):
-            raise RawDataError(f"{self.path}: invalid segment_starts")
-        return values
+            raise RawDataError(f"invalid {name} sequence or timestamps")
+        indices = self.ticks[name + "_sequence"] - rows["sequence"][0]
+        if (
+            (np.diff(indices) < 0).any()
+            or (indices < 0).any()
+            or (indices >= len(rows)).any()
+            or (rows["available_ns"][indices] > self.ticks["cutoff_ns"]).any()
+        ):
+            raise RawDataError(f"{name} samples outside recorded tick cutoff")
+        if name in schema.JOINT_NAMES:
+            joints = json.loads(self.meta[f"{name}_joint_names"])
+            if self.meta["joint_units"] != "rad" or joints != list(schema.JOINT_NAMES[name]):
+                raise RawDataError(f"invalid {name} joint order or units")
+            # 控制用实测可晚于观测截止。未进入求解的等待拍可以没有实测序号。
+            control = self.ticks[f"control_{name}_sequence"]
+            outside = (control < self.ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
+            if (outside & (control != 0)).any():
+                raise RawDataError(f"invalid {name} control sample")
+        if name == "camera":
+            if not np.array_equal(stamps, np.minimum(rows["rgb_timestamp_ns"], rows["depth_timestamp_ns"])):
+                raise RawDataError("camera timestamp must be the earlier RGB-D source")
+            for identity, clock in (
+                ("color_frame_number", "rgb_timestamp_ns"),
+                ("depth_frame_number", "depth_timestamp_ns"),
+            ):
+                ids, ts = rows[identity], rows[clock].astype(np.int64)
+                if (
+                    (np.diff(ids) < 0).any()
+                    or (np.diff(ts) < 0).any()
+                    or (ts > rows["available_ns"]).any()
+                    or not np.array_equal(np.diff(ids) == 0, np.diff(ts) == 0)
+                ):
+                    raise RawDataError(f"inconsistent camera clock {clock}")
+
+    def latest(self, name, *, tactile=()):
+        rows = self.stream(name, tactile=tactile)
+        return rows[self.ticks[name + "_sequence"] - rows["sequence"][0]]
 
     @cached_property
-    def segments(self) -> tuple[tuple[int, int], ...]:
-        """连续段的左闭右开行区间，供回放、导出和浏览共用。"""
-        return tuple(pairwise([*self.segment_starts.tolist(), self.num_frames]))
+    def actions(self):
+        """每拍至多一条位置请求。保持可以在拍间独立下发。"""
+        c = self.commands[self.commands["kind"] != b"hand_hold"]
+        if (np.diff(c["command_id"]) <= 0).any() or any(
+            self.meta.get(k) != v for k, v in schema.ACTION_SEMANTICS.items()
+        ):
+            raise RawDataError("invalid command identity or action semantics")
+        positions = c[np.isin(c["kind"], (b"new", b"resend"))]
+        idx = positions["tick"]
+        if len(idx) and (idx[0] < 0 or idx[-1] >= self.num_ticks or (np.diff(idx) <= 0).any()):
+            raise RawDataError("invalid position command tick")
+        rows = np.zeros(self.num_ticks, schema.COMMAND_DTYPE)
+        rows[idx] = positions
+        return rows
 
-    def __getitem__(self, name: str) -> h5py.Dataset:
-        if name in self.dataset_cache:
-            return self.dataset_cache[name]
-        array = self.data_file.get(schema.dataset_path(name))
-        if array is None:
-            raise RawDataError(f"Raw missing dataset: {name}")
-        if not isinstance(array, h5py.Dataset):
-            raise RawDataError(f"Raw {name}: expected a dataset")
-        self._check_column_metadata(name)
-        dtype: np.dtype
-        if name == "depth":
-            k = self.depth_calibration.intrinsics
-            dtype = np.dtype((np.uint16, (k.height, k.width)))
+    @cached_property
+    def targets(self):
+        return np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
+
+    @cached_property
+    def overcurrent(self):
+        """上一拍结束后到本次确认时的过流，连同本拍实际使用的反馈一并排除。"""
+        c = self.actions
+        hand = self.stream("hand")
+        idx = self.ticks["hand_sequence"] - hand["sequence"][0]
+        warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
+        events = self.events
+        stamps = np.sort(np.r_[hand["available_ns"][warning], events["timestamp_ns"][events["name"] == b"overcurrent"]])
+        cutoff = self.ticks["cutoff_ns"]
+        end = np.maximum(cutoff, c["hand_confirmed_ns"])
+        start = np.r_[int(self.ticks["control_ns"][0]) - 1, end[:-1]]
+        during = stamps.searchsorted(end, "right") > stamps.searchsorted(start, "right")
+        return warning[idx] | during | c["overcurrent"] | (c["sdk_codes"] == OVERCURRENT_WARNING_CODE).any(axis=1)
+
+    @cached_property
+    def rejection(self):
+        """每拍只报告一个首要原因。训练和回放共享相同的设备回执判定。"""
+        self.stream("arm")
+        c = self.actions
+        published = c["arm_published_ns"]
+        arm_ok = (
+            (self.ticks["cutoff_ns"] <= c["attempt_ns"])
+            & (c["attempt_ns"] <= published)
+            & (published < c["submit_by_ns"])
+            & (published <= c["arm_taken_ns"])
+            & (c["arm_taken_ns"] <= c["servo_started_ns"])
+            & (c["servo_started_ns"] < c["arm_expires_ns"])
+            & (c["servo_started_ns"] <= c["servo_returned_ns"])
+            & c["servo_ok"]
+        )
+        reason = np.full(self.num_ticks, "", dtype="U48")
+        if self.hand_enabled:
+            starts, replies, codes = c["sdk_started_ns"], c["sdk_reply_ns"], c["sdk_codes"]
+            # 写入从第 0 槽连续排列，只允许 CRC 重试，最后一次必须成功。
+            previous = np.column_stack((published, replies[:, :-1]))
+            used = starts > 0
+            last = np.column_stack((~used[:, 1:], np.ones(self.num_ticks, bool)))
+            valid = (previous <= starts) & (starts <= replies) & (replies <= c["hand_confirmed_ns"][:, None])
+            valid &= codes == np.where(last, 0, COMMUNICATION_CRC_ERROR_CODE)
+            unused = (starts == 0) & (replies == 0) & (codes == -1)
+            ok = used[:, 0] & (valid | unused).all(axis=1) & (c["hand_confirmed_ns"] < c["submit_by_ns"])
+            reason[~ok] = "hand_unconfirmed"
+            reason[self.overcurrent] = "overcurrent"
         else:
-            dtype = ROW_SPECS[name]
-        expected = (self.num_frames, *dtype.shape)
-        if array.shape != expected or array.dtype != dtype.base:
-            raise RawDataError(
-                f"Raw {name}: expected shape {expected} and dtype {dtype.base}, got {array.shape} and {array.dtype}"
-            )
-        self.dataset_cache[name] = array
-        return array
+            reason[:] = "hand_disabled"
+        reason[~arm_ok] = "arm_unconfirmed"
+        incomplete = c["stage"] != b"complete"
+        reason[incomplete] = np.where(c["stage"][incomplete] == b"", b"incomplete", c["stage"][incomplete])
+        missing = c["kind"] == b""
+        skipped = self.ticks["skip_reason"][missing]
+        reason[missing] = np.where(skipped == b"", b"no_action", skipped)
+        if not np.isfinite(self.targets[reason == ""]).all():
+            raise RawDataError("nonfinite confirmed targets")
+        return reason
 
-    @schema.raw_input()
-    def _check_column_metadata(self, name: str) -> None:
-        # 同一只读文件中，每组列共用的元数据只在首次读取时检查。
-        cached = self.dataset_cache.keys()
-        tactile = schema.TACTILE_DATASETS.values()
-        if name in tactile and cached.isdisjoint(tactile):
-            if self.meta["hand_tactile_finger_order"] != schema.TACTILE_FINGER_ORDER:
-                raise RawDataError("Raw hand_tactile_finger_order: unexpected finger order")
-            if numeric_metadata_scalar(self.meta, "hand_tactile_scale_divisor") != TACTILE_SCALE_DIVISOR:
-                raise RawDataError(f"Raw hand_tactile_scale_divisor: expected {TACTILE_SCALE_DIVISOR}")
-        elif name in schema.JOINT_DEVICE:
-            device = schema.JOINT_DEVICE[name]
-            if cached.isdisjoint(schema.JOINT_DEVICE) and self.meta["joint_units"] != "rad":
-                raise RawDataError("Raw joint_units: expected rad")
-            if cached.isdisjoint(schema.JOINT_COLUMNS[device]):
-                key = f"{device}_joint_names"
-                encoded = self.meta[key]
-                if not isinstance(encoded, str) or json.loads(encoded) != list(schema.JOINT_NAMES[device]):
-                    raise RawDataError(f"Raw {key}: incompatible joint order")
-            if name in schema.ACTION_TARGET_FIELDS:
-                key = f"{device}_action_semantics"
-                actual = self.meta.get(key)
-                if actual != schema.ACTION_SEMANTICS[key]:
-                    raise RawDataError(f"Raw {key}: expected {schema.ACTION_SEMANTICS[key]}, got {actual!r}")
+    @cached_property
+    def replayable(self):
+        return self.rejection == ""
+
+    @cached_property
+    def replay_ranges(self):
+        return schema.selected_ranges(self.segments, self.replayable)
+
+    def training_rejections(self):
+        """训练只接纳指定控制者的新目标。调用方继续填入前缀、观测等筛选原因。"""
+        owner = {"dagger_intervention": b"expert", "policy_rollout": b"policy", "teleop": b"teleop"}[
+            self.meta["collection_source"]
+        ]
+        reasons = self.rejection.copy()
+        reasons[self.replayable & (self.actions["kind"] == b"resend")] = "resend"
+        reasons[(reasons == "") & (self.actions["source"] != owner)] = "other_owner"
+        return reasons
+
+    @cached_property
+    def segments(self):
+        owner = self.actions["source"]
+        breaks = (np.diff(self.ticks["generation"]) != 0) | (owner[1:] != owner[:-1])
+        return tuple(pairwise([0, *(1 + np.flatnonzero(breaks)).tolist(), self.num_ticks]))
+
+    @cached_property
+    def camera_timing(self):
+        camera = self.stream("camera")
+        timing = np.empty(len(camera), [("camera_sequence", "i8"), ("camera_ns", "i8"), ("observation_ns", "i8")])
+        timing["camera_sequence"] = camera["sequence"]
+        timing["camera_ns"] = camera["timestamp_ns"]
+        timing["observation_ns"] = camera["available_ns"]
+        return timing
+
+    @cached_property
+    def camera_segment_starts(self):
+        rows = np.unique(self.ticks["camera_floor"]) - self.camera_timing["camera_sequence"][0]
+        return np.r_[0, rows[(rows > 0) & (rows < len(self.camera_timing))]]
 
     @cached_property
     @schema.raw_input()
@@ -350,12 +353,18 @@ class RawReader:
             raise RawDataError(f"Raw {self.path}: point clouds require camera extrinsics")
         return camera
 
-    def read_hoi(self, timing: np.ndarray, *, expected_template: dict[str, np.ndarray] | None = None) -> HOIAnnotations:
-        """由调用方传入已核对相机时钟的完整 Raw 时间表。"""
+    @cached_property
+    def tracking(self):
+        """默认优先使用本轮实时点云。没有实时流时再加载离线标注。"""
+        if "cloud" in self.data_file["streams"]:
+            return self.latest("cloud"), None
+        return None, self.read_hoi() if (self.path / "hoi.h5").is_file() else None
+
+    def read_hoi(self, *, expected_template: dict[str, np.ndarray] | None = None) -> HOIAnnotations:
         path = self.path / "hoi.h5"
         if not path.is_file():
             raise RawDataError(f"missing HOI annotations: {path}")
-        annotations = load_hoi(path, timing, self.segment_starts, self.calibrated_camera)
+        annotations = load_hoi(path, self.camera_timing, self.camera_segment_starts, self.calibrated_camera)
         if expected_template is not None:
             for name, values in annotations.template.items():
                 if not np.array_equal(values, expected_template[name]):
@@ -364,7 +373,7 @@ class RawReader:
 
     def read_tactile_calibration(self) -> dict[str, bool | None]:
         try:
-            calibration = json.loads(self.meta["effective_parameters"])["tactile_calibration"]
+            calibration = self.parameters["tactile_calibration"]
             flags = tactile_calibration_flags(calibration)
         except (KeyError, TypeError, ValueError) as exc:
             raise RawDataError("missing or invalid effective_parameters.tactile_calibration") from exc
@@ -373,9 +382,14 @@ class RawReader:
             raise RawDataError("invalid tactile calibration flags")
         return flags
 
-    def iter_camera_frames(self, timing: np.ndarray, *, include_depth: bool = True, needed: np.ndarray | None = None):
-        """所有帧都核对 PTS。重复或未用的来源返回 None，跳过颜色转换和深度解压。"""
-        depth = self["depth"] if include_depth else None
+    def iter_camera_frames(self, *, include_depth: bool = True, needed: np.ndarray | None = None):
+        """按原生相机序号核对 PTS，未用帧跳过颜色转换和深度解压。"""
+        timing = self.camera_timing
+        depth = self.data_file["streams/depth"] if include_depth else None
+        if depth is not None and (
+            len(depth) != len(timing) or depth.shape[1:] != self.image_shape or depth.dtype != np.uint16
+        ):
+            raise RawDataError("inconsistent native depth stream")
         frames = self._decode_camera_frames(timing, depth, needed)
         self._files.callback(frames.close)
         return frames
@@ -384,7 +398,6 @@ class RawReader:
         import av
         from av.error import EOFError as VideoEOFError
         from av.error import InvalidDataError
-        from av.video.reformatter import VideoReformatter
 
         try:
             with av.open(str(self.rgb_path), "r") as video:
@@ -397,45 +410,41 @@ class RawReader:
                     )
                 stream.thread_type, stream.thread_count = "AUTO", 4
                 expected = self.image_shape
-                control_ns = timing["control_ns"]
+                camera = self.stream("camera")
+                stamps = camera["rgb_timestamp_ns"]
                 sequences = timing["camera_sequence"]
                 frames = video.decode(stream)
-                reformatter = VideoReformatter()
-                for index, stamp in enumerate(control_ns):
-                    frame = next(frames, None)
-                    if frame is None:
-                        raise RawDataError(f"Raw {self.rgb_path}: RGB missing at row {index}")
-                    expected_pts = rgb_pts(int(stamp - control_ns[0]))
-                    if frame.pts != expected_pts:
-                        raise RawDataError(
-                            f"Raw {self.rgb_path}: RGB timestamp mismatch at row {index}: "
-                            f"expected PTS {expected_pts}, got {frame.pts} with time base {frame.time_base}"
-                        )
-                    if (frame.height, frame.width) != expected:
-                        raise RawDataError(f"Raw {self.path}: RGB grid invalid at row {index}, expected {expected}")
-                    # 消费方可按块只取约定行数。交付末行前核对帧数，前缀读取不触碰后续帧。
-                    if index + 1 == self.num_frames and next(frames, None) is not None:
-                        raise RawDataError(f"Raw {self.rgb_path}: unexpected RGB frame at row {self.num_frames}")
-                    # 重复编码的像素可能略有差别。特征、跟踪和显示统一使用该来源的首帧。
-                    if (needed is not None and not needed[index]) or (
-                        index and sequences[index] == sequences[index - 1]
-                    ):
+                for index, stamp in enumerate(stamps):
+                    if not index or camera["color_frame_number"][index] != camera["color_frame_number"][index - 1]:
+                        frame = next(frames, None)
+                        if (
+                            frame is None
+                            or frame.pts != rgb_pts(int(stamp) - int(stamps[0]))
+                            or (frame.height, frame.width) != expected
+                        ):
+                            raise RawDataError(f"{self.rgb_path}: missing or mismatched RGB frame {index}")
+                        rgb = None
+                    if index + 1 == len(timing) and next(frames, None) is not None:
+                        raise RawDataError(f"{self.rgb_path}: extra RGB frames")
+                    if needed is not None and not needed[index]:
                         yield None
                     else:
+                        if rgb is None:
+                            assert frame is not None
+                            rgb = frame.to_ndarray(format="rgb24")
                         row = {
                             "sequence_id": int(sequences[index]),
                             "timestamp_ns": int(timing["camera_ns"][index]),
-                            "rgb": reformatter.reformat(frame, format="rgb24").to_ndarray(),
+                            "rgb": rgb,
                         }
                         if depth is not None:
                             row["depth"] = depth[index]
                         yield row
-                    del frame
         except (FileNotFoundError, InvalidDataError, VideoEOFError) as exc:
             raise RawDataError(f"{self.rgb_path}: {exc}") from exc
 
     def close(self):
-        self.dataset_cache.clear()
+        self.streams.clear()
         self._files.close()
 
     def __enter__(self):

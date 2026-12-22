@@ -13,8 +13,9 @@ from dexmani_real.deploy.model_interface import PolicyWorker
 from dexmani_real.deploy.preflight import VisionSetup, prepare_vision, resolve_deployment_config
 from dexmani_real.deploy.results import SessionResult, session_directory
 from dexmani_real.deploy.rollout import HUMAN_PHASES, PolicyRollout
-from dexmani_real.deploy.vision import run_hoi_worker, run_pointcloud_worker
+from dexmani_real.deploy.vision import run_hoi_worker
 from dexmani_real.devices.commands import OperationCancelled
+from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
 from dexmani_real.paths import CAMERAS_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
@@ -27,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 
 class PolicySession(ExperimentSession):
-    """采样选项直接传给 Policy。指定 dagger_vr_transform 时只录制人工干预。"""
+    """采样选项直接传给 Policy。指定 dagger_vr_transform 时启用人工接管与整轮录制。"""
 
     episode: PolicyRollout | None
 
@@ -73,6 +74,7 @@ class PolicySession(ExperimentSession):
         self.output_dir: Path | None = None
 
         self.model: PolicyWorker | None = None
+        self.inputs: PolicyInputs | None = None
         self.result = SessionResult()
 
     def run_episodes(self):
@@ -92,6 +94,9 @@ class PolicySession(ExperimentSession):
                     motion.request_quit()
                     break
             episode.collect_model_task(episode.service_between_episodes)
+            if episode.result.discarded_prediction_error:
+                motion.request_quit()
+                break
             if not self.model.idle or not episode.finish_recording():
                 break
             self.poll_operator()
@@ -127,8 +132,9 @@ class PolicySession(ExperimentSession):
         if self.recording_source:
             validate_task_label(info.task_name)
         self.runtime = resolve_deployment_config(policy, self.runtime)
-        self.inputs = PolicyInputs(
-            info, self.runtime, recording_source=self.recording_source, record_rgbd=self.record_rgbd
+        self.inputs = PolicyInputs(info, self.runtime, record_rgbd=self.record_rgbd)
+        self.tactile_channels = (
+            TACTILE_CHANNELS if self.recording_source else tuple(self.inputs.features.tactile_fields.values())
         )
         self.extrinsics = None
         if self.inputs.needs_extrinsics or self.record_rgbd:
@@ -190,13 +196,14 @@ class PolicySession(ExperimentSession):
     def start_devices(self, vision: VisionSetup) -> None:
         inputs = self.inputs
         runtime = self.runtime
+        assert inputs is not None
         if inputs.camera_config is not None or self.teleoperator is not None:
             channels = inputs.make_channels(vr=self.teleoperator is not None)
             self.sensors = SensorWorkers(channels, self.check_startup)
         self.check_startup()
         self.robot.connect(
-            tactile_channels=inputs.tactile_channels,
-            record_goals=self.trace_enabled or self.recording_source is not None,
+            tactile_channels=self.tactile_channels,
+            record_receipts=self.trace_enabled or self.recording_source is not None,
         )
         # 后续初始化可能阻塞超过反馈 TTL；保持停止，由有界观测等待接纳新帧。
         self.robot.stop(mode="standby")
@@ -207,15 +214,13 @@ class PolicySession(ExperimentSession):
         sensors = self.sensors
         if inputs.camera_config is not None:
             camera = self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)
-            inputs.configure_camera(camera)
+            inputs.configure_camera(camera, vision.table_plane)
             if not inputs.stream_camera and self.teleoperator is None:
                 sensors.shutdown(self.motion)
                 self.sensors = None
                 return
         if vision.hoi is not None:
-            sensors.start("hoi", run_hoi_worker, camera, vision.hoi)
-        elif inputs.scene_cloud is not None:
-            sensors.start("pointcloud", run_pointcloud_worker, inputs.scene_cloud, camera, vision.table_plane)
+            sensors.start("hoi", run_hoi_worker, camera, vision.hoi, runtime.camera.fps)
         if self.teleoperator is not None:
             sensors.start("vr", run_vr, runtime.vr, hand_enabled=runtime.hand.enabled)
 
@@ -236,6 +241,7 @@ class PolicySession(ExperimentSession):
             training_action_steps=policy.training_action_steps,
             global_step=policy.global_step,
         )
+        assert self.inputs is not None
         training_processing = parameters.pop("data_processing")
         self.effective_parameters = {
             "policy": parameters,
@@ -243,12 +249,12 @@ class PolicySession(ExperimentSession):
             "acquisition": {
                 "rgb": self.inputs.stream_camera,
                 "depth": self.inputs.depth_enabled,
-                "tactile_channels": list(self.inputs.tactile_channels),
+                "tactile_channels": list(self.tactile_channels),
                 "paired_visual_source": self.inputs.cloud_field,
             },
             "seed": self.model_options["seed"],
             "device": self.model_options["device"],
-            **self.recording_parameters(info.action_mode),
+            **self.recording_parameters(info.action_mode, table_plane=vision.table_plane),
             "actual_processing": vision.processing,
         }
         camera = self.camera_snapshot
@@ -278,6 +284,9 @@ class PolicySession(ExperimentSession):
         try:
             devices_closed = self.close_session(errors, defer_recording=True)
         finally:
+            if self.inputs is not None:
+                with motion.cleanup_stage(errors, "scene_close"):
+                    self.inputs.close()
             if self.model is not None:
                 with motion.cleanup_stage(errors, "model_close"):
                     self.model.close(on_interrupt=lambda exc: motion.record_error(errors, "model_wait", exc))
@@ -310,7 +319,10 @@ class PolicySession(ExperimentSession):
             self.result.finish(errors, estop=motion.estop_request, startup_cancelled=self.startup_cancelled)
 
         self.check_background_shutdown(
-            devices_closed, trial + errors, model_close=self.model.close_future if self.model else None
+            devices_closed,
+            trial + errors,
+            model_close=self.model.close_future if self.model else None,
+            scene_task=self.inputs.scene_task if self.inputs else None,
         )
         for _, error in errors + trial:
             if isinstance(error, SystemExit):

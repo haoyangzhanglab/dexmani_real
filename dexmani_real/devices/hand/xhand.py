@@ -418,10 +418,13 @@ class XHand:
         code: int = feedback.OVERCURRENT_WARNING_CODE,
         mask: np.ndarray | None = None,
     ) -> None:
+        now = time.monotonic_ns()
         warn_only = self.io.overcurrent_warn_only.value
         if not warn_only:
-            self.io.overcurrent_ns.value = time.monotonic_ns()
+            self.io.overcurrent_ns.value = now
             self.io.stop.set()
+        # 读回包即使没有可发布的关节样本，告警仍须留在时间线上。
+        self.io.warnings.write(timestamp_ns=now)
         # 持续告警限频。写入先告警、读取后补关节编号时，两条信息均保留。
         joints = np.flatnonzero(mask).tolist() if mask is not None else []
         self.warn_limited(

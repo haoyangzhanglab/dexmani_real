@@ -1,22 +1,18 @@
 # 物体重建与手物点云
 
-使用 CordViP 等需要物体点云的策略时，先为任务准备物体网格和固定模板，再标注录制中的物体位姿。只使用场景点云的策略可以直接[导出训练数据](data.md#导出训练数据)。
+CordViP 需要手部和物体点云。若只训练使用场景点云的 DP3，可直接[导出训练数据](data.md#导出训练数据)。
 
-## 三类点云
-
-三类点云均用 xArm7 基座系表示，位置单位为米。
-
-| 字段 | 表示的表面 | 生成方式 |
+| 字段 | 表示什么 | 需要准备 |
 | --- | --- | --- |
-| `point_cloud` | 相机可见的场景，带颜色 | 从 [RGB-D](../dexmani_real/perception/pointcloud.py) 反投影、裁剪和采样 |
-| `hand_pointcloud` | XHand 各连杆 | 根据实测关节做正运动学，变换[手部模板](../assets/pointcloud_template/hand/) |
-| `object_pointcloud` | 任务物体的模型表面，包括被遮挡部分 | 根据各物体的跟踪位姿变换固定模板 |
+| `point_cloud` | 相机看到的场景表面，带颜色 | RGB-D、相机外参，默认还需要桌面标定 |
+| `hand_pointcloud` | XHand 各连杆表面 | 实测关节和仓库自带的[手部模板](../assets/pointcloud_template/hand/) |
+| `object_pointcloud` | 任务物体的模型表面，含被遮挡部分 | 物体网格、固定模板和跟踪位姿 |
 
-[跟踪后端](../third_party/cordvip_geometry/README.md)将网格与 RGB-D 对齐，估计物体在彩色相机系中的位姿。[手物点云模块](../dexmani_real/perception/hoi.py)再根据相机外参将模板变换到基座系。固定模板使同一索引在不同帧中对应同一物体表面点。被遮挡部分的位置取决于网格尺度和位姿估计。
+三类点云都在 xArm7 基座系下表示，位置单位为米。物体点云中被遮挡的部分由模型估计，检查标注时要特别关注网格尺度和朝向。
 
 ## 准备任务资产
 
-以 `pick_apple` 为例，在 `assets/pointcloud_template/object/pick_apple/` 下创建 `task.json`。每个物体使用一个同名子目录，`prompt` 用能唯一定位该物体的英文描述。多物体配置见 [pnp_apple_banana](../assets/pointcloud_template/object/pnp_apple_banana/task.json)。
+以 `pick_apple` 为例，在 `assets/pointcloud_template/object/pick_apple/` 下创建 `task.json`，并为物体建立同名子目录 `apple/`。`prompt` 使用能在画面中识别该物体的英文描述。多物体可参考 [pnp_apple_banana](../assets/pointcloud_template/object/pnp_apple_banana/task.json)。
 
 ```json
 {
@@ -26,8 +22,10 @@
 }
 ```
 
-- **已有 CAD**　将[米制三角网格](../third_party/cordvip_geometry/README.md#米制网格)放在 `apple/mesh/mesh_m.obj`。可省略尺寸字段，保留时程序会核对指定轴的长度。
-- **只有参考图**　安装[单图重建依赖](../third_party/cordvip_geometry/README.md#可选单图重建)，把图片放在 `apple/reference.jpg`，按实物填写定标尺寸。示例将网格 X 轴长度设为 8 cm。若已有米制网格，程序优先使用网格。
+按已有材料选择一种方式。两者都存在时优先使用网格。
+
+- **已有 CAD**　将[米制三角网格](../third_party/cordvip_geometry/README.md#米制网格)放在 `apple/mesh/mesh_m.obj`。可以省略尺寸字段，保留时程序会核对指定轴的长度。
+- **只有照片**　安装[单图重建依赖](../third_party/cordvip_geometry/README.md#可选单图重建)，将照片放在 `apple/reference.jpg`。按实物填写尺寸，示例中网格 X 轴长度为 8 cm。
 
 ```bash
 task_dir=assets/pointcloud_template/object/pick_apple
@@ -35,19 +33,19 @@ python scripts/hoi/prepare_task.py --task-dir "$task_dir"
 python scripts/hoi/sample_template.py --task-dir "$task_dir"
 ```
 
-第一步为各物体生成 `mesh/mesh_tracking.obj`，第二步从所有跟踪网格合计采样 1024 个点，写入 `hoi/template.npz`。请随实验保存网格、模板、提示词和跟踪配置。更换网格后需要重新采样、标注并导出。
+第一步为每个物体生成 `mesh/mesh_tracking.obj`，第二步从所有物体表面合计采样 1024 个点，保存为 `hoi/template.npz`。同一实验应沿用这份模板，以保持各帧点序一致。更换网格后需重新采样、标注和导出。
 
 ## 标注与导出
 
-安装 [RGB-D 跟踪后端](../third_party/cordvip_geometry/README.md#rgb-d-跟踪)，确认 [Raw](data.md#raw-录制) 含原生 RGB-D 和采集时的外参。
+安装 [RGB-D 跟踪后端](../third_party/cordvip_geometry/README.md#rgb-d-跟踪)，确认[原始录制](data.md#raw-录制)包含 RGB-D 和采集时的相机外参。已有在线物体点云时，默认导出会优先使用它，可跳过离线标注。
 
 ```bash
 python scripts/hoi/annotate_episodes.py episodes/pick_apple --task-dir "$task_dir"
 ```
 
-[离线标注](../dexmani_real/dataprocess/annotation.py)将模板、相机系物体位姿和有效标记写入每份录制的 `hoi.h5`。先[检查录制](data.md#检查与真机回放)，对照画面核对尺度、朝向和手指接触位置。采样和标注命令都需显式加 `--overwrite` 才会替换已有结果。
+位姿标注保存在每轮录制的 `hoi.h5` 中。用[对齐视图](data.md#检查录制)检查物体轮廓、朝向和手指接触位置。重新采样模板或覆盖已有标注时，给对应命令加 `--overwrite`。
 
-导出时每行都需要所有任务物体的有效位姿。缺失行默认剔除并切段。下面沿用[固定留出集](data.md#固定留出集)的录制名单，分别导出 CordViP 的留出集和训练集。
+沿用[固定留出集](data.md#固定留出集)的录制名单。将 `val` 换成实际目录名。
 
 ```bash
 val=episode_20261209_100000
@@ -57,11 +55,13 @@ python scripts/export_zarr.py episodes/pick_apple --preset cordvip \
   --holdout datasets/pick_apple_hoi_holdout.zarr --output datasets/pick_apple_hoi_train.zarr
 ```
 
-如果策略同时使用物体点云和 RGB，可用 `--fields joint_state object_pointcloud rgb action`。此时 RGB 跟随物体跟踪的来源帧。若同时导出 `point_cloud`，RGB 则跟随场景点云，不能直接用于要求物体跟踪配图的模型。
+导出要求同一帧内所有物体都有有效位姿。短暂缺失时可沿用同一段内最近的完整场景，同时沿用原始时间与配图。无法取得有效场景时，默认剔除该行并分段。
+
+**离线回补仅供分析。** 标注时加 `--repair-gaps` 会利用未来帧补齐缺口。此类标注需用 `--repaired-hoi` 单独导出，不能与 `--reviewed-prefix` 合用。依赖回补数据的检查点无法通过真机部署预检。
 
 ## 训练 CordViP
 
-使用 Policy 环境训练，保留独立留出集做[开环对照](data.md#开环对照)。
+在 Policy 环境中运行，保留独立留出集做[开环对照](data.md#开环对照)。
 
 ```bash
 python -m dexmani_policy.train --config-name=cordvip \
@@ -70,11 +70,11 @@ python -m dexmani_policy.train --config-name=cordvip \
   hydra.run.dir="$PWD/../dexmani_policy/experiments/pick_apple/cordvip"
 ```
 
-若选择预训练编码器，按 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 的 CordViP 配方准备接触监督，并确保预训练与主策略使用相同的训练来源、原始行区间和物体标注。
+如需预训练编码器，按 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 的 CordViP 配方准备接触监督。预训练和主策略训练须使用相同的录制片段与物体标注。
 
 ## 在线部署
 
-[评估](policy_deployment.md#启动评估)或 [DAgger](dagger.md#启动会话) 时，预检和执行均用 `--task-dir` 指定训练时的任务资产。
+[策略评估](policy_deployment.md#启动评估)和 [DAgger](dagger.md#启动会话) 都需要训练时使用的网格、模板、提示词和跟踪配置。预检与真机执行时均加 `--task-dir`。
 
 ```bash
 task_dir=assets/pointcloud_template/object/pick_apple
@@ -82,6 +82,4 @@ python scripts/run_policy.py ../dexmani_policy/experiments/pick_apple/cordvip \
   --task-dir "$task_dir" --check --device cpu
 ```
 
-[在线跟踪](../dexmani_real/deploy/vision.py)在同一帧内所有物体都有效时才更新场景。短暂缺失时沿用最近的完整场景，时效从原相机帧算起。超过时限后，策略尝试保持并等待恢复。
-
-离线标注只在同一连续段内沿用完整场景。`--repair-gaps` 会利用未来帧回补短缺口，在线执行时无法获得这些信息。回补数据需用 `--repaired-hoi` 单独导出，不能与物体点云的 `--reviewed-prefix` 合用。
+跟踪结果过期时，策略请求臂手保持。重新获得完整场景后可能[自动恢复运动](policy_deployment.md#暂停与恢复)。

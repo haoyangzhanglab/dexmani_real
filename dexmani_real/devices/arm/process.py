@@ -128,16 +128,13 @@ class ArmProcess:
         if not self.is_connected:
             raise RobotError("arm owner unavailable")
 
-    def snapshot(self, *, deadline_ns: int | None = None):
+    def snapshot(self):
         self._require_connected()
-        timeout = self.cfg.feedback_max_age_s
-        if deadline_ns is not None:
-            timeout = min(timeout, max(0, deadline_ns - time.monotonic_ns()) / 1e9)
-        return self.io.read_status(timeout_s=timeout)
+        return self.io.feedback.latest_row()
 
-    def submit(self, command: RobotCommand, *, expires_ns: int, publish_by_ns: int) -> int:
+    def submit(self, command: RobotCommand, *, command_id: int, expires_ns: int, publish_by_ns: int) -> int:
         self._require_connected()
-        return self.io.publish_goal(command, expires_ns=expires_ns, publish_by_ns=publish_by_ns)
+        return self.io.publish_goal(command, command_id=command_id, expires_ns=expires_ns, publish_by_ns=publish_by_ns)
 
     def _resume(self, cancel_epoch, *, deadline_ns):
         """旧发布调用已返回；确认停止、清空邮箱后才恢复设备接纳。"""
@@ -256,7 +253,13 @@ class ArmProcess:
         self._raise_if_error(self._stop_error())
 
     def wait_physical_stop(self, *, service=None) -> None:
-        """等待 SDK 停止和实测停稳，独立于此前的运动故障。"""
+        """停机故障也要收取已发布的伺服结果。"""
+        try:
+            self._wait_physical_stop(service)
+        finally:
+            self.io.collect_receipts()
+
+    def _wait_physical_stop(self, service):
         if not self.io.stop.is_set():
             raise OperationCancelled("arm stop was not requested")
         self._wait_for_stop_event(
@@ -288,7 +291,6 @@ class ArmProcess:
         )
         if not self._has_fresh_stop_observation:
             raise RobotError("arm physical stop unconfirmed: observation unavailable or stale")
-        self.io.last_goal_taken(stopped=True)
 
     def close(self) -> None:
         """回收 Owner 和管道，物理停稳确认须在关闭反馈通道前完成。"""

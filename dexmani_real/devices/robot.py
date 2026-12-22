@@ -59,7 +59,8 @@ class Robot:
         self.check_services = check_services
         self.strict_hand_crc = strict_hand_crc
         self.arm: ArmProcess | None = None
-        self.arm_goal_takes: dict[int, int] = {}
+        self.command_id = 0
+        self.arm_receipts: dict[int, dict] = {}
         self.targets = CommandStream()
         self.target_speeds = target_speeds(arm_config, hand_config)
         self.hand: XHandProcess | None = None
@@ -94,7 +95,7 @@ class Robot:
         self.check_health()
         return (poll_operator is not None and poll_operator()) or not self.motion.operation_current(epoch)
 
-    def connect(self, *, tactile_channels: tuple[str, ...] = (), record_goals: bool = False):
+    def connect(self, *, tactile_channels: tuple[str, ...] = (), record_receipts: bool = False):
         if self.arm is not None or self.hand is not None:
             raise RobotError("robot still owns devices; close the old connection before reconnecting")
         cancel_epoch = self.motion.cancel_epoch
@@ -108,8 +109,8 @@ class Robot:
         if cancelled():
             raise OperationCancelled("robot startup cancelled")
         self.arm = ArmProcess(self.arm_config, motion=self.motion)
-        self.arm.io.record_goals = record_goals
-        self.arm_goal_takes = self.arm.io.goal_takes
+        self.arm.io.record_receipts = record_receipts
+        self.arm_receipts = self.arm.io.receipts
         self.arm.connect(check_services=self.check_services)
         if cancelled():
             raise OperationCancelled("robot startup cancelled before hand connection")
@@ -122,7 +123,7 @@ class Robot:
         self._wait_initial_feedback(cancelled)
 
     def _wait_initial_feedback(self, cancelled: Callable[[], bool]) -> None:
-        # 读取首帧前后都要检查取消和超时，快照本身可能需要等待。
+        # 首帧准入前后都要检查取消和超时。
         deadline_ns = time.monotonic_ns() + int(INITIAL_STATE_TIMEOUT_S * 1e9)
 
         def check_wait():
@@ -187,7 +188,7 @@ class Robot:
         last = self.targets.last
         if last is None or not last.command.arm_hold:
             return False
-        return self.arm is None or not self.arm.io.last_goal_taken()
+        return self.arm is None or not self.arm.io.servo_accepted(last.command_id)
 
     def hand_submission_fits(self, submit_by_ns: int) -> bool:
         """臂发布前，扣除尚未完成的读、发送间隔及一次手部收发的预计用时。"""
@@ -210,12 +211,20 @@ class Robot:
     def hand_feedback_after_ns(self) -> int:
         return self.hand.feedback_after_ns if self.hand is not None else 0
 
-    def read_state(self, *, deadline_ns: int | None = None) -> RobotState:
+    def feedback_streams(self):
+        """交给采样和录制端的设备历史，发布者始终是各自的设备进程。"""
+        assert self.arm is not None
+        streams = {"arm": self.arm.io.feedback}
+        if self.hand is not None:
+            streams["hand"] = self.hand.io.feedback
+        return streams
+
+    def read_state(self) -> RobotState:
         """消费来源时间不变的反馈缓存，不执行硬件查询。"""
         if not self.connected or self.arm is None:
             raise RobotError("robot is not connected")
         with self.motion.stop_on_error():
-            return RobotState(self.arm.snapshot(deadline_ns=deadline_ns), self.read_hand())
+            return RobotState(self.arm.snapshot(), self.read_hand())
 
     def service_feedback(self, snapshot: RobotState | None = None) -> None:
         """刚读取臂手快照时沿用该帧。拍间只检查臂状态并消费手部反馈。"""
@@ -259,13 +268,17 @@ class Robot:
         submit_by_ns: int | None = None,
         initial_state: RobotState | None = None,
         on_failure: Callable[[dict], None] | None = None,
+        on_attempt: Callable[[CommandSubmission], None] | None = None,
         stream_from: RobotState | None = None,
     ) -> CommandSubmission | None:
         """在线跟随以 stream_from 为准，臂发布前可跳拍或重新对齐。initial_state 用于核对反馈和首步限速。"""
         deadline = self.targets.limit(arm_expires_ns)
         if submit_by_ns is not None:
             deadline = min(deadline, submit_by_ns)
-        attempt = CommandSubmission(time.monotonic_ns(), deadline, command, arm_expires_ns)
+        self.command_id += 1
+        attempt = CommandSubmission(time.monotonic_ns(), deadline, command, arm_expires_ns, self.command_id)
+        if on_attempt is not None:
+            on_attempt(attempt)
         source = stream_from if stream_from is not None else initial_state
         if source is not None and command.hand_qpos is not None:
             attempt.hand_feedback_timestamp_ns = int(source.hand["timestamp_ns"][0]) if source.hand is not None else 0
@@ -277,6 +290,8 @@ class Robot:
             attempt.stage = "complete"
             self.targets.last = attempt
         except BaseException as exc:
+            if isinstance(exc, HandReplyLate):
+                attempt.hand_confirmed_ns = exc.confirmed_ns
             if isinstance(exc, KeyboardInterrupt):
                 self.motion.request_emergency_stop()
             # 在线控制在该缺口处断段并重新锚定，不污染已完成的录制。
@@ -342,8 +357,7 @@ class Robot:
             validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
         # 交接、回放和点动沿用已核对的快照，其余从反馈缓存取最新实测。
         if state is None:
-            reserve = self.hand_config.submission_budget_ns if command.hand_qpos is not None else 0
-            state = self.read_state(deadline_ns=attempt.submit_by_ns - reserve)
+            state = self.read_state()
         state.require_feedback(self.arm_config, self.hand_config)
         if command.hand_qpos is not None:
             if attempt.hand_feedback_timestamp_ns is None:
@@ -386,12 +400,13 @@ class Robot:
                 attempt.stage = "hand_feedback"
                 raise HandFeedbackGap("fresh XHand feedback pending after discarded read or unconfirmed submission")
             if not fits:
+                attempt.stage = "insufficient_budget"
                 return False
 
         with self.motion.stop_on_error():
             attempt.stage = "arm_publication"
             attempt.arm_published_ns = arm.submit(
-                command, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by_ns
+                command, command_id=attempt.command_id, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by_ns
             )
             if command.hand_qpos is not None:
                 assert hand is not None

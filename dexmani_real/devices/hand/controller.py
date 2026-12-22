@@ -56,8 +56,12 @@ class HandController:
         elif recovery:
             stable = self.standstill.observe(self.cache.frame[0], after_ns=recovery, observed_ns=finished)
             self.stable_since_ns = (self.stable_since_ns or finished) if stable else 0
-        self.io.feedback.write(frame=self.cache.frame)
+        self._publish_feedback()
         return self.cache.frame[0]
+
+    def _publish_feedback(self):
+        row = self.cache.frame[0]
+        self.io.feedback.write(**{key: row[key] for key in self.io.feedback.field_names})
 
     def hold(self, deadline_ns, check_abort, *, requested_ns=None):
         """保持只使用本进程的最新实测。过流停机或保持失败后须在稳定后重新按 B。"""
@@ -106,6 +110,8 @@ class HandController:
         except ValueError as exc:
             raise FeedbackUnavailable(f"XHand 拒绝保持，{exc}") from exc
         target = np.clip(measured, *XHAND_RATED_LIMITS)
+        io.hold_target[:] = target
+        io.hold_feedback_ns.value = stamp
         code = hand.send_position(
             target,
             tor_max=hand.hold_tor_max,
@@ -157,11 +163,11 @@ class HandController:
             state = self.hand.connect(cancel_requested=lifecycle_cancelled)
             self.cache.consume(state)
             self.next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
-            io.feedback.write(frame=self.cache.frame)
+            self._publish_feedback()
             return None
         if op == "calibrate":
             self.cache.clear_tactile()
-            io.feedback.write(frame=self.cache.frame)
+            self._publish_feedback()
             return self.hand.calibrate_tactile(cancel_requested=lifecycle_cancelled)
         raise ValueError(f"unknown XHand operation {op!r}")
 

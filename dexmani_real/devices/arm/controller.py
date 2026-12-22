@@ -77,13 +77,10 @@ class ArmController:
 
     def read_feedback(self):
         started = time.monotonic_ns()
-        self.status["timestamp_ns"] = 0
-        try:
-            self.status["qpos"], self.status["qvel"] = self.driver.read()
-            # 来源时间采用查询开始时刻，不能替换为缓存读取时间。
-            self.status["timestamp_ns"] = started
-        finally:
-            self.io.publish_status(self.status)
+        self.status["qpos"], self.status["qvel"] = self.driver.read()
+        # SDK 查询失败直接进入故障/停机流程，不发布虚构的样本。
+        self.status["timestamp_ns"] = started
+        self.io.feedback.write(timestamp_ns=started, qpos=self.status["qpos"], qvel=self.status["qvel"])
 
     def require_feedback(self, now_ns: int, reason: str) -> int:
         stamp = int(self.status["timestamp_ns"])
@@ -190,7 +187,6 @@ class ArmController:
         except BaseException as exc:  # noqa: BLE001 — 停止失败独立于运动故障锁存。
             self.stop_failure("SDK stop failed", exc)
         finally:
-            self.io.publish_status(self.status)
             self.io.sdk_stop_handled.set()
 
     def stop_failure(self, stage, error):
@@ -249,7 +245,6 @@ class ArmController:
             self.observe_stop(message.deadline_ns)
         else:
             error = self.motion_operation(message)
-        self.io.publish_status(self.status)
         try:
             self.pipe.send(error)
         except (BrokenPipeError, EOFError):
@@ -259,22 +254,34 @@ class ArmController:
         if self.cancelled():
             return None
         # 先消费最新目标再判时效；旧 active 到期不能覆盖邮箱中的新目标。
-        pending = self.io.take_goal()
+        pending = self.io.take_goal(self.active)
         goal = pending if pending is not None else self.active
         if goal is None:
             return None
 
-        def check_goal() -> int:
-            if self.cancelled():
-                raise OperationCancelled("cancelled")
-            now = time.monotonic_ns()
+        def check_goal(now: int) -> int:
             if now >= goal["expires_ns"]:
                 raise CommandExpired("command_expired")
             self.require_feedback(now, "arm_feedback_expired")
             return now
 
+        def admit():
+            if self.cancelled():
+                raise OperationCancelled("cancelled")
+            now = self.io.admit_servo(goal["command_id"])
+            return check_goal(now) if now is not None else None
+
+        receipt = None
+        if pending is not None:
+            receipt = {
+                "command_id": goal["command_id"],
+                "arm_taken_ns": goal["taken_ns"],
+                "servo_started_ns": 0,
+                "servo_returned_ns": 0,
+                "servo_ok": False,
+            }
         try:
-            check_goal()
+            check_goal(time.monotonic_ns())
             if self.reference is None:
                 raise RuntimeError("arm streaming has not been prepared")
             if self.active is None:
@@ -283,9 +290,12 @@ class ArmController:
                 if not self.cfg.within_standstill_speed(v):
                     raise RuntimeError("arm moved after standstill preparation")
                 self.reference.set_start(q, v)
-            self.active = goal
-            q = self.reference.step(None if goal["hold"] else goal["q_goal"])
-            return self.driver.servo(q, check_submission=check_goal)
+            q = self.reference.propose(None if goal["hold"] else goal["q_goal"])
+            sent = self.driver.servo(q, check_submission=admit, receipt=receipt)
+            if sent is not None:
+                self.reference.commit(q)
+                self.active = goal
+            return sent
         except OperationCancelled as exc:
             logger.warning("arm stopped: %s", exc)
             if isinstance(exc, (CommandExpired, FeedbackUnavailable)):
@@ -293,6 +303,10 @@ class ArmController:
             self.active = self.reference = None
             self.io.stop.set()
             return None
+
+        finally:
+            if receipt is not None:
+                self.io.results.write(**receipt)
 
     def _serve(self):
         """主循环先处理停止和生命周期请求，再按独立周期读取反馈、步进伺服。"""

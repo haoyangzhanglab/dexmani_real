@@ -3,6 +3,7 @@
 import ctypes
 import threading
 import time
+from collections.abc import Callable
 from multiprocessing.process import BaseProcess
 from typing import Literal
 
@@ -14,6 +15,7 @@ from dexmani_real.devices.commands import (
     FeedbackUnavailable,
     HandCommandUnconfirmed,
     HandFeedbackGap,
+    HandHold,
     HandOvercurrent,
     HandReplyLate,
     HandWrite,
@@ -23,7 +25,8 @@ from dexmani_real.devices.commands import (
 from dexmani_real.devices.hand.controller import HOLD_COMMANDS, POSITION_COMMANDS, run_hand
 from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE, OVERCURRENT_WARNING_CODE, TACTILE_CHANNELS
 from dexmani_real.devices.hand.xhand import CONNECT_TIMEOUT_S, SDKWrite
-from dexmani_real.utils.ipc import SPAWN, SharedSnapshot, start_worker, try_lock
+from dexmani_real.geometry.robot_model import HAND_DOF
+from dexmani_real.utils.ipc import SPAWN, SharedHistory, start_worker, try_lock
 from dexmani_real.utils.log import raise_cleanup_errors
 
 STARTUP_TIMEOUT_S = CONNECT_TIMEOUT_S + 3.0  # Spawn/import and open precede driver discovery.
@@ -44,8 +47,11 @@ class _HandIO:
         self.strict_crc = strict_crc or motion is None
         self.stream_gap_ns = SPAWN.RawValue("q", 0)
         self.emergency = motion.emergency_signal if motion is not None else None
-        # 每次都消费整帧，沿用 SharedSnapshot 的只读副本，无需在父进程逐字段重组。
-        self.feedback = SharedSnapshot([("frame", HAND_STATE_DTYPE, (1,))])
+        # 每次都消费整帧，沿用 SharedHistory 的只读副本，无需在父进程逐字段重组。
+        self.feedback = SharedHistory(HAND_STATE_DTYPE)
+        self.warnings = SharedHistory([("timestamp_ns", "i8")])
+        self.hold_target = SPAWN.RawArray("d", HAND_DOF)
+        self.hold_feedback_ns = SPAWN.RawValue("q", 0)
         self.read_due_ns = SPAWN.RawValue("q", 0)  # 预计读完时间，0 表示当前没有在读。
         self.next_send_ns = SPAWN.RawValue("q", 0)  # 跨请求保留 SDK 发送间隔。
         self.writes = SPAWN.RawArray(SDKWrite, cfg.crc_retries + 1)
@@ -68,6 +74,7 @@ class XHandProcess:
         self.process: BaseProcess | None = None
         self._rpc_lock = threading.Lock()
         self._request_id = 0
+        self.on_hold: Callable[[HandHold], None] | None = None
         self._fault: BaseException | None = None
         self._unconfirmed_ns = 0
         self.hold_confirmed_ns: int | None = None
@@ -139,10 +146,7 @@ class XHandProcess:
     def latest_feedback(self) -> np.ndarray:
         """连接时先消费首帧，再允许后台采样。"""
         self.check_error()
-        snapshot = self.io.feedback.read()
-        if snapshot is None:
-            raise FeedbackUnavailable("requested XHand feedback unavailable")
-        frame = snapshot[0]["frame"]
+        frame = self.io.feedback.latest_row()
         self.feedback_timestamp_ns = int(frame["timestamp_ns"][0])
         return frame
 
@@ -288,6 +292,12 @@ class XHandProcess:
         position = op in POSITION_COMMANDS
         if position:
             ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
+        hold = None
+        if op in HOLD_COMMANDS and self.on_hold is not None:
+            self.io.hold_feedback_ns.value = 0
+            hold = HandHold(time.monotonic_ns(), deadline_ns)
+            writes = hold.hand_writes
+            self.on_hold(hold)
         reply = None
         try:
             try:
@@ -299,6 +309,10 @@ class XHandProcess:
                 if position:
                     code = reply[0] if reply is not None and reply[1] is None else None
                     reply_ns = self._record_writes(code, writes)
+                    if hold is not None and self.io.hold_feedback_ns.value:
+                        hold.hand_target = np.frombuffer(self.io.hold_target).copy()
+                        hold.hand_feedback_timestamp_ns = self.io.hold_feedback_ns.value
+                        hold.stage = "hand_submission"
             result, error = reply
             now = time.monotonic_ns()
             if error is not None:
@@ -325,6 +339,9 @@ class XHandProcess:
                         return result
                     if not self.io.overcurrent_warn_only.value:
                         raise HandOvercurrent("hand_hold_overcurrent")
+                if hold is not None:
+                    hold.stage = "complete"
+                    hold.hand_confirmed_ns = now
                 self.hold_confirmed_ns = now
                 self.unconfirmed_hold = None
                 self.io.hold_failed_ns.value = 0

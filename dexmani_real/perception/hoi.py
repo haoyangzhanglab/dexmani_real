@@ -107,13 +107,6 @@ def object_layout(template: Mapping[str, np.ndarray]) -> dict:
     }
 
 
-def check_object_layout(training: dict, current: dict) -> None:
-    """部署和开环评估沿用训练时的物体顺序和总点数。"""
-    for key in ("object_names", "num_points", "template_id"):
-        if training.get(key) is None or training[key] != current.get(key):
-            raise ValueError(f"object_pointcloud.{key} 缺失或与训练数据不符")
-
-
 def transform_task_points(template, poses_camera, base_from_camera):
     """将 [..., objects, 4, 4] 位姿变换为 [..., 1024, 3] 基座系点云。"""
     # 在线与离线采用相同位姿精度。

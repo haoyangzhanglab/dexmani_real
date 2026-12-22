@@ -9,6 +9,7 @@ from dexmani_real.configs.deploy import ExecutionConfig
 from dexmani_real.configs.validation import positive_number
 from dexmani_real.geometry.camera import DepthProjector
 from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.perception.alignment import rgbd_in_sync
 from dexmani_real.perception.hoi import load_hoi_task, tracking_frame, tracking_settings
 from dexmani_real.storage.hdf5_reader import RawReader
 from dexmani_real.storage.hoi_annotations import write_hoi
@@ -48,14 +49,16 @@ def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
     valid = np.zeros(poses.shape[:2], bool)
     pending: dict[str, tuple[int, list]] = {}
     repaired: dict[str, list[int]] = {}
-    index = -1
-    for frame, new_segment, is_fresh in zip(frames, starts, fresh, strict=True):
+    initialized = False
+    for index, (frame, new_segment, is_fresh) in enumerate(zip(frames, starts, fresh, strict=True)):
         if new_segment:
-            pending.clear()  # 段首复用上一段的相机帧时也要清空锚点。
+            pending.clear()
         if frame is None:
+            observed[index] = False
+            pending.clear()
             continue
-        index += 1
-        scene = tracker.initialize(frame, prompts) if index == 0 else tracker.track(frame)
+        scene = tracker.track(frame) if initialized else tracker.initialize(frame, prompts)
+        initialized = True
         for obj, name in enumerate(prompts):
             if name in scene.poses:
                 poses[index, obj] = scene.poses[name]
@@ -81,21 +84,19 @@ def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
 
 
 def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_max_age_s, repair_gaps):
-    """提示词按模板排序，帧按控制行排列，重复来源为 None。"""
+    """整轮连续跟踪。短时保持和离线修补只引用同一段的锚点。"""
     sequence = timing["camera_sequence"]
     max_age_ns = int(hoi_max_age_s * 1e9)
     fresh = timing["observation_ns"] - timing["camera_ns"] < max_age_ns
-    first = np.r_[True, sequence[1:] != sequence[:-1]]
-    source = np.cumsum(first) - 1
+    source = np.arange(len(timing))
     starts = np.zeros(len(timing), dtype=bool)
     starts[list(segment_starts)] = True
     poses, observed, valid, repaired = _track_sources(
-        frames, tracker, prompts, timing["camera_ns"][first], starts, fresh, repair_gaps
+        frames, tracker, prompts, timing["camera_ns"], starts, fresh, repair_gaps
     )
 
-    # 先选择每行实际使用的来源，再展开位姿。回补与段首重复帧都不能成为保持锚点。
-    complete = first & observed[source] & fresh
-    missing = fresh & ~valid.all(axis=1)[source]
+    complete = observed & fresh
+    missing = fresh & ~valid.all(axis=1)
     # 段首无条件覆盖旧锚点。新段没有直接观测到完整场景时，complete[anchor] 为假。
     anchor = np.maximum.accumulate(np.where(starts | complete, np.arange(len(timing)), 0))
     age_ns = timing["observation_ns"] - timing["camera_ns"][anchor]
@@ -106,8 +107,7 @@ def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_ma
     provenance: dict = {"short_hold": {"max_age_s": hoi_max_age_s, "held_rows": held_rows}}
     if repair_gaps:
         if held_rows and repaired:
-            # 同一序列的重复行可能只在部分行被整场景保持覆盖。
-            retained = set(sequence[first][source[fresh]])
+            retained = set(sequence[source[fresh]])
             repaired = {
                 name: kept for name, seqs in repaired.items() if (kept := [seq for seq in seqs if seq in retained])
             }
@@ -136,18 +136,19 @@ def annotate_episodes(
     for episode in episodes:
         with RawReader(episode) as reader:
             output = reader.path / "hoi.h5"
-            timing = reader.read_timing(source_clocks=("camera_ns",))
+            timing = reader.camera_timing
             if output.exists() and not overwrite:
-                saved = reader.read_hoi(timing, expected_template=template).tracking
+                saved = reader.read_hoi(expected_template=template).tracking
                 changes = [key for key, value in expected.items() if saved[key] != value]
                 if changes:
                     raise RawDataError(f"{output}: HOI 设置不一致 {', '.join(changes)}，确认重算后使用 --overwrite")
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
-            segment_starts = reader.segment_starts
+            segment_starts = reader.camera_segment_starts
             camera = reader.calibrated_camera
             projector = DepthProjector(camera)
-            rows = reader.iter_camera_frames(timing)
+            synced = rgbd_in_sync(reader.stream("camera"), round(1e9 / reader.parameters["camera_config"]["fps"]))
+            rows = reader.iter_camera_frames(needed=synced)
             if tracker is None:
                 from cordvip_geometry.tracking import check_tracking_resources
 
@@ -155,8 +156,7 @@ def annotate_episodes(
                 tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
             print(f"标注 {reader.path}")
             frames = (
-                None if row is None else tracking_frame(projector, row, source_sequence=row["sequence_id"])
-                for row in rows
+                tracking_frame(projector, row, source_sequence=row["sequence_id"]) if row else None for row in rows
             )
             poses, valid, provenance = annotate_episode(
                 frames, tracker, prompts, timing, segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps

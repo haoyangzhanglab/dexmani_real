@@ -25,7 +25,7 @@ def duration_budget(raw: str) -> float | None:
 
 def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
     description = (
-        "按 V 请求人工接管，只录制人工干预段。"
+        "按 V 接管或交还，保存整轮 Raw。训练仅导出独立的人工纠正段。"
         if dagger
         else "评估策略，默认保存运行配置和逐轮结果。用 --trace 记录预测与提交，--record-raw 录制轨迹。"
     )
@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
             help="VR 朝向标定",
         )
     else:
-        add_data("--record-raw", action="store_true", help="录制 Raw，每段从首次完整提交臂手目标开始")
+        add_data("--record-raw", action="store_true", help="按原生频率录制整轮 Raw")
 
     add_inference = parser.add_argument_group("推理").add_argument
     add_inference("--weights", choices=("ema", "raw"), help="覆盖 checkpoint 的权重选择")

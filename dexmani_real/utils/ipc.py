@@ -1,6 +1,7 @@
 """设备与传感器共用的进程启动方式和单写多读缓冲区。"""
 
 import signal
+import time
 from contextlib import contextmanager
 from multiprocessing import get_context, resource_tracker
 from multiprocessing.process import BaseProcess
@@ -34,65 +35,80 @@ def try_lock(lock, timeout_s: float = 0):
             lock.release()
 
 
-class SharedSnapshot:
-    """Linux x86_64 单写多读三缓冲。写完后台帧再发布序号，读者只取最新快照。"""
+class SharedHistory:
+    """Linux x86_64 单写多读环形缓冲。序号从 1 开始，区间左闭右开。
 
-    SLOTS = 3
+    改自 ManiUniCon SharedMemoryRingBuffer。写端不等待，读端复制后复核覆盖。
+    """
 
-    def __init__(self, dtype: DTypeLike):
-        self.dtype: np.dtype = np.dtype(dtype)
-        if self.dtype.names is None or self.dtype.hasobject:
-            raise ValueError("shared-memory payload requires fields without Python objects")
-        self.field_names = frozenset(self.dtype.names)
-        self.buffer = SPAWN.RawArray("b", self.SLOTS * self.dtype.itemsize)
+    def __init__(self, dtype: DTypeLike, capacity: int = 64):
+        payload: np.dtype = np.dtype(dtype)
+        self.field_names = tuple(payload.names or ())
+        self._keys = frozenset(self.field_names)
+        self.dtype = np.dtype(
+            [("sequence", "<i8"), ("available_ns", "<i8"), *((key, payload[key]) for key in self.field_names)]
+        )
+        self.capacity = capacity
+        self.buffer = SPAWN.RawArray("b", capacity * self.dtype.itemsize)
         self._sequence = SPAWN.RawValue("Q", 0)
-        self._last_snapshot: tuple[dict, int] | None = None
 
     @property
     def latest_sequence(self) -> int:
         return self._sequence.value
 
-    def write(self, **fields) -> int:
-        # 部分写入会混入上一次使用该槽时的值。
-        if fields.keys() != self.field_names:
-            raise ValueError("incomplete or unknown shared snapshot fields")
-        sequence = self.latest_sequence + 1
-        payload = np.frombuffer(self.buffer, dtype=self.dtype)[sequence % self.SLOTS]
-        for name, value in fields.items():
-            payload[name] = value
-        self._sequence.value = sequence
-        return sequence
+    @property
+    def _rows(self):
+        return np.frombuffer(self.buffer, dtype=self.dtype)
 
-    def read(self, *, fields=None, minimum_sequence: int = 1) -> tuple[dict, int] | None:
-        """按需复制。发布与复制重叠时重读一次，只允许回退到字段和序号都符合要求的快照。"""
-        names = self.field_names if fields is None else frozenset(fields)
-        snapshot = self._last_snapshot
-        if snapshot is not None and (snapshot[1] < minimum_sequence or not names <= snapshot[0].keys()):
-            snapshot = None
-        for _ in range(2):
-            sequence = self.latest_sequence
-            if not sequence or sequence < minimum_sequence:
-                return None
-            if snapshot is not None and sequence == snapshot[1]:
-                break
-            # 在进程内建立视图，避免 spawn 序列化时复制共享区。
-            payload = np.frombuffer(self.buffer, dtype=self.dtype)[sequence % self.SLOTS]
-            data = {}
-            for name in names:
-                value = payload[name]
-                if isinstance(value, (np.ndarray, np.void)):
-                    # 独占的 bytes 保证发布下一帧后，历史与写盘队列仍能共享不可写的旧帧。
-                    value = np.frombuffer(value.tobytes(), self.dtype[name])[0]
-                else:
-                    value = value.item()  # 标量离开共享区即采用 Python 类型，时间差不会发生无符号下溢。
-                data[name] = value
-            # 三个槽依次用于当前帧、新发布帧和下一次写入。跨两次发布才可能被覆盖。
-            if self.latest_sequence - sequence < self.SLOTS - 1:
-                self._last_snapshot = snapshot = (data, sequence)
-                break
-        if snapshot is None:
+    def write(self, **fields) -> int:
+        if fields.keys() != self._keys:
+            raise ValueError("incomplete shared sample")
+        seq = self.latest_sequence + 1
+        row = self._rows[seq % self.capacity]
+        for name, value in fields.items():
+            row[name] = value
+        row["sequence"] = seq
+        row["available_ns"] = time.monotonic_ns()
+        self._sequence.value = seq
+        return seq
+
+    def read_range(self, start: int, stop: int, *, fields=None) -> np.ndarray:
+        """fields 可只取时钟，避免在控制线程复制整段图像。预留正在写入的下一槽。"""
+        if start < 1 or stop > self.latest_sequence + 1 or stop < start:
+            raise IndexError((start, stop))
+        rows = self._rows
+        i, count = start % self.capacity, stop - start
+        # 连续区间直接复制。按字段读取 RGB-D 时避免高级索引再分配一帧。
+        contiguous = i + count <= self.capacity
+        indices = slice(i, i + count) if contiguous else np.arange(start, stop) % self.capacity
+        if fields is None:
+            result = rows[indices].copy() if contiguous else rows[indices]
+        else:
+            names = ("sequence", "available_ns", *fields)
+            result = np.empty(count, [(key, self.dtype[key]) for key in names])
+            for key in names:
+                result[key] = rows[key][indices]
+        if self.latest_sequence - start >= self.capacity - 1:
+            raise BufferError(f"sample {start} overwritten (latest {self.latest_sequence})")
+        return result
+
+    def latest_row(self):
+        # 设备 connect 在发布首帧后才返回。
+        seq = self.latest_sequence
+        frame = self.read_range(seq, seq + 1)
+        frame.flags.writeable = False
+        return frame
+
+    def read_sequence(self, sequence: int, *, fields=None) -> dict:
+        sample = self.read_range(sequence, sequence + 1, fields=fields)[0]
+        result = {}
+        for key in self.field_names if fields is None else fields:
+            value = sample[key]
+            result[key] = value if isinstance(value, np.ndarray) else value.item()
+        return result
+
+    def latest(self, *, minimum_sequence: int = 1) -> tuple[dict, int] | None:
+        seq = self.latest_sequence
+        if seq < minimum_sequence:
             return None
-        data, sequence = snapshot
-        if len(names) == len(data):
-            return data.copy(), sequence
-        return {name: data[name] for name in names}, sequence
+        return self.read_sequence(seq), seq

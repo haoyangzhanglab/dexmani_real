@@ -1,4 +1,4 @@
-"""每轮独占一个有界队列。控制线程配对观测与提交，写盘线程独占 RawWriter。"""
+"""后台按设备序号写入原生流，停机后合并控制拍和提交回执。"""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import logging
 import threading
 import time
 from pathlib import Path
-from queue import SimpleQueue
 from typing import TYPE_CHECKING, NamedTuple
 from uuid import uuid4
 
+from dexmani_real.perception.alignment import HISTORY_SAMPLES
 from dexmani_real.storage.episode_manager import EpisodeFiles, submission_failure_path
 from dexmani_real.storage.hdf5_writer import RawWriter
 from dexmani_real.storage.schema import CollectionSource, camera_metadata
@@ -19,23 +19,12 @@ from dexmani_real.utils.io import write_json
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from dexmani_real.devices.commands import CommandSubmission
     from dexmani_real.geometry.camera import CameraSnapshot
-    from dexmani_real.runtime.observation import Observation
 
 logger = logging.getLogger(__name__)
 
 RECORDER_START_TIMEOUT_S = 10.0
 RECORDER_STOP_TIMEOUT_S = 60.0
-MAX_PENDING_FRAMES = 16
-
-
-class RecordedFrame(NamedTuple):
-    row: Observation
-    submission: CommandSubmission | None
-    segment_start: bool
-    resend: bool
-    hand_mapping: str | None
 
 
 class RecordingCompletion(NamedTuple):
@@ -48,13 +37,17 @@ class EpisodeRecorder:
         self.data_dir = Path(data_dir)
         self.files = EpisodeFiles()
         self.collection_source: CollectionSource | None = None
-        self.pending_segment_start = True
+        self.streams: dict = {}
+        self.ticks: list = []
+        self.commands: list = []
+        self.events: list = []
+        self._done = threading.Event()
+        self._end = None
         self.episode_id = uuid4().hex
         self._truncated_reason: str | None = None
         self.completion: RecordingCompletion | None = None
 
         self._raw = RawWriter(control_hz=control_hz)
-        self._frames: SimpleQueue[RecordedFrame | None] = SimpleQueue()
         self.closed = threading.Event()
         self.closed.set()
         self._errors: list[tuple[str, BaseException]] = []
@@ -76,15 +69,30 @@ class EpisodeRecorder:
     def start(
         self,
         *,
+        streams,
         task_label: str,
         collection_source: CollectionSource,
         camera_snapshot: CameraSnapshot | None,
         hand_enabled: bool,
+        hand_warnings=None,
         effective_parameters: Mapping[str, object],
         episode_index: int | None = None,
     ):
         try:
             self.collection_source = collection_source
+            raw_streams = dict(streams)
+            if camera_snapshot is None:
+                raw_streams.pop("camera", None)
+                raw_streams.pop("cloud", None)
+            self.streams = raw_streams.copy()
+            self.warning_ns: list[int] = []
+            self.cursor = {
+                k: max(1, s.latest_sequence + 1 - (1 if k in ("vr", "cloud") else HISTORY_SAMPLES))
+                for k, s in self.streams.items()
+            }
+            if hand_warnings is not None:
+                self.streams["overcurrent"] = hand_warnings
+                self.cursor["overcurrent"] = hand_warnings.latest_sequence + 1
             metadata = {
                 **(camera_metadata(camera_snapshot) if camera_snapshot is not None else {}),
                 "episode_id": self.episode_id,
@@ -96,7 +104,7 @@ class EpisodeRecorder:
             staging = self.files.reserve(self.data_dir, episode_index)
             ready = threading.Event()
             thread = threading.Thread(
-                target=self._write, args=(staging, metadata, ready), name="episode-writer", daemon=False
+                target=self._write, args=(staging, metadata, raw_streams, ready), name="episode-writer", daemon=False
             )
             self.closed.clear()
             try:
@@ -111,15 +119,23 @@ class EpisodeRecorder:
             raise
         self.check_accepting()
 
-    def _write(self, staging, metadata, ready: threading.Event) -> None:
+    def _write(self, staging, metadata, raw_streams, ready: threading.Event) -> None:
         try:
-            self._raw.open(staging, metadata)
+            self._raw.open(staging, metadata, raw_streams)
             ready.set()
-            while self._save is not False and (frame := self._frames.get()) is not None:
-                self._raw.append_frame(*frame)
-                del frame
+            while not self._done.wait(0.01):
+                self._drain(self._end or self._sequences())
             if self._save:
-                self._raw.finish(self._reason, takes=self._takes, recording_truncated_reason=self._truncated_reason)
+                self._drain(self._end or self._sequences())
+                if self.warning_ns:
+                    from bisect import bisect_right
+
+                    clocks = [int(t["control_ns"]) for t in self.ticks]
+                    self.events.extend((t, bisect_right(clocks, t) - 1, "overcurrent") for t in self.warning_ns)
+                    self.events.sort()
+                self._raw.finish(
+                    self._reason, self.ticks, self.commands, self._receipts, self.events, self._truncated_reason
+                )
         except BaseException as exc:  # noqa: BLE001 — 后台故障交给控制线程。
             self._errors.append(("writer", exc))
             ready.set()
@@ -137,28 +153,24 @@ class EpisodeRecorder:
         if self._save is not None:
             raise RuntimeError("cannot append after recording finish was requested")
 
-    def append(
-        self,
-        row: Observation,
-        submission: CommandSubmission | None = None,
-        *,
-        resend: bool = False,
-        hand_mapping: str | None = None,
-    ) -> str | None:
-        """接纳有效观测和已完整提交的目标。队列满时返回截断原因。"""
-        if submission is not None:
-            published, _ = submission.action_timing
-            if published < row.observation_timestamp_ns:
-                raise ValueError("Raw observation must precede arm publication")
-        self.check_accepting()
-        if submission is None and self.pending_segment_start:
-            return None
-        # 控制线程是唯一生产者，检查后队长只可能减小。结束标记不占帧额度。
-        if self._frames.qsize() >= MAX_PENDING_FRAMES:
-            return self.truncate("recording_queue_full")
-        self._frames.put(RecordedFrame(row, submission, self.pending_segment_start, resend, hand_mapping))
-        self.pending_segment_start = False
-        return None
+    def _sequences(self):
+        return {k: s.latest_sequence for k, s in self.streams.items()}
+
+    def seal(self):
+        # 等待操作者决定保存时，不能把下一轮准备阶段的样本写进来。
+        self._end = self._sequences()
+
+    def _drain(self, limits):
+        for name, last in limits.items():
+            stream = self.streams[name]
+            while (start := self.cursor[name]) <= last:
+                stop = min(last + 1, start + 4) if name == "camera" else last + 1
+                rows = stream.read_range(start, stop)
+                if name == "overcurrent":
+                    self.warning_ns.extend(rows["timestamp_ns"].tolist())
+                else:
+                    self._raw.append(name, rows)
+                self.cursor[name] = stop
 
     def _wait_closed(self, service) -> list[tuple[str, BaseException]] | None:
         """控制线程可先停机，再取回同一次写盘的结果。"""
@@ -181,7 +193,7 @@ class EpisodeRecorder:
         submission_failures: Sequence[dict] = (),
         error_stages=(),
         details=None,
-        arm_goal_takes: Mapping[int, int] | None = None,
+        arm_receipts: Mapping[int, dict] | None = None,
         service: Callable[[], bool] | None = None,
     ) -> RecordingCompletion | None:
         """只接纳第一次决定。段间等待可被退出打断，设备关闭后再调用会接着等。"""
@@ -190,16 +202,15 @@ class EpisodeRecorder:
         if self._save is None:
             self._deadline = time.monotonic() + RECORDER_STOP_TIMEOUT_S
             self._reason = reason
-            self._takes = dict(arm_goal_takes or {})
+            self._receipts = dict(arm_receipts or {})
             self._save = save
-        # Ctrl-C 可能落在锁存决定与入队之间。重入时重发结束标记，写线程遇首个标记即退出。
-        self._frames.put(None)
+        self._done.set()
         files = self.files
         errors = self._wait_closed(service)
         if errors is None:
             return None
 
-        rows = self._raw.frame_count
+        rows = self._raw.num_ticks
         staging = files.staging
         if not errors and self._save and rows and staging is not None:
             try:

@@ -5,9 +5,12 @@ import time
 from abc import ABC, abstractmethod
 from typing import Literal
 
+import numpy as np
+
 from dexmani_real.runtime.observation import Observation
 from dexmani_real.runtime.record import EpisodeRecorder
-from dexmani_real.storage.schema import CollectionSource
+from dexmani_real.runtime.streams import capture_tick, sample_streams
+from dexmani_real.storage.schema import CollectionSource, RecordedCommand
 from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
@@ -34,6 +37,10 @@ class Episode(ABC):
         self.termination_details: str | None = None
         self.deadline_ns: int | None = None
         self.targets = self.robot.targets
+        self.streams = sample_streams(self.robot, session.sensors.channels if session.sensors else None)
+        self.tick: np.ndarray | None = None
+        self.generation = 0
+        self.gap_pending = False
 
     @property
     def finished(self) -> bool:
@@ -49,9 +56,12 @@ class Episode(ABC):
         finally:
             with self.motion.cleanup_stage(self.errors, "stop"):
                 self.robot.stop(mode="standby")
+            if self.recorder is not None:
+                if self.robot.hand is not None:
+                    self.robot.hand.on_hold = None
+                self.recorder.seal()
             for event in self.submission_failures:
-                if published := event.get("arm_published_ns"):
-                    event["arm_taken_ns"] = self.robot.arm_goal_takes.get(published)
+                event.update(self.robot.arm_receipts.get(event["command_id"], {}))
                 if self.recorder is None:
                     logger.error("%s 提交故障：%s", self.collection_source, event)
             if self.teleoperator is not None:
@@ -100,11 +110,13 @@ class Episode(ABC):
             # 先交给本轮持有，启动被中断时仍能收尾。
             self.recorder = EpisodeRecorder(session.recording_dir, control_hz=control_hz)
             self.recorder.start(
+                streams=self.streams,
                 task_label=task,
                 collection_source=self.collection_source,
                 episode_index=index,
                 camera_snapshot=session.camera_snapshot if session.record_rgbd else None,
                 hand_enabled=self.runtime.hand.enabled,
+                hand_warnings=self.robot.hand.io.warnings if self.robot.hand is not None else None,
                 effective_parameters={
                     **session.effective_parameters,
                     **(
@@ -117,6 +129,8 @@ class Episode(ABC):
                     ),
                 },
             )
+            if self.robot.hand is not None:
+                self.robot.hand.on_hold = self._record_hand_hold
             if self.wait_for_observation(after_ns=time.monotonic_ns()) is None:
                 return None
 
@@ -132,14 +146,9 @@ class Episode(ABC):
             self.deadline_ns = started_ns + int(session.max_duration_s * 1e9)
         return started_ns
 
-    def control_deadline(self, until_ns: int, *, reserve_hand: bool = False) -> int:
-        """等待受旧目标和本轮时限约束。只有本拍可能发手部指令时才预留收发时间。"""
+    def control_deadline(self, until_ns: int) -> int:
         deadline = self.targets.limit(until_ns)
-        if self.deadline_ns is not None:
-            deadline = min(deadline, self.deadline_ns)
-        if reserve_hand and self.runtime.hand.enabled:
-            deadline -= self.runtime.hand.submission_budget_ns
-        return deadline
+        return min(deadline, self.deadline_ns) if self.deadline_ns is not None else deadline
 
     def duration_expired(self, now_ns: int | None = None) -> bool:
         if self.deadline_ns is None or self.finished:
@@ -147,39 +156,6 @@ class Episode(ABC):
         if (time.monotonic_ns() if now_ns is None else now_ns) < self.deadline_ns:
             return False
         self.stop(self.duration_detail, reason="duration_complete")
-        return True
-
-    def vr_expiry_ns(self, control_ns: int, vr: dict | None = None) -> int:
-        """跟踪从最早 VR 分量或控制拍起算。制动独立使用控制拍，不依赖 VR 恢复。"""
-        config = self.teleoperator.config
-        expires_ns = control_ns + int(config.target_max_age_s * 1e9)
-        if vr is not None:
-            expires_ns = min(expires_ns, vr["recv_ts_ns"] + config.vr_lifetime_ns)
-        return expires_ns
-
-    def vr_deadline(self, control_ns: int, vr: dict | None) -> int | None:
-        expires_ns = self.vr_expiry_ns(control_ns, vr)
-        now = time.monotonic_ns()
-        submit_by = self.targets.limit(expires_ns)
-        if now >= submit_by:
-            self.stop("target_expired")
-            return None
-        if vr is not None and now + self.teleoperator.renewal_ns >= expires_ns:
-            return None
-        return expires_ns
-
-    def vr_target_expiring(self) -> bool:
-        """再等一拍仍须能在旧目标到期前完成臂手联合提交。"""
-        return self.targets.expired(time.monotonic_ns() + self.teleoperator.renewal_ns)
-
-    def wait_vr(self, row: Observation, *, continuous: bool) -> bool:
-        """短暂等包只录观测，超时或错位断段。若旧目标撑不到下一拍则须制动。"""
-        if self.vr_target_expiring():
-            return False
-        if continuous:
-            self.record_frame(row, None)
-        else:
-            self.mark_gap()
         return True
 
     def hand_interrupted(self, since_ns: int | None) -> bool:
@@ -195,31 +171,108 @@ class Episode(ABC):
         if self.recorder is not None:
             self.recorder.check_accepting()
 
-    def submit_target(self, command, *, source="teleop", **kwargs):
+    def open_tick(self, planned_ns, phase, *, slot=None) -> bool:
+        """本拍开始时合并显式中断、跳槽和实际采样间隔。Raw 与策略共用这一处断段。"""
+        previous = self.tick
+        tick = capture_tick(self.streams, planned_ns, phase)
+        dt = self.targets.period_ns
+        if previous is not None:
+            tick["camera_floor"] = previous["camera_floor"]
+            elapsed = planned_ns - int(previous["planned_ns"])
+            if elapsed != dt or int(tick["control_ns"]) - int(previous["control_ns"]) > 1.5 * dt:
+                self.mark_gap()
+            if slot is None:
+                slot = int(previous["slot"]) + elapsed // dt
+        broken = self.gap_pending
+        if broken:
+            self.generation += 1
+            tick["camera_floor"] = max(
+                int(tick["camera_sequence"]), int(previous["camera_sequence"]) + 1 if previous is not None else 0
+            )
+            self.gap_pending = False
+        tick["slot"] = slot or 0
+        tick["generation"] = self.generation
+        self.tick = tick
+        if self.recorder is not None:
+            self.recorder.ticks.append(tick)
+        return broken
+
+    def event(self, name, stamp_ns=None):
+        if self.recorder is not None:
+            self.recorder.events.append(
+                (time.monotonic_ns() if stamp_ns is None else stamp_ns, len(self.recorder.ticks) - 1, name)
+            )
+
+    def mark_gap(self):
+        if not self.gap_pending:
+            self.event("gap")
+            self.gap_pending = True
+
+    def skip(self, reason: str) -> None:
+        assert self.tick is not None
+        self.tick["skip_reason"] = reason
+
+    def _record_hand_hold(self, attempt):
+        recorder = self.recorder
+        assert recorder is not None
+        recorder.commands.append(RecordedCommand(len(recorder.ticks) - 1, "hold", "hand_hold", attempt))
+
+    def submit_target(
+        self,
+        command,
+        *,
+        source="teleop",
+        request=None,
+        resend=False,
+        mapping=None,
+        request_slot=-1,
+        action_index=-1,
+        submit_by_ns=None,
+        **kwargs,
+    ):
+        recorder = self.recorder
+        tick = len(recorder.ticks) - 1 if recorder else -1
+        if command.arm_hold:
+            source = "hold"
+        else:
+            # 制动可在两拍之间发出。跟随目标只属于采样所在的控制拍。
+            assert self.tick is not None
+            end = self.control_deadline(int(self.tick["planned_ns"]) + self.targets.period_ns)
+            submit_by_ns = end if submit_by_ns is None else min(end, submit_by_ns)
+            budget = self.runtime.hand.submission_budget_ns if command.hand_qpos is not None else 0
+            if time.monotonic_ns() + budget >= submit_by_ns:
+                self.skip("insufficient_budget")
+                return None
+
         def failed(event):
-            event["source"] = "hold" if event["arm_hold"] else source
+            event.update(source=source, tick=tick)
             self.submission_failures.append(event)
 
-        return self.robot.send_action(command, on_failure=failed, **kwargs)
+        def record(attempt):
+            kind = "arm_hold" if command.arm_hold else "resend" if resend else "new"
+            state = kwargs.get("stream_from")
+            warned = state is not None and state.hand is not None and bool(state.hand["overcurrent"][0])
+            assert recorder is not None
+            recorder.commands.append(
+                RecordedCommand(
+                    tick,
+                    source,
+                    kind,
+                    attempt,
+                    mapping=mapping,
+                    request=request,
+                    overcurrent=warned,
+                    request_slot=request_slot,
+                    action_index=action_index,
+                )
+            )
 
-    def mark_gap(self) -> None:
-        """重复标记只会使下一次完整提交另起一段。"""
-        if self.recorder is not None:
-            self.recorder.pending_segment_start = True
-
-    def record_frame(self, row, submission, *, resend: bool = False, hand_mapping: str | None = None) -> bool:
-        """只入队一次。写盘队列满时保留已有数据并立即停止本轮。"""
-        if self.recorder is None:
-            return True
-        if issue := self.recorder.append(row, submission, resend=resend, hand_mapping=hand_mapping):
-            self.stop(issue)
-            return False
-        return True
-
-    def commit_vr_action(self, row, submission, target):
-        """只用完整提交更新录制和遥操作参考。普通示教拒解时可重发上一目标。"""
-        if self.record_frame(row, submission, resend=target.command is None, hand_mapping=target.anchor_mode):
-            self.teleoperator.commit(submission, target)
+        submission = self.robot.send_action(
+            command, submit_by_ns=submit_by_ns, on_attempt=record if recorder else None, on_failure=failed, **kwargs
+        )
+        if submission is None:
+            self.skip("insufficient_budget")
+        return submission
 
     def service_between_episodes(self) -> bool:
         """写盘和在途推理共用段间服务。退出或急停时先关设备。"""
@@ -252,7 +305,7 @@ class Episode(ABC):
             submission_failures=self.submission_failures,
             error_stages=[stage for stage, _ in self.errors],
             details=self.termination_details,
-            arm_goal_takes=self.robot.arm_goal_takes,
+            arm_receipts=self.robot.arm_receipts,
             service=None if closing else self.service_between_episodes,
         )
         if result is None:

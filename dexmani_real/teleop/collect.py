@@ -76,7 +76,7 @@ class TeleopSession(ExperimentSession):
         sensors = self.sensors = SensorWorkers(channels, check_startup)
         self.audio.start()
         self.keyboard.start()
-        robot.connect(tactile_channels=TACTILE_CHANNELS if record else (), record_goals=record)
+        robot.connect(tactile_channels=TACTILE_CHANNELS if record else (), record_receipts=record)
         robot.stop(mode="standby")
         if self.record_rgbd:
             self.camera_snapshot = sensors.start_camera(runtime.camera, self.extrinsics)

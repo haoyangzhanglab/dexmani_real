@@ -89,16 +89,24 @@ class XArm7:
             raise RuntimeError("get_joint_states returned invalid qpos/qvel shape or non-finite values")
         return qpos, qvel
 
-    def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int]) -> int:
+    def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
         """写入前由 owner 检查本次运动，返回通过检查的主机单调时刻。"""
         angles = qpos.tolist()
         self.api.set_timeout(SDK_STREAM_TIMEOUT_S)
         try:
             state, mode = self.api.state, self.api.mode
-            admitted_ns = check_submission()
             if state not in STREAMING_STATES or mode != 1:
                 raise RuntimeError(f"xArm is not in streaming state (cached state={state}, mode={mode})")
+            # SDK 状态读取可能阻塞。最后一次准入和回执使用同一时刻。
+            admitted_ns = check_submission()
+            if admitted_ns is None:
+                return None
+            if receipt is not None:
+                receipt["servo_started_ns"] = admitted_ns
             code = self.api.set_servo_angle_j(angles=angles, is_radian=True)
+            if receipt is not None:
+                receipt["servo_returned_ns"] = time.monotonic_ns()
+                receipt["servo_ok"] = code == 0
         finally:
             self.api.set_timeout(SDK_TIMEOUT_S)
         if code != 0:

@@ -39,8 +39,8 @@ class ArmTrajectory:
         self.input.current_velocity = initial_velocity(v)
         self.input.target_position = self.input.current_position
 
-    def step(self, goal: np.ndarray | None) -> np.ndarray:
-        """计算并推进参考；未发送或发送失败后必须丢弃本轨迹。"""
+    def propose(self, goal: np.ndarray | None) -> np.ndarray:
+        """从上一次成功发送的参考计算候选，制动可以在 SDK 准入前撤销它。"""
         # 保持请求只制动；各关节独立停稳，不继续追赶此前积累的位置目标。
         if goal is None:
             self.input.control_interface = ruckig.ControlInterface.Velocity
@@ -57,10 +57,11 @@ class ArmTrajectory:
             self.output.new_position, self.lower - _POSITION_ROUNDOFF_RAD, self.upper + _POSITION_ROUNDOFF_RAD
         )
         # 完整轨迹已通过极值检查；只归一采样点的舍入越界。
-        q = np.clip(q, self.lower, self.upper)
+        return np.clip(q, self.lower, self.upper)
+
+    def commit(self, q: np.ndarray) -> None:
         self.output.pass_to_input(self.input)
         self.input.current_position = q.tolist()
-        return q
 
 
 def _stationary_times(v, a, j) -> tuple[float, ...]:

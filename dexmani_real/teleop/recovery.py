@@ -111,10 +111,10 @@ class VRRecovery:
             self.hand.reset()
         self.window.reset()
 
-    def observe(self, row: RobotState | None = None, *, deadline_ns: int | None = None) -> RobotState | None:
+    def observe(self, row: RobotState | None = None) -> RobotState | None:
         """拍间或求解后读取新反馈。控制拍可复用已核对时效的快照。"""
         if row is None:
-            row = self.robot.read_state(deadline_ns=deadline_ns)
+            row = self.robot.read_state()
             row.require_feedback(self.robot.arm_config, self.robot.hand_config)
         after = self.confirmed_ns
         if after is None or self.robot.hand_feedback_after_ns > after:
@@ -157,9 +157,9 @@ class VRRecovery:
             return False
         return self._hand_start_ready(row)
 
-    def recheck(self, *, deadline_ns: int) -> RobotState | None:
+    def recheck(self) -> RobotState | None:
         """停稳容差内的漂移仍可能跨过操作限位。"""
-        state = self.observe(deadline_ns=deadline_ns)
+        state = self.observe()
         if state is None or not self._hand_start_ready(state):
             self.teleoperator.clear()
             self.window.reset()

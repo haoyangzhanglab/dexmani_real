@@ -22,6 +22,7 @@ class VRIntervention:
 
     def __init__(self, robot, teleoperator, channels):
         self.teleoperator, self.channels = teleoperator, channels
+        self.robot = robot
         self.recovery = VRRecovery(robot, teleoperator)
         self.tracking = VRMotionTracker(teleoperator)
 
@@ -41,7 +42,24 @@ class VRIntervention:
             return "tracking_lost" if self.tracking.started else "wait"
         return None
 
-    def target(self, row, *, active: bool, deadline_ns: int) -> tuple[TeleopAction, RobotState | None] | VRPause:
+    def pause_phase(self, reason: VRPause) -> Literal["TAKEOVER_PENDING", "EXPERT_PAUSED"] | None:
+        """短缺口在剩余租期内等待。锚定失效可重新对齐，跟踪丢失须再次按 V。"""
+        if reason == "wait" or (reason in ("pending", "gap") and self.teleoperator.can_wait(self.robot.targets)):
+            return None
+        return "TAKEOVER_PENDING" if reason == "reanchor" else "EXPERT_PAUSED"
+
+    def sample(self, tick, *, active, paused):
+        """拍间累计停稳。等待制动时已开始的跟踪仍要检查腕姿跳变。"""
+        if tick is None:
+            if not active and not paused and not self.robot.arm_hold_pending:
+                self.recovery.observe()
+            return None
+        sampling = active or self.recovery.after_ns is not None
+        if not paused and not self.tracking.started and (not sampling or self.robot.arm_hold_pending):
+            return None
+        return obs.read_vr_observation(self.channels, self.robot, tick=tick)
+
+    def target(self, row, *, active: bool) -> tuple[TeleopAction, RobotState | None] | VRPause:
         """首个目标必须经过停稳和相对锚定。重复帧不产生新目标。"""
         if issue := self.source_issue(row):
             return issue
@@ -66,5 +84,5 @@ class VRIntervention:
             return "reanchor"
         if active:
             return target, None
-        initial = self.recovery.recheck(deadline_ns=deadline_ns)
+        initial = self.recovery.recheck()
         return (target, initial) if initial is not None else "wait"

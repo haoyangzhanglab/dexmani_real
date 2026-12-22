@@ -19,8 +19,8 @@ from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.features import TACTILE_CHANNEL_BY_FIELD, check_rgb_source
-from dexmani_real.perception.hoi import check_object_layout, load_hoi_task, object_layout, tracking_settings
+from dexmani_real.perception.features import TACTILE_CHANNEL_BY_FIELD, action_metadata
+from dexmani_real.perception.hoi import load_hoi_task, object_layout, tracking_settings
 from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
 
 if TYPE_CHECKING:
@@ -51,7 +51,7 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     if type(dt) not in (int, float) or not 1 <= dt * 1e9 < math.inf:
         raise ValueError(f"execution.control_dt_s must be finite and at least 1 ns, got {dt!r}")
     if not same_control_period(dt, info.control_dt_s):
-        logger.warning("控制周期已覆盖，训练为 %g s，部署为 %g s。动作序列的实际时长会改变。", info.control_dt_s, dt)
+        raise ValueError(f"训练周期 {info.control_dt_s:g}s 与部署周期 {dt:g}s 不一致")
     positive_number("execution.max_prediction_age_s", execution.max_prediction_age_s)
     steps = info.n_action_steps
     if mode == "sync":
@@ -67,17 +67,8 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
 
 
-def check_depth_geometry(fields, processing: Mapping, *, source: str) -> None:
-    """点云模型、开环数据集和实时处理共用原生深度定义。"""
-    for name in ("point_cloud", "object_pointcloud"):
-        if name in fields:
-            field = processing.get(name)
-            if not isinstance(field, dict) or field.get("depth_geometry") != NATIVE_RGBD:
-                raise ValueError(f"{source} {name} requires native depth geometry; re-export and retrain")
-
-
 def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tuple] | None = None) -> None:
-    """部署和开环共用单帧布局。RGB 可缩放，场景和手部点云允许改变点数。"""
+    """部署和开环共用动作与单帧布局。分辨率、点数及对齐参数由 check_processing 核对。"""
     from dexmani_policy.common.observations import FIXED_OBSERVATION_SHAPES
 
     info = policy.info
@@ -87,6 +78,9 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
     if info.control_action_dim != control_dim:
         raise ValueError(f"Real {info.action_mode} requires control_action_dim={control_dim}")
 
+    key = "action" if info.action_mode == "joint" else "action_ee"
+    if policy.action_key != key or (info.data_processing or {}).get(key) != action_metadata(key):
+        raise ValueError(f"{key} 的动作定义或提交确认条件不符，请重新导出、训练")
     fixed = {
         **FIXED_OBSERVATION_SHAPES,
         "eef_pose": (EEF_POSE_DIM,),
@@ -95,7 +89,6 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
         **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
     }
     fields = policy.observation_shapes
-    check_depth_geometry(fields, info.data_processing or {}, source="checkpoint")
     for name, expected in fixed.items():
         if name not in fields:
             continue
@@ -129,13 +122,8 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
     if hw is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
     if "object_pointcloud" in fields:
-        if "point_cloud" in fields:
-            raise ValueError("HOI 与 point_cloud 不支持混合输入")
         positive_number("hoi_max_age_s", execution.hoi_max_age_s)
     elif "point_cloud" in fields:
-        cloud = (info.data_processing or {}).get("point_cloud")
-        if not isinstance(cloud, dict) or cloud.get("xyz_unit") != "m" or not isinstance(cloud.get("config"), dict):
-            raise ValueError("Real point_cloud requires data_processing.point_cloud.config and xyz_unit='m'")
         runtime.pointcloud.validate()
         policy.check_point_count(runtime.pointcloud.num_points)
     runtime.validate_robot(hand_target_hz=execution.control_hz)
@@ -174,9 +162,9 @@ class VisionSetup:
 def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionSetup:
     """只加载模型所需的标定与模板，先核对物体顺序和点数，再检查跟踪后端。"""
     runtime = inputs.runtime
-    plane = runtime.load_pointcloud_plane() if inputs.scene_cloud is not None else None
+    plane = runtime.load_pointcloud_plane() if inputs.scene else None
     processing = inputs.features.processing_metadata(
-        runtime, plane, rgb_shape=runtime.camera.image_shape if inputs.rgb_fields else None
+        runtime, plane, rgb_shape=runtime.camera.image_shape if inputs.rgb else None
     )
     hoi = None
     if inputs.hoi:
@@ -193,7 +181,7 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
             hold_max_age_s=runtime.execution.hoi_max_age_s,
             repair_gaps=False,
         )
-    _check_processing(inputs.info.data_processing or {}, processing)
+    check_processing(inputs.info.data_processing or {}, processing)
     if hoi is not None:
         from cordvip_geometry.tracking import check_tracking_resources
 
@@ -201,17 +189,21 @@ def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionS
     return VisionSetup(plane, hoi, processing)
 
 
-def _check_processing(training: dict, actual: dict) -> None:
-    """物体顺序、点数和已知的配图来源必须一致。其余差异提示字段。"""
+def check_processing(training: dict, actual: dict) -> None:
+    """检查影响输入含义的字段。现场触觉校准状态由每轮准备阶段核对。"""
     for name, live in actual.items():
         expected = training.get(name, {})
-        if not isinstance(expected, dict):
-            raise TypeError(f"invalid data_processing.{name}")
-        if name == "object_pointcloud":
-            check_object_layout(expected, live)
-        if name == "rgb":
-            check_rgb_source(expected.get("source"), live["source"])
-        changed = [key for key, value in live.items() if value != expected.get(key)]
-        if changed:
-            detail = "。训练启用了离线回补，现场只使用当前及历史观测" if expected.get("repair_gaps") else ""
-            logger.warning("%s 训练与现场处理参数不同，请核对 %s%s", name, ", ".join(changed), detail)
+        if not live.get("alignment") or not isinstance(expected, dict):
+            raise ValueError(f"{name} 观测定义不完整，请重新导出和训练")
+        if name in ("point_cloud", "object_pointcloud") and live.get("depth_geometry") != NATIVE_RGBD:
+            raise ValueError(f"{name} 缺少原生深度几何定义")
+        if name == "point_cloud" and (live.get("xyz_unit") != "m" or not isinstance(live.get("config"), dict)):
+            raise ValueError("point_cloud 需要米制坐标和完整的处理配置")
+        if name == "object_pointcloud" and not {"object_names", "num_points", "template_id"} <= live.keys():
+            raise ValueError("object_pointcloud 缺少模板信息")
+        keys = live.keys() | expected.keys()
+        if name in TACTILE_CHANNEL_BY_FIELD:
+            keys -= {"calibrated", "bias_applied", "mixed"}
+        changes = sorted(key for key in keys if key not in live or key not in expected or live[key] != expected[key])
+        if changes:
+            raise ValueError(f"{name} 训练和当前处理参数不一致，请核对 {', '.join(changes)}")

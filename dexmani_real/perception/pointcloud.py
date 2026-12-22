@@ -7,7 +7,7 @@ import numpy as np
 
 from dexmani_real.configs.perception import PointCloudConfig
 from dexmani_real.configs.validation import config_values
-from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, DepthProjection, DepthProjector, pinhole_rgb
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, DepthProjection, DepthProjector
 from dexmani_real.geometry.sampling import farthest_point_indices
 
 DEPTH_RANGE_M = (0.30, 1.50)
@@ -122,10 +122,6 @@ class PointCloudProcessor:
             plane_depth = transform.T @ table_plane_abcd
             self.table_height_per_depth = rays @ plane_depth[:3]
             self.table_offset = plane_depth[3]
-
-    def process(self, depth_raw: np.ndarray, color: np.ndarray) -> np.ndarray:
-        """由原生 RGB-D 生成基座系 XYZRGB，点数不足时按原顺序循环补齐。"""
-        return self.process_projected(self.projector.project(depth_raw), pinhole_rgb(color, self.projector.maps))
 
     def process_projected(self, projection: DepthProjection, rectified_rgb: np.ndarray) -> np.ndarray:
         """导出图像和点云时，共用同一帧的颜色矫正及遮挡判断。"""

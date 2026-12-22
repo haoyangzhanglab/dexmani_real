@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKReference, IKSolver, IKStep
-from dexmani_real.devices.commands import CommandSubmission, RobotCommand
+from dexmani_real.devices.commands import CommandExpired, CommandSubmission, RobotCommand
 from dexmani_real.geometry.robot_model import HandTargetRejected
 from dexmani_real.teleop.recovery import anchor_parameters
 from dexmani_real.teleop.wrist import StartPoseRejected, WristMapping, WristTrackingLost, map_wrist
@@ -29,6 +29,11 @@ class TeleopAction:
     ik_step: IKStep
     hand_estimate: HandEstimate | None = None
     anchor_mode: Literal["absolute", "relative"] | None = None
+
+    @property
+    def request(self):
+        pose = self.wrist.filtered
+        return np.concatenate((pose.p, pose.q))
 
 
 class VRTeleoperator:
@@ -55,6 +60,21 @@ class VRTeleoperator:
 
             self.hand_retargeter = HandRetargeter(runtime.hand_retargeting, runtime.hand)
         self.clear()
+
+    def deadline(self, targets, control_ns, vr):
+        """跟踪还要为下一拍续租留足时间，制动不依赖 VR 更新。"""
+        expiry = control_ns + int(self.config.target_max_age_s * 1e9)
+        if vr is not None:
+            expiry = min(expiry, vr["recv_ts_ns"] + self.config.vr_lifetime_ns)
+        now = time.monotonic_ns()
+        if now >= targets.limit(expiry):
+            raise CommandExpired("target_expired")
+        if vr is not None and now + self.renewal_ns >= expiry:
+            return None
+        return expiry
+
+    def can_wait(self, targets):
+        return not targets.expired(time.monotonic_ns() + self.renewal_ns)
 
     def recording_parameters(self):
         params = {

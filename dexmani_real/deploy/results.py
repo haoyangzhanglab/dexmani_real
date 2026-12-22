@@ -37,6 +37,7 @@ class RolloutResult:
     termination_reason: str | None = None
     termination_details: str | None = None
     errors: list[dict] = field(default_factory=list)
+    discarded_prediction_error: dict | None = None
     raw: dict | None = None
     tactile_calibration: dict[str, bool | None] | None = None
     submission_failures: list[dict] = field(default_factory=list)
@@ -86,7 +87,7 @@ class SessionResult:
         self.errors = [error_detail(stage, exc) for stage, exc in errors]
         if estop:
             self.termination_reason = "estop"
-        elif errors or any(result.errors for result in self.episodes):
+        elif errors or any(result.errors or result.discarded_prediction_error for result in self.episodes):
             self.termination_reason = "failed"
         else:
             self.termination_reason = "startup_cancelled" if startup_cancelled else "quit"

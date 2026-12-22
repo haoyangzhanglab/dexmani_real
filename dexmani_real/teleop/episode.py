@@ -51,7 +51,11 @@ class TeleopEpisode(Episode):
                 continue
             planned_ns = now_ns if next_control_ns is None else next_control_ns
             if now_ns >= planned_ns:
-                next_control_ns = next_tick_ns(planned_ns, self.teleoperator.period_ns, now_ns)
+                period = self.teleoperator.period_ns
+                next_control_ns = next_tick_ns(planned_ns, period, now_ns)
+                broken = self.open_tick(next_control_ns - period, "PAUSED" if self.pause else "TELEOP")
+                if broken and self.pause is not None:
+                    self.pause.window.reset()
             try:
                 self.run_control_tick(now_ns, planned_ns)
             except TICK_REJECTIONS as exc:
@@ -98,6 +102,8 @@ class TeleopEpisode(Episode):
     def run_control_tick(self, now_ns: int, planned_ns: int):
         """拍间响应离合和反馈中断。到拍只读一次传感器，重复包不续租。"""
         if self._apply_clutch():
+            if now_ns >= planned_ns:
+                self.skip("clutch")
             return
         pause = self.pause
         waiting = pause is not None and pause.confirmed_ns is None
@@ -112,20 +118,9 @@ class TeleopEpisode(Episode):
             if now_ns < planned_ns or self.finished:
                 return
             pause = self.pause
-        if now_ns >= planned_ns + self.teleoperator.period_ns:
-            if pause is None:
-                self.mark_gap()
-            else:
-                pause.window.reset()
-
         after = pause.after_ns if pause else None
         sampling = pause is None or after is not None
-        row = obs.read_vr_observation(
-            self.channels,
-            self.robot,
-            include_payloads=sampling,
-            deadline_ns=self.control_deadline(self.vr_expiry_ns(now_ns), reserve_hand=True),
-        )
+        row = obs.read_vr_observation(self.channels, self.robot, tick=self.tick)
         issue = self.observation_issue(row)
         if not self.check_vr_connection():
             return
@@ -137,19 +132,25 @@ class TeleopEpisode(Episode):
         watching = sampling or self.tracking.started
         motion, shape = self.tracking.update(row, after_ns=after) if watching and not issue else ("gap", None)
         if motion == "tracking_lost" or (issue and self.tracking.started):
+            self.skip("tracking_lost")
             self.pause_tracking("tracking_lost", control_ns)
             return
         if pause is not None:
             if not sampling or not pause.ready(row, motion, shape):
+                self.skip("vr_paused")
                 self.send_hold(control_ns)
                 return
         elif motion != "fresh":
-            if self.targets.last is not None and not self.wait_vr(row, continuous=motion == "pending"):
+            self.skip(f"vr_{motion}")
+            if motion != "pending":
+                self.mark_gap()
+            if self.targets.last is not None and not self.teleoperator.can_wait(self.targets):
                 self.pause_tracking("tracking_lost", control_ns)
             return
         try:
             self.track(row, shape)
         except WristTrackingLost as exc:
+            self.skip("tracking_lost")
             logger.warning("%s", exc)
             self.pause_tracking("tracking_lost", control_ns)
 
@@ -160,51 +161,63 @@ class TeleopEpisode(Episode):
         command = target.command
         initial = None
         if self.pause is not None and command is not None:
-            expires = self.vr_expiry_ns(row.control_timestamp_ns, row.vr)
-            initial = self.pause.recheck(deadline_ns=self.control_deadline(expires, reserve_hand=True))
+            initial = self.pause.recheck()
         self.check_recording()
         # 求解过程中可能收到离合或停止，丢弃尚未提交的候选。
         if self.session.poll_operator() or self._apply_clutch():
+            self.skip("operator_input")
             return
         if issue := self.observation_issue(row):
             raise FeedbackUnavailable(f"control_sources: {issue}")
         # 读帧或求解期间可能已经恢复新反馈，不能让本次提交覆盖故障前的参考。
         if self.hand_interrupted(self.pause.confirmed_ns if self.pause else None):
+            self.skip("hand_feedback")
             self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
         if target.reason != self.hold_reason:
             logger.info("Teleop %s", f"保持/等待：{target.reason}" if command is None else "恢复有效目标")
             self.hold_reason = target.reason
         if self.pause is not None and initial is None:
+            self.skip("reanchor")
             self.send_hold(row.control_timestamp_ns)
             return
 
         deadline = self.command_deadline(row.control_timestamp_ns, row.vr)
         if deadline is None:
+            self.skip("target_expiring")
             if not self.finished:
                 self.pause_tracking("tracking_lost", row.control_timestamp_ns)
             return
         if command is None:
+            self.skip("target_rejected")
             # 仅普通跟踪拒解时可重新提交旧目标，仍然沿用原租期。
             if previous is None:
                 self.teleoperator.clear()
                 return
-            if self.vr_target_expiring():
+            if not self.teleoperator.can_wait(self.targets):
                 self.pause_tracking("tracking_lost", row.control_timestamp_ns)
                 return
             command, deadline = previous.command, previous.arm_expires_ns
         try:
             submission = self.submit_target(
-                command, stream_from=row, arm_expires_ns=deadline, submit_by_ns=self.deadline_ns, initial_state=initial
+                command,
+                request=target.request,
+                resend=target.command is None,
+                mapping=target.anchor_mode,
+                stream_from=row,
+                arm_expires_ns=deadline,
+                initial_state=initial,
             )
         except HandFeedbackGap:
+            self.skip("hand_feedback")
             self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
         if submission is None:
-            if not self.wait_vr(row, continuous=False):
+            self.mark_gap()
+            if not self.teleoperator.can_wait(self.targets):
                 self.pause_tracking("hand_feedback", row.control_timestamp_ns)
             return
-        self.commit_vr_action(row, submission, target)
+        self.teleoperator.commit(submission, target)
         if self.finished:
             return
         if self.pause is not None:
@@ -233,6 +246,7 @@ class TeleopEpisode(Episode):
             return
         confirmed = self.robot.hold_hand(deadline_ns=deadline_ns, check_abort=self.robot.check_motion_allowed)
         if confirmed is not None:
+            self.event("hand_hold", confirmed)
             self.pause.reset(confirmed)
 
     def command_deadline(self, control_ns: int, vr: dict | None = None) -> int | None:
@@ -242,9 +256,10 @@ class TeleopEpisode(Episode):
         now = time.monotonic_ns()
         if self.duration_expired(now) or not self.check_vr_connection():
             return None
-        return self.vr_deadline(control_ns, vr)
+        return self.teleoperator.deadline(self.targets, control_ns, vr)
 
     def pause_tracking(self, reason: Literal["clutch", "tracking_lost", "hand_feedback"], control_ns: int):
+        self.event(reason)
         if self.pause is None:
             self.mark_gap()
             self.pause = VRRecovery(self.robot, self.teleoperator)
@@ -265,6 +280,7 @@ class TeleopEpisode(Episode):
 
     def resume_tracking(self):
         if self.pause is not None and self.pause.requested_ns is None and not self.finished:
+            self.event("reanchor")
             self.pause.requested_ns = time.monotonic_ns()
             logger.info("请保持腕姿和手形稳定，等待新的 VR 样本与臂手反馈。")
 
@@ -294,7 +310,7 @@ class TeleopEpisode(Episode):
     def initial_observation(self, after_ns, *, include_payloads):
         if self.preparation_interrupted():
             return None
-        row = obs.read_vr_observation(self.channels, self.robot, include_payloads=include_payloads)
+        row = obs.read_vr_observation(self.channels, self.robot)
         self.robot.service_feedback(row)
         if issue := self.observation_issue(row):
             issue = f"initial_observation_unavailable: {issue}"
@@ -315,7 +331,7 @@ class TeleopEpisode(Episode):
                 and next_control_ns is not None
                 and time.monotonic_ns() < next_control_ns
             ):
-                state = self.robot.read_state(deadline_ns=self.control_deadline(next_control_ns))
+                state = self.robot.read_state()
                 self.robot.service_feedback(state)
                 state.require_feedback(self.runtime.arm, self.runtime.hand)
                 if not self.robot.arm_hold_pending:

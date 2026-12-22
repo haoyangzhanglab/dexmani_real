@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
 from dexmani_real.configs.xhand import MAX_CRC_RETRIES
-from dexmani_real.devices.hand import feedback
-from dexmani_real.devices.vr.preprocessor import VR_DTYPE, VR_FIELDS
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.camera import NATIVE_RGBD
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from dexmani_real.devices.commands import CommandSubmission, HandHold
     from dexmani_real.geometry.camera import CameraSnapshot
 
 
@@ -41,69 +41,79 @@ CollectionSource = Literal["teleop", RecordingSource]
 # 视频使用微秒时间基，HDF5 保留原始纳秒。
 RGB_TIME_BASE = Fraction(1, 1_000_000)
 ACTION_SEMANTICS = {
-    "arm_action_semantics": "q_goal_mailbox_published",
+    "arm_action_semantics": "q_goal_first_servo_accepted",
     "hand_action_semantics": "q_goal_sdk_write_acknowledged",
 }
 # 同一设备的实测和目标使用相同关节顺序，拼接顺序固定为臂、手。提交时间另存。
 JOINT_NAMES = {"arm": robot_model.XARM7_JOINT_NAMES, "hand": robot_model.XHAND_SDK_JOINT_NAMES}
 JOINT_COLUMNS = {"arm": ("arm_qpos", "action_arm_joint_target"), "hand": ("hand_qpos", "action_hand_joint_target")}
-JOINT_DEVICE = {column: device for device, columns in JOINT_COLUMNS.items() for column in columns}
-ACTION_TARGET_FIELDS = tuple(target for _, target in JOINT_COLUMNS.values())
-# 与 timestamps/rows 同行。SDK 重试仍属于同一次目标提交。
-ACTION_EVENT_DTYPE = np.dtype(
-    [
-        ("kind", "S7"),  # new / resend / wait
-        ("sdk_codes", "<i4", (1 + MAX_CRC_RETRIES,)),  # 按写入顺序，未用位置填 -1
-        ("hand_mapping", "S8"),
-        ("sdk_started_ns", "<i8"),
-        ("hand_confirmed_ns", "<i8"),
-        ("overcurrent", "?"),
-        ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
-    ]
-)
-TACTILE_DATASETS = {"aggregate": "hand_contact", "dense": "hand_tactile_force"}
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
-
-# 主机单调时钟，单位 ns。触觉保留逐指时间，尚无采样的指尖为 0。
+NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
 CAMERA_TIMING_FIELDS = ("camera_ns", "camera_sequence")
-# 与 RawWriter 逐通道统计触觉来源的次序一致。
-TIMING_FIELDS = (
-    "observation_ns",
-    "control_ns",
-    "arm_ns",
-    "hand_ns",
-    *(f"tactile_{channel}_ns" for channel in TACTILE_DATASETS),
-    *CAMERA_TIMING_FIELDS,
-    "action_arm_publish_ns",
-    "action_hand_sdk_reply_ns",
-)
-TIMING_ROW_DTYPE = np.dtype(
+CAMERA_TIMING_DTYPE = np.dtype([(key, "i8") for key in CAMERA_TIMING_FIELDS])
+STREAMS = ("arm", "hand", "camera", "vr", "cloud")
+TICK_DTYPE = np.dtype(
     [
-        (name, "<i8", (feedback.FINGER_COUNT,)) if name.startswith("tactile_") else (name, "<i8")
-        for name in TIMING_FIELDS
+        ("slot", "i8"),
+        ("planned_ns", "i8"),
+        ("control_ns", "i8"),
+        ("cutoff_ns", "i8"),
+        ("phase", "S20"),
+        ("skip_reason", "S48"),
+        ("generation", "i8"),
+        *((name + "_sequence", "i8") for name in STREAMS),
+        ("control_arm_sequence", "i8"),
+        ("control_hand_sequence", "i8"),
+        ("camera_floor", "i8"),  # 本段物体跟踪允许引用的最早相机序号
+        ("reference_ns", "i8"),
+        ("source_ns", "i8"),
+        ("image_sequence", "i8"),
     ]
 )
-CAMERA_TIMING_DTYPE = np.dtype([(name, TIMING_ROW_DTYPE[name]) for name in CAMERA_TIMING_FIELDS])
+EVENT_DTYPE = np.dtype([("timestamp_ns", "i8"), ("tick", "i8"), ("name", "S48")])
+COMMAND_DTYPE = np.dtype(
+    [
+        ("command_id", "i8"),
+        ("tick", "i8"),
+        ("source", "S10"),
+        ("kind", "S10"),
+        ("request_slot", "i8"),
+        ("action_index", "i8"),
+        ("hand_mapping", "S8"),
+        ("stage", "S32"),
+        ("attempt_ns", "i8"),
+        ("submit_by_ns", "i8"),
+        ("arm_expires_ns", "i8"),
+        ("arm_published_ns", "i8"),
+        ("arm_taken_ns", "i8"),
+        ("servo_started_ns", "i8"),
+        ("servo_returned_ns", "i8"),
+        ("servo_ok", "?"),
+        ("arm_target", "f8", 7),
+        ("hand_target", "f8", 12),
+        ("hand_feedback_ns", "i8"),
+        ("hand_confirmed_ns", "i8"),
+        ("sdk_started_ns", "i8", MAX_CRC_RETRIES + 1),
+        ("sdk_reply_ns", "i8", MAX_CRC_RETRIES + 1),
+        ("sdk_codes", "i4", MAX_CRC_RETRIES + 1),
+        ("request", "f8", 21),
+        ("request_size", "i1"),
+        ("overcurrent", "?"),
+    ]
+)
 
-# Raw 读写和批缓冲共用每行的形状与类型。深度图尺寸由相机决定。
-BASE_DATASET_SPECS = {
-    **{column: np.dtype((np.float64, (len(JOINT_NAMES[device]),))) for column, device in JOINT_DEVICE.items()},
-    "hand_contact": np.dtype((np.float32, feedback.TACTILE_AGGREGATE_SHAPE)),
-    "hand_tactile_force": np.dtype((np.float32, feedback.TACTILE_DENSE_SHAPE)),
-    "timestamps/rows": TIMING_ROW_DTYPE,
-    "timestamps/rgbd": np.dtype([("rgb_ns", "<i8"), ("depth_ns", "<i8")]),
-    "events": ACTION_EVENT_DTYPE,
-}
-# 只记录腕部和关键点各自的设备来源，重连代数和共享缓冲区序号只用于在线控制。
-VR_DATASET_SPECS = {f"vr_{name}": VR_DTYPE[name] for name, *_ in VR_FIELDS}
-NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
 
-
-def dataset_path(name: str) -> str:
-    if name.startswith("timestamps/") or name == "events":
-        return name
-    group = "actions" if name in ACTION_TARGET_FIELDS else "observations"
-    return f"{group}/{name}"
+@dataclass(slots=True)
+class RecordedCommand:
+    tick: int
+    source: str
+    kind: str
+    attempt: CommandSubmission | HandHold
+    mapping: str | None = None
+    request: np.ndarray | None = None
+    request_slot: int = -1
+    action_index: int = -1
+    overcurrent: bool = False
 
 
 def interruption_reason(source: dict) -> str | None:

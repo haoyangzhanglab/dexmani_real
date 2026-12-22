@@ -94,6 +94,19 @@ class HandWrite:
 
 
 @dataclass
+class HandHold:
+    """手部独立保持，实测与限幅后的目标来自设备进程。"""
+
+    attempt_ns: int
+    submit_by_ns: int
+    hand_target: np.ndarray | None = None
+    hand_feedback_timestamp_ns: int | None = None
+    hand_writes: list[HandWrite] = field(default_factory=list)
+    hand_confirmed_ns: int | None = None
+    stage: str = "hand_feedback"
+
+
+@dataclass
 class CommandSubmission:
     """submit_by_ns 限制本次提交，arm_expires_ns 限制新目标在臂端的有效期。"""
 
@@ -101,6 +114,7 @@ class CommandSubmission:
     submit_by_ns: int
     command: RobotCommand
     arm_expires_ns: int
+    command_id: int = 0
     stage: str = "validation"
     arm_published_ns: int | None = None
     hand_feedback_timestamp_ns: int | None = None
@@ -131,7 +145,7 @@ class CommandSubmission:
     def _hand_status(self, error: BaseException) -> str | None:
         if self.command.hand_qpos is None:
             return "not_requested"
-        if self.hand_confirmed_ns is not None or isinstance(error, HandReplyLate):
+        if self.hand_confirmed_ns is not None:
             return "sdk_reply_received"
         if self.hand_writes:
             return "write_attempted_unconfirmed"
@@ -156,6 +170,7 @@ class CommandSubmission:
             outcome = "rejected_before_any_submission"
 
         return {
+            "command_id": self.command_id,
             "attempt_ns": self.attempt_ns,
             "submit_by_ns": int(self.submit_by_ns),
             "arm_joint_names": XARM7_JOINT_NAMES,
@@ -167,7 +182,7 @@ class CommandSubmission:
             "arm_status": arm,
             "arm_published_ns": self.arm_published_ns,
             "hand_status": hand,
-            "hand_confirmed_ns": error.confirmed_ns if isinstance(error, HandReplyLate) else self.hand_confirmed_ns,
+            "hand_confirmed_ns": self.hand_confirmed_ns,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_writes": [asdict(write) for write in self.hand_writes],
             "outcome": outcome,

@@ -21,13 +21,16 @@ def main(argv: list[str] | None = None) -> int:
     add("--max-frames", type=int, help="最多显示的帧数")
     add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
     add("--info", action="store_true", help="只打印来源、连续段、提交与标注覆盖，不启动 Rerun")
+    add("--aligned", action="store_true", help="按控制拍查看插值关节和配对相机帧")
     add("--point-cloud", action=argparse.BooleanOptionalAction, default=True, help="显示相机点云，关闭后仍显示手部点云")
     add("--no-hoi", action="store_true", help="跳过 HOI 标注")
     args = parser.parse_args(argv)
     configure_logging()
     with RawReader(args.episode) as reader:
         if args.info:
-            print_episode_info(reader, hoi=not args.no_hoi)
+            print_episode_info(
+                reader, hoi=not args.no_hoi, runtime=load_config(args.config), point_cloud=args.point_cloud
+            )
             return 0
         os.environ.setdefault("RUST_LOG", "error")
         show_episode(
@@ -36,6 +39,7 @@ def main(argv: list[str] | None = None) -> int:
             point_cloud=args.point_cloud,
             max_frames=args.max_frames,
             hoi=not args.no_hoi,
+            aligned=args.aligned,
         )
     logger.info("数据已发送，脚本结束；可在 Rerun 中继续浏览。")
     return 0

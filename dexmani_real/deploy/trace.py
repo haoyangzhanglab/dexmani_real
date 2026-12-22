@@ -34,6 +34,7 @@ class PolicyTrace:
         self.steps.append(
             {
                 "slot": slot,
+                "command_id": submission.command_id,
                 "control_ns": row.control_timestamp_ns,
                 "request_slot": selected.request.slot if selected else None,
                 "action_index": selected.action_index if selected else None,
@@ -42,13 +43,13 @@ class PolicyTrace:
             }
         )
 
-    def finish(self, arm_takes: dict[int, int]) -> str | None:
+    def finish(self, receipts: dict[int, dict]) -> str | None:
         if self.path is None or not (self.requests or self.steps):
             return None
         for item in self.requests.values():
             if "prediction" in item:
                 item["prediction"] = item["prediction"].tolist()
         for step in self.steps:
-            step["arm_taken_ns"] = arm_takes.get(step["arm_published_ns"])
+            step.update(receipts.get(step["command_id"], {}))
         write_json({"requests": list(self.requests.values()), "steps": self.steps}, self.path)
         return self.path.name

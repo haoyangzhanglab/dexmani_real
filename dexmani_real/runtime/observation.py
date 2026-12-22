@@ -4,36 +4,40 @@ import time
 from dataclasses import dataclass
 
 from dexmani_real.devices.state import RobotState
+from dexmani_real.perception.alignment import Aligned
 from dexmani_real.utils.timing import sample_is_fresh
-
-RAW_CAMERA_FIELDS = ("rgb", "depth")
 
 
 @dataclass(frozen=True, slots=True)
 class Observation(RobotState):
-    """control 是本拍开始，observation 是读取完成。传感器各自保留原始时间。"""
+    """臂手实测供控制使用。策略的特征输入单独保存在 aligned。"""
 
-    camera: dict | None
-    vr: dict | None
-    cloud: dict | None
-    observation_timestamp_ns: int
     control_timestamp_ns: int
+    camera: dict | None = None
+    vr: dict | None = None
+    cloud: dict | None = None
+    aligned: Aligned | None = None
+    missing: str | None = None
 
-    @classmethod
-    def from_state(cls, state: RobotState, control_ns: int, observed_ns: int, *, camera=None, vr=None, cloud=None):
-        return cls(state.arm, state.hand, camera, vr, cloud, observed_ns, control_ns)
+
+def read_control_state(robot, tick) -> RobotState:
+    """记录求解用的实测序号。冻结观测后设备仍可发布更新。"""
+    state = robot.read_state()
+    if tick is not None:
+        tick["control_arm_sequence"] = state.arm["sequence"][0]
+        if state.hand is not None:
+            tick["control_hand_sequence"] = state.hand["sequence"][0]
+    return state
 
 
-def read_vr_observation(channels, robot, *, include_payloads: bool, deadline_ns: int | None = None) -> Observation:
+def read_vr_observation(channels, robot, *, tick=None) -> Observation:
     """示教和 DAgger 共用同一拍臂手、录制相机和 VR 输入。"""
-    control_ns = time.monotonic_ns()
-    state = robot.read_state(deadline_ns=deadline_ns)
-    camera = None
-    if channels.camera is not None:
-        camera = channels.read_camera(fields=RAW_CAMERA_FIELDS if include_payloads else ())
-    packet = channels.vr.read()
-    vr = packet[0] if packet is not None else None
-    return Observation.from_state(state, control_ns, time.monotonic_ns(), camera=camera, vr=vr)
+    control_ns = time.monotonic_ns() if tick is None else int(tick["control_ns"])
+    state = read_control_state(robot, tick)
+    camera = channels.camera_timing(tick)
+    seq = channels.vr.latest_sequence if tick is None else int(tick["vr_sequence"])
+    vr = channels.vr.read_sequence(seq) if seq else None
+    return Observation(state.arm, state.hand, control_ns, camera=camera, vr=vr)
 
 
 def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
