@@ -18,17 +18,20 @@ logger = logging.getLogger(__name__)
 VRSource = Literal["hand", "wrist", "head"]
 
 # 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
-VR_FIELDS: list[tuple] = [
-    ("wrist_pos", "<f8", (3,)),
-    ("wrist_quat_wxyz", "<f8", (4,)),
-    ("landmarks", "<f8", (21, 3)),
-    ("recv_ts_ns", "<u8"),
-    ("wrist_recv_ts_ns", "<u8"),
-    ("landmarks_recv_ts_ns", "<u8"),
-    ("wrist_sequence_id", "<u8"),
-    ("landmarks_sequence_id", "<u8"),
-]
-VR_DTYPE = np.dtype([*VR_FIELDS, ("connection_epoch", "<u8")], align=True)
+VR_DTYPE = np.dtype(
+    [
+        ("wrist_pos", "<f8", (3,)),
+        ("wrist_quat_wxyz", "<f8", (4,)),
+        ("landmarks", "<f8", (21, 3)),
+        ("recv_ts_ns", "<u8"),
+        ("wrist_recv_ts_ns", "<u8"),
+        ("landmarks_recv_ts_ns", "<u8"),
+        ("wrist_sequence_id", "<u8"),
+        ("landmarks_sequence_id", "<u8"),
+        ("connection_epoch", "<u8"),
+    ],
+    align=True,
+)
 
 
 @dataclass(frozen=True, slots=True)

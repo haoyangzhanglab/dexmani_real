@@ -4,6 +4,7 @@ import logging
 import math
 import os
 from collections import Counter
+from dataclasses import KW_ONLY, InitVar, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -11,10 +12,9 @@ import numpy as np
 import zarr
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.configs.validation import positive_number
 from dexmani_real.dataprocess import SUPERVISION_SOURCES, conversion
 from dexmani_real.geometry import robot_model
-from dexmani_real.perception.features import ACTION_FIELDS, FEATURE_FIELDS, RobotFeatures
+from dexmani_real.perception.features import ACTION_FIELDS, ACTION_SEMANTICS, FEATURE_FIELDS, RobotFeatures
 from dexmani_real.perception.hoi import geometry_id, object_layout
 from dexmani_real.storage import schema
 from dexmani_real.storage.episode_manager import discover_episode_dirs
@@ -22,11 +22,13 @@ from dexmani_real.storage.hdf5_reader import RawReader
 from dexmani_real.storage.schema import RawDataError
 from dexmani_real.utils.io import publish
 from dexmani_real.utils.timing import same_control_period
+from dexmani_real.utils.validation import positive_number
 
 CANONICAL_FORMAT = "dexmani.real.canonical"
 logger = logging.getLogger(__name__)
 STORAGE_CHUNK_BYTES = 1024 * 1024
 STORAGE_CHUNK_MAX_ROWS = 128
+HOI_TRACKING_FIELDS = ("tracking_config", "hold_max_age_s", "repair_gaps")
 
 JOINT_FIELDS = ("joint_state", "point_cloud", "action")
 SEMANTIC_FIELDS = (*JOINT_FIELDS, "rgb", "camera_intrinsic", "camera_extrinsic")
@@ -56,156 +58,157 @@ def resolve_fields(fields=None, *, preset=None) -> tuple[str, ...]:
     return tuple(name for name in FEATURE_FIELDS if name in selected)
 
 
+@dataclass(eq=False)
 class ZarrExporter:
     """持有这次导出的数组与来源清单。只有整条 Raw 读取、转换和关闭成功才登记段边界。"""
 
-    def __init__(
-        self,
-        staging: Path,
-        fields,
-        runtime: RealConfig,
-        *,
-        supervision: str,
-        reviewed_prefixes: dict[str, int],
-        strict_missing: bool,
-        repaired_hoi: bool,
-    ):
-        self.staging = staging
-        self.runtime = runtime
-        self.table_plane = None
+    staging: Path
+    fields: InitVar[tuple[str, ...]]
+    runtime: RealConfig
+    _: KW_ONLY
+    supervision: str
+    reviewed_prefixes: dict[str, int]
+    strict_missing: bool
+    repaired_hoi: bool
+
+    def __post_init__(self, fields):
+        runtime = self.runtime
         if "point_cloud" in fields:
             runtime.pointcloud.validate()
         self.features = RobotFeatures(fields, runtime.hand_num_points)
+        self.table_plane = None
         self.episode_ids: set[str] = set()
         self.sources: dict[str, dict] = {}
         self.segments: list[tuple[str, int, int]] = []
-        self.supervision = supervision
-        self.reviewed_prefixes = reviewed_prefixes
-        self.strict_missing = strict_missing
-        self.repaired_hoi = repaired_hoi
         if "camera" in self.features.streams:
             positive_number("camera.max_frame_age_s", runtime.camera.max_frame_age_s)
         if self.features.tactile_fields:
             positive_number("hand.tactile_max_age_s", runtime.hand.tactile_max_age_s)
-        if "object_pointcloud" in fields:
+        if self.features.hoi:
             positive_number("execution.hoi_max_age_s", runtime.execution.hoi_max_age_s)
         self.frame_count = 0
         self.hoi_layout: dict | None = None
 
     def _reviewed_stop(self, source_id, source, length):
-        if self.features.has_actions and source["collection_source"] not in SUPERVISION_SOURCES[self.supervision]:
-            raise RawDataError(f"{source['collection_source']} is outside --supervision {self.supervision}")
         stop = self.reviewed_prefixes.get(source_id)
         if issue := schema.interruption_reason(source):
             if stop is None:
                 raise RawDataError(f"{issue}. Review the complete prefix before selecting it")
             if not 0 < stop <= length:
                 raise ValueError("reviewed prefix must end within the recording")
+            if source["has_submission_failure_report"] and stop > source["failure_tick"]:
+                raise RawDataError("reviewed prefix crosses a failed submission")
             return stop
         if stop is not None:
             raise ValueError(f"{source_id}: reviewed prefix requires an interrupted recording")
         return length
 
+    def _select_rows(self, reader, source_id, source):
+        collection = source["collection_source"]
+        dagger = collection == "dagger_intervention"
+        # 只导观测时仅 DAgger 需要按控制者过滤，固定保留专家的新目标。
+        owner = None
+        if self.features.has_actions:
+            owner = SUPERVISION_SOURCES[self.supervision].get(collection)
+            if owner is None:
+                raise RawDataError(f"{collection} is outside --supervision {self.supervision}")
+        elif dagger:
+            owner = SUPERVISION_SOURCES["human"][collection]
+        stop = self._reviewed_stop(source_id, source, reader.num_ticks)
+        if owner is None:
+            reasons = np.full(reader.num_ticks, "", "U48")
+        else:
+            reasons = reader.rejection.copy()
+            reasons[reader.replayable & (reader.actions["kind"] == b"resend")] = "resend"
+            reasons[(reasons == "") & (reader.actions["source"] != owner)] = "other_owner"
+        reasons[stop:] = "outside_prefix"
+        source["raw_ticks"] = reader.num_ticks
+        if dagger:
+            source["expert_ratio"] = float(np.mean(reasons == ""))
+            logger.info("人工确认新动作占整轮 %.1f%%", 100 * source["expert_ratio"])
+        return reasons
+
+    def _hoi_source(self, reader, source):
+        if not self.features.hoi:
+            return None, None
+        hoi = None
+        if not self.repaired_hoi and "cloud" in reader.datasets:
+            settings = reader.parameter("actual_processing", "object_pointcloud")
+            if not isinstance(settings, dict) or not settings:
+                raise RawDataError("invalid recorded object_pointcloud settings")
+            with schema.raw_input():
+                layout = {k: settings[k] for k in ("object_names", "template_id")}
+                source["hoi"] = {k: settings[k] for k in HOI_TRACKING_FIELDS}
+        else:
+            hoi = reader.read_hoi()
+            layout = object_layout(hoi.template)
+            source["hoi"] = hoi.tracking
+        if self.hoi_layout is not None and layout != self.hoi_layout:
+            raise RawDataError("inconsistent HOI object layout")
+        if bool(source["hoi"]["repair_gaps"]) != self.repaired_hoi:
+            raise RawDataError("HOI repair mode mismatch, export repaired annotations separately with --repaired-hoi")
+        return hoi, layout
+
+    def _write_batches(self, reader, inputs: conversion.AlignedRows, hoi, plane):
+        """按候选行数预留容量。写入失败不推进已提交的偏移。"""
+        capacity = len(inputs.candidates)
+        offset = self.frame_count
+        for rows, block in conversion.feature_batches(
+            reader, inputs, self.features, self.runtime.pointcloud, plane, hoi=hoi, strict=self.strict_missing
+        ):
+            if offset == self.frame_count:
+                if self.sources:
+                    self._resize(offset + capacity)
+                else:
+                    self._create_store(block, capacity, inputs.camera, reader.control_hz, reader.task_label)
+            for name, values in block.items():
+                self.arrays[name][offset : offset + len(rows)] = values
+            offset += len(rows)
+        return offset
+
     def append(self, source_id: str, episode: Path, held_ids: set[str]) -> bool:
         """跳过固定留出集。读完、写完并关闭该 Raw 后才提交来源清单和行偏移。"""
         with RawReader(episode) as reader:
-            if reader.meta["episode_id"] in held_ids:
+            if reader.meta.get("episode_id") in held_ids:
                 return False
-            task = reader.task_label
-            hz = reader.control_hz
+            task, hz = reader.task_label, reader.control_hz
             source = reader.source_metadata()
             if source["episode_id"] in self.episode_ids:
                 raise ValueError(f"duplicate Raw episode identity: {source_id}")
-            stop = self._reviewed_stop(source_id, source, reader.num_ticks)
-            if source["has_submission_failure_report"] and stop > source["failure_tick"]:
-                raise RawDataError("reviewed prefix crosses a failed submission")
-            timing = reader.ticks
-            dagger = source["collection_source"] == "dagger_intervention"
-            reasons = (
-                reader.training_rejections() if self.features.has_actions or dagger else np.full(len(timing), "", "U48")
-            )
-            reasons[stop:] = "outside_prefix"
-            source["raw_ticks"] = reader.num_ticks
-            if dagger:
-                ratio = float(np.mean(reasons == ""))
-                source["expert_ratio"] = ratio
-                logger.info("人工确认新动作占整轮 %.1f%%", 100 * ratio)
+            reasons = self._select_rows(reader, source_id, source)
             if self.features.tactile_fields:
                 source["tactile_calibration"] = reader.read_tactile_calibration()
-            if "point_cloud" in self.features.fields and self.runtime.pointcloud.remove_table:
+            plane = None
+            if self.features.scene and self.runtime.pointcloud.remove_table:
                 plane = reader.parameters.get("table_plane_abcd")
                 if plane is None or (self.sources and plane != self.table_plane):
                     raise RawDataError("missing or inconsistent recorded table calibration")
-                self.table_plane = plane
-            hoi = None
-            layout = None
-            if "object_pointcloud" in self.features.fields:
-                if not self.repaired_hoi and "cloud" in reader.data_file["streams"]:
-                    settings = reader.parameters["actual_processing"]["object_pointcloud"]
-                    layout = {k: settings[k] for k in ("object_names", "template_id")}
-                    source["hoi"] = {k: settings[k] for k in ("tracking_config", "hold_max_age_s", "repair_gaps")}
-                else:
-                    hoi = reader.read_hoi()
-                    layout = object_layout(hoi.template)
-                    source["hoi"] = hoi.tracking
-                if self.hoi_layout is not None and layout != self.hoi_layout:
-                    raise RawDataError("inconsistent HOI object layout")
-                if bool(source["hoi"]["repair_gaps"]) != self.repaired_hoi:
-                    raise RawDataError(
-                        "HOI repair mode mismatch, export repaired annotations separately with --repaired-hoi"
-                    )
-            camera, columns, image_rows = conversion.read_inputs(
+            hoi, layout = self._hoi_source(reader, source)
+            inputs = conversion.read_inputs(
                 reader, self.features, self.runtime, reasons, hoi, strict=self.strict_missing
             )
             if self.sources:
-                self._check_compatibility(camera, hz, task)
-            candidates = reasons == ""
-            keep = np.zeros(len(timing), dtype=bool)
-            batches = conversion.feature_batches(
-                reader,
-                columns,
-                camera,
-                self.features,
-                self.runtime.pointcloud,
-                self.table_plane,
-                keep=candidates,
-                hoi=hoi,
-                image_rows=image_rows,
-                strict=self.strict_missing,
-            )
-            offset = self.frame_count
-            for rows, block in batches:
-                if offset == self.frame_count:
-                    capacity = int(candidates.sum())
-                    if not self.sources:
-                        self._create_store(block, capacity, camera, hz, task)
-                    else:
-                        self._resize(offset + capacity)
-                for name, values in block.items():
-                    self.arrays[name][offset : offset + len(rows)] = values
-                keep[rows] = True
-                offset += len(rows)
+                self._check_compatibility(inputs.camera, hz, task)
+            offset = self._write_batches(reader, inputs, hoi, plane)
             selected = offset - self.frame_count
-            reasons[candidates & ~keep] = "pointcloud_invalid"
+            keep = reasons == ""
             source["rejections"] = dict(Counter(reasons[~keep].tolist()))
             if not selected:
                 raise RawDataError(f"no usable rows after feature conversion {source['rejections']}")
-            ranges = schema.selected_ranges(reader.segments, keep)
-
-        logger.info(
-            "%s 保留 %d/%d 行，%d 段，剔除 %s", source_id, selected, len(timing), len(ranges), source["rejections"]
-        )
-        self.frame_count = offset
-        self.segments.extend((source_id, start, end) for start, end in ranges)
-        self.sources[source_id] = source
-        self.episode_ids.add(source["episode_id"])
-        if layout is not None:
-            self.hoi_layout = layout
+            ranges = reader.selected_ranges(keep)
             if hoi is not None:
-                indices = image_rows[keep]
+                indices = inputs.image_rows[keep]
                 # 即使物体静止，改用另一帧也会改变关节插值、触觉和配图。
                 aligned = set(self.features.fields) - {*ACTION_FIELDS, "camera_intrinsic", "camera_extrinsic"}
                 source["annotations"] = dict.fromkeys(sorted(aligned), geometry_id(indices, hoi.poses[indices]))
+
+        logger.info(
+            "%s 保留 %d/%d 行，%d 段，剔除 %s", source_id, selected, reader.num_ticks, len(ranges), source["rejections"]
+        )
+        self.frame_count, self.table_plane, self.hoi_layout = offset, plane, layout
+        self.segments.extend((source_id, start, end) for start, end in ranges)
+        self.sources[source_id] = source
+        self.episode_ids.add(source["episode_id"])
         return True
 
     def _check_compatibility(self, camera, hz, task_label):
@@ -213,7 +216,7 @@ class ZarrExporter:
         attrs = self.root.attrs
         if task_label != attrs["task_name"] or not same_control_period(1 / hz, attrs["dt"]):
             raise RawDataError("task_label or dt mismatch")
-        if "depth" in self.arrays and not math.isclose(
+        if self.features.depth and not math.isclose(
             camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6
         ):
             raise RawDataError("depth_scale_m_per_unit must be uniform")
@@ -223,18 +226,17 @@ class ZarrExporter:
 
     def _create_store(self, block, length, camera, control_hz, task_name):
         """直接使用首批特征的形状和类型，按时间轴分块。"""
-        fields = self.features.fields
         root = self.root = zarr.group(store=zarr.DirectoryStore(str(self.staging)), overwrite=True)
         attrs = {"format": CANONICAL_FORMAT, "dt": 1.0 / control_hz, "task_name": task_name, "action_space": "joint"}
         if self.features.has_actions:
             attrs.update(
-                observation_timing="before_action", action_semantics="submitted_joint_target", **schema.ACTION_SEMANTICS
+                observation_timing="before_action", action_semantics="submitted_joint_target", **ACTION_SEMANTICS
             )
-        if "fingertip_xyz" in fields:
+        if "fingertip_xyz" in self.features.fields:
             attrs["fingertip_link_names"] = list(robot_model.XHAND_FINGERTIP_LINK_NAMES)
-        if "rgb" in fields or "depth" in fields:
+        if self.features.rgb or self.features.depth:
             attrs["image_geometry"] = "pinhole"
-        if "depth" in fields:
+        if self.features.depth:
             attrs["depth_scale_m_per_unit"] = camera.require_depth().scale_m
         root.attrs.update(attrs)
         data = root.create_group("data")
@@ -254,12 +256,12 @@ class ZarrExporter:
                 array.resize((length, *array.shape[1:]))
 
     def _processing_metadata(self):
-        rgb_shape = self.arrays["rgb"].shape[1:3] if "rgb" in self.arrays else None
+        rgb_shape = self.arrays["rgb"].shape[1:3] if self.features.rgb else None
         metadata = self.features.processing_metadata(self.runtime, self.table_plane, rgb_shape=rgb_shape)
         if self.hoi_layout is not None:
             cloud = metadata["object_pointcloud"]
             cloud.update(self.hoi_layout)
-            for key in ("tracking_config", "hold_max_age_s", "repair_gaps"):
+            for key in HOI_TRACKING_FIELDS:
                 values = [source["hoi"][key] for source in self.sources.values()]
                 cloud[key] = values[0] if all(value == values[0] for value in values) else None
                 if cloud[key] is None:
@@ -375,13 +377,14 @@ def export_zarr(
         )
         for index, (source_id, episode) in enumerate(selected.items(), start=1):
             logger.info("Exporting %d/%d: %s", index, len(selected), source_id)
+            required = include is not None or source_id in reviewed_prefixes
             try:
                 if not writer.append(source_id, episode, held_ids):
-                    if include is not None or source_id in reviewed_prefixes:
+                    if required:
                         raise ValueError(f"requested source {source_id} is in the holdout")
                     excluded.add(source_id)
             except RawDataError as exc:
-                if include is not None or source_id in reviewed_prefixes:
+                if required:
                     raise RawDataError(f"required Raw {source_id}: {exc}") from exc
                 rejected.append({"episode": source_id, "reason": str(exc)})
                 logger.warning("Rejected Raw %s (%s): %s", source_id, episode, exc)

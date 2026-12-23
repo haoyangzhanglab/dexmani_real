@@ -6,7 +6,6 @@ from pathlib import Path
 
 from dexmani_real.configs.calibration_io import load_camera_transforms, load_vr_transform
 from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
-from dexmani_real.configs.validation import positive_number
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
@@ -17,6 +16,7 @@ from dexmani_real.storage.schema import NORMAL_ENDINGS, validate_task_label
 from dexmani_real.teleop.episode import TeleopEpisode
 from dexmani_real.teleop.teleoperator import VRTeleoperator
 from dexmani_real.ui.audio import AudioFeedback, play_wav
+from dexmani_real.utils.validation import positive_number
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +145,11 @@ class TeleopSession(ExperimentSession):
             with motion.cleanup_stage(errors, "audio_feedback"):
                 audio.play("emergency")
         try:
-            devices_closed = self.close_session(errors)
+            try:
+                devices_closed = self.close_devices(errors)
+            finally:
+                if episode is not None:
+                    episode.close_recording(errors)
         finally:
             trial, session = self.split_errors(errors)
             errors = trial + session

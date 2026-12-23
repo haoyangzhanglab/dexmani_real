@@ -5,8 +5,8 @@ from math import inf, radians
 
 import numpy as np
 
-from dexmani_real.configs.validation import positive_number, require_integers, require_positive
 from dexmani_real.geometry import robot_model
+from dexmani_real.utils.validation import positive_number, require_integers, require_positive
 
 MAX_COMMAND_HZ = 83
 MAX_CRC_RETRIES = 1
@@ -104,7 +104,7 @@ class HandConfig:
             ):
                 raise ValueError(f"hand {name} requires twelve integers in [{low}, {high}]")
         require_positive(self, "feedback_max_age_s", "submission_budget_s")
-        if int(self.feedback_max_age_s * 1e9) <= FEEDBACK_PERIOD_NS:
+        if self.feedback_max_age_ns <= FEEDBACK_PERIOD_NS:
             raise ValueError(f"{FEEDBACK_HZ} Hz feedback service must fit hand.feedback_max_age_s")
         if not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s:
             raise ValueError("hand.submission_budget_s must be at least 1 ns and below feedback_max_age_s")
@@ -125,8 +125,12 @@ class HandConfig:
         return round(self.submission_budget_s * 1e9)
 
     @property
+    def feedback_max_age_ns(self) -> int:
+        return int(self.feedback_max_age_s * 1e9)
+
+    @property
     def hold_max_age_ns(self) -> int:
-        return min(int(self.feedback_max_age_s * 1e9), 4 * FEEDBACK_PERIOD_NS)
+        return min(self.feedback_max_age_ns, 4 * FEEDBACK_PERIOD_NS)
 
     @property
     def home_qpos_rad(self) -> np.ndarray:

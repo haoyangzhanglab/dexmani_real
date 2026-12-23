@@ -6,9 +6,9 @@ from typing import Any
 import numpy as np
 
 from dexmani_real.configs.perception import PointCloudConfig
-from dexmani_real.configs.validation import config_values
-from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, DepthProjection, DepthProjector
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, DepthProjection, depth_rays, transform_rays
 from dexmani_real.geometry.sampling import farthest_point_indices
+from dexmani_real.utils.io import config_values
 
 DEPTH_RANGE_M = (0.30, 1.50)
 NEIGHBORHOOD_KERNEL = np.ones((3, 3), dtype=np.uint8)
@@ -108,13 +108,10 @@ class PointCloudProcessor:
         table_plane_abcd: tuple[float, float, float, float] | None,
     ):
         transform = camera.T_xarm_base_from_depth
-        self.projector = DepthProjector(camera)
         self.config = config
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
-        rays = self.projector.rays
-        # [3, H, W] 让各轴在内存中连续，裁剪和取点共用同一次投影。
-        rotated = rays @ transform[:3, :3].T
-        self.rays_base = np.ascontiguousarray(np.moveaxis(rotated, -1, 0), dtype=np.float32)
+        rays = depth_rays(camera.require_depth().intrinsics)
+        self.rays_base = transform_rays(rays, transform[:3, :3])
         self.translation = transform[:3, 3, None, None].astype(np.float32)
         if config.remove_table:
             if table_plane_abcd is None:

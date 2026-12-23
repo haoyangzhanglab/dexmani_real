@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from dexmani_real.devices.commands import OperationCancelled
 
@@ -17,6 +17,22 @@ if TYPE_CHECKING:
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
+
+
+def wait_for_task(
+    task: Future, service: Callable[[], bool | None] | None, deadline_ns: int
+) -> Literal["done", "interrupted", "timeout"]:
+    """观察到完成后仍服务一次设备，先处理停止和超时，结果由任务所有者回收。"""
+    while True:
+        done = task.done()
+        if service is not None and service() is False:
+            return "interrupted"
+        remaining_ns = deadline_ns - time.monotonic_ns()
+        if remaining_ns <= 0:
+            return "timeout"
+        if done:
+            return "done"
+        wait((task,), timeout=min(0.005, remaining_ns / 1e9))
 
 
 class PolicyWorker:
@@ -61,20 +77,14 @@ class PolicyWorker:
         if task is None or (service is None and not task.done()):
             return None
         if service is not None:
-            deadline = time.monotonic() + timeout_s
-            while True:
-                # 完成后再服务一次，避免越过计算期间收到的停止信号。
-                finished = task.done()
-                if service() is False:
-                    return None
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    if self.request is not None:
-                        stage = "episode prediction"
-                    raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
-                if finished:
-                    break
-                wait((task,), timeout=min(0.005, remaining))
+            deadline_ns = time.monotonic_ns() + round(timeout_s * 1e9)
+            status = wait_for_task(task, service, deadline_ns)
+            if status == "interrupted":
+                return None
+            if status == "timeout":
+                if self.request is not None:
+                    stage = "episode prediction"
+                raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
         self._task = self.request = None
         return task.result()
 

@@ -6,14 +6,8 @@ from collections.abc import Callable
 
 import numpy as np
 
+from dexmani_real.devices import commands
 from dexmani_real.devices.arm.protocol import HOME_POSITION_TOLERANCE_RAD
-from dexmani_real.devices.commands import (
-    FeedbackUnavailable,
-    HandOvercurrent,
-    HomeTimeout,
-    OperationCancelled,
-    RobotError,
-)
 from dexmani_real.devices.hand.standstill import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
 from dexmani_real.geometry.robot_model import PositionLimitError, arm_reference_from_feedback
 from dexmani_real.utils.timing import sample_is_fresh
@@ -37,7 +31,7 @@ def _plan_home(cfg, q, v, check):
     trajectory = calculate_home_trajectory(cfg, q, v)
     check()
     if trajectory.duration > ARM_HOME_TIMEOUT_S:
-        raise HomeTimeout("HOME trajectory exceeds motion budget")
+        raise commands.HomeTimeout("HOME trajectory exceeds motion budget")
     try:
         validate_extrema(trajectory, q, np.asarray(cfg.joint_limit_lower), np.asarray(cfg.joint_limit_upper))
     except PositionLimitError as exc:
@@ -52,14 +46,14 @@ def _plan_home(cfg, q, v, check):
 
 
 def _hand_sample(robot):
-    robot.motion.require_hand_ready()
+    robot.motion.hand_safety.require_ready()
     frame = robot.read_hand()
     if frame is None or not sample_is_fresh(
         frame["timestamp_ns"][0], robot.hand_config.feedback_max_age_s, time.monotonic_ns()
     ):
-        raise FeedbackUnavailable("HOME hand feedback unavailable/stale")
+        raise commands.FeedbackUnavailable("HOME hand feedback unavailable/stale")
     if frame["overcurrent"][0]:
-        raise HandOvercurrent("hand_home_overcurrent")
+        raise commands.HandOvercurrent("hand_home_overcurrent")
     return frame[0]
 
 
@@ -68,9 +62,9 @@ def _stopped_arm(robot):
     row = robot.arm.snapshot()[0]
     q = arm_reference_from_feedback(row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper)
     if not sample_is_fresh(row["timestamp_ns"], cfg.feedback_max_age_s, time.monotonic_ns()):
-        raise FeedbackUnavailable("HOME arm feedback stale")
+        raise commands.FeedbackUnavailable("HOME arm feedback stale")
     if not cfg.within_standstill_speed(row["qvel"]):
-        raise OperationCancelled("arm moved after standstill")
+        raise commands.OperationCancelled("arm moved after standstill")
     return q, row["qvel"]
 
 
@@ -86,11 +80,11 @@ def home_hand(robot, check) -> np.ndarray:
     while True:
         check()
         if time.monotonic_ns() >= deadline:
-            raise HomeTimeout("hand HOME position and standstill not confirmed")
+            raise commands.HomeTimeout("hand HOME position and standstill not confirmed")
         sample = _hand_sample(robot)
         observed_ns = time.monotonic_ns()
         if observed_ns >= deadline:
-            raise HomeTimeout("hand HOME feedback exceeded deadline")
+            raise commands.HomeTimeout("hand HOME feedback exceeded deadline")
         stamp = int(sample["timestamp_ns"])
         after_ns = robot.hand.strict_after_ns
         if stamp <= after_ns or stamp < last:
@@ -123,13 +117,13 @@ def _home_arm(robot, hand_anchor, cancel_epoch, check):
         nonlocal published_hand_stamp
         check()
         if time.monotonic_ns() >= deadline:
-            raise HomeTimeout("arm HOME budget exhausted")
+            raise commands.HomeTimeout("arm HOME budget exhausted")
         if hand_anchor is not None:
             sample = _hand_sample(robot)
             if int(sample["timestamp_ns"]) <= robot.hand.strict_after_ns:
-                raise FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
+                raise commands.FeedbackUnavailable("HOME hand feedback pending after CRC or unconfirmed write")
             if np.max(np.abs(sample["qpos"] - hand_anchor)) > HAND_HOLD_TOLERANCE_RAD:
-                raise FeedbackUnavailable("hand moved from its settled pose during arm HOME")
+                raise commands.FeedbackUnavailable("hand moved from its settled pose during arm HOME")
             stamp = int(sample["timestamp_ns"])
             if stamp > published_hand_stamp and not robot.motion.stop_signal.is_set():
                 robot.arm.publish_home_hand_stamp(stamp)
@@ -160,13 +154,13 @@ def _home_arm(robot, hand_anchor, cancel_epoch, check):
     check()
     now_ns = time.monotonic_ns()
     if now_ns >= deadline:
-        raise HomeTimeout("arm HOME feedback exceeded deadline")
+        raise commands.HomeTimeout("arm HOME feedback exceeded deadline")
     if (
         not sample_is_fresh(current["timestamp_ns"], cfg.feedback_max_age_s, now_ns)
         or np.max(np.abs(current["qpos"] - home)) > HOME_POSITION_TOLERANCE_RAD
         or not cfg.within_standstill_speed(current["qvel"])
     ):
-        raise FeedbackUnavailable("arm HOME position/standstill not confirmed")
+        raise commands.FeedbackUnavailable("arm HOME position/standstill not confirmed")
 
 
 def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
@@ -174,19 +168,19 @@ def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | 
 
     def check():
         if robot.operation_cancelled(cancel_epoch, poll_operator):
-            raise OperationCancelled("HOME cancelled")
+            raise commands.OperationCancelled("HOME cancelled")
 
     try:
         robot.stop(mode="home")
     except Exception as exc:
-        raise RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
+        raise commands.RobotError(f"HOME initial stop could not be confirmed: {exc}") from exc
     fatal = False
     try:
         check()
         hand_anchor = home_hand(robot, check) if robot.hand_config.enabled else None
         _home_arm(robot, hand_anchor, cancel_epoch, check)
     except BaseException as exc:
-        fatal = not isinstance(exc, (OperationCancelled, HomePathRejected))
+        fatal = not isinstance(exc, (commands.OperationCancelled, HomePathRejected))
         if isinstance(exc, KeyboardInterrupt):
             robot.motion.request_emergency_stop()
         raise
@@ -196,5 +190,5 @@ def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | 
         except Exception as exc:
             # 仅在本次操作已有不可恢复的错误时保留原异常。
             if not fatal:
-                raise RobotError(f"HOME stop could not be confirmed: {exc}") from exc
+                raise commands.RobotError(f"HOME stop could not be confirmed: {exc}") from exc
             logger.exception("HOME stop also failed")

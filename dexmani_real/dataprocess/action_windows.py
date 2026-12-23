@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from dexmani_real.dataprocess import SUPERVISION_SOURCES
-from dexmani_real.deploy.preflight import check_policy_layout, check_processing
 from dexmani_real.perception.features import ACTION_FIELDS
+from dexmani_real.perception.policy_layout import check_policy_layout, check_processing
 from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
@@ -39,14 +39,11 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
     hw = policy.calibrated_rgb_hw
     if hw is not None and store.frame_shapes["rgb"][:2] != hw:
         raise ValueError(f"Calibrated RGB requires (height, width)={hw}, got {store.frame_shapes['rgb'][:2]}")
-    training = info.data_processing or {}
-    processing = store.attrs.get("data_processing") or {}
-    check_processing(training, {k: processing.get(k, {}) for k in info.observation_fields})
-    if processing.get(action) != training.get(action):
+    processing = store.attrs.get("data_processing")
+    check_processing(info, processing)
+    if processing.get(action) != (info.data_processing or {}).get(action):
         raise ValueError(f"Zarr {action} metadata differs from checkpoint")
-    if store.frame_shapes[action] != (info.control_action_dim,):
-        raise ValueError(f"{action} requires {info.control_action_dim} values, got {store.frame_shapes[action]}")
-    if store.attrs["supervision"] not in SUPERVISION_SOURCES:
+    if store.attrs.get("supervision") not in SUPERVISION_SOURCES:
         raise ValueError("Open-loop targets require human or policy supervision")
     segments = {i for i, name in enumerate(store.attrs["source_episodes"]) if source_id in (name, store.episode_ids[i])}
     found = False

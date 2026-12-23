@@ -5,14 +5,8 @@ import time
 import numpy as np
 
 from dexmani_real.configs.xhand import FEEDBACK_PERIOD_NS
-from dexmani_real.devices.commands import (
-    CommandExpired,
-    FeedbackUnavailable,
-    HandFeedbackGap,
-    HandOvercurrent,
-    OperationCancelled,
-)
-from dexmani_real.devices.hand.feedback import XHandFeedback
+from dexmani_real.devices import commands
+from dexmani_real.devices.hand import feedback
 from dexmani_real.devices.hand.standstill import HandStandstillTracker
 from dexmani_real.devices.hand.xhand import XHand
 from dexmani_real.geometry.robot_model import XHAND_RATED_LIMITS, validate_hand_feedback
@@ -28,10 +22,10 @@ class HandController:
 
     def __init__(self, hand: XHand):
         self.hand, self.io = hand, hand.io
-        self.cache = XHandFeedback()
+        self.sample = np.zeros(1, dtype=feedback.HAND_STATE_DTYPE)[0]
+        feedback.clear_tactile(self.sample)
         self.next_read_ns = 0
         self.standstill = HandStandstillTracker(hand.cfg)
-        self.stable_since_ns = 0
 
     def read(self, *, deadline_ns=None):
         started = time.monotonic_ns()
@@ -45,30 +39,26 @@ class HandController:
             self.next_read_ns = next_tick_ns(self.next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
         if state is None:
             self.standstill.reset()
-            self.stable_since_ns = 0
             return None
-        self.cache.consume(state)
-        recovery = self.io.recovery_after_ns
+        state.update_feedback(self.sample)
+        recovery = self.io.safety.recovery_after_ns
         if recovery and state.overcurrent:
             # 人工恢复仍需连续无告警的停稳样本，普通离合与接管只检查实测运动。
             self.standstill.reset()
-            self.stable_since_ns = 0
         elif recovery:
-            stable = self.standstill.observe(self.cache.frame[0], after_ns=recovery, observed_ns=finished)
-            self.stable_since_ns = (self.stable_since_ns or finished) if stable else 0
+            self.standstill.observe(self.sample, after_ns=recovery, observed_ns=finished)
         self._publish_feedback()
-        return self.cache.frame[0]
+        return self.sample
 
     def _publish_feedback(self):
-        row = self.cache.frame[0]
-        self.io.feedback.write(**{key: row[key] for key in self.io.feedback.field_names})
+        self.io.feedback.write(**{key: self.sample[key] for key in self.io.feedback.field_names})
 
     def hold(self, deadline_ns, check_abort, *, requested_ns=None):
         """保持只使用本进程的最新实测。过流停机或保持失败后须在稳定后重新按 B。"""
         hand, io = self.hand, self.io
         cfg = hand.cfg
-        sample = self.cache.frame[0]
-        recovery = io.recovery_after_ns
+        sample = self.sample
+        recovery = io.safety.recovery_after_ns
         stamp = int(sample["timestamp_ns"])
         after = max(hand.last_write_ns, io.last_invalid_read_ns.value)
         now = time.monotonic_ns()
@@ -81,34 +71,33 @@ class HandController:
                 fresh
                 and io.stop.is_set()
                 and requested_ns is not None
-                and 0 < recovery < self.stable_since_ns <= requested_ns
+                and 0 < recovery < self.standstill.confirmed_ns <= requested_ns
             ):
-                error = HandOvercurrent if io.overcurrent_ns.value else FeedbackUnavailable
+                error = commands.HandOvercurrent if io.safety.overcurrent_ns.value else commands.FeedbackUnavailable
                 raise error("XHand 尚未恢复稳定，检查设备后重新按 B")
             # 本次写入未确认时也要重新观察停稳。
             self.standstill.reset()
-            self.stable_since_ns = 0
         elif not fresh:
             for _ in range(1 + cfg.crc_retries):
                 check_abort()
                 if time.monotonic_ns() + 2 * cfg.submission_budget_ns >= deadline_ns:
-                    raise CommandExpired("XHand hold needs time for both read and write")
+                    raise commands.CommandExpired("XHand hold needs time for both read and write")
                 sample = self.read(deadline_ns=deadline_ns - cfg.submission_budget_ns)
-                if io.overcurrent_ns.value:
-                    raise HandOvercurrent("hand_overcurrent")
+                if io.safety.overcurrent_ns.value:
+                    raise commands.HandOvercurrent("hand_overcurrent")
                 if sample is not None or not hand.consecutive_read_crc:
                     break
             if sample is None and 0 < stamp <= io.stream_gap_ns.value:
-                raise HandFeedbackGap("fresh XHand hold feedback pending after discarded read")
+                raise commands.HandFeedbackGap("fresh XHand hold feedback pending after discarded read")
             if sample is None or int(sample["timestamp_ns"]) <= after:
-                raise FeedbackUnavailable("fresh XHand hold feedback unavailable")
+                raise commands.FeedbackUnavailable("fresh XHand hold feedback unavailable")
             stamp = int(sample["timestamp_ns"])
 
         # 保持只回到模型边界，不主动弯曲手指以进入流式指令范围。
         try:
             measured = validate_hand_feedback(sample["qpos"])
         except ValueError as exc:
-            raise FeedbackUnavailable(f"XHand 拒绝保持，{exc}") from exc
+            raise commands.FeedbackUnavailable(f"XHand 拒绝保持，{exc}") from exc
         target = np.clip(measured, *XHAND_RATED_LIMITS)
         io.hold_target[:] = target
         io.hold_feedback_ns.value = stamp
@@ -119,9 +108,9 @@ class HandController:
             deadline_ns=min(deadline_ns, stamp + cfg.hold_max_age_ns),
             check_abort=check_abort,
         )
-        if requested_ns is not None and code == 0 and io.recovery_after_ns == recovery:
+        if requested_ns is not None and code == 0 and io.safety.recovery_after_ns == recovery:
             check_abort()
-            io.overcurrent_ns.value = 0
+            io.safety.overcurrent_ns.value = 0
         return code
 
     def handle_request(self, op, deadline_ns, args):
@@ -130,43 +119,35 @@ class HandController:
         streaming = op in ("stream", "stream_hold")
 
         def cancelled():
-            return (
-                io.cancel.value
-                or io.closing.value
-                or (io.emergency is not None and io.emergency.is_set())
-                or (streaming and io.stop.is_set())
-            )
+            return io.cancel.value or io.closing.value or io.emergency.is_set() or (streaming and io.stop.is_set())
 
         def check_abort():
             if cancelled():
-                raise OperationCancelled("XHand operation cancelled")
+                raise commands.OperationCancelled("XHand operation cancelled")
 
         def lifecycle_cancelled():
             return cancelled() or time.monotonic_ns() >= deadline_ns
 
         if time.monotonic_ns() >= deadline_ns:
-            raise CommandExpired(f"XHand {op} expired before SDK entry")
+            raise commands.CommandExpired(f"XHand {op} expired before SDK entry")
         if op not in ("connect", "recover"):
-            if io.overcurrent_ns.value:
-                raise HandOvercurrent("hand_overcurrent")
-            if io.hold_failed_ns.value:
-                raise FeedbackUnavailable("XHand 保持失败，待命时需重新按 B")
+            io.safety.require_ready()
         check_abort()
         if op in HOLD_COMMANDS:
             return self.hold(deadline_ns, check_abort, **args)
         if op in POSITION_COMMANDS:
             after = io.stream_gap_ns if op == "stream" else io.last_invalid_read_ns
             if args["feedback_timestamp_ns"] <= after.value:
-                raise FeedbackUnavailable("XHand write requires feedback newer than the last discarded read")
+                raise commands.FeedbackUnavailable("XHand write requires feedback newer than the last discarded read")
             return self.hand.send_position(**args, deadline_ns=deadline_ns, check_abort=check_abort)
         if op == "connect":
             state = self.hand.connect(cancel_requested=lifecycle_cancelled)
-            self.cache.consume(state)
+            state.update_feedback(self.sample)
             self.next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
             self._publish_feedback()
             return None
         if op == "calibrate":
-            self.cache.clear_tactile()
+            feedback.clear_tactile(self.sample)
             self._publish_feedback()
             return self.hand.calibrate_tactile(cancel_requested=lifecycle_cancelled)
         raise ValueError(f"unknown XHand operation {op!r}")
@@ -181,13 +162,12 @@ class HandController:
                 except EOFError:
                     pipe.close()
                     return
-                result = error = metadata = None
+                result = error = None
                 try:
                     result = self.handle_request(op, deadline_ns, args)
                 except Exception as exc:  # noqa: BLE001 -- 保留可传输的 SDK 异常给请求方。
                     error = exc
-                if op in ("calibrate", "connect"):
-                    metadata = self.hand.tactile_reset_metadata, self.hand.tactile_calibration_metadata
+                metadata = self.hand.tactile_metadata if op in ("calibrate", "connect") else None
                 pipe.send((request_id, result, error, metadata))
                 if op == "connect" and error is not None:
                     return

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from numbers import Real
 from typing import Literal
 
-from dexmani_real.configs.validation import positive_number
+from dexmani_real.utils.validation import positive_number
 
 DEFAULT_NUM_EPISODES = 20
 DEFAULT_MAX_DURATION_S = 60.0

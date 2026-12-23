@@ -3,42 +3,19 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING
-
-import numpy as np
 
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector
-from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.perception.alignment import rgbd_in_sync
-from dexmani_real.perception.hoi import tracking_frame, transform_task_points
-
-if TYPE_CHECKING:
-    from cordvip_geometry import TrackingConfig
-
-
-@dataclass(frozen=True)
-class HOITrackingTask:
-    """固定本次评估加载的模板、网格顺序和跟踪参数，子进程直接使用预检结果。"""
-
-    directory: Path
-    template: Mapping[str, np.ndarray]
-    mesh_paths: dict[str, Path]
-    prompts: dict[str, str]
-    config: TrackingConfig
+from dexmani_real.perception.hoi import HOITrackingTask, tracking_frame, transform_task_points
 
 
 def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: int) -> None:
-    from cordvip_geometry import SceneTracker
-
     projector = DepthProjector(camera)
     period = round(1e9 / fps)
     names = task.template["object_names"].tolist()
     active_request = last_sequence = 0
     initialize = True
-    tracker = SceneTracker(task.mesh_paths, workspace=PROJECT_DIR, config=task.config)
+    tracker = task.create_tracker()
     shared.hoi_ready.value = True
     while shared.is_running.value:
         request = shared.hoi_request.latest()

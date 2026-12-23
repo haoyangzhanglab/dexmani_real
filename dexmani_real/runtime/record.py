@@ -6,19 +6,21 @@ import json
 import logging
 import threading
 import time
+from bisect import bisect_right
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from dexmani_real.perception.alignment import HISTORY_SAMPLES
-from dexmani_real.storage.episode_manager import EpisodeFiles, submission_failure_path
+from dexmani_real.storage.episode_manager import EpisodeFiles, RecordingCompletion
 from dexmani_real.storage.hdf5_writer import RawWriter
-from dexmani_real.storage.schema import CollectionSource, camera_metadata
-from dexmani_real.utils.io import write_json
+from dexmani_real.storage.schema import CollectionSource, RecordedCommand, camera_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from dexmani_real.devices.commands import HandHold
+    from dexmani_real.devices.hand.process import XHandProcess
     from dexmani_real.geometry.camera import CameraSnapshot
 
 logger = logging.getLogger(__name__)
@@ -27,20 +29,16 @@ RECORDER_START_TIMEOUT_S = 10.0
 RECORDER_STOP_TIMEOUT_S = 60.0
 
 
-class RecordingCompletion(NamedTuple):
-    raw: dict
-    errors: tuple[tuple[str, BaseException], ...]
-
-
 class EpisodeRecorder:
     def __init__(self, data_dir, *, control_hz: float):
         self.data_dir = Path(data_dir)
         self.files = EpisodeFiles()
         self.collection_source: CollectionSource | None = None
         self.streams: dict = {}
+        self._hand: XHandProcess | None = None
         self.ticks: list = []
-        self.commands: list = []
-        self.events: list = []
+        self.commands: list[RecordedCommand] = []
+        self.events: list[tuple[int, int, str]] = []
         self._done = threading.Event()
         self._end = None
         self.episode_id = uuid4().hex
@@ -54,11 +52,18 @@ class EpisodeRecorder:
         self._save: bool | None = None
         self._closed_at = 0.0
 
-    def truncate(self, reason: str) -> str:
+    @property
+    def tick_index(self) -> int:
+        """控制拍、命令和事件共用 Raw 行号。首拍前记为 -1。"""
+        return len(self.ticks) - 1
+
+    def _record_hand_hold(self, attempt: HandHold) -> None:
+        self.commands.append(RecordedCommand(self.tick_index, "hold", "hand_hold", attempt))
+
+    def truncate(self, reason: str) -> None:
         """只保留首次导致录制中止的原因。"""
         if self._truncated_reason is None:
             self._truncated_reason = reason
-        return self._truncated_reason
 
     def result(self):
         """只有完成处置才能报告最终行数和发布路径。"""
@@ -73,30 +78,29 @@ class EpisodeRecorder:
         task_label: str,
         collection_source: CollectionSource,
         camera_snapshot: CameraSnapshot | None,
-        hand_enabled: bool,
-        hand_warnings=None,
+        hand: XHandProcess | None,
         effective_parameters: Mapping[str, object],
         episode_index: int | None = None,
     ):
         try:
             self.collection_source = collection_source
-            raw_streams = dict(streams)
-            if camera_snapshot is None:
-                raw_streams.pop("camera", None)
-                raw_streams.pop("cloud", None)
-            self.streams = raw_streams.copy()
+            raw_streams = {
+                k: v for k, v in streams.items() if camera_snapshot is not None or k not in ("camera", "cloud")
+            }
+            self.streams = raw_streams
             self.warning_ns: list[int] = []
             self.cursor = {
                 k: max(1, s.latest_sequence + 1 - (1 if k in ("vr", "cloud") else HISTORY_SAMPLES))
                 for k, s in self.streams.items()
             }
-            if hand_warnings is not None:
-                self.streams["overcurrent"] = hand_warnings
-                self.cursor["overcurrent"] = hand_warnings.latest_sequence + 1
+            if hand is not None:
+                self.streams = {**raw_streams, "overcurrent": hand.io.warnings}
+                self.cursor["overcurrent"] = hand.io.warnings.latest_sequence + 1
+                effective_parameters = {**effective_parameters, **hand.tactile_metadata}
             metadata = {
                 **(camera_metadata(camera_snapshot) if camera_snapshot is not None else {}),
                 "episode_id": self.episode_id,
-                "hand_enabled": hand_enabled,
+                "hand_enabled": hand is not None,
                 "task_label": task_label,
                 "collection_source": collection_source,
                 "effective_parameters": json.dumps(effective_parameters, allow_nan=False),
@@ -118,18 +122,19 @@ class EpisodeRecorder:
             self._errors.append(("recording_start", exc))
             raise
         self.check_accepting()
+        if hand is not None:
+            self._hand = hand
+            hand.on_hold = self._record_hand_hold
 
     def _write(self, staging, metadata, raw_streams, ready: threading.Event) -> None:
         try:
             self._raw.open(staging, metadata, raw_streams)
             ready.set()
             while not self._done.wait(0.01):
-                self._drain(self._end or self._sequences())
+                self._drain()
             if self._save:
-                self._drain(self._end or self._sequences())
+                self._drain()
                 if self.warning_ns:
-                    from bisect import bisect_right
-
                     clocks = [int(t["control_ns"]) for t in self.ticks]
                     self.events.extend((t, bisect_right(clocks, t) - 1, "overcurrent") for t in self.warning_ns)
                     self.events.sort()
@@ -157,10 +162,14 @@ class EpisodeRecorder:
         return {k: s.latest_sequence for k, s in self.streams.items()}
 
     def seal(self):
+        if self._hand is not None:
+            self._hand.on_hold = None
+            self._hand = None
         # 等待操作者决定保存时，不能把下一轮准备阶段的样本写进来。
         self._end = self._sequences()
 
-    def _drain(self, limits):
+    def _drain(self):
+        limits = self._end or self._sequences()
         for name, last in limits.items():
             stream = self.streams[name]
             while (start := self.cursor[name]) <= last:
@@ -205,68 +214,32 @@ class EpisodeRecorder:
             self._receipts = dict(arm_receipts or {})
             self._save = save
         self._done.set()
-        files = self.files
         errors = self._wait_closed(service)
         if errors is None:
             return None
 
-        rows = self._raw.num_ticks
-        staging = files.staging
-        if not errors and self._save and rows and staging is not None:
-            try:
-                write_json(
-                    {
-                        "episode_id": self.episode_id,
-                        "termination_reason": reason,
-                        "termination_details": details,
-                        "error_stages": error_stages,
-                        "submission_failures": submission_failures,
-                    },
-                    staging / "episode.json",
-                )
-                files.dispose(save=True)
-            except BaseException as exc:  # noqa: BLE001 — 发布中断也要报告实际落盘位置。
-                errors.append(("recording_disposition", exc))
-
-        # 只有无法随 Raw 发布的故障才单独保存。丢弃前写入，避免段名被复用。
-        failure_path = None
-        if files.staging is not None:
-            discard = not errors
-            if submission_failures:
-                try:
-                    path = submission_failure_path(files.destination)
-                    write_json(
-                        {"collection_source": self.collection_source, "events": submission_failures},
-                        path,
-                        overwrite=False,
-                    )
-                    failure_path = str(path)
-                except Exception as exc:  # noqa: BLE001 — 报告失败也不改变丢弃决定。
-                    errors.append(("submission_failure_write", exc))
-                    logger.error("未能保存提交故障 %s", submission_failures)
-            if discard:
-                try:
-                    files.dispose(save=False)
-                except BaseException as exc:  # noqa: BLE001 — 汇总丢弃失败并保留暂存路径。
-                    errors.append(("recording_disposition", exc))
-
-        raw: dict[str, object] = {
-            "status": "published" if files.published else "failed" if errors else "not_published",
-            "path": files.published.name if files.published else None,
-            "staging_path": str(files.staging) if files.staging else None,
-            "row_count": rows,
-            "recording_truncated_reason": self._truncated_reason,
-            "submission_failure_path": failure_path,
-        }
-        self.completion = RecordingCompletion(raw, tuple(errors))
-        if files.published is not None:
-            logger.info("Raw 已保存 %s，%d 行", files.published, rows)
-        elif files.staging is not None:
-            logger.warning("Raw 未发布，暂存于 %s", files.staging)
+        self.completion = self.files.finalize(
+            save=self._save,
+            rows=self._raw.num_ticks,
+            collection_source=self.collection_source,
+            truncated_reason=self._truncated_reason,
+            errors=errors,
+            summary={
+                "episode_id": self.episode_id,
+                "termination_reason": reason,
+                "termination_details": details,
+                "error_stages": error_stages,
+                "submission_failures": submission_failures,
+            },
+        )
+        if self.files.published is not None:
+            logger.info("Raw 已保存 %s，%d 行", self.files.published, self._raw.num_ticks)
+        elif self.files.staging is not None:
+            logger.warning("Raw 未发布，暂存于 %s", self.files.staging)
         elif not errors:
             logger.info("Raw 已丢弃或无有效帧")
         if self._truncated_reason:
             logger.warning("Raw 截断 %s", self._truncated_reason)
-        if failure_path:
+        if failure_path := self.completion.raw["submission_failure_path"]:
             logger.warning("提交故障记录 %s", failure_path)
         return self.completion

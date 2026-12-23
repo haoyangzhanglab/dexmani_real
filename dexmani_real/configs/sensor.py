@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from dexmani_real.configs.validation import require_integers, require_positive
+from dexmani_real.utils.validation import require_integers, require_positive
 
 
 @dataclass(frozen=True)

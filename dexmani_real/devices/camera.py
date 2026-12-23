@@ -264,30 +264,13 @@ def run_camera(shared, config: CameraConfig, metadata):
     configure_logging()
     # 独立相机进程只做通道交换，无需唤醒 OpenCV 线程池。
     cv2.setNumThreads(1)
-    camera = RealSenseCamera(config, depth_enabled="depth" in shared.camera.field_names)
+    frames = shared.camera
+    camera = RealSenseCamera(config, depth_enabled="depth" in frames.field_names)
     with camera.stream():
         with metadata:
             metadata.send(camera.snapshot())
         while shared.is_running.value:
             frame = camera.read()
-            if frame is None:
-                continue
-            depth = (
-                {}
-                if frame.depth is None
-                else {
-                    "depth": frame.depth,
-                    "depth_timestamp_ns": frame.depth_timestamp_ns,
-                    "depth_frame_number": frame.depth_frame_number,
-                }
-            )
-            shared.camera.write(
-                timestamp_ns=frame.timestamp_ns,
-                rgb_timestamp_ns=frame.rgb_timestamp_ns,
-                rgb=frame.rgb,
-                color_frame_number=frame.color_frame_number,
-                color_drops=frame.color_drops,
-                depth_drops=frame.depth_drops,
-                queue_drops=frame.queue_drops,
-                **depth,
-            )
+            if frame is not None:
+                # 通道在启动时就已按 RGB 或 RGB-D 固定字段，无需每帧重新选择载荷。
+                frames.write(**{key: getattr(frame, key) for key in frames.field_names})

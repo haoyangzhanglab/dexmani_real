@@ -17,8 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_hand:
         runtime = replace(runtime, hand=replace(runtime.hand, enabled=False))
 
+    from dexmani_real.runtime.jog import KeyboardJog
     from dexmani_real.runtime.lifecycle import run_session_cli
-    from dexmani_real.teleop.jog import KeyboardJog
 
     return run_session_cli(KeyboardJog(runtime).run)
 

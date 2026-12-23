@@ -1,14 +1,18 @@
 """Raw 目录的占用、发布、丢弃与发现。未发布的故障记录独立占用段名。"""
 
+import logging
 import os
 import shutil
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from dexmani_real.storage.schema import RawDataError
-from dexmani_real.utils.io import publish
+from dexmani_real.utils.io import publish, write_json
+
+logger = logging.getLogger(__name__)
 
 STAGING_PREFIX = ".tmp_"
 
@@ -37,6 +41,11 @@ def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
     if not episodes:
         raise FileNotFoundError(f"no episode directories found in {root}")
     return episodes
+
+
+class RecordingCompletion(NamedTuple):
+    raw: dict
+    errors: tuple[tuple[str, BaseException], ...]
 
 
 @dataclass
@@ -74,7 +83,47 @@ class EpisodeFiles:
         assert self.staging is not None
         return self.staging.with_name(self.staging.name.removeprefix(STAGING_PREFIX))
 
-    def dispose(self, *, save: bool) -> None:
+    def finalize(self, *, save, rows, collection_source, truncated_reason, errors, summary) -> RecordingCompletion:
+        """写线程退出后决定发布或丢弃。写入失败时保留暂存路径和故障报告。"""
+        submission_failures = summary["submission_failures"]
+        if not errors and save and rows and self.staging is not None:
+            try:
+                write_json(summary, self.staging / "episode.json")
+                self._dispose(save=True)
+            except BaseException as exc:  # noqa: BLE001 — 发布中断也要报告实际落盘位置。
+                errors.append(("recording_disposition", exc))
+
+        # 只有无法随 Raw 发布的故障才单独保存。丢弃前写入，避免段名被复用。
+        failure_path = None
+        if self.staging is not None:
+            discard = not errors
+            if submission_failures:
+                try:
+                    path = submission_failure_path(self.destination)
+                    write_json(
+                        {"collection_source": collection_source, "events": submission_failures}, path, overwrite=False
+                    )
+                    failure_path = str(path)
+                except Exception as exc:  # noqa: BLE001 — 报告失败也不改变丢弃决定。
+                    errors.append(("submission_failure_write", exc))
+                    logger.error("未能保存提交故障 %s", submission_failures)
+            if discard:
+                try:
+                    self._dispose(save=False)
+                except BaseException as exc:  # noqa: BLE001 — 汇总丢弃失败并保留暂存路径。
+                    errors.append(("recording_disposition", exc))
+
+        raw: dict[str, object] = {
+            "status": "published" if self.published else "failed" if errors else "not_published",
+            "path": self.published.name if self.published else None,
+            "staging_path": str(self.staging) if self.staging else None,
+            "row_count": rows,
+            "recording_truncated_reason": truncated_reason,
+            "submission_failure_path": failure_path,
+        }
+        return RecordingCompletion(raw, tuple(errors))
+
+    def _dispose(self, *, save: bool) -> None:
         """只处置已成功关闭的录制。发布中断时按 inode 认领，不能误认同名目标。"""
         staging = self.staging
         assert staging is not None

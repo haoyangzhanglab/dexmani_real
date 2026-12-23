@@ -434,7 +434,7 @@ class IKSolver:
                 raise ValueError("non-finite IK error")
             return _Candidate(q, pose, dp, dr, error)
 
-        first = current = evaluate(step.command, step.transform)
+        first = evaluate(step.command, step.transform)
         if dt == 0 or first.error < IK.goal_tolerance:
             return self._result(first, *self.limits.T)
 
@@ -449,9 +449,7 @@ class IKSolver:
         goal_min = np.maximum(xyz_min, np.minimum(target.p, self.inner_workspace[:, 0]))
         goal_max = np.minimum(xyz_max, np.maximum(target.p, self.inner_workspace[:, 1]))
 
-        for iteration in range(2):
-            if current is not first:
-                jacobian = self._linearize(current.q)
+        def try_step(current: _Candidate, jacobian: np.ndarray, *, retry: bool = False) -> _Candidate | None:
             xyz = current.transform[:3, 3]
             limit = _StepLimit(
                 jacobian,
@@ -460,21 +458,24 @@ class IKSolver:
                 IK.workspace_step_fraction * np.minimum(goal_min - xyz, 0),
                 IK.workspace_step_fraction * np.maximum(goal_max - xyz, 0),
             )
-            retry = iteration == 1 and current is first
             delta = self._pink_step(step, current, limit, task_limit, retry=retry)
             if delta is None:
-                continue
+                return None
             for scale in (1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125):
                 q = np.clip(current.q + scale * delta, lower, upper)
                 trial = evaluate(q, self.fk.forward(q))
                 if trial.improves(current, xyz_min, xyz_max):
-                    current = trial
-                    break
-            if current.error < IK.goal_tolerance:
-                break
+                    return trial
+            return None
 
-        if current is first:
-            return IKResult(qpos=None, reason="ik_no_progress")
+        current = try_step(first, jacobian)
+        if current is None:
+            current = try_step(first, jacobian, retry=True)
+            if current is None:
+                return IKResult(qpos=None, reason="ik_no_progress")
+        elif current.error >= IK.goal_tolerance:
+            current = try_step(current, self._linearize(current.q)) or current
+
         # 反馈滞后时等比缩放七轴，避免其他关节补偿绕行。缩步后仍须通过真实 FK 验收。
         delta = current.q - first.q
         scale = _tracking_scale(delta, step.tracking_error, self.max_tracking_error)

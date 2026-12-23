@@ -7,12 +7,17 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
+from dexmani_real.paths import PROJECT_DIR
+
+if TYPE_CHECKING:
+    from cordvip_geometry import TrackingConfig
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
@@ -59,9 +64,8 @@ def task_objects(task):
     return objects
 
 
-def load_hoi_task(task: str | Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
+def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
     """网格和提示词一律按模板顺序排列，不依赖 task.json 的顺序。"""
-    task = Path(task).expanduser().resolve()
     with np.load(task / "hoi/template.npz", allow_pickle=False) as saved:
         template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
     validate_task_template(template)
@@ -73,11 +77,34 @@ def load_hoi_task(task: str | Path) -> tuple[dict[str, np.ndarray], dict[str, Pa
     return template, meshes, {name: prompts[name] for name in names}
 
 
-def tracking_settings(config, prompts: dict[str, str]) -> dict:
-    """记录实际跟踪参数和提示词，供离线标注复用和部署对照。"""
-    from cordvip_geometry.tracking import normalized_prompts
+class HOITrackingTask:
+    """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
 
-    return asdict(config) | {"prompts": normalized_prompts(prompts)}
+    def __init__(self, directory: str | Path, config: TrackingConfig | None):
+        from cordvip_geometry import TrackingConfig
+
+        self.directory = Path(directory).expanduser().resolve()
+        self.template, self.mesh_paths, self.prompts = load_hoi_task(self.directory)
+        self.config = config or TrackingConfig()
+
+    def settings(self, max_age_s: float, *, repair_gaps: bool = False) -> dict:
+        from cordvip_geometry.tracking import normalized_prompts
+
+        return {
+            "tracking_config": asdict(self.config) | {"prompts": normalized_prompts(self.prompts)},
+            "hold_max_age_s": max_age_s,
+            "repair_gaps": repair_gaps,
+        }
+
+    def check_resources(self) -> None:
+        from cordvip_geometry.tracking import check_tracking_resources
+
+        check_tracking_resources(PROJECT_DIR, self.config)
+
+    def create_tracker(self):
+        from cordvip_geometry import SceneTracker
+
+        return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
 
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:

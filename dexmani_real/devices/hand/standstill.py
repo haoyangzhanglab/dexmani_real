@@ -19,6 +19,7 @@ class HandStandstillTracker:
         self.reset()
 
     def reset(self) -> None:
+        self.confirmed_ns = 0
         self.anchor: np.ndarray | None = None
         self.samples = 0
 
@@ -47,4 +48,6 @@ class HandStandstillTracker:
                 self._ready_ns = (observed_ns if dwell_from_receipt else stamp) + HAND_STANDSTILL_DWELL_NS
                 self.samples = 0
             self.samples += 1
-        return self.samples >= HAND_STABLE_SAMPLES and stamp >= self._ready_ns
+        stable = self.samples >= HAND_STABLE_SAMPLES and stamp >= self._ready_ns
+        self.confirmed_ns = (self.confirmed_ns or observed_ns) if stable else 0
+        return stable

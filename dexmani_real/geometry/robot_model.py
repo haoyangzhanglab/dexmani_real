@@ -41,7 +41,6 @@ XHAND_FINGERTIP_LINK_NAMES: tuple[str, ...] = (
 XHAND_MODEL_DIR = ASSET_DIR / "robots" / "xhand"
 XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xhand_right.urdf"
 XARM7_XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xarm7_xhand_right.urdf"
-XARM7_XHAND_SRDF_PATH = XHAND_MODEL_DIR / "xarm7_xhand.srdf"
 
 
 # 本项目 XS1305 的有效控制边界（rad），非所有 xArm7 的通用机械范围。

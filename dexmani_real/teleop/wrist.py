@@ -1,7 +1,7 @@
 """基座系下的相对腕姿映射。只有完整提交的目标才进入下一拍的滤波历史。"""
 
 from dataclasses import dataclass
-from math import exp, expm1, pi, radians, sqrt
+from math import acos, degrees, exp, expm1, pi, radians, sqrt
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -16,6 +16,13 @@ class StartPoseRejected(ValueError):
 
 class WristTrackingLost(RuntimeError):
     """腕姿映射或关节跟踪触发保护，需制动并重新对齐。"""
+
+
+def wrist_delta(previous: dict, vr: dict) -> tuple[float, float]:
+    """接收端已归一化四元数。按最短转角比较，忽略符号翻转。"""
+    displacement = float(np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"]))
+    dot = abs(float(np.dot(vr["wrist_quat_wxyz"], previous["wrist_quat_wxyz"])))
+    return displacement, degrees(2.0 * acos(min(dot, 1.0)))
 
 
 def _position_step(error: np.ndarray, dt: float, cutoff: float, beta: float) -> np.ndarray:

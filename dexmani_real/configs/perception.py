@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_integers, require_nonnegative
+from dexmani_real.utils.validation import require_integers, require_nonnegative
 
 DEFAULT_HAND_NUM_POINTS = 1024
 HOI_NUM_POINTS = 1024

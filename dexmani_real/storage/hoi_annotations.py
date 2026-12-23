@@ -6,12 +6,12 @@ from pathlib import Path
 
 import numpy as np
 
-from dexmani_real.configs.validation import positive_number
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.perception.hoi import validate_task_template
-from dexmani_real.storage.schema import CAMERA_TIMING_DTYPE, CAMERA_TIMING_FIELDS, RawDataError, camera_metadata
+from dexmani_real.storage.schema import CAMERA_TIMING_DTYPE, RawDataError, camera_metadata
 from dexmani_real.utils.io import atomic_file
+from dexmani_real.utils.validation import positive_number
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def _tracking_summary(config: dict) -> dict:
 
 def _source_rows(config, timing, starts, poses, complete, max_age_s):
     """保持记录存的是相机序号。只允许同段、未过期的直接观测作为锚点。"""
-    sequence = timing["camera_sequence"]
+    sequence = timing["sequence"]
     rows = np.arange(len(sequence))
     held = config["short_hold"]["held_rows"]
     if not held:
@@ -56,7 +56,7 @@ def _source_rows(config, timing, starts, poses, complete, max_age_s):
         row = int(key)
         if str(row) != key or not 0 <= row < len(sequence) or type(seq) is not int:
             raise ValueError(f"invalid HOI hold mapping {key!r} -> {seq!r}")
-        anchor = int(np.searchsorted(sequence, seq))
+        anchor = seq - int(sequence[0])  # Raw 读取时已验证相机序号连续。
         start = starts[np.searchsorted(starts, row, side="right") - 1]
         if not (
             start <= anchor < row
@@ -65,7 +65,7 @@ def _source_rows(config, timing, starts, poses, complete, max_age_s):
             and seq not in repaired
             and complete[anchor]
             and complete[row]
-            and 0 <= timing["observation_ns"][row] - timing["camera_ns"][anchor] < ttl
+            and 0 <= int(timing["available_ns"][row]) - int(timing["timestamp_ns"][anchor]) < ttl
             and np.array_equal(poses[row], poses[anchor])
         ):
             raise ValueError(f"invalid HOI hold at row {row}, source camera sequence {seq}")
@@ -93,9 +93,13 @@ def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, n
 
 def _tracking_timing(rows: np.ndarray, segment_starts: np.ndarray) -> dict[str, np.ndarray]:
     """相机来源、观测时效和连续段共同决定哪些行可以保持或回补。"""
+    # 只在 hoi.h5 边界转换字段名与磁盘类型。内部直接使用 Raw 原生相机行。
+    timing = np.empty(len(rows), CAMERA_TIMING_DTYPE)
+    timing["camera_ns"] = rows["timestamp_ns"]
+    timing["camera_sequence"] = rows["sequence"]
     return {
-        "camera_timing": rows[list(CAMERA_TIMING_FIELDS)].astype(CAMERA_TIMING_DTYPE),
-        "observation_ns": rows["observation_ns"],
+        "camera_timing": timing,
+        "observation_ns": rows["available_ns"].astype(np.int64, copy=False),
         "segment_starts": segment_starts,
     }
 

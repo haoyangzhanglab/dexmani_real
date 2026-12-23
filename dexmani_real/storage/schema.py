@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 import numpy as np
 
 from dexmani_real.configs.xhand import MAX_CRC_RETRIES
+from dexmani_real.devices.commands import ARM_RECEIPT_FIELDS
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.camera import NATIVE_RGBD
 
@@ -40,17 +41,12 @@ CollectionSource = Literal["teleop", RecordingSource]
 
 # 视频使用微秒时间基，HDF5 保留原始纳秒。
 RGB_TIME_BASE = Fraction(1, 1_000_000)
-ACTION_SEMANTICS = {
-    "arm_action_semantics": "q_goal_first_servo_accepted",
-    "hand_action_semantics": "q_goal_sdk_write_acknowledged",
-}
 # 同一设备的实测和目标使用相同关节顺序，拼接顺序固定为臂、手。提交时间另存。
 JOINT_NAMES = {"arm": robot_model.XARM7_JOINT_NAMES, "hand": robot_model.XHAND_SDK_JOINT_NAMES}
 JOINT_COLUMNS = {"arm": ("arm_qpos", "action_arm_joint_target"), "hand": ("hand_qpos", "action_hand_joint_target")}
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
-CAMERA_TIMING_FIELDS = ("camera_ns", "camera_sequence")
-CAMERA_TIMING_DTYPE = np.dtype([(key, "i8") for key in CAMERA_TIMING_FIELDS])
+CAMERA_TIMING_DTYPE = np.dtype([("camera_ns", "i8"), ("camera_sequence", "i8")])
 STREAMS = ("arm", "hand", "camera", "vr", "cloud")
 TICK_DTYPE = np.dtype(
     [
@@ -85,10 +81,7 @@ COMMAND_DTYPE = np.dtype(
         ("submit_by_ns", "i8"),
         ("arm_expires_ns", "i8"),
         ("arm_published_ns", "i8"),
-        ("arm_taken_ns", "i8"),
-        ("servo_started_ns", "i8"),
-        ("servo_returned_ns", "i8"),
-        ("servo_ok", "?"),
+        *ARM_RECEIPT_FIELDS,
         ("arm_target", "f8", 7),
         ("hand_target", "f8", 12),
         ("hand_feedback_ns", "i8"),
@@ -146,11 +139,6 @@ def rgb_pts(elapsed_ns: int) -> int:
     return (elapsed_ns + 500) // 1000
 
 
-def tactile_calibration_flags(metadata: dict) -> dict[str, bool | None]:
-    """复校结果与实际偏置独立记录。回执丢失时设备明确给出 bias_applied=None。"""
-    return {key: metadata[key] for key in ("calibrated", "bias_applied")}
-
-
 def camera_metadata(camera: CameraSnapshot) -> dict[str, str | float | list[float]]:
     values: dict[str, str | float | list[float]] = {
         "camera_serial": camera.serial,
@@ -172,12 +160,12 @@ def camera_metadata(camera: CameraSnapshot) -> dict[str, str | float | list[floa
     return values
 
 
-def row_ranges(mask: np.ndarray, start: int = 0) -> list[list[int]]:
-    """将单个连续段的布尔掩码还原为 Raw 左闭右开行区间。"""
-    edges = np.flatnonzero(np.diff(mask, prepend=False, append=False))
-    return (start + edges.reshape(-1, 2)).tolist()
-
-
-def selected_ranges(segments, keep):
-    """只在原段内切分。剔除中间一行不能让前后两拍变成相邻示范。"""
-    return [span for start, end in segments for span in row_ranges(keep[start:end], start)]
+def row_ranges(mask: np.ndarray, start: int = 0, *, breaks: np.ndarray | None = None) -> list[list[int]]:
+    """还原 Raw 左闭右开区间。breaks[i] 表示第 i 行与下一行必须断开。"""
+    joined = mask[:-1] & mask[1:]
+    if breaks is not None:
+        joined &= ~breaks
+    # 段首没有前驱，段尾没有后继。
+    starts = np.flatnonzero(mask & ~np.r_[False, joined])
+    stops = np.flatnonzero(mask & ~np.r_[joined, False]) + 1
+    return (np.column_stack((starts, stops)) + start).tolist()

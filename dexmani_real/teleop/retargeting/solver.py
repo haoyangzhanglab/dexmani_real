@@ -11,7 +11,6 @@ from dexmani_real.configs.teleop import HandRetargetingConfig
 from dexmani_real.configs.xhand import HandConfig
 from dexmani_real.geometry import robot_model
 from dexmani_real.geometry.kinematics import HandFK
-from dexmani_real.geometry.robot_model import HandTargetRejected
 from dexmani_real.teleop.retargeting import landmarks as geometry
 
 TIP_RESPONSE_M = 0.0035
@@ -62,7 +61,6 @@ class HandRetargeter:
         self.opt.set_ftol_abs(1e-8)
         self.opt.set_maxeval(config.max_evaluations)
         self.opt.set_maxtime(config.max_solve_time_s)
-        self.reference: HandReference | None = None
 
     def recording_parameters(self) -> dict:
         return {
@@ -77,11 +75,8 @@ class HandRetargeter:
             "ftol_abs": self.opt.get_ftol_abs(),
         }
 
-    def clear(self) -> None:
-        self.reference = None
-
     def propose_start(
-        self, measured: np.ndarray, *, source_ns: int, period_s: float, anchor: geometry.HandShape | None = None
+        self, measured: np.ndarray, *, source_ns: int, period_s: float, anchor: geometry.HandShape | None
     ) -> tuple[np.ndarray, HandEstimate]:
         """首拍只建立起点。普通示教允许一拍内就位，接管必须能原位保持实测抓握。"""
         budget = self.max_joint_speed_rad_s * period_s if anchor is None else robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD
@@ -125,10 +120,10 @@ class HandRetargeter:
             self.opt.set_min_objective(objective)
             solution = self.opt.optimize(seed)
         except (nlopt.RoundoffLimited, nlopt.ForcedStop, RuntimeError) as exc:
-            raise HandTargetRejected(f"XHand SLSQP failed: {exc}") from exc
+            raise robot_model.HandTargetRejected(f"XHand SLSQP failed: {exc}") from exc
         status = self.opt.last_optimize_result()
         if not nlopt.SUCCESS <= status <= nlopt.XTOL_REACHED or not isfinite(self.opt.last_optimum_value()):
-            raise HandTargetRejected(f"XHand SLSQP did not converge (status {status})")
+            raise robot_model.HandTargetRejected(f"XHand SLSQP did not converge (status {status})")
         return robot_model.validate_hand_target(solution, *self.limits.T)
 
     def _filter(self, previous: HandEstimate, solution: np.ndarray, pinch: np.ndarray, dt: float) -> np.ndarray:
@@ -153,10 +148,15 @@ class HandRetargeter:
         return last + gain * (start - last) + (1 - gain / k) * (solution - start)
 
     def propose_target(
-        self, hand: geometry.HandShape, *, source_ns: int, timestamp_ns: int, period_s: float
+        self,
+        hand: geometry.HandShape,
+        *,
+        reference: HandReference | None,
+        source_ns: int,
+        timestamp_ns: int,
+        period_s: float,
     ) -> tuple[np.ndarray, HandEstimate]:
         """从已校验的人手观测求解。候选解只有在联合提交成功后才进入滤波历史。"""
-        reference = self.reference
         if reference is None:
             raise RuntimeError("hand tracking requires a committed start")
         q_prev, previous = reference.command, reference.estimate
@@ -186,12 +186,15 @@ class HandRetargeter:
         target = np.clip(q_prev + gain[JOINT_FINGER] * change, lower, upper)
         return target, HandEstimate(solution, filtered, source_ns, previous.anchor)
 
-    def commit(self, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None) -> None:
-        if self.reference is not None and timestamp_ns < self.reference.reply_ns:
+    @staticmethod
+    def next_reference(
+        previous: HandReference | None, qpos: np.ndarray, *, timestamp_ns: int, estimate: HandEstimate | None
+    ) -> HandReference:
+        if previous is not None and timestamp_ns < previous.reply_ns:
             raise ValueError("committed hand time moved backwards")
         if estimate is None:
-            # 拒解后重发只推进设备时间，不能把拒解的 VR 样本写入滤波历史。
-            if self.reference is None:
+            # 拒解后重发只推进设备时间，不把拒解的 VR 样本写入滤波历史。
+            if previous is None:
                 raise ValueError("cannot resend before a committed hand target")
-            estimate = self.reference.estimate
-        self.reference = HandReference(qpos, timestamp_ns, estimate)
+            estimate = previous.estimate
+        return HandReference(qpos, timestamp_ns, estimate)

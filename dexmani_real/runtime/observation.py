@@ -19,6 +19,13 @@ class Observation(RobotState):
     aligned: Aligned | None = None
     missing: str | None = None
 
+    def alignment_issue(self) -> str | None:
+        """点云或对齐失败优先。计算成功后仍按原始观测的截止时间复核。"""
+        if self.missing:
+            return self.missing
+        assert self.aligned is not None
+        return self.aligned.expiry_reason if time.monotonic_ns() >= self.aligned.expires_ns else None
+
 
 def read_control_state(robot, tick) -> RobotState:
     """记录求解用的实测序号。冻结观测后设备仍可发布更新。"""
@@ -59,9 +66,3 @@ def source_issue(name, packet, max_age_s, now_ns, *, clock="timestamp_ns") -> st
 
 def camera_issue(camera: dict | None, config, *, now_ns: int) -> str | None:
     return source_issue("camera_source", camera, config.max_frame_age_s, now_ns)
-
-
-def vr_issue(row: Observation, config, *, epoch: int, now_ns: int) -> str | None:
-    if row.vr is not None and row.vr["connection_epoch"] != epoch:
-        return "vr_waiting_for_current_connection"
-    return source_issue("vr", row.vr, config.vr_stale_threshold_s, now_ns, clock="recv_ts_ns")

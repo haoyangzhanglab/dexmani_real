@@ -6,14 +6,13 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.configs.deploy import ExecutionConfig
-from dexmani_real.configs.validation import positive_number
 from dexmani_real.geometry.camera import DepthProjector
-from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.perception.alignment import rgbd_in_sync
-from dexmani_real.perception.hoi import load_hoi_task, tracking_frame, tracking_settings
+from dexmani_real.perception.hoi import HOITrackingTask, tracking_frame
 from dexmani_real.storage.hdf5_reader import RawReader
 from dexmani_real.storage.hoi_annotations import write_hoi
 from dexmani_real.storage.schema import RawDataError
+from dexmani_real.utils.validation import positive_number
 
 GAP_WINDOW_NS = 1_000_000_000
 
@@ -45,17 +44,15 @@ def _repair_gap(tracker, name, gap, times, poses, valid):
 def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
     """相机来源只跟踪一次。仅为有直接观测的物体保留一秒内的缺帧，各物体共享帧引用。"""
     poses = np.full((len(times), len(prompts), 4, 4), np.nan, np.float32)
-    observed = np.ones(len(times), bool)
+    direct = np.zeros(len(times), bool)
     valid = np.zeros(poses.shape[:2], bool)
     pending: dict[str, tuple[int, list]] = {}
     repaired: dict[str, list[int]] = {}
     initialized = False
     for index, (frame, new_segment, is_fresh) in enumerate(zip(frames, starts, fresh, strict=True)):
-        if new_segment:
+        if new_segment or frame is None:
             pending.clear()
         if frame is None:
-            observed[index] = False
-            pending.clear()
             continue
         scene = tracker.track(frame) if initialized else tracker.initialize(frame, prompts)
         initialized = True
@@ -63,8 +60,6 @@ def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
             if name in scene.poses:
                 poses[index, obj] = scene.poses[name]
                 valid[index, obj] = is_fresh
-            else:
-                observed[index] = False
             if not repair_gaps:
                 continue
             if name in pending:
@@ -80,39 +75,39 @@ def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_gaps):
                         repaired.setdefault(name, []).extend(fixed)
             if valid[index, obj]:
                 pending[name] = (index, [])
-    return poses, observed, valid, repaired
+        # 后续回补会更新过去的 valid，不能让回补帧成为保持锚点。
+        direct[index] = valid[index].all()
+    return poses, direct, valid, repaired
 
 
 def annotate_episode(frames, tracker, prompts, timing, segment_starts, *, hoi_max_age_s, repair_gaps):
     """整轮连续跟踪。短时保持和离线修补只引用同一段的锚点。"""
-    sequence = timing["camera_sequence"]
+    sequence = timing["sequence"]
+    # Raw 来源时钟为 uint64，与有符号发布时间做差前统一为整数纳秒。
+    stamps = timing["timestamp_ns"].astype(np.int64, copy=False)
     max_age_ns = int(hoi_max_age_s * 1e9)
-    fresh = timing["observation_ns"] - timing["camera_ns"] < max_age_ns
-    source = np.arange(len(timing))
+    fresh = timing["available_ns"] - stamps < max_age_ns
+    indices = np.arange(len(timing))
     starts = np.zeros(len(timing), dtype=bool)
     starts[list(segment_starts)] = True
-    poses, observed, valid, repaired = _track_sources(
-        frames, tracker, prompts, timing["camera_ns"], starts, fresh, repair_gaps
-    )
+    poses, direct, valid, repaired = _track_sources(frames, tracker, prompts, stamps, starts, fresh, repair_gaps)
 
-    complete = observed & fresh
     missing = fresh & ~valid.all(axis=1)
-    # 段首无条件覆盖旧锚点。新段没有直接观测到完整场景时，complete[anchor] 为假。
-    anchor = np.maximum.accumulate(np.where(starts | complete, np.arange(len(timing)), 0))
-    age_ns = timing["observation_ns"] - timing["camera_ns"][anchor]
-    held = missing & complete[anchor] & (age_ns < max_age_ns)
-    source[held] = source[anchor[held]]
-    held_rows = dict(zip(np.flatnonzero(held).tolist(), sequence[anchor[held]].tolist(), strict=True))
-    valid = valid[source] & fresh[:, None]
+    # 段首无条件覆盖旧锚点。新段没有直接观测到完整场景时，direct[anchor] 为假。
+    anchor = np.maximum.accumulate(np.where(starts | direct, indices, 0))
+    age_ns = timing["available_ns"] - stamps[anchor]
+    held = missing & direct[anchor] & (age_ns < max_age_ns)
+    source = np.where(held, anchor, indices)
+    held_rows = dict(zip(np.flatnonzero(held).tolist(), sequence[source[held]].tolist(), strict=True))
     provenance: dict = {"short_hold": {"max_age_s": hoi_max_age_s, "held_rows": held_rows}}
     if repair_gaps:
         if held_rows and repaired:
-            retained = set(sequence[source[fresh]])
+            replaced = set(sequence[held])
             repaired = {
-                name: kept for name, seqs in repaired.items() if (kept := [seq for seq in seqs if seq in retained])
+                name: kept for name, seqs in repaired.items() if (kept := [seq for seq in seqs if seq not in replaced])
             }
         provenance["offline_backtrack"] = repaired
-    return poses[source], valid, provenance
+    return poses[source], valid[source], provenance
 
 
 def annotate_episodes(
@@ -125,20 +120,16 @@ def annotate_episodes(
     hoi_max_age_s: float = ExecutionConfig().hoi_max_age_s,
 ) -> None:
     hoi_max_age_s = positive_number("hoi_max_age_s", hoi_max_age_s)
-    from cordvip_geometry import SceneTracker, TrackingConfig
-
-    template, mesh_paths, prompts = load_hoi_task(task)
-    config = tracking_config or TrackingConfig()
-    settings = tracking_settings(config, prompts)
-    expected = {"tracking_config": settings, "hold_max_age_s": hoi_max_age_s, "repair_gaps": repair_gaps}
+    tracking = HOITrackingTask(task, tracking_config)
+    expected = tracking.settings(hoi_max_age_s, repair_gaps=repair_gaps)
     tracker = None
 
     for episode in episodes:
         with RawReader(episode) as reader:
             output = reader.path / "hoi.h5"
-            timing = reader.camera_timing
+            timing = reader.stream("camera")
             if output.exists() and not overwrite:
-                saved = reader.read_hoi(expected_template=template).tracking
+                saved = reader.read_hoi(expected_template=tracking.template).tracking
                 changes = [key for key, value in expected.items() if saved[key] != value]
                 if changes:
                     raise RawDataError(f"{output}: HOI 设置不一致 {', '.join(changes)}，确认重算后使用 --overwrite")
@@ -147,30 +138,34 @@ def annotate_episodes(
             segment_starts = reader.camera_segment_starts
             camera = reader.calibrated_camera
             projector = DepthProjector(camera)
-            synced = rgbd_in_sync(reader.stream("camera"), round(1e9 / reader.parameters["camera_config"]["fps"]))
+            synced = rgbd_in_sync(timing, round(1e9 / reader.parameter("camera_config", "fps")))
             rows = reader.iter_camera_frames(needed=synced)
             if tracker is None:
-                from cordvip_geometry.tracking import check_tracking_resources
-
-                check_tracking_resources(PROJECT_DIR, config)
-                tracker = SceneTracker(mesh_paths, workspace=PROJECT_DIR, config=config)
+                tracking.check_resources()
+                tracker = tracking.create_tracker()
             print(f"标注 {reader.path}")
             frames = (
                 tracking_frame(projector, row, source_sequence=row["sequence_id"]) if row else None for row in rows
             )
             poses, valid, provenance = annotate_episode(
-                frames, tracker, prompts, timing, segment_starts, hoi_max_age_s=hoi_max_age_s, repair_gaps=repair_gaps
+                frames,
+                tracker,
+                tracking.prompts,
+                timing,
+                segment_starts,
+                hoi_max_age_s=hoi_max_age_s,
+                repair_gaps=repair_gaps,
             )
 
         write_hoi(
             output,
-            template,
+            tracking.template,
             poses,
             camera,
             timing=timing,
             segment_starts=segment_starts,
             object_valid=valid,
-            tracking_config=settings | provenance,
+            tracking_config=expected["tracking_config"] | provenance,
             overwrite=overwrite,
         )
         print(f"{output} 已写入 {len(poses)} 帧，完整场景 {valid.all(axis=1).sum()} 帧")

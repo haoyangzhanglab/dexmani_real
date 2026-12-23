@@ -27,15 +27,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     configure_logging()
     with RawReader(args.episode) as reader:
+        runtime = load_config(args.config)
         if args.info:
-            print_episode_info(
-                reader, hoi=not args.no_hoi, runtime=load_config(args.config), point_cloud=args.point_cloud
-            )
+            print_episode_info(reader, runtime, hoi=not args.no_hoi, point_cloud=args.point_cloud)
             return 0
         os.environ.setdefault("RUST_LOG", "error")
         show_episode(
             reader,
-            load_config(args.config),
+            runtime,
             point_cloud=args.point_cloud,
             max_frames=args.max_frames,
             hoi=not args.no_hoi,

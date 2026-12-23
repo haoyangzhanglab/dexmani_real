@@ -7,7 +7,6 @@ from collections import Counter
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.dataprocess.conversion import hoi_camera_sequences
 from dexmani_real.devices.hand.feedback import tactile_validity
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
 from dexmani_real.geometry.robot_model import ARM_DOF
@@ -87,13 +86,9 @@ def log_points(path: str, points: np.ndarray | None, *, colors=None, radii=0.003
     rr.log(path, rr.Points3D(points[:, :3], colors=colors, radii=radii))
 
 
-def aligned_observations(reader, runtime, ticks, *, point_cloud=True, hoi=True):
+def aligned_observations(reader, runtime, ticks, *, point_cloud, anchors):
     """策略沿用实际输入。示教按导出规则重建，有物体跟踪时绑定其来源帧。"""
-    clouds, annotations = reader.tracking if hoi else (None, None)
-    anchors = hoi_camera_sequences(ticks, reader.camera_timing["camera_sequence"][0], annotations, clouds)
-    visual = "point_cloud" if point_cloud else "rgb"
-    if anchors is not None:
-        visual = "object_pointcloud"
+    visual = "object_pointcloud" if anchors is not None else "point_cloud" if point_cloud else "rgb"
     features = RobotFeatures(("joint_state", visual), runtime.hand_num_points)
     streams = {name: reader.stream(name) for name in features.streams}
     reference = np.zeros(len(ticks), np.int64)
@@ -185,13 +180,7 @@ def log_hand(geometry, arm, hand):
 
 
 def show_episode(
-    reader: RawReader,
-    runtime: RealConfig,
-    *,
-    point_cloud: bool,
-    max_frames: int | None = None,
-    hoi: bool = True,
-    aligned: bool = False,
+    reader: RawReader, runtime: RealConfig, *, point_cloud: bool, max_frames: int | None, hoi: bool, aligned: bool
 ) -> None:
     """低维曲线按列发送，图像和点云只保留当前帧。"""
     if max_frames is not None and max_frames <= 0:
@@ -199,21 +188,22 @@ def show_episode(
     if not reader.camera_enabled or not reader.hand_enabled:
         raise ValueError("3D viewer requires RGB-D and XHand. Use --info for reduced recordings.")
     # HOI 与整份 Raw 对齐，预览时仅截取已核对的时间表。
-    clouds, annotations = reader.tracking if hoi else (None, None)
-    timing = reader.camera_timing
+    anchors, annotations = reader.tracking if hoi else (None, None)
     ticks = reader.ticks[:max_frames]
     n = len(ticks)
     origin = int(ticks["control_ns"][0])
     if aligned:
-        joints, reference, images = aligned_observations(reader, runtime, ticks, point_cloud=point_cloud, hoi=hoi)
+        joints, reference, images = aligned_observations(
+            reader, runtime, ticks, point_cloud=point_cloud, anchors=anchors
+        )
         clocks = dict.fromkeys(joints, np.where(reference, reference, ticks["cutoff_ns"]))
         steps_by_image: dict[int, list[int]] = {}
         for i, seq in enumerate(images):
             if seq:
                 steps_by_image.setdefault(int(seq), []).append(i)
-        needed = np.isin(timing["camera_sequence"], images)
+        needed = np.isin(reader.stream("camera")["sequence"], images)
     else:
-        states = {name: reader.latest(name)[:n] for name in JOINT_NAMES}
+        states = {name: reader.latest(name, slice(n)) for name in JOINT_NAMES}
         joints = {name: rows["qpos"] for name, rows in states.items()}
         clocks = {name: rows["timestamp_ns"] for name, rows in states.items()}
         needed = None
@@ -228,7 +218,7 @@ def show_episode(
         config = runtime.pointcloud
         config.validate()
         processor = PointCloudProcessor(camera, config, reader.parameters.get("table_plane_abcd"))
-    projector = processor.projector if processor is not None else DepthProjector(camera)
+    projector = DepthProjector(camera)
     geometry = RobotFeatures(("fingertip_xyz", "hand_pointcloud"), runtime.hand_num_points)
     contact = tactile_contact(reader, runtime, ticks, reference if aligned else None)
     submitted = reader.replayable[:n]
@@ -253,8 +243,8 @@ def show_episode(
                 if not images[step]:
                     for path in ("camera/color/rgb", "depth/image", "pcd", "object_pointcloud"):
                         rr.log(path, rr.Clear(recursive=False))
-            if clouds is not None:
-                cloud = clouds[step]
+            if anchors is not None and annotations is None:
+                cloud = reader.latest("cloud", step)
                 valid = (
                     cloud["sequence_id"] >= tick["camera_floor"]
                     and tick["cutoff_ns"] - cloud["timestamp_ns"] < runtime.execution.hoi_max_age_s * 1e9
@@ -265,7 +255,7 @@ def show_episode(
         for i, frame in enumerate(frames):
             if frame is None:
                 continue
-            seq = int(timing["camera_sequence"][i])
+            seq = frame["sequence_id"]
             if aligned:
                 steps = steps_by_image[seq]
             else:
@@ -278,7 +268,7 @@ def show_episode(
             points = processor.process_projected(projection, rgb) if processor else None
             for step in steps:
                 rr.set_time_sequence("step", step)
-                rr.set_time_nanos("time", int(timing["camera_ns"][i]) - origin)
+                rr.set_time_nanos("time", frame["timestamp_ns"] - origin)
                 rr.log("camera/color/rgb", rr.Image(rgb, color_model="RGB"))
                 rr.log(
                     "depth/image", rr.DepthImage(projection.color_counts(), meter=1.0 / scale, depth_range=(0, 10000))
@@ -294,9 +284,9 @@ def show_episode(
         rr.disconnect()
 
 
-def print_episode_info(reader: RawReader, *, hoi: bool = True, runtime=None, point_cloud=True) -> None:
+def print_episode_info(reader: RawReader, runtime: RealConfig, *, hoi: bool, point_cloud: bool) -> None:
     """快速查看数据来源、可用段和标注覆盖，不解码视频。"""
-    clouds, annotations = reader.tracking if hoi else (None, None)
+    anchors, annotations = reader.tracking if hoi else (None, None)
     timing = reader.ticks
     source = reader.source_metadata()
     print(f"{reader.path}  ·  {reader.task_label}  ·  {source['collection_source']}")
@@ -305,7 +295,7 @@ def print_episode_info(reader: RawReader, *, hoi: bool = True, runtime=None, poi
     print(f"文件结束原因 {reader.termination_reason}，最终结果 {source['final_termination_reason']}")
     if source["termination_details"] or source["error_stages"]:
         print(f"停止详情 {source['termination_details']}，错误阶段 {source['error_stages']}")
-    print("原生样本", {name: len(ds) for name, ds in reader.data_file["streams"].items()})
+    print("原生样本", {name: len(ds) for name, ds in reader.datasets.items()})
 
     def percentiles(label, ns):
         if len(ns):
@@ -322,7 +312,7 @@ def print_episode_info(reader: RawReader, *, hoi: bool = True, runtime=None, poi
     )
     latest = []
     for name in ("arm", "hand", "camera"):
-        if name in reader.data_file["streams"]:
+        if name in reader.datasets:
             rows = reader.stream(name)
             stamps = rows["timestamp_ns"].astype(np.int64)
             percentiles(f"{name} 采样间隔", np.diff(stamps))
@@ -341,8 +331,8 @@ def print_episode_info(reader: RawReader, *, hoi: bool = True, runtime=None, poi
             {key: int(camera[key][-1] - camera[key][0]) for key in ("color_drops", "depth_drops", "queue_drops")},
         )
         refs, images = timing["reference_ns"], timing["image_sequence"]
-        if runtime is not None and reader.hand_enabled:
-            _, refs, images = aligned_observations(reader, runtime, timing, point_cloud=point_cloud, hoi=hoi)
+        if reader.hand_enabled:
+            _, refs, images = aligned_observations(reader, runtime, timing, point_cloud=point_cloud, anchors=anchors)
         selected = images > 0
         indices = images[selected] - camera["sequence"][0]
         rgb_ns = camera["rgb_timestamp_ns"].astype(np.int64)
@@ -368,8 +358,8 @@ def print_episode_info(reader: RawReader, *, hoi: bool = True, runtime=None, poi
     for index, (start, stop) in enumerate(reader.replay_ranges):
         owner = reader.actions["source"][start].decode()
         print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
-    if clouds is not None:
-        print(f"HOI  实时点云，引用 {len(np.unique(clouds['sequence_id']))} 个相机帧")
+    if anchors is not None and annotations is None:
+        print(f"HOI  实时点云，引用 {len(np.unique(anchors))} 个相机帧")
     elif annotations is not None:
         names = ", ".join(annotations.template["object_names"])
         print(f"HOI  {names}，完整场景 {annotations.complete.sum()}/{len(annotations.complete)}")

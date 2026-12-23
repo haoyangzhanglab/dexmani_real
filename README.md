@@ -40,6 +40,19 @@ python scripts/run_policy.py --print-config
 
 自定义配置可参考[异步执行示例](docs/policy_deployment.md#执行模式)，通过 `--config experiment.py` 加载可信的 Python 文件。采集、导出和部署时应保持相机和点云设置一致。
 
+## 离线回归
+
+安装上述控制与重定向依赖，以及 `pytest`、`ruff` 和 `mypy` 后，可在仓库根目录运行以下检查。测试只使用离线输入，不会连接设备。`pytest` 默认收集本仓 `tests/` 下的用例。
+
+```bash
+python -m pytest -q
+ruff check dexmani_real scripts tests
+ruff format --check dexmani_real scripts tests
+MYPYPATH="$PWD/../dexmani_policy" python -m mypy --follow-imports=silent dexmani_real scripts tests
+```
+
+类型检查还依赖相邻 Policy 源码、设备 SDK 和第三方库的类型声明。离线回归不验证真机运动、通信延迟或完整策略推理。
+
 ## 标定与真机准备
 
 **本项目没有软件碰撞检测。** 末端工作空间约束无法排除臂手自碰或与桌面、物体碰撞。操作前检查运动范围、回位路径和物理急停。**Esc** 只能请求软件急停，已发出的指令仍可能施力。

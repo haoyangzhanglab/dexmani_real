@@ -12,7 +12,7 @@ from dexmani_real.deploy.inputs import PolicyInputs
 from dexmani_real.deploy.model_interface import PolicyWorker
 from dexmani_real.deploy.preflight import VisionSetup, prepare_vision, resolve_deployment_config
 from dexmani_real.deploy.results import SessionResult, session_directory
-from dexmani_real.deploy.rollout import HUMAN_PHASES, PolicyRollout
+from dexmani_real.deploy.rollout import PolicyRollout
 from dexmani_real.deploy.vision import run_hoi_worker
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
@@ -115,10 +115,8 @@ class PolicySession(ExperimentSession):
             return
         if action := terminal_action(signals):
             episode.stop("operator input", reason=action[0])
-        elif "space" in signals and episode.phase in HUMAN_PHASES:
-            episode.clutch()
-        elif "v" in signals:
-            episode.toggle_intervention()
+        else:
+            episode.handle_intervention(signals)
 
     def check_policy(self) -> None:
         """离线检查与真机共用预检，跳过键盘监听、设备连接和输出目录创建。"""
@@ -250,7 +248,7 @@ class PolicySession(ExperimentSession):
                 "rgb": self.inputs.stream_camera,
                 "depth": self.inputs.depth_enabled,
                 "tactile_channels": list(self.tactile_channels),
-                "paired_visual_source": self.inputs.cloud_field,
+                "paired_visual_source": self.inputs.features.cloud_field,
             },
             "seed": self.model_options["seed"],
             "device": self.model_options["device"],
@@ -282,7 +280,7 @@ class PolicySession(ExperimentSession):
         episode = self.episode
 
         try:
-            devices_closed = self.close_session(errors, defer_recording=True)
+            devices_closed = self.close_devices(errors)
         finally:
             if self.inputs is not None:
                 with motion.cleanup_stage(errors, "scene_close"):

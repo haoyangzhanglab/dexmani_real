@@ -18,7 +18,7 @@ from dexmani_real.teleop.wrist import StartPoseRejected, WristMapping, WristTrac
 
 if TYPE_CHECKING:
     from dexmani_real.teleop.retargeting.landmarks import HandShape
-    from dexmani_real.teleop.retargeting.solver import HandEstimate
+    from dexmani_real.teleop.retargeting.solver import HandEstimate, HandReference
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,8 +91,7 @@ class VRTeleoperator:
     def clear(self):
         self.wrist: WristMapping | None = None
         self.ik_reference: IKReference | None = None
-        if self.hand_retargeter is not None:
-            self.hand_retargeter.clear()
+        self.hand_reference: HandReference | None = None
 
     def get_action(self, row, shape: HandShape | None, *, reanchor: bool) -> TeleopAction:
         control_ns = time.monotonic_ns()
@@ -100,51 +99,58 @@ class VRTeleoperator:
             self.ik_reference, row.arm["qpos"][0], control_ns=control_ns, period_s=self.period_s
         )
         # 实测起点按名义工作区准入。跟随时与点动共用内缩的指令范围。
-        workspace = self.solver.workspace if self.wrist is None else self.solver.inner_workspace
+        starting = self.wrist is None
+        workspace = self.solver.workspace if starting else self.solver.inner_workspace
         wrist = map_wrist(self.wrist, row.vr, step.eef_pose, self.rotation, workspace, self.config)
+        retargeter = self.hand_retargeter
         hand = estimate = None
-        anchor_mode: Literal["absolute", "relative"] | None = None
-        if self.hand_retargeter is not None:
-            assert shape is not None
-            source_ns = row.vr["landmarks_recv_ts_ns"]
-            if self.wrist is None:
-                anchor_mode = "relative" if reanchor else "absolute"
+        if starting:
+            # 锚定首帧直接保持实测臂姿，恢复时用当前手形建立相对零点。
+            mode: Literal["absolute", "relative"] | None = None
+            if retargeter is not None:
+                assert shape is not None
+                mode = "relative" if reanchor else "absolute"
                 try:
-                    hand, estimate = self.hand_retargeter.propose_start(
+                    hand, estimate = retargeter.propose_start(
                         row.hand["qpos"][0],
-                        source_ns=source_ns,
+                        source_ns=row.vr["landmarks_recv_ts_ns"],
                         period_s=self.period_s,
                         anchor=shape if reanchor else None,
                     )
                 except ValueError as exc:
                     raise StartPoseRejected(f"手部起点不可用，{exc}") from exc
-            else:
-                try:
-                    hand, estimate = self.hand_retargeter.propose_target(
-                        shape, source_ns=source_ns, timestamp_ns=control_ns, period_s=self.period_s
-                    )
-                except HandTargetRejected as exc:
-                    return TeleopAction(None, str(exc), wrist, step)
+            return TeleopAction(RobotCommand(step.command, hand), None, wrist, step, estimate, mode)
 
-        # 锚定首帧已经检查关节反馈和末端起点，直接保持实测臂姿。
-        arm = step.command
-        if self.wrist is not None:
-            result = self.solver.solve(wrist.filtered, step)
-            if result.reason == "ik_tracking_limit":
-                raise WristTrackingLost("ik_tracking_limit，实测关节滞后，暂停跟随")
-            if result.qpos is None:
-                return TeleopAction(None, result.reason, wrist, step)
-            arm = result.qpos
-        return TeleopAction(RobotCommand(arm, hand), None, wrist, step, estimate, anchor_mode)
+        if retargeter is not None:
+            assert shape is not None
+            try:
+                hand, estimate = retargeter.propose_target(
+                    shape,
+                    reference=self.hand_reference,
+                    source_ns=row.vr["landmarks_recv_ts_ns"],
+                    timestamp_ns=control_ns,
+                    period_s=self.period_s,
+                )
+            except HandTargetRejected as exc:
+                return TeleopAction(None, str(exc), wrist, step)
+        result = self.solver.solve(wrist.filtered, step)
+        if result.reason == "ik_tracking_limit":
+            raise WristTrackingLost("ik_tracking_limit，实测关节滞后，暂停跟随")
+        if result.qpos is None:
+            return TeleopAction(None, result.reason, wrist, step)
+        return TeleopAction(RobotCommand(result.qpos, hand), None, wrist, step, estimate)
 
     def commit(self, submission: CommandSubmission, target: TeleopAction):
-        reference = target.ik_step.commit(submission)
+        """两路时间均通过校验后才更新参考。重发保留旧腕姿和手形估计。"""
+        arm = target.ik_step.commit(submission)
+        hand = None
         if self.hand_retargeter is not None:
-            self.hand_retargeter.commit(
+            hand = self.hand_retargeter.next_reference(
+                self.hand_reference,
                 cast(np.ndarray, submission.command.hand_qpos),
                 timestamp_ns=submission.action_timing[1],
                 estimate=target.hand_estimate,
             )
-        self.ik_reference = reference
+        self.ik_reference, self.hand_reference = arm, hand
         if target.command is not None:
             self.wrist = target.wrist

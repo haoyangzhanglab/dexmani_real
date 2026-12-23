@@ -1,12 +1,14 @@
 """导出和部署共用的策略特征；FK 实例归调用方独占。"""
 
+from __future__ import annotations
+
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dexmani_real.configs.perception import HOI_NUM_POINTS
-from dexmani_real.configs.real import RealConfig
 from dexmani_real.configs.xhand import FEEDBACK_HZ
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
@@ -16,19 +18,41 @@ from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 from dexmani_real.paths import ASSET_DIR
 from dexmani_real.perception.pointcloud import PointCloudProcessor, scene_metadata
-from dexmani_real.storage.schema import ACTION_SEMANTICS
+
+if TYPE_CHECKING:
+    from dexmani_real.configs.real import RealConfig
 
 HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
 HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud")
+CAMERA_CLOCKS = {
+    "rgb": "rgb_timestamp_ns",
+    "depth": "depth_timestamp_ns",
+    "point_cloud": "timestamp_ns",
+    "object_pointcloud": "timestamp_ns",
+}
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
+ALIGNMENT_RULES = {
+    "reference": "min_latest_visible",
+    "joint_interpolation": "linear_bracket_2_periods",
+    "tactile_sampling": "last_valid_per_finger",
+}
+ACTION_SEMANTICS = {
+    "arm_action_semantics": "q_goal_first_servo_accepted",
+    "hand_action_semantics": "q_goal_sdk_write_acknowledged",
+}
 ACTION_FIELDS = ("action", "action_ee")
-# 需要解码 RGB 或读取深度的字段。物体点云由 HOI 位姿和模板重建。
-RGBD_FIELDS = {"rgb", "depth", "point_cloud"}
 # 导出按此顺序写入。在线模型沿用检查点中的顺序，不直接接收深度或动作。
 VISUAL_FIELDS = ("rgb", "depth", "camera_intrinsic", "camera_extrinsic", "point_cloud", "object_pointcloud")
 FEATURE_FIELDS = ("joint_state", *ACTION_FIELDS, "eef_pose", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
 OBSERVATION_FIELDS = set(FEATURE_FIELDS) - {"depth", *ACTION_FIELDS}
+
+
+def required_joints(fields: Collection[str]) -> tuple[str, ...]:
+    """实测关节按臂、手排序。动作由已提交目标生成，不依赖实测值。"""
+    if "joint_state" in fields or any(name in fields for name in HAND_FK_FIELDS):
+        return JOINT_INPUTS
+    return ("arm_qpos",) if "eef_pose" in fields else ()
 
 
 def action_metadata(name):
@@ -61,30 +85,31 @@ class RobotFeatures:
     """为一组固定特征持有独立的 FK 缓冲和手部模板。"""
 
     def __init__(self, fields: Collection[str], hand_num_points: int):
-        if {"object_pointcloud", "point_cloud"}.issubset(fields):
+        self.hoi = "object_pointcloud" in fields
+        self.scene = "point_cloud" in fields
+        if self.hoi and self.scene:
             raise ValueError("场景点云和物体点云使用不同的配图时间，请分别导出")
         self.fields = fields
-        self.image_source = "hoi_camera_sequence" if "object_pointcloud" in fields else "camera_sequence"
+        self.rgb = "rgb" in fields
+        self.depth = "depth" in fields
+        self.cloud_field = "object_pointcloud" if self.hoi else "point_cloud" if self.scene else None
+        self.need_rgb = self.rgb or self.scene
         self.has_actions = any(name in fields for name in ACTION_FIELDS)
         self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in fields}
-        self.needs_hand_fk = any(name in fields for name in HAND_FK_FIELDS)
-        self.fk_inputs: tuple[str, ...] = ("arm_qpos",) if "eef_pose" in fields else ()
-        if self.needs_hand_fk:
-            self.fk_inputs = JOINT_INPUTS
-        self.joint_inputs = JOINT_INPUTS if "joint_state" in fields else self.fk_inputs
+        self.joint_inputs = required_joints(fields)
+        self.fk_inputs = required_joints(set(fields) - {"joint_state"})
         self.streams = {key.removesuffix("_qpos") for key in self.joint_inputs}
         if self.tactile_fields:
             self.streams.add("hand")
-        if not RGBD_FIELDS.isdisjoint(fields) or "object_pointcloud" in fields:
+        # 同时依赖两路图像时按较早的通道时钟配对，常量内外参不引入相机流。
+        clocks = {CAMERA_CLOCKS[name] for name in fields if name in CAMERA_CLOCKS}
+        self.camera_clock = "timestamp_ns" if len(clocks) > 1 else next(iter(clocks), None)
+        if self.camera_clock:
             self.streams.add("camera")
-        if "point_cloud" in fields or "object_pointcloud" in fields or ("rgb" in fields and "depth" in fields):
-            self.camera_clock = "timestamp_ns"
-        else:
-            self.camera_clock = "depth_timestamp_ns" if "depth" in fields else "rgb_timestamp_ns"
         # action_ee 用已提交目标单独做 FK，不要求测量关节列。
         if self.fk_inputs or "action_ee" in fields:
             self.arm_fk = ArmFK()
-        if self.needs_hand_fk:
+        if "hand_qpos" in self.fk_inputs:
             self.hand_fk = HandFK()
             tips = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in fields else ()
             self.tip_count = len(tips)
@@ -95,22 +120,20 @@ class RobotFeatures:
 
     def configure_camera(self, camera, pointcloud, table_plane):
         """固定本次采集的相机参数，场景云和深度共享投影。"""
-        self.processor = PointCloudProcessor(camera, pointcloud, table_plane) if "point_cloud" in self.fields else None
-        self.projector = self.processor.projector if self.processor else None
-        if self.projector is None and "depth" in self.fields:
-            self.projector = DepthProjector(camera)
+        self.processor = PointCloudProcessor(camera, pointcloud, table_plane) if self.scene else None
+        self.projector = DepthProjector(camera) if self.scene or self.depth else None
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
     def image(self, frame):
         """同一帧只校正和投影一次。场景为空时丢弃整组视觉特征。"""
         image = {}
-        if "rgb" in self.fields or self.processor:
+        if self.need_rgb:
             rgb = pinhole_rgb(frame["rgb"], self.maps)
-            if "rgb" in self.fields:
+            if self.rgb:
                 image["rgb"] = rgb
         if self.projector:
             projection = self.projector.project(frame["depth"])
-            if "depth" in self.fields:
+            if self.depth:
                 image["depth"] = projection.color_counts()
             if self.processor:
                 points = self.processor.process_projected(projection, rgb)
@@ -122,28 +145,23 @@ class RobotFeatures:
     def processing_metadata(self, runtime: RealConfig, table_plane, *, rgb_shape=None) -> dict[str, dict]:
         """训练只保留所选字段的处理参数。"""
         metadata: dict[str, dict] = {}
-        if rgb_shape is not None:
-            metadata["rgb"] = {
-                "size": list(rgb_shape),
-                "geometry": "pinhole",
-                "source": self.image_source,
+        if rgb_shape is not None or self.depth:
+            image = {
+                "source": "hoi_camera_sequence" if self.hoi else "camera_sequence",
                 "max_age_s": float(runtime.camera.max_frame_age_s),
             }
-        if "depth" in self.fields:
-            metadata["depth"] = {
-                "source": self.image_source,
-                "max_age_s": float(runtime.camera.max_frame_age_s),
-                "geometry": "color_pinhole_z",
-                "depth_geometry": NATIVE_RGBD,
-            }
+            if rgb_shape is not None:
+                metadata["rgb"] = {"size": list(rgb_shape), "geometry": "pinhole", **image}
+            if self.depth:
+                metadata["depth"] = {**image, "geometry": "color_pinhole_z", "depth_geometry": NATIVE_RGBD}
         for name in self.tactile_fields:
             metadata[name] = {"max_age_s": runtime.hand.tactile_max_age_s, "scale_divisor": TACTILE_SCALE_DIVISOR}
-        if "point_cloud" in self.fields:
+        if self.scene:
             metadata["point_cloud"] = scene_metadata(runtime.pointcloud, table_plane)
             metadata["point_cloud"]["max_age_s"] = float(runtime.camera.max_frame_age_s)
         if "hand_pointcloud" in self.fields:
             metadata["hand_pointcloud"] = {"num_points": len(self.points)}
-        if "object_pointcloud" in self.fields:
+        if self.hoi:
             metadata["object_pointcloud"] = {
                 "depth_geometry": NATIVE_RGBD,
                 "num_points": HOI_NUM_POINTS,
@@ -151,11 +169,9 @@ class RobotFeatures:
             }
 
         alignment: dict = {
-            "reference": "min_latest_visible",
+            **ALIGNMENT_RULES,
             "joints": list(self.joint_inputs),
-            "joint_interpolation": "linear_bracket_2_periods",
             "tactile": list(self.tactile_fields.values()),
-            "tactile_sampling": "last_valid_per_finger",
         }
         if "arm" in self.streams:
             alignment["arm_hz"] = runtime.arm.feedback_hz
@@ -167,7 +183,7 @@ class RobotFeatures:
             alignment.update(
                 camera_clock=self.camera_clock,
                 camera_hz=runtime.camera.fps,
-                image="tracked_source" if "object_pointcloud" in self.fields else "nearest",
+                image="tracked_source" if self.hoi else "nearest",
                 max_offset_periods=1,
             )
         for name in self.fields:
@@ -197,7 +213,7 @@ class RobotFeatures:
             poses = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in self.fields:
                 result["eef_pose"] = encode_eef_pose(poses).astype(np.float32)
-            if self.needs_hand_fk:
+            if "hand_qpos" in self.fk_inputs:
                 result.update(self.hand_geometry(poses, joints["hand_qpos"]))
         return result
 

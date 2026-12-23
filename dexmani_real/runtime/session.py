@@ -8,7 +8,6 @@ from dataclasses import asdict
 from typing import Any
 
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.configs.validation import config_values
 from dexmani_real.control.homing import HomePathRejected, home_robot
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import FeedbackUnavailable, HandOvercurrent, HomeTimeout, OperationCancelled
@@ -18,6 +17,7 @@ from dexmani_real.runtime.episode import EndReason, Episode
 from dexmani_real.runtime.lifecycle import BackgroundShutdownTimeout, close_runtime
 from dexmani_real.runtime.streams import SensorWorkers
 from dexmani_real.ui.keyboard import Keyboard
+from dexmani_real.utils.io import config_values
 from dexmani_real.utils.log import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -93,7 +93,7 @@ class ExperimentSession(ABC):
         self.runtime = runtime
         self.motion = motion = MotionAuthority()
         # 采集、策略推理及人工接管只提示过流。独立回放、点动和设备检查沿用停机保护。
-        motion.hand_overcurrent_warn_only.value = True
+        motion.hand_safety.warn_only.value = True
         self.startup_epoch = motion.cancel_epoch
         bindings = {
             "s": motion.request_stop,
@@ -219,7 +219,7 @@ class ExperimentSession(ABC):
             key = next((key for key in keys if key in {"b", "h", "t"}), None)
             if key is None or (epoch := self.keyboard.accept_operation()) is None:
                 continue
-            if self.motion.hand_recovery_pending:
+            if self.motion.hand_safety.fault:
                 if key != "b":
                     logger.warning("XHand 待恢复，禁止回位和校准。请确认物体有支撑且设备保护解除后按 B。")
                     continue
@@ -236,24 +236,20 @@ class ExperimentSession(ABC):
             if key == "b":
                 return epoch
             # 回位和触觉校准都是独立操作，期间仍须立即响应过流。
-            self.motion.hand_overcurrent_warn_only.value = False
+            self.motion.hand_safety.warn_only.value = False
             try:
                 if key == "t":
                     calibrate_tactile(self.robot, epoch, poll_operator)
                 else:
                     operator_home(self.robot, epoch, poll_operator=poll_operator, audio=audio)
             finally:
-                self.motion.hand_overcurrent_warn_only.value = True
+                self.motion.hand_safety.warn_only.value = True
         return None
 
-    def close_session(self, errors: list[tuple[str, BaseException]], *, defer_recording=False) -> bool:
-        """先关设备，再等待最后一段写盘。返回设备是否全部关闭。"""
-        try:
-            device_errors = close_runtime(self.motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
-            errors.extend(device_errors)
-        finally:
-            if self.episode is not None and not defer_recording:
-                self.episode.close_recording(errors)
+    def close_devices(self, errors: list[tuple[str, BaseException]]) -> bool:
+        """返回设备是否全部关闭。各流程再按自己的依赖顺序回收后台任务。"""
+        device_errors = close_runtime(self.motion, self.robot, sensors=self.sensors, keyboard=self.keyboard)
+        errors.extend(device_errors)
         return not device_errors
 
     def split_errors(self, errors):

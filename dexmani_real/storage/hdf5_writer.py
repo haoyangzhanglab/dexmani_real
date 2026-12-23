@@ -10,6 +10,7 @@ import numpy as np
 
 from dexmani_real.devices.commands import CommandSubmission
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
+from dexmani_real.perception.features import ACTION_SEMANTICS
 from dexmani_real.storage import schema
 
 
@@ -66,7 +67,7 @@ class RawWriter:
             metadata,
             termination_reason="recording_incomplete",
             control_hz=self.control_hz,
-            **schema.ACTION_SEMANTICS,
+            **ACTION_SEMANTICS,
             joint_units="rad",
             **{f"{device}_joint_names": json.dumps(names) for device, names in schema.JOINT_NAMES.items()},
             hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,

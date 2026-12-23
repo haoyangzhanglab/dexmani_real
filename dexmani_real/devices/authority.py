@@ -4,8 +4,34 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
-from dexmani_real.devices.commands import FeedbackUnavailable, HandOvercurrent
+from dexmani_real.devices import commands
 from dexmani_real.utils.ipc import SPAWN
+
+
+class HandSafety:
+    """父进程和 XHand 进程共享同一份告警策略和故障时间。"""
+
+    def __init__(self):
+        self.warn_only = SPAWN.RawValue("b", False)
+        self.overcurrent_ns = SPAWN.RawValue("q", 0)  # 仅手部进程写入。
+        self.hold_failed_ns = SPAWN.RawValue("q", 0)  # 父进程核实保持回执。
+
+    @property
+    def recovery_after_ns(self) -> int:
+        return max(self.overcurrent_ns.value, self.hold_failed_ns.value)
+
+    @property
+    def fault(self) -> str | None:
+        if self.overcurrent_ns.value:
+            return "hand_overcurrent"
+        return "hand_hold_failed" if self.hold_failed_ns.value else None
+
+    def require_ready(self) -> None:
+        reason = self.fault
+        if reason == "hand_overcurrent":
+            raise commands.HandOvercurrent(reason)
+        if reason:
+            raise commands.FeedbackUnavailable("XHand 保持失败，待命时需重新按 B")
 
 
 class MotionAuthority:
@@ -17,22 +43,7 @@ class MotionAuthority:
         self.cancel_epoch = 1
         self.stop_signal = SPAWN.Event()
         self.emergency_signal = SPAWN.Event()
-        # 父进程按当前操作选择告警处置。切换操作不能解除已经锁存的停止。
-        self.hand_overcurrent_warn_only = SPAWN.RawValue("b", False)
-        # 仅手部进程写入，记录需要人工恢复的过流停止。
-        self.hand_overcurrent_ns = SPAWN.RawValue("q", 0)
-        # 父进程核实保持回执，手部进程从失败后重新累计停稳时间。
-        self.hand_hold_failed_ns = SPAWN.RawValue("q", 0)
-
-    @property
-    def hand_recovery_pending(self) -> bool:
-        return bool(self.hand_overcurrent_ns.value or self.hand_hold_failed_ns.value)
-
-    def require_hand_ready(self) -> None:
-        if self.hand_overcurrent_ns.value:
-            raise HandOvercurrent("hand_overcurrent")
-        if self.hand_hold_failed_ns.value:
-            raise FeedbackUnavailable("XHand 保持失败，待命时需重新按 B")
+        self.hand_safety = HandSafety()
 
     @property
     def estop_request(self) -> bool:

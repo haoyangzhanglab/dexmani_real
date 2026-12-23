@@ -58,8 +58,8 @@ def decode_action(
         arm = result.qpos
 
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
-    last = robot.targets.last
-    if last is not None and last.command.hand_qpos is not None:
+    last = robot.targets.last_joint_submission
+    if last is not None:
         return correct_model_step(
             arm, hand, robot, last.command.arm_qpos, last.command.hand_qpos, joint=solver is None
         ), step

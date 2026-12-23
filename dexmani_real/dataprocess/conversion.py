@@ -1,14 +1,14 @@
 """从 Raw 读取所选模态，按批次构造训练特征。这里不写入训练集。"""
 
 from collections import Counter
-from itertools import islice
+from typing import NamedTuple
 
 import numpy as np
 
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
-from dexmani_real.geometry.camera import camera_features
+from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.perception.alignment import Unavailable, align
-from dexmani_real.perception.features import RGBD_FIELDS, RobotFeatures
+from dexmani_real.perception.features import RobotFeatures
 from dexmani_real.perception.hoi import transform_task_points
 from dexmani_real.storage import schema
 from dexmani_real.storage.schema import RawDataError
@@ -17,39 +17,36 @@ PROCESSING_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FRAMES = 128
 
 
-def hoi_camera_sequences(ticks, first, annotations, clouds):
-    """实时跟踪和离线标注都使用原始锚点。0 表示本拍没有完整场景。"""
-    if clouds is not None:
-        return clouds["sequence_id"][: len(ticks)]
-    if annotations is None:
-        return None
-    latest = ticks["camera_sequence"] - first
-    return np.where(annotations.complete[latest], first + annotations.source_rows[latest], 0)
+class AlignedRows(NamedTuple):
+    """按 Raw 行号索引的对齐结果。候选行固定，转换时只补记空点云的拒绝原因。"""
+
+    camera: CameraSnapshot | None
+    columns: dict[str, np.ndarray]
+    image_rows: np.ndarray
+    candidates: np.ndarray
+    reasons: np.ndarray
 
 
-def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, strict):
+def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, strict) -> AlignedRows:
     """逐拍冻结与在线相同的可见序号，只展开实际使用的特征。"""
     fields = features.fields
     ticks = reader.ticks
     streams = {name: reader.stream(name, tactile=features.tactile_fields.values()) for name in features.streams}
-    if "arm" in streams and reader.parameters["arm"]["feedback_hz"] != runtime.arm.feedback_hz:
+    if "arm" in streams and reader.parameter("arm", "feedback_hz") != runtime.arm.feedback_hz:
         raise RawDataError("arm feedback_hz differs from recording")
-    if "camera" in streams and reader.parameters["camera_config"]["fps"] != runtime.camera.fps:
+    if "camera" in streams and reader.parameter("camera_config", "fps") != runtime.camera.fps:
         raise RawDataError("camera fps differs from recording")
     columns = {}
     image_rows = np.full(len(ticks), -1, dtype=np.int64)
     if features.has_actions:
         columns["targets"] = reader.targets
-    clouds = reader.latest("cloud") if "object_pointcloud" in fields and hoi is None else None
-    if clouds is not None:
-        columns["object_pointcloud"] = clouds["object_pointcloud"]
     if features.tactile_fields and (
         reader.meta.get("hand_tactile_scale_divisor") != TACTILE_SCALE_DIVISOR
         or reader.meta.get("hand_tactile_finger_order") != schema.TACTILE_FINGER_ORDER
     ):
         raise RawDataError("unexpected tactile scale or finger order")
     first = int(streams["camera"]["sequence"][0]) if "camera" in streams else 0
-    anchors = hoi_camera_sequences(ticks, first, hoi, clouds)
+    anchors = reader.hoi_camera_sequences(hoi) if features.hoi else None
     for i in np.flatnonzero(reasons == ""):
         tick = ticks[i]
         anchor = int(anchors[i]) if anchors is not None else None
@@ -66,22 +63,21 @@ def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, stric
             if key not in columns:
                 columns[key] = np.empty((len(ticks), *value.shape), value.dtype)
             columns[key][i] = value
-    if not (reasons == "").any():
+    candidates = np.flatnonzero(reasons == "")
+    if not len(candidates):
         raise RawDataError(f"no ticks with complete selected observations {dict(Counter(reasons.tolist()))}")
 
     intrinsic = reader.camera_matrix if "camera_intrinsic" in fields else None
     transform = reader.camera_extrinsic if "camera_extrinsic" in fields else None
     camera = None
-    if not RGBD_FIELDS.isdisjoint(fields):
-        if "point_cloud" in fields or "object_pointcloud" in fields:
+    if features.need_rgb or features.depth:
+        if features.cloud_field:
             camera = reader.calibrated_camera
         else:
-            camera = reader.read_camera(include_depth="depth" in fields, include_extrinsics=False)
-        with schema.raw_input():
-            _ = camera.color.has_distortion
+            camera = reader.read_camera(include_depth=features.depth, include_extrinsics=False)
     for name, vector in camera_features(intrinsic=intrinsic, base_from_color=transform).items():
         columns[name] = np.broadcast_to(vector, (len(ticks), vector.size))
-    return camera, columns, image_rows
+    return AlignedRows(camera, columns, image_rows, candidates, reasons)
 
 
 def check_finite(name, values, rows, *, error=RawDataError):
@@ -110,81 +106,79 @@ def _training_fields(block, features, rows):
     return output
 
 
-def _camera_rows(reader, keep, features, image_rows, *, strict):
-    """按视频顺序只转换一次。回补后可能再次用到旧锚点，最后一次引用时释放。"""
-    need_rgb = "rgb" in features.fields or features.processor is not None
-    timing = reader.camera_timing
-    last_use = np.full(len(timing), -1, dtype=np.intp)
-    np.maximum.at(last_use, image_rows[keep], np.flatnonzero(keep))
+def _camera_rows(reader, features, image_rows, *, strict):
+    """按视频顺序解码，按入选拍的引用顺序返回。回补可跨批复用旧锚点。"""
+    last_use = np.full(len(reader.stream("camera")), -1, dtype=np.intp)
+    np.maximum.at(last_use, image_rows, np.arange(len(image_rows)))
     needed = last_use >= 0
-    if need_rgb:
+    if features.need_rgb:
         frames = reader.iter_camera_frames(include_depth=features.projector is not None, needed=needed)
     else:
-        depth = reader.data_file["streams/depth"]
+        depth = reader.depth_frames
         frames = ({"depth": depth[i]} if read else None for i, read in enumerate(needed))
 
     pending: dict[int, dict | None] = {}
-    tick = 0
+    pos = 0
     for i, frame in enumerate(frames):
-        if frame is not None:
-            image = features.image(frame)
-            if image is None and strict:
-                raise RawDataError(f"point_cloud unavailable at camera frame {i}")
-            pending[i] = image
-        while tick < len(keep) and (not keep[tick] or image_rows[tick] <= i):
-            src = image_rows[tick]
-            if not keep[tick]:
-                yield None
-            else:
-                yield pending.pop(src) if tick == last_use[src] else pending[src]
-            tick += 1
+        if frame is None:
+            continue
+        image = features.image(frame)
+        if image is None and strict:
+            raise RawDataError(f"point_cloud unavailable at camera frame {i}")
+        pending[i] = image
+        while pos < len(image_rows) and image_rows[pos] <= i:
+            src = image_rows[pos]
+            yield pending.pop(src) if pos == last_use[src] else pending[src]
+            pos += 1
 
 
-def feature_batches(reader, sources, camera, features, pointcloud, table_plane, *, keep, hoi, image_rows, strict=False):
-    """逐块返回实际写入的 Raw 行号与特征。相机缓冲在下一次迭代前有效。"""
-    fields = features.fields
-    if camera is not None:
-        features.configure_camera(camera, pointcloud, table_plane)
+def feature_batches(reader, inputs: AlignedRows, features, pointcloud, table_plane, *, hoi, strict=False):
+    """按候选行分批，回填空点云的拒绝原因。相机缓冲在下一次迭代前有效。"""
+    if inputs.camera is not None:
+        features.configure_camera(inputs.camera, pointcloud, table_plane)
     specs: dict[str, np.dtype] = {}
-    if "rgb" in fields:
+    if features.rgb:
         specs["rgb"] = np.dtype((np.uint8, (*reader.image_shape, 3)))
-    if "depth" in fields:
+    if features.depth:
         specs["depth"] = np.dtype((np.uint16, reader.image_shape))
-    if "point_cloud" in fields:
+    if features.scene:
         specs["point_cloud"] = np.dtype((np.float32, (pointcloud.num_points, 6)))
 
-    row_bytes = sum(src.nbytes for src in sources.values()) // reader.num_ticks
+    row_bytes = sum(src.nbytes for src in inputs.columns.values()) // reader.num_ticks
     row_bytes += sum(spec.itemsize for spec in specs.values())
-    if "hand_pointcloud" in fields:
+    if "hand_pointcloud" in features.fields:
         row_bytes += features.points.nbytes
     if hoi is not None:
         row_bytes += hoi.template["points_local"].nbytes
-    batch_size = min(reader.num_ticks, MAX_BATCH_FRAMES, max(1, PROCESSING_BYTES // row_bytes))
-    starts = range(0, reader.num_ticks, batch_size)
-    # 视频仍按 Raw 行顺序解码，输出缓冲只需容纳一批中最多的入选行。
+    elif features.hoi:
+        row_bytes += reader.stream("cloud").dtype["object_pointcloud"].itemsize
+    candidates = inputs.candidates
+    batch_size = max(1, min(len(candidates), MAX_BATCH_FRAMES, PROCESSING_BYTES // row_bytes))
     video = {name: np.empty(batch_size, dtype=spec) for name, spec in specs.items()}
-    images = _camera_rows(reader, keep, features, image_rows, strict=strict)
-    for start in starts:
-        end = min(reader.num_ticks, start + batch_size)
-        selected = keep[start:end]
-        if video:
-            selected = np.zeros(end - start, dtype=bool)
+    images = _camera_rows(reader, features, inputs.image_rows[candidates], strict=strict) if video else None
+    for start in range(0, len(candidates), batch_size):
+        rows = candidates[start : start + batch_size]
+        if images is not None:
             count = 0
-            for i, image in enumerate(islice(images, end - start)):
-                if image:
-                    selected[i] = True
-                    for name, buffer in video.items():
-                        buffer[count] = image[name]
-                    count += 1
-        rows = start + np.flatnonzero(selected)
-        if not len(rows):
-            continue
-        block = {name: source[start:end] for name, source in sources.items()}
-        if not selected.all():
-            block = {name: values[selected] for name, values in block.items()}
+            for i in rows:
+                image = next(images)
+                if image is None:
+                    inputs.reasons[i] = "pointcloud_invalid"
+                    continue
+                for name, buffer in video.items():
+                    buffer[count] = image[name]
+                count += 1
+            if not count:
+                continue
+            if count < len(rows):
+                rows = rows[inputs.reasons[rows] == ""]
+        index = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
+        block = {name: source[index] for name, source in inputs.columns.items()}
         block.update({name: buffer[: len(rows)] for name, buffer in video.items()})
         if hoi is not None:
             block["object_pointcloud"] = transform_task_points(
-                hoi.template, hoi.poses[image_rows[rows]], reader.camera_extrinsic
+                hoi.template, hoi.poses[inputs.image_rows[rows]], reader.camera_extrinsic
             )
+        elif features.hoi:
+            block["object_pointcloud"] = reader.latest("cloud", index, field="object_pointcloud")
         yield rows, _training_fields(block, features, rows)

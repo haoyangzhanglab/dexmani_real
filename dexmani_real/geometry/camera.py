@@ -200,6 +200,11 @@ class DepthProjection:
         return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
 
 
+def transform_rays(rays: np.ndarray, matrix: np.ndarray) -> np.ndarray:
+    """对深度射线施加线性变换，按轴连续存储为 float32[3, H, W]。"""
+    return np.ascontiguousarray(np.moveaxis(rays @ matrix.T, -1, 0), dtype=np.float32)
+
+
 class DepthProjector:
     """预计算原生深度射线。三维坐标始终来自深度网格，仅配色和针孔深度图需要栅格化。"""
 
@@ -216,19 +221,15 @@ class DepthProjector:
         self.rays = depth_rays(self.depth.intrinsics)
         # K_c (R_cd ray_d Z_d + t_cd)，第三行给出彩色光轴深度 Z_c。
         self.proj = camera.color.matrix() @ self.depth.T_color_from_depth[:3]
-        self.uvw = self._rotate(self.rays)
+        self.uvw = transform_rays(self.rays, self.proj[:, :3])
         self.offset = self.proj[:, 3, None, None].astype(np.float32)
-
-    def _rotate(self, rays: np.ndarray) -> np.ndarray:
-        rotated = rays @ self.proj[:, :3].T
-        return np.ascontiguousarray(np.moveaxis(rotated, -1, 0), dtype=np.float32)
 
     @cached_property
     def _corners(self) -> np.ndarray:
         # 相邻深度像素共享角射线，各自使用自己的 Z_d。
         k = self.depth.intrinsics
         grid = replace(k, width=k.width + 1, height=k.height + 1, ppx=k.ppx + 0.5, ppy=k.ppy + 0.5)
-        return self._rotate(depth_rays(grid))
+        return transform_rays(depth_rays(grid), self.proj[:, :3])
 
     def project(self, raw: np.ndarray) -> DepthProjection:
         """先在整帧判断遮挡，再由调用方裁剪工作区和桌面。"""

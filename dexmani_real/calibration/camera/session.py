@@ -16,7 +16,7 @@ from dexmani_real.configs.calibration_io import save_camera_calibration
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.devices.camera import RealSenseCamera
 from dexmani_real.devices.commands import FeedbackUnavailable, OperationCancelled
-from dexmani_real.teleop.jog import JOG_MOTION_KEYS, KeyboardJog
+from dexmani_real.runtime.jog import JOG_MOTION_KEYS, KeyboardJog
 from dexmani_real.ui.image import ImageViewer
 from dexmani_real.utils.timing import sample_is_fresh
 

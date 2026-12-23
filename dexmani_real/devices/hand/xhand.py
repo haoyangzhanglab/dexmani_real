@@ -12,13 +12,7 @@ from typing import Any
 import numpy as np
 
 from dexmani_real.configs.xhand import MAX_COMMAND_HZ, HandConfig
-from dexmani_real.devices.commands import (
-    CommandExpired,
-    HandCommandUnconfirmed,
-    HandOvercurrent,
-    OperationCancelled,
-    RobotError,
-)
+from dexmani_real.devices import commands
 from dexmani_real.devices.hand import feedback
 from dexmani_real.geometry.robot_model import HAND_DOF, XHAND_RATED_LIMITS, validate_hand_target
 from dexmani_real.utils.timing import sample_is_fresh
@@ -42,7 +36,7 @@ def _within_tactile_limits(channels, limits):
     return all(np.max(np.linalg.norm(values, axis=-1)) <= limit for values, limit in zip(channels, limits, strict=True))
 
 
-class XHandError(RobotError):
+class XHandError(commands.RobotError):
     def __init__(self, operation: str, code: int, message: str):
         super().__init__(operation, int(code), str(message))
 
@@ -68,8 +62,8 @@ class XHand:
         self.next_warning_ns: dict[str, int] = {}
         self.control: Any = None
         self.command: Any = None
-        self.tactile_reset_metadata: dict[str, object] = {}
-        self._tactile_bias: tuple[np.ndarray, np.ndarray] | None = None
+        self._tactile_reset: dict[str, object] = {}
+        self._tactile_bias: dict[str, np.ndarray] | None = None
         self._tactile_bias_time_ns: int | None = None
         self._tactile_bias_applied = False
         self._tactile_calibration_issue: str | None = "not calibrated"
@@ -82,19 +76,19 @@ class XHand:
 
         # run_hand 独占句柄，部分连接失败也在它的 finally 中断开一次。
         if cancel_requested():
-            raise OperationCancelled("XHand connection cancelled")
+            raise commands.OperationCancelled("XHand connection cancelled")
         self.control = xhand_control.XHandControl()
         device_name = self.open_device()
         deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
         hand_ids: list[int] = []
         while time.monotonic_ns() < deadline_ns:
             if cancel_requested():
-                raise OperationCancelled("XHand connection cancelled")
+                raise commands.OperationCancelled("XHand connection cancelled")
             # SDK 的串口读取线程异步发现设备；这里只查询已发现的 ID。
             hand_ids = self.control.list_hands_id()
             sample = self.get_state(deadline_ns=deadline_ns) if self.cfg.device_id in hand_ids else None
             if cancel_requested():
-                raise OperationCancelled("XHand connection cancelled")
+                raise commands.OperationCancelled("XHand connection cancelled")
             remaining_ns = deadline_ns - time.monotonic_ns()
             if remaining_ns <= 0:
                 break
@@ -144,14 +138,14 @@ class XHand:
         results: dict[int, int] = {}
         for sensor_id in TACTILE_SENSOR_IDS:
             if cancel_requested():
-                raise OperationCancelled(
+                raise commands.OperationCancelled(
                     f"触觉复位请求已中断，已完成 {len(results)}/5 次 SDK 调用；已发送的请求不会撤销。"
                 )
             if not results:
                 # 复位可能改变硬件零点，即使回执未确认也保留旧 Bias 仅供追溯。
                 self._tactile_bias_applied = False
                 self._tactile_calibration_issue = "SDK reset without verified calibration"
-                self.tactile_reset_metadata = {
+                self._tactile_reset = {
                     "hand_tactile_reset_time_ns": time.time_ns(),
                     "hand_tactile_reset_result": results,
                 }
@@ -169,27 +163,31 @@ class XHand:
         return results
 
     @property
-    def tactile_calibration_metadata(self) -> dict[str, object]:
+    def tactile_metadata(self) -> dict[str, dict]:
+        """保留最近一次验证通过的偏置，复校结果与当前是否仍使用该偏置分别记录。"""
         bias = self._tactile_bias
         return {
-            "calibrated": self._tactile_calibration_issue is None,
-            "issue": self._tactile_calibration_issue,
-            "bias_applied": self._tactile_bias_applied,
-            "bias_time_ns": self._tactile_bias_time_ns,
-            "bias_sdk": dict(zip(feedback.TACTILE_CHANNELS, [x.tolist() for x in bias], strict=True)) if bias else None,
+            "tactile_reset": self._tactile_reset,
+            "tactile_calibration": {
+                "calibrated": self._tactile_calibration_issue is None,
+                "issue": self._tactile_calibration_issue,
+                "bias_applied": self._tactile_bias_applied,
+                "bias_time_ns": self._tactile_bias_time_ns,
+                "bias_sdk": {name: values.tolist() for name, values in bias.items()} if bias else None,
+            },
         }
 
     def _calibration_sample(self, deadline_ns, cancel_requested):
+        def check_cancelled():
+            if self.io.safety.overcurrent_ns.value:
+                raise commands.HandOvercurrent("hand_overcurrent")
+            if cancel_requested():
+                raise commands.OperationCancelled("XHand tactile calibration cancelled")
+
         while time.monotonic_ns() < deadline_ns:
-            if self.io.overcurrent_ns.value:
-                raise HandOvercurrent("hand_overcurrent")
-            if cancel_requested():
-                raise OperationCancelled("XHand tactile calibration cancelled")
+            check_cancelled()
             state = self.get_state(deadline_ns=deadline_ns, tactile_channels=feedback.TACTILE_CHANNELS)
-            if self.io.overcurrent_ns.value:
-                raise HandOvercurrent("hand_overcurrent")
-            if cancel_requested():
-                raise OperationCancelled("XHand tactile calibration cancelled")
+            check_cancelled()
             now_ns = time.monotonic_ns()
             if now_ns >= deadline_ns:
                 break
@@ -215,7 +213,7 @@ class XHand:
         if timeout_ns <= min_timeout_ns:
             return fail(f"post-reset sampling requires a timeout greater than {min_timeout_ns / 1e6:g} ms")
         if self.command is None:
-            raise RobotError("XHand is not connected")
+            raise commands.RobotError("XHand is not connected")
         baseline = self._calibration_sample(time.monotonic_ns() + timeout_ns, cancel_requested)
         if baseline is None:
             return fail("missing fresh pre-reset tactile feedback")
@@ -243,7 +241,7 @@ class XHand:
         residuals = (x - offset for x, offset in zip(channels, bias, strict=True))
         if not _within_tactile_limits(residuals, self.cfg.tactile_residual_limits):
             return fail("calibration residual limit exceeded")
-        self._tactile_bias = bias
+        self._tactile_bias = dict(zip(feedback.TACTILE_CHANNELS, bias, strict=True))
         self._tactile_bias_time_ns = time.time_ns()
         self._tactile_bias_applied = True
         self._tactile_calibration_issue = None
@@ -265,11 +263,11 @@ class XHand:
     ) -> feedback.XHandState | None:
         """只查询一次，坏帧不更新缓存。SDK 没有采样时间，保留查询起点。"""
         if self.control is None:
-            raise RobotError("XHand is not connected")
+            raise commands.RobotError("XHand is not connected")
         if tactile_channels is None:
             tactile_channels = self.tactile_channels
         query_started_ns = time.monotonic_ns()
-        expires = query_started_ns + int(self.cfg.feedback_max_age_s * 1e9)
+        expires = query_started_ns + self.cfg.feedback_max_age_ns
         if deadline_ns is not None:
             expires = min(expires, deadline_ns)
         if query_started_ns >= expires:
@@ -346,7 +344,7 @@ class XHand:
             joint.mode = POSITION_MODE
             joint.position = float(value)
 
-        deadline_ns = min(deadline_ns, feedback_timestamp_ns + int(self.cfg.feedback_max_age_s * 1e9))
+        deadline_ns = min(deadline_ns, feedback_timestamp_ns + self.cfg.feedback_max_age_ns)
         reserve = self.cfg.submission_budget_ns
         for write in self.io.writes:
             earliest = self.io.next_send_ns.value
@@ -372,7 +370,7 @@ class XHand:
             code = self._send_command(write)
             # SDK 回执与父进程确认分别计时，避免进程切换改写已发生的写入。
             if write.reply_ns >= deadline_ns:
-                raise HandCommandUnconfirmed(
+                raise commands.HandCommandUnconfirmed(
                     f"XHand submission confirmation missed deadline (code={code}, "
                     f"reply_ns={write.reply_ns}, deadline_ns={deadline_ns})"
                 )
@@ -380,8 +378,8 @@ class XHand:
                 return code
             reserve = max(reserve, write.reply_ns - write.started_ns, MIN_SEND_PERIOD_NS)
         if self.io.writes[0].started_ns:
-            raise HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
-        raise CommandExpired("XHand command expired before SDK submission")
+            raise commands.HandCommandUnconfirmed("XHand command delivery unconfirmed after write CRC replies")
+        raise commands.CommandExpired("XHand command expired before SDK submission")
 
     def _send_command(self, write: SDKWrite) -> int:
         write.started_ns = time.monotonic_ns()
@@ -402,7 +400,9 @@ class XHand:
         if code == feedback.OVERCURRENT_WARNING_CODE:
             self._report_overcurrent("send", error.error_message)
         if self._serial_reply_timed_out(write.started_ns, write.reply_ns):
-            raise HandCommandUnconfirmed(f"XHand serial write timed out (code={code}); target delivery unconfirmed")
+            raise commands.HandCommandUnconfirmed(
+                f"XHand serial write timed out (code={code}); target delivery unconfirmed"
+            )
         return code
 
     def warn_limited(self, key: str, message: str, *args) -> None:
@@ -419,9 +419,9 @@ class XHand:
         mask: np.ndarray | None = None,
     ) -> None:
         now = time.monotonic_ns()
-        warn_only = self.io.overcurrent_warn_only.value
+        warn_only = self.io.safety.warn_only.value
         if not warn_only:
-            self.io.overcurrent_ns.value = now
+            self.io.safety.overcurrent_ns.value = now
             self.io.stop.set()
         # 读回包即使没有可发布的关节样本，告警仍须留在时间线上。
         self.io.warnings.write(timestamp_ns=now)

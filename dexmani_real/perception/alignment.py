@@ -58,7 +58,7 @@ def rgbd_in_sync(camera, period_ns):
 
 def _camera_sample(camera, features, ref, period, floor, anchor):
     stamps = camera[features.camera_clock]
-    if "object_pointcloud" in features.fields:
+    if features.hoi:
         if not anchor or anchor < floor:
             raise Unavailable("hoi_unavailable")
         i = int(anchor) - int(camera["sequence"][0])
@@ -115,7 +115,7 @@ def align(tick, streams, features, runtime, *, hoi_sequence=None):
         )
         if hoi_sequence:
             deadlines.append((stamp, runtime.execution.hoi_max_age_s, "hoi_stale"))
-        if "rgb" in features.fields or "depth" in features.fields or not hoi_sequence:
+        if features.rgb or features.depth or not hoi_sequence:
             deadlines.append(
                 (stamp, runtime.camera.max_frame_age_s, "hoi_stale" if hoi_sequence else "camera_source_stale")
             )

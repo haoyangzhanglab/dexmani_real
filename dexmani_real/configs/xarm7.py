@@ -5,9 +5,9 @@ from math import pi, radians
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_nonnegative, require_positive
 from dexmani_real.geometry import robot_model
 from dexmani_real.utils.timing import sampling_clock_ns
+from dexmani_real.utils.validation import require_nonnegative, require_positive
 
 
 @dataclass(frozen=True)

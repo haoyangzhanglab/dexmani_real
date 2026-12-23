@@ -10,16 +10,8 @@ import numpy as np
 
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.homing import home_robot
+from dexmani_real.devices import commands
 from dexmani_real.devices.authority import MotionAuthority
-from dexmani_real.devices.commands import (
-    COMMAND_LEASE_NS,
-    HandOvercurrent,
-    OperationCancelled,
-    RobotCommand,
-    RobotError,
-    check_target_steps,
-    target_speeds,
-)
 from dexmani_real.devices.robot import Robot
 from dexmani_real.devices.state import RobotState
 from dexmani_real.geometry.kinematics import ArmFK
@@ -83,19 +75,19 @@ def load_trajectory(
             start, end = rows
             if segment is not None:
                 raise ValueError("choose --segment or --rows")
-        elif segment is not None and 0 <= segment < len(segments):
-            start, end = segments[segment]
-        elif segment is None and len(segments) == 1:
-            start, end = segments[0]
+            segment = next((i for i, (a, b) in enumerate(segments) if a <= start < end <= b), None)
+            if segment is None:
+                raise ValueError(
+                    f"replay cannot cross gaps or unconfirmed actions. Use --rows START STOP: {_format_ranges(segments)}"
+                )
         else:
-            raise ValueError(f"select a continuous range with --rows START STOP: {_format_ranges(segments)}")
-        if not any(a <= start < end <= b for a, b in segments):
-            raise ValueError(
-                f"replay cannot cross gaps or unconfirmed actions. Use --rows START STOP: {_format_ranges(segments)}"
-            )
-        segment = next(i for i, (a, b) in enumerate(segments) if a <= start < end <= b)
+            if segment is None and len(segments) == 1:
+                segment = 0
+            if segment is None or not 0 <= segment < len(segments):
+                raise ValueError(f"select a continuous range with --rows START STOP: {_format_ranges(segments)}")
+            start, end = segments[segment]
         targets = reader.targets[start:end]
-        measured = np.column_stack([reader.latest(name)["qpos"][start:end] for name in ("arm", "hand")])
+        measured = np.column_stack([reader.latest(name, slice(start, end), field="qpos") for name in ("arm", "hand")])
         if not np.isfinite(measured).all():
             raise ValueError("nonfinite measured joints in replay segment")
     lower = np.r_[runtime.arm.joint_limit_lower, runtime.hand.qpos_min_rad]
@@ -108,9 +100,9 @@ def load_trajectory(
             f"replay target at row {start + row}: {name}={targets[row, joint]} outside "
             f"[{lower[joint]}, {upper[joint]}] rad"
         )
-    check_target_steps(
+    commands.check_target_steps(
         np.diff(targets, axis=0),
-        target_speeds(runtime.arm, runtime.hand),
+        commands.target_speeds(runtime.arm, runtime.hand),
         dt_s=sampling_clock_ns(hz) * 1e-9,
         first_row=start + 1,
     )
@@ -163,10 +155,10 @@ class Replay:
                 self.play()
                 robot.stop()
                 self.wait_for_home()
-            except HandOvercurrent:
+            except commands.HandOvercurrent:
                 robot.check_health()
                 logger.warning("XHand 过流，本次回放结束。")
-            except OperationCancelled:
+            except commands.OperationCancelled:
                 robot.check_health()
                 if motion.estop_request or motion.operation_current(self.epoch):
                     raise
@@ -182,18 +174,18 @@ class Replay:
         if failures:
             raise failures[0][1]
         if motion.estop_request:
-            raise OperationCancelled("replay emergency stop during shutdown")
+            raise commands.OperationCancelled("replay emergency stop during shutdown")
 
     def check_input(self) -> None:
         motion = self.motion
         _, stopped = self.keyboard.poll(timeout=0)
         motion.poll_termination()
         if not motion.operation_current(self.epoch):
-            raise OperationCancelled("replay cancelled")
+            raise commands.OperationCancelled("replay cancelled")
         if stopped:
             self.robot.check_health()
-            motion.require_hand_ready()
-            raise RobotError("replay device stopped without operator input")
+            motion.hand_safety.require_ready()
+            raise commands.RobotError("replay device stopped without operator input")
 
     def wait_for_feedback(self, deadline_ns: int) -> RobotState:
         """等待下一行或末行驻留时持续检查输入和反馈，返回最近一次实测。"""
@@ -202,7 +194,7 @@ class Replay:
             self.check_input()
             if issue := state.feedback_issue(self.runtime.arm, self.runtime.hand):
                 self.motion.stop_signal.set()
-                raise RobotError(f"replay feedback: {issue}")
+                raise commands.RobotError(f"replay feedback: {issue}")
             remaining_ns = deadline_ns - time.monotonic_ns()
             if remaining_ns <= 0:
                 return state
@@ -218,7 +210,7 @@ class Replay:
         arm_max_age_ns = int(self.runtime.arm.feedback_max_age_s * 1e9)
         next_ns = 0
         for i, target in enumerate(trajectory.targets):
-            command = RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
+            command = commands.RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
             current = self.wait_for_feedback(max(next_ns, self.robot.earliest_submission_ns(command)))
             if i == 0:
                 trajectory.check_start(current)
@@ -227,7 +219,7 @@ class Replay:
             # 联合提交不能跨过臂反馈期限；已发布目标的租期仍覆盖下一拍或末行驻留。
             submission = self.robot.send_action(
                 command,
-                arm_expires_ns=row_deadline_ns + COMMAND_LEASE_NS,
+                arm_expires_ns=row_deadline_ns + commands.COMMAND_LEASE_NS,
                 submit_by_ns=int(current.arm["timestamp_ns"][0]) + arm_max_age_ns,
                 initial_state=current,
                 on_failure=log_failure,
@@ -245,7 +237,7 @@ class Replay:
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")
         while True:
             robot.service_idle()
-            motion.require_hand_ready()
+            motion.hand_safety.require_ready()
             events, _ = keyboard.poll(timeout=0.05)
             if not motion.operation_current(epoch):
                 robot.check_health()

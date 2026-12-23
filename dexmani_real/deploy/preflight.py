@@ -4,24 +4,16 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from dexmani_real.configs.deploy import ExecutionConfig
-from dexmani_real.configs.perception import HOI_NUM_POINTS
-from dexmani_real.configs.validation import positive_number
-from dexmani_real.deploy.vision import HOITrackingTask
 from dexmani_real.devices.commands import COMMAND_LEASE_NS
-from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE
-from dexmani_real.geometry.camera import NATIVE_RGBD
-from dexmani_real.geometry.pose import EEF_POSE_DIM
-from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
-from dexmani_real.paths import PROJECT_DIR
-from dexmani_real.perception.features import TACTILE_CHANNEL_BY_FIELD, action_metadata
-from dexmani_real.perception.hoi import load_hoi_task, object_layout, tracking_settings
+from dexmani_real.perception.hoi import HOITrackingTask, object_layout
+from dexmani_real.perception.policy_layout import check_policy_layout, check_processing
 from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
+from dexmani_real.utils.validation import positive_number
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo, PolicyRuntime
@@ -65,49 +57,6 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
         if type(prefetch) is not int or not 1 <= prefetch <= maximum:
             raise ValueError(f"{mode} requires execution.prefetch_steps in [1, {maximum}], got {prefetch!r}")
     return replace(execution, control_dt_s=dt, action_steps=steps, prefetch_steps=prefetch, rtc_guidance_cap=cap)
-
-
-def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tuple] | None = None) -> None:
-    """部署和开环共用动作与单帧布局。分辨率、点数及对齐参数由 check_processing 核对。"""
-    from dexmani_policy.common.observations import FIXED_OBSERVATION_SHAPES
-
-    info = policy.info
-    control_dim = {"joint": ARM_DOF + HAND_DOF, "eef": EEF_POSE_DIM + HAND_DOF}.get(info.action_mode)
-    if control_dim is None:
-        raise ValueError(f"Real does not support action_mode={info.action_mode!r}; use joint or eef")
-    if info.control_action_dim != control_dim:
-        raise ValueError(f"Real {info.action_mode} requires control_action_dim={control_dim}")
-
-    key = "action" if info.action_mode == "joint" else "action_ee"
-    if policy.action_key != key or (info.data_processing or {}).get(key) != action_metadata(key):
-        raise ValueError(f"{key} 的动作定义或提交确认条件不符，请重新导出、训练")
-    fixed = {
-        **FIXED_OBSERVATION_SHAPES,
-        "eef_pose": (EEF_POSE_DIM,),
-        "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
-        "object_pointcloud": (HOI_NUM_POINTS, 3),
-        **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
-    }
-    fields = policy.observation_shapes
-    for name, expected in fixed.items():
-        if name not in fields:
-            continue
-        declared = fields[name]
-        if declared != expected:
-            raise ValueError(f"{name}: checkpoint {declared}, Real {expected}")
-        # EpisodeStore 已核对策略库内置的固定字段。
-        if frame_shapes is not None and name not in FIXED_OBSERVATION_SHAPES and frame_shapes[name] != expected:
-            raise ValueError(f"{name}: Zarr {frame_shapes[name]}, Real {expected}")
-    for name, available in (("point_cloud", 6), ("hand_pointcloud", 3)):
-        if name not in fields:
-            continue
-        if frame_shapes is not None:
-            available = min(available, frame_shapes[name][-1])
-        width = fields[name][-1]
-        if width > available:
-            raise ValueError(f"{name}: model requires {width} channels, got {available}")
-    if frame_shapes is not None and "point_cloud" in fields:
-        policy.check_point_count(frame_shapes["point_cloud"][0])
 
 
 def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
@@ -162,48 +111,19 @@ class VisionSetup:
 def prepare_vision(inputs: PolicyInputs, task_dir: str | Path | None) -> VisionSetup:
     """只加载模型所需的标定与模板，先核对物体顺序和点数，再检查跟踪后端。"""
     runtime = inputs.runtime
-    plane = runtime.load_pointcloud_plane() if inputs.scene else None
+    plane = runtime.load_pointcloud_plane() if inputs.features.scene else None
     processing = inputs.features.processing_metadata(
-        runtime, plane, rgb_shape=runtime.camera.image_shape if inputs.rgb else None
+        runtime, plane, rgb_shape=runtime.camera.image_shape if inputs.features.rgb else None
     )
     hoi = None
-    if inputs.hoi:
+    if inputs.features.hoi:
         if task_dir is None:
             raise ValueError("HOI policy requires explicit task_dir (--task-dir)")
-        from cordvip_geometry import TrackingConfig
-
-        directory = Path(task_dir).expanduser().resolve()
-        template, meshes, prompts = load_hoi_task(directory)
-        hoi = HOITrackingTask(directory, template, meshes, prompts, runtime.hoi_tracking or TrackingConfig())
+        hoi = HOITrackingTask(task_dir, runtime.hoi_tracking)
         processing["object_pointcloud"].update(
-            **object_layout(template),
-            tracking_config=tracking_settings(hoi.config, prompts),
-            hold_max_age_s=runtime.execution.hoi_max_age_s,
-            repair_gaps=False,
+            **object_layout(hoi.template), **hoi.settings(runtime.execution.hoi_max_age_s)
         )
-    check_processing(inputs.info.data_processing or {}, processing)
+    check_processing(inputs.info, processing)
     if hoi is not None:
-        from cordvip_geometry.tracking import check_tracking_resources
-
-        check_tracking_resources(PROJECT_DIR, hoi.config)
+        hoi.check_resources()
     return VisionSetup(plane, hoi, processing)
-
-
-def check_processing(training: dict, actual: dict) -> None:
-    """检查影响输入含义的字段。现场触觉校准状态由每轮准备阶段核对。"""
-    for name, live in actual.items():
-        expected = training.get(name, {})
-        if not live.get("alignment") or not isinstance(expected, dict):
-            raise ValueError(f"{name} 观测定义不完整，请重新导出和训练")
-        if name in ("point_cloud", "object_pointcloud") and live.get("depth_geometry") != NATIVE_RGBD:
-            raise ValueError(f"{name} 缺少原生深度几何定义")
-        if name == "point_cloud" and (live.get("xyz_unit") != "m" or not isinstance(live.get("config"), dict)):
-            raise ValueError("point_cloud 需要米制坐标和完整的处理配置")
-        if name == "object_pointcloud" and not {"object_names", "num_points", "template_id"} <= live.keys():
-            raise ValueError("object_pointcloud 缺少模板信息")
-        keys = live.keys() | expected.keys()
-        if name in TACTILE_CHANNEL_BY_FIELD:
-            keys -= {"calibrated", "bias_applied", "mixed"}
-        changes = sorted(key for key in keys if key not in live or key not in expected or live[key] != expected[key])
-        if changes:
-            raise ValueError(f"{name} 训练和当前处理参数不一致，请核对 {', '.join(changes)}")

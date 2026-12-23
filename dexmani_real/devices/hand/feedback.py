@@ -27,15 +27,13 @@ TACTILE_ERRORS = frozenset((*TACTILE_BOARD_CODES, *TACTILE_BOARD_CODES.values())
 # 指尖传感器接在各指末关节板上。
 FINGER_COUNT = len(robot_model.XHAND_FINGERS)
 TACTILE_CHANNELS = ("aggregate", "dense")
-TACTILE_AGGREGATE_SHAPE = (FINGER_COUNT, 3)
-TACTILE_DENSE_SHAPE = (FINGER_COUNT, 120, 3)
 TACTILE_SCALE_DIVISOR = 255.0
 
 HAND_STATE_DTYPE = np.dtype(
     [
         ("qpos", "<f8", robot_model.HAND_JOINT_SHAPE),
-        ("tactile_aggregate", "<f4", TACTILE_AGGREGATE_SHAPE),
-        ("tactile_dense", "<f4", TACTILE_DENSE_SHAPE),
+        ("tactile_aggregate", "<f4", (FINGER_COUNT, 3)),
+        ("tactile_dense", "<f4", (FINGER_COUNT, 120, 3)),
         # 每种触觉分别保留各指最后有效样本的查询起点，0 表示无有效样本。
         ("tactile_aggregate_timestamp_ns", "<u8", (FINGER_COUNT,)),
         ("tactile_dense_timestamp_ns", "<u8", (FINGER_COUNT,)),
@@ -45,6 +43,17 @@ HAND_STATE_DTYPE = np.dtype(
         ("timestamp_ns", "<u8"),
     ]
 )
+
+
+def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
+    """复校结果与实际偏置独立记录。回执丢失时设备明确给出 bias_applied=None。"""
+    calibration = parameters["tactile_calibration"]
+    return {key: calibration[key] for key in ("calibrated", "bias_applied")}
+
+
+def tactile_columns(channels) -> list[str]:
+    """每个触觉载荷都与自己的采样时间一同读取。"""
+    return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns")]
 
 
 class TactileSample(NamedTuple):
@@ -61,6 +70,25 @@ class XHandState:
     overcurrent: bool
     overcurrent_joint_mask: np.ndarray
     tactile: dict[str, TactileSample] = field(default_factory=dict)
+
+    def update_feedback(self, frame: np.void) -> None:
+        """写入本次实测，按指更新共享帧中的 SDK / 255 触觉值与来源时间。"""
+        frame["qpos"] = self.qpos
+        frame["overcurrent"] = self.overcurrent
+        frame["overcurrent_joint_mask"] = self.overcurrent_joint_mask
+        for channel, (values, valid) in self.tactile.items():
+            key = f"tactile_{channel}"
+            # 掩码沿合力的 XYZ 或分布力的 120×XYZ 广播，缺失指尖保留原值与原时间。
+            mask = valid[:, None] if channel == "aggregate" else valid[:, None, None]
+            np.divide(values, TACTILE_SCALE_DIVISOR, out=frame[key], where=mask)
+            frame[f"{key}_timestamp_ns"][valid] = self.timestamp_ns
+        frame["timestamp_ns"] = self.timestamp_ns
+
+
+def clear_tactile(frame: np.void) -> None:
+    for channel in TACTILE_CHANNELS:
+        frame[f"tactile_{channel}"] = np.nan
+        frame[f"tactile_{channel}_timestamp_ns"] = 0
 
 
 def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray] | None:
@@ -115,13 +143,13 @@ def tactile_samples(state, joints, summary_code, channels, bias):
         tip_codes.append(TACTILE_BOARD_CODES.get(code, code))
 
     sensors = state.sensor_data
-    for i, name in enumerate(TACTILE_CHANNELS):
+    for name in TACTILE_CHANNELS:
         if name not in channels:
             continue
         dense = name == "dense"
         usable = (0, OVERCURRENT_WARNING_CODE, 202, 200 if dense else 201)
         codes = tip_codes if summary_code in usable or summary_code in tip_codes else ()
-        shape = TACTILE_DENSE_SHAPE if dense else TACTILE_AGGREGATE_SHAPE
+        shape = HAND_STATE_DTYPE[f"tactile_{name}"].shape
         values = np.full(shape, np.nan, dtype=np.float32)
         with np.errstate(over="ignore", invalid="ignore"):
             for index, code in enumerate(codes):
@@ -134,35 +162,9 @@ def tactile_samples(state, joints, summary_code, channels, bias):
                 if sample.shape == shape[1:]:
                     values[index] = sample
             if bias is not None:
-                values -= bias[i]
+                values -= bias[name]
         valid = np.isfinite(values).reshape(FINGER_COUNT, -1).all(axis=1)
         yield name, TactileSample(values, valid)
-
-
-class XHandFeedback:
-    """Owner 的逐指缓存。共享帧与录制、策略使用相同的 SDK / 255 单位。"""
-
-    def __init__(self) -> None:
-        self.frame = np.zeros(1, dtype=HAND_STATE_DTYPE)
-        self.clear_tactile()
-
-    def clear_tactile(self) -> None:
-        for channel in TACTILE_CHANNELS:
-            self.frame[f"tactile_{channel}"] = np.nan
-            self.frame[f"tactile_{channel}_timestamp_ns"] = 0
-
-    def consume(self, state: XHandState) -> None:
-        frame = self.frame[0]
-        frame["qpos"] = state.qpos
-        frame["overcurrent"] = state.overcurrent
-        frame["overcurrent_joint_mask"] = state.overcurrent_joint_mask
-        for channel, (values, valid) in state.tactile.items():
-            key = f"tactile_{channel}"
-            # 掩码沿合力的 XYZ 或分布力的 120×XYZ 广播，缺失指尖保留原值与原时间。
-            mask = valid[:, None] if channel == "aggregate" else valid[:, None, None]
-            np.divide(values, TACTILE_SCALE_DIVISOR, out=frame[key], where=mask)
-            frame[f"{key}_timestamp_ns"][valid] = state.timestamp_ns
-        frame["timestamp_ns"] = state.timestamp_ns
 
 
 def tactile_validity(stamps, *, max_age_s, now_ns):

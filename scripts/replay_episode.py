@@ -16,8 +16,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--check", action="store_true", help="离线核对来源、目标限位和步长，提示末端越界，不连接设备。")
     args = parser.parse_args(argv)
 
+    from dexmani_real.replay import Replay, load_trajectory
     from dexmani_real.runtime.lifecycle import run_session_cli
-    from dexmani_real.teleop.replay import Replay, load_trajectory
     from dexmani_real.utils.log import configure_logging
 
     configure_logging()

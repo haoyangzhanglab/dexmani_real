@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.configs.validation import require_nonnegative, require_positive
 from dexmani_real.paths import TABLE_PLANE_RELATIVE_PATH
+from dexmani_real.utils.validation import require_nonnegative, require_positive
 
 
 @dataclass(frozen=True)

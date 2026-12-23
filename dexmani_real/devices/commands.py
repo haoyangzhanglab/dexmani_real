@@ -9,6 +9,12 @@ from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XARM7_JOINT_NAM
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
+ARM_RECEIPT_FIELDS = (
+    ("arm_taken_ns", "i8"),
+    ("servo_started_ns", "i8"),
+    ("servo_returned_ns", "i8"),
+    ("servo_ok", "?"),
+)
 
 
 @dataclass(slots=True)
@@ -17,6 +23,12 @@ class CommandStream:
 
     period_ns: int = 0
     last: CommandSubmission | None = None
+
+    @property
+    def last_joint_submission(self) -> CommandSubmission | None:
+        """只有紧邻的完整臂手提交可作为连续限速起点。"""
+        last = self.last
+        return last if last is not None and last.command.hand_qpos is not None else None
 
     @property
     def expires_ns(self) -> int | None:

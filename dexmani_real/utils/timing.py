@@ -2,7 +2,7 @@
 
 import math
 
-from dexmani_real.configs.validation import positive_number
+from dexmani_real.utils.validation import positive_number
 
 # 首次设备反馈和控制观测的等待预算。
 INITIAL_STATE_TIMEOUT_S = 1.0

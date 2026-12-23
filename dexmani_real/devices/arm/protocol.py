@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from dexmani_real.devices.commands import CommandExpired, OperationCancelled, RobotCommand
+from dexmani_real.devices.commands import ARM_RECEIPT_FIELDS, CommandExpired, OperationCancelled, RobotCommand
 from dexmani_real.geometry.robot_model import ARM_JOINT_SHAPE
 from dexmani_real.utils.ipc import SPAWN, SharedHistory, try_lock
 
@@ -65,15 +65,7 @@ class ArmChannels:
         self.goal_lock = SPAWN.Lock()
         self.goal = SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
         self.feedback = SharedHistory(ARM_STATE_DTYPE)
-        self.results = SharedHistory(
-            [
-                ("command_id", "i8"),
-                ("arm_taken_ns", "i8"),
-                ("servo_started_ns", "i8"),
-                ("servo_returned_ns", "i8"),
-                ("servo_ok", "?"),
-            ]
-        )
+        self.results = SharedHistory([("command_id", "i8"), *ARM_RECEIPT_FIELDS])
         self.record_receipts = False
         self.receipts: dict[int, dict] = {}
         self.result_cursor = 0

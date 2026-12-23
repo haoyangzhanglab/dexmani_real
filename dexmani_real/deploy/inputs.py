@@ -1,11 +1,12 @@
 """采样策略与录制所需的观测，按检查点的字段和历史长度构造模型输入。"""
 
 import time
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
-from dexmani_real.deploy.model_interface import MODEL_SHUTDOWN_TIMEOUT_S
+from dexmani_real.deploy.model_interface import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
+from dexmani_real.devices.hand.feedback import tactile_columns
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.perception.alignment import HISTORY_SAMPLES, Unavailable, align
 from dexmani_real.perception.features import OBSERVATION_FIELDS, RobotFeatures
@@ -21,18 +22,14 @@ class PolicyInputs:
         if unknown:
             raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
         self.features = RobotFeatures(fields, runtime.hand_num_points)
-        self.rgb = "rgb" in fields
-        self.cloud_field = next((name for name in ("object_pointcloud", "point_cloud") if name in fields), None)
-        self.hoi = self.cloud_field == "object_pointcloud"
-        self.scene = self.cloud_field == "point_cloud"
         # 仅需固定内外参且不录制时，启动后即可关闭相机。
-        self.depth_enabled = record_rgbd or self.cloud_field is not None
-        self.stream_camera = self.depth_enabled or self.rgb
+        self.depth_enabled = record_rgbd or self.features.cloud_field is not None
+        self.stream_camera = record_rgbd or "camera" in self.features.streams
         needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
         self.camera_config = runtime.camera if needs_camera else None
         if self.camera_config is not None:
             self.camera_config.validate()
-        self.needs_extrinsics = self.cloud_field is not None or "camera_extrinsic" in fields
+        self.needs_extrinsics = self.features.cloud_field is not None or "camera_extrinsic" in fields
         self.camera_parameters: dict[str, np.ndarray] = {}
         self.scene_worker: ThreadPoolExecutor | None = None
         self.scene_task: Future | None = None
@@ -40,17 +37,16 @@ class PolicyInputs:
         self.hand_fields = ["timestamp_ns"]
         if "hand_qpos" in self.features.joint_inputs:
             self.hand_fields.append("qpos")
-        for channel in self.features.tactile_fields.values():
-            self.hand_fields.extend([f"tactile_{channel}", f"tactile_{channel}_timestamp_ns"])
+        self.hand_fields.extend(tactile_columns(self.features.tactile_fields.values()))
 
     def make_channels(self, *, vr: bool) -> SensorChannels:
         """设备启动时再分配共享内存。录制增加的载荷不改变模型输入。"""
-        return SensorChannels(camera=self.camera_config, vr=vr, hoi=self.hoi, depth_enabled=self.depth_enabled)
+        return SensorChannels(camera=self.camera_config, vr=vr, hoi=self.features.hoi, depth_enabled=self.depth_enabled)
 
     def configure_camera(self, camera: CameraSnapshot, table_plane=None) -> None:
-        if self.scene or self.rgb:
+        if self.features.need_rgb:
             self.features.configure_camera(camera, self.runtime.pointcloud, table_plane)
-        if self.scene:
+        if self.features.scene:
             self.scene_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scene")
         self._rgb: dict[int, np.ndarray] = {}
         fields = self.info.observation_fields
@@ -82,21 +78,14 @@ class PolicyInputs:
 
         task = self.scene_task
         assert task is not None
-        while True:
-            done = task.done()
-            if service is not None and service() is False:
-                self.scene_key = None
-                raise Unavailable("scene_interrupted")
-            remaining = deadline_ns - time.monotonic_ns()
-            if remaining <= 0:
-                self.scene_key = None
-                raise Unavailable("scene_timeout")
-            if done:
-                image = task.result()
-                if image is None:
-                    raise Unavailable("pointcloud_invalid")
-                return image
-            wait((task,), timeout=min(0.005, remaining / 1e9))
+        status = wait_for_task(task, service, deadline_ns)
+        if status != "done":
+            self.scene_key = None
+            raise Unavailable(f"scene_{status}")
+        image = task.result()
+        if image is None:
+            raise Unavailable("pointcloud_invalid")
+        return image
 
     def read(self, channels, robot, streams, *, tick=None, payload=True, deadline_ns=None, service=None):
         """给模型的是已对齐样本。IK、限速和健康检查仍使用最新实测。"""
@@ -110,7 +99,7 @@ class PolicyInputs:
             if name == "hand":
                 fields = self.hand_fields
             history[name] = streams[name].read_range(max(1, end + 1 - HISTORY_SAMPLES), end + 1, fields=fields)
-        cloud = channels.read_cloud(int(tick["cloud_sequence"]), payload=payload) if self.hoi else None
+        cloud = channels.read_cloud(int(tick["cloud_sequence"]), payload=payload) if self.features.hoi else None
         camera = aligned = missing = None
         try:
             aligned = align(
@@ -121,11 +110,11 @@ class PolicyInputs:
                 aligned.source_ns,
                 aligned.image_sequence,
             )
-            if payload and self.scene:
+            if self.features.scene:
                 key = int(tick["generation"]), aligned.image_sequence
                 expires = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
                 camera = self._scene(streams["camera"], key, expires, service)
-            elif payload and self.rgb:
+            elif payload and self.features.rgb:
                 camera = streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",))
         except Unavailable as exc:
             missing = str(exc)
@@ -135,18 +124,10 @@ class PolicyInputs:
 
     def tracking_unavailable(self, channels) -> bool:
         """控制拍之间只读取当前请求的跟踪元数据，读取完成后核对来源时效。"""
-        if not self.hoi:
+        if not self.features.hoi:
             return False
         packet = channels.read_cloud()
         return source_issue("hoi", packet, self.runtime.execution.hoi_max_age_s, time.monotonic_ns()) is not None
-
-    def issue(self, row, *, now_ns=None):
-        now = time.monotonic_ns() if now_ns is None else now_ns
-        if row.missing:
-            return row.missing
-        if now >= row.aligned.expires_ns:
-            return row.aligned.expiry_reason
-        return None
 
     def stack_history(self, rows) -> dict[str, np.ndarray]:
         """模型线程按需组帧。首次预测与断段恢复时用首帧补齐，只对真实样本计算 FK。"""
@@ -159,12 +140,12 @@ class PolicyInputs:
             rows = [rows[i] for i in indices]
         for name in self.features.tactile_fields:
             arrays[name] = np.stack([row.aligned.values[name] for row in rows])
-        if self.hoi:
+        if self.features.hoi:
             arrays["object_pointcloud"] = np.stack([row.cloud["object_pointcloud"] for row in rows])
-        if self.scene:
+        if self.features.scene:
             for key in rows[0].camera:
                 arrays[key] = np.stack([row.camera[key] for row in rows])
-        elif self.rgb:
+        elif self.features.rgb:
             # 只矫正当前模型窗口用到的 RGB。重复帧和段首补帧共用结果。
             frames = {row.aligned.image_sequence: row.camera for row in rows}
             self._rgb = {

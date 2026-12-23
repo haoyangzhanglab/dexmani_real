@@ -29,9 +29,7 @@ WORKER_STOP_TIMEOUT_S = 1.0
 
 
 class SensorChannels:
-    def __init__(
-        self, *, camera: CameraConfig | None = None, depth_enabled: bool = True, vr: bool = False, hoi: bool = False
-    ):
+    def __init__(self, *, camera: CameraConfig | None, vr: bool, depth_enabled: bool = True, hoi: bool = False):
         self.camera = None
         self.camera_clocks = ("timestamp_ns", "rgb_timestamp_ns") + (("depth_timestamp_ns",) if depth_enabled else ())
         if camera is not None:
@@ -52,14 +50,17 @@ class SensorChannels:
         # 点云的 sequence_id 和时钟始终来自原相机帧，独立于点云自身的发布序号。
         self.cloud = self.hoi_request = self.hoi_ready = None
         if hoi:
-            fields = [("request_sequence", "u8"), ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3))]
+            assert self.camera is not None
             self.hoi_request = SharedHistory([("active", "?"), ("after_ns", "u8"), ("after_sequence", "u8")])
             self.hoi_ready = SPAWN.RawValue("b", False)
-        else:
-            return
-        assert self.camera is not None
-        fields.extend([("sequence_id", "<i8"), ("timestamp_ns", "<i8")])
-        self.cloud = SharedHistory(np.dtype(fields))
+            self.cloud = SharedHistory(
+                [
+                    ("request_sequence", "u8"),
+                    ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)),
+                    ("sequence_id", "<i8"),
+                    ("timestamp_ns", "<i8"),
+                ]
+            )
 
     def request_hoi(self, *, active: bool) -> None:
         """每次启停都发布新序号，旧跟踪任务即使晚到也无法进入新一轮。"""

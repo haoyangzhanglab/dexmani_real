@@ -46,7 +46,7 @@ class ActionChunk:
 
 class SelectedAction(NamedTuple):
     action: np.ndarray
-    submit_by_ns: int
+    prediction_by_ns: int
     arm_expires_ns: int
     request: PredictionRequest
     action_index: int
@@ -86,16 +86,17 @@ class ActionScheduler:
     def active(self) -> bool:
         return self.plan is not None or self.pending is not None
 
-    def resolve(self, request: PredictionRequest, actions: np.ndarray) -> None:
+    def resolve(self, request: PredictionRequest, actions: np.ndarray) -> PredictionRequest | None:
         """取消后返回的预测不能覆盖新请求。时效以实际交接时刻为准。"""
         if request is not self.pending:
-            return
+            return None
         if self.mode == "sync":
             # 同步没有交接或预取。窗口截止时间仍以请求拍为准。
             self.plan = ActionChunk(actions, request, request.first_by_ns, self.action_steps, 0)
             self.pending = None
         else:
             self._prediction = actions
+        return request
 
     def _slot_time(self, slot: int) -> int:
         # 控制时钟仅在准入后使用。
@@ -152,8 +153,8 @@ class ActionScheduler:
         if self.mode == "sync" and index + 1 == plan.stop:
             # 补段用完首步预算时仍留一拍制动。只影响设备租期，不延长任何预测。
             expires = next_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
-        submit_by = self.targets.limit(min(next_ns, plan.step_by_ns, plan.deadline_ns))
-        selected = SelectedAction(plan.actions[index], submit_by, expires, plan.request, index)
+        prediction_by = min(plan.step_by_ns, plan.deadline_ns)
+        selected = SelectedAction(plan.actions[index], prediction_by, expires, plan.request, index)
         return ActionDecision(selected)
 
     def commit(self) -> None:

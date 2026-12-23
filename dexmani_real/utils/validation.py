@@ -1,22 +1,7 @@
-"""实验配置共用的时长、标量和计数校验。"""
+"""共用的时长、标量和计数校验。"""
 
 from math import inf
-from numbers import Integral, Real
-
-import numpy as np
-
-
-def config_values(value):
-    """在归档边界将实验配置中的实数和向量转换成 JSON、YAML 共用的值。"""
-    if isinstance(value, dict):
-        return {key: config_values(item) for key, item in value.items()}
-    if isinstance(value, np.ndarray):
-        return config_values(value.tolist())
-    if isinstance(value, (tuple, list)):
-        return [config_values(item) for item in value]
-    if isinstance(value, Real) and not isinstance(value, bool):
-        return int(value) if isinstance(value, Integral) else float(value)
-    return value
+from numbers import Real
 
 
 def positive_number(name: str, value: float) -> float:

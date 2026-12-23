@@ -3,8 +3,8 @@
 from dataclasses import dataclass
 from math import radians
 
-from dexmani_real.configs.validation import require_integers, require_nonnegative, require_positive
 from dexmani_real.utils.timing import sampling_clock_ns
+from dexmani_real.utils.validation import require_integers, require_nonnegative, require_positive
 
 
 def _control_period_ns(control_hz: float, lifetime_ns: int, hand_budget_ns: int = 0) -> int:

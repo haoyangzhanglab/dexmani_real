@@ -9,6 +9,7 @@ import numpy as np
 
 from dexmani_real.configs.real import load_config
 from dexmani_real.configs.xhand import HandConfig
+from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import FeedbackUnavailable, HandWrite, OperationCancelled, RobotError
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS, TACTILE_SCALE_DIVISOR
 from dexmani_real.devices.hand.process import XHandProcess, cancel_check
@@ -62,8 +63,7 @@ def next_feedback(
     hand: XHandProcess, check_abort, *, after_ns: int = 0, deadline_ns: int | None = None
 ) -> tuple[int, np.ndarray]:
     """只接纳指定时间和最近读 CRC 之后的新查询，等待有界。"""
-    age = hand.cfg.feedback_max_age_s
-    expires_ns = (after_ns or time.monotonic_ns()) + int(age * 1e9)
+    expires_ns = (after_ns or time.monotonic_ns()) + hand.cfg.feedback_max_age_ns
     while True:
         check_abort()
         frame = hand.latest_feedback()[0]
@@ -72,10 +72,10 @@ def next_feedback(
             raise TimeoutError("XHand 动作超时，未确认到位")
         if now >= expires_ns:
             raise FeedbackUnavailable("等待 XHand 新鲜反馈超时")
-        if hand.io.overcurrent_ns.value:
+        if hand.io.safety.overcurrent_ns.value:
             raise RobotError("XHand 反馈报告过流，停止动作")
         stamp = int(frame["timestamp_ns"])
-        if stamp > max(after_ns, hand.feedback_after_ns) and sample_is_fresh(stamp, age, now):
+        if stamp > max(after_ns, hand.feedback_after_ns) and sample_is_fresh(stamp, hand.cfg.feedback_max_age_s, now):
             return stamp, frame["qpos"]
         time.sleep(min(0.01, (expires_ns - now) / 1e9))
 
@@ -90,7 +90,7 @@ def move_hand(hand: XHandProcess, actions, check_abort, writes: list[HandWrite])
             target,
             mode="direct",
             feedback_timestamp_ns=stamp,
-            deadline_ns=min(deadline, stamp + int(hand.cfg.feedback_max_age_s * 1e9)),
+            deadline_ns=min(deadline, stamp + hand.cfg.feedback_max_age_ns),
             check_abort=check_abort,
             writes=writes,
         )
@@ -117,7 +117,7 @@ def move_hand(hand: XHandProcess, actions, check_abort, writes: list[HandWrite])
 
 def run_check(config: HandConfig, actions, finger_id: int | None, cancel_requested) -> None:
     with ExitStack() as cleanup:
-        hand = XHandProcess(config)
+        hand = XHandProcess(config, motion=MotionAuthority(), strict_crc=True)
         cleanup.callback(hand.disconnect)
         writes: list[HandWrite] = []
         try:
@@ -130,7 +130,7 @@ def run_check(config: HandConfig, actions, finger_id: int | None, cancel_request
                 raise
         finally:
             # 过流已禁止继续写入，避免清理保持覆盖原始告警。
-            if writes and not hand.io.overcurrent_ns.value:
+            if writes and not hand.io.safety.overcurrent_ns.value:
                 hand.hold(mode="hold")
                 print("手部实测位置保持已获 SDK 确认")
 

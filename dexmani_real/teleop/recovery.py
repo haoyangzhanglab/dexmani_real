@@ -3,20 +3,19 @@
 import logging
 import time
 from math import cos, radians
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dexmani_real.devices.arm.standstill import ArmStandstillTracker
 from dexmani_real.devices.hand.standstill import HAND_STANDSTILL_DWELL_NS, HandStandstillTracker
 from dexmani_real.devices.state import RobotState
-from dexmani_real.geometry.robot_model import (
-    FEEDBACK_POSITION_ROUNDOFF_RAD,
-    HandTargetRejected,
-    hand_target_from_feedback,
-)
+from dexmani_real.geometry import robot_model
 from dexmani_real.teleop.retargeting.landmarks import HandShape
-from dexmani_real.teleop.tracker import VRUpdate, wrist_delta
-from dexmani_real.teleop.wrist import StartPoseRejected
+from dexmani_real.teleop.wrist import StartPoseRejected, wrist_delta
+
+if TYPE_CHECKING:
+    from dexmani_real.teleop.follow import VRUpdate
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +30,7 @@ HAND_STABLE_INTERVALS = 3
 
 def anchor_parameters() -> dict:
     return {
-        "joint_roundoff_rad": FEEDBACK_POSITION_ROUNDOFF_RAD,
+        "joint_roundoff_rad": robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD,
         "max_tip_displacement_m": TIP_STABILITY_M,
         "max_posture_change_rad": HAND_STABILITY_RAD,
         "max_direction_change_rad": HAND_STABILITY_RAD,
@@ -53,7 +52,7 @@ class VRAnchorWindow:
         self.first_shape: HandShape | None = None
         self.samples = 0
 
-    def update(self, vr: dict, shape: HandShape | None, *, fresh: bool = True) -> bool:
+    def update(self, vr: dict, shape: HandShape | None, *, fresh: bool) -> bool:
         if self.first is not None:
             distance, angle = wrist_delta(self.first, vr)
             if distance > WRIST_STABILITY_M or angle > WRIST_STABILITY_DEG:
@@ -117,7 +116,7 @@ class VRRecovery:
             row = self.robot.read_state()
             row.require_feedback(self.robot.arm_config, self.robot.hand_config)
         after = self.confirmed_ns
-        if after is None or self.robot.hand_feedback_after_ns > after:
+        if after is None or (self.robot.hand is not None and self.robot.hand.feedback_after_ns > after):
             return None
         now = time.monotonic_ns()
         stamp = int(row.arm["timestamp_ns"][0])
@@ -137,7 +136,7 @@ class VRRecovery:
         )
         return row if settled and hand_settled else None
 
-    def ready(self, row, motion: VRUpdate, shape: HandShape | None) -> bool:
+    def ready(self, row, motion: "VRUpdate", shape: HandShape | None) -> bool:
         """只有新的完整样本才能累计停稳时间。手形零点取最后一帧。"""
         if motion not in ("fresh", "pending") or self.robot.arm_hold_pending:
             self.window.reset()
@@ -172,13 +171,13 @@ class VRRecovery:
             return True
         assert row.hand is not None
         try:
-            hand_target_from_feedback(
+            robot_model.hand_target_from_feedback(
                 row.hand["qpos"][0],
                 self.robot.hand_lower,
                 self.robot.hand_upper,
-                max_step_rad=FEEDBACK_POSITION_ROUNDOFF_RAD,
+                max_step_rad=robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD,
             )
-        except HandTargetRejected as exc:
+        except robot_model.HandTargetRejected as exc:
             detail = str(exc)
         except ValueError as exc:
             raise StartPoseRejected(str(exc)) from exc
