@@ -32,12 +32,20 @@ class ExecutionConfig:
     rtc_guidance_cap: float | None = None
     # 从最新一行最早的模型来源到首步确认。后续每完整提交一步只放宽一拍。
     max_prediction_age_s: float = 0.25
+    # 推理在途和自主执行无提交的最长等待，独立于设备租期和模型关闭时间。
+    policy_stall_timeout_s: float = 1.0
     # 回放测量后的暂定来源年龄预算，非真机安全保证。
     hoi_max_age_s: float = 0.25
 
     def __post_init__(self) -> None:
         # 声明值和预检后的生效值都会归档。连续量统一为 Python float，按模式校验仍留在预检。
-        for name in ("control_dt_s", "rtc_guidance_cap", "max_prediction_age_s", "hoi_max_age_s"):
+        for name in (
+            "control_dt_s",
+            "rtc_guidance_cap",
+            "max_prediction_age_s",
+            "policy_stall_timeout_s",
+            "hoi_max_age_s",
+        ):
             value = getattr(self, name)
             if isinstance(value, Real) and not isinstance(value, bool):
                 object.__setattr__(self, name, float(value))

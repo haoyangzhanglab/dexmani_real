@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+from dexmani_real import SCHEMA_VERSION
 from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE
 from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.pose import EEF_POSE_DIM
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.perception import features
+from dexmani_real.perception.hoi import CLOUD_DTYPE, parse_object_processing
+from dexmani_real.utils.timing import sampling_clock_ns
 from dexmani_real.utils.validation import positive_number
 
 if TYPE_CHECKING:
@@ -18,7 +21,7 @@ if TYPE_CHECKING:
 
 
 def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tuple] | None = None) -> None:
-    """部署和开环共用动作与单帧布局。分辨率、点数及对齐参数由 check_processing 核对。"""
+    """核对检查点中的动作、帧形状及手部模板点数。开环额外核对 Zarr 布局。"""
     from dexmani_policy.common.observations import FIXED_OBSERVATION_SHAPES
 
     info = policy.info
@@ -38,13 +41,15 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
         **FIXED_OBSERVATION_SHAPES,
         "eef_pose": (EEF_POSE_DIM,),
         "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
-        "object_pointcloud": (HOI_NUM_POINTS, 3),
+        "object_pointcloud": CLOUD_DTYPE["object_pointcloud"].shape,
         **{
             key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape
             for key, channel in features.TACTILE_CHANNEL_BY_FIELD.items()
         },
     }
     fields = policy.observation_shapes
+    if "hand_pointcloud" in fields:
+        fixed["hand_pointcloud"] = features.hand_pointcloud_shape(training.get("hand_pointcloud"))
     for name, expected in fixed.items():
         if name not in fields:
             continue
@@ -54,15 +59,13 @@ def check_policy_layout(policy: PolicyRuntime, *, frame_shapes: Mapping[str, tup
         # EpisodeStore 已核对策略库内置的固定字段。
         if frame_shapes is not None and name not in FIXED_OBSERVATION_SHAPES and frame_shapes[name] != expected:
             raise ValueError(f"{name}: Zarr {frame_shapes[name]}, Real {expected}")
-    for name, channels in (("point_cloud", 6), ("hand_pointcloud", 3)):
-        if name not in fields:
-            continue
-        available = channels if frame_shapes is None else min(channels, frame_shapes[name][-1])
-        width = fields[name][-1]
+    if "point_cloud" in fields:
+        available = 6 if frame_shapes is None else min(6, frame_shapes["point_cloud"][-1])
+        width = fields["point_cloud"][-1]
         if width > available:
-            raise ValueError(f"{name}: model requires {width} channels, got {available}")
-    if frame_shapes is not None and "point_cloud" in fields:
-        policy.check_point_count(frame_shapes["point_cloud"][0])
+            raise ValueError(f"point_cloud: model requires {width} channels, got {available}")
+        if frame_shapes is not None:
+            policy.check_point_count(frame_shapes["point_cloud"][0])
 
 
 def _check_alignment(name: str, alignment: object) -> None:
@@ -88,12 +91,31 @@ def _check_alignment(name: str, alignment: object) -> None:
         timing.append("camera_hz")
         if alignment.get("camera_clock") not in (features.CAMERA_CLOCKS[name], "timestamp_ns"):
             raise ValueError(f"{label} 相机时钟无效")
-        if alignment.get("image") not in ("nearest", "tracked_source") or alignment.get("max_offset_periods") != 1:
+        image = alignment.get("image")
+        if (
+            image not in ("nearest", "tracked_source")
+            or (name == "object_pointcloud" and image != "tracked_source")
+            or (name == "point_cloud" and image != "nearest")
+            or alignment.get("max_offset_periods") != 1
+        ):
             raise ValueError(f"{label} 缺少有效的配图规则")
     for key in timing:
         if key not in alignment:
             raise ValueError(f"{label} 缺少 {key}")
         positive_number(f"{label}.{key}", alignment[key])
+
+
+def _effective(field: dict) -> dict:
+    # 只规范化比较副本，保留归档中的原始配置。
+    values = field.copy()
+    alignment = values["alignment"].copy()
+    if "arm_hz" in alignment:
+        alignment["arm_hz"] = sampling_clock_ns(alignment["arm_hz"])
+    values["alignment"] = alignment
+    config = values.get("config")
+    if isinstance(config, dict) and config.get("remove_table") is False:
+        values["config"] = {k: v for k, v in config.items() if k != "table_margin_m"}
+    return values
 
 
 def check_processing(info: PolicyInfo, actual: dict) -> None:
@@ -105,13 +127,25 @@ def check_processing(info: PolicyInfo, actual: dict) -> None:
         live, expected = actual.get(name), training.get(name)
         if not isinstance(live, dict) or "alignment" not in live or not isinstance(expected, dict):
             raise ValueError(f"{name} 观测定义不完整，请重新导出和训练")
+        if live.get("schema_version") != SCHEMA_VERSION or expected.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(f"{name} 旧版处理参数，请重新导出和训练")
         _check_alignment(name, live["alignment"])
+        _check_alignment(name, expected.get("alignment"))
+        if name == "hand_pointcloud" and not live.get("template_id"):
+            raise ValueError("hand_pointcloud 缺少模板标识")
+        if name == "depth":
+            positive_number("depth_scale_m_per_unit", live.get("depth_scale_m_per_unit", 0))
+        live, expected = _effective(live), _effective(expected)
         if name in ("point_cloud", "object_pointcloud") and live.get("depth_geometry") != NATIVE_RGBD:
             raise ValueError(f"{name} 缺少原生深度几何定义")
         if name == "point_cloud" and (live.get("xyz_unit") != "m" or not isinstance(live.get("config"), dict)):
             raise ValueError("point_cloud 需要米制坐标和完整的处理配置")
-        if name == "object_pointcloud" and not {"object_names", "num_points", "template_id"} <= live.keys():
-            raise ValueError("object_pointcloud 缺少模板信息")
+        if name == "object_pointcloud":
+            for field in (live, expected):
+                parse_object_processing(field)
+                if field.get("num_points") != HOI_NUM_POINTS:
+                    raise ValueError(f"object_pointcloud 需要 {HOI_NUM_POINTS} 个点")
+                positive_number("object_pointcloud.max_age_s", field.get("max_age_s", 0))
         keys = live.keys() | expected.keys()
         if name in features.TACTILE_CHANNEL_BY_FIELD:
             keys -= {"calibrated", "bias_applied", "mixed"}

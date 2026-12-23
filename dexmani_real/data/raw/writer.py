@@ -8,30 +8,34 @@ from typing import cast
 import h5py
 import numpy as np
 
+from dexmani_real import SCHEMA_VERSION
+from dexmani_real.data.raw import schema
 from dexmani_real.devices.commands import CommandSubmission
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.perception.features import ACTION_SEMANTICS
-from dexmani_real.storage import schema
 
 
 def command_rows(commands, receipts):
     rows = np.zeros(len(commands), schema.COMMAND_DTYPE)
-    for key in ("arm_target", "hand_target", "request"):
+    for key in ("arm_target", "hand_target", "request", "previous_arm_error_rad", "arm_error_rad"):
         rows[key].fill(np.nan)
     rows["sdk_codes"].fill(-1)
     for row, entry in zip(rows, commands, strict=True):
         attempt = entry.attempt
-        for key in ("tick", "source", "kind", "request_slot", "action_index", "overcurrent"):
+        for key in ("tick", "source", "kind", "request_slot", "action_index"):
             row[key] = getattr(entry, key)
         row["hand_mapping"] = entry.mapping or ""
         if entry.request is not None:
             row["request"][: len(entry.request)] = entry.request
             row["request_size"] = len(entry.request)
-        for key in ("stage", "attempt_ns", "submit_by_ns", "hand_confirmed_ns"):
+        for key in ("stage", "attempt_ns", "submit_by_ns", "hand_confirmed_ns", "hand_request_id"):
             row[key] = getattr(attempt, key) or 0
         row["hand_feedback_ns"] = attempt.hand_feedback_timestamp_ns or 0
         if isinstance(attempt, CommandSubmission):
+            for key, value in attempt.arm_tracking.items():
+                row[key] = value
             row["command_id"] = attempt.command_id
+            row["overcurrent"] = attempt.overcurrent
             row["arm_expires_ns"] = attempt.arm_expires_ns
             row["arm_published_ns"] = attempt.arm_published_ns or 0
             for key, value in receipts.get(attempt.command_id, {}).items():
@@ -65,6 +69,7 @@ class RawWriter:
         self.data = self.files.enter_context(h5py.File(path / "data.h5", "w"))
         self.data.create_group("meta").attrs.update(
             metadata,
+            schema_version=SCHEMA_VERSION,
             termination_reason="recording_incomplete",
             control_hz=self.control_hz,
             **ACTION_SEMANTICS,

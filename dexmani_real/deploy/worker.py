@@ -43,6 +43,8 @@ class PolicyWorker:
         self.model: PolicyRuntime | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._task: Future | None = None
+        self.prediction_started_ns: int | None = None
+        self.prediction_finished_ns: int | None = None
         self.request: PredictionRequest | None = None  # 仅预测任务携带调度请求。
         self.close_future: Future | None = None
 
@@ -55,12 +57,18 @@ class PolicyWorker:
             raise RuntimeError("previous policy task has not been collected")
 
         def run():
-            from dexmani_policy.common.runtime import torch_precision
+            try:
+                from dexmani_policy.common.runtime import torch_precision
 
-            # 与 Policy 评测一致。RTC 会反传到动作，单独重置采样种子不能保证卷积梯度可复现。
-            with torch_precision(enabled=True, benchmark=False, deterministic=True, allow_tf32=True):
-                return work()
+                # 与 Policy 评测一致。RTC 会反传到动作，单独重置采样种子不能保证卷积梯度可复现。
+                with torch_precision(enabled=True, benchmark=False, deterministic=True, allow_tf32=True):
+                    return work()
+            finally:
+                # 回收可能晚于计算结束。将时间写在任务内，不能把主线程调度延迟计入推理。
+                if request is not None:
+                    self.prediction_finished_ns = time.monotonic_ns()
 
+        self.prediction_started_ns = time.monotonic_ns() if request is not None else None
         self._task = self.executor.submit(run)
         self.request = request
 
@@ -85,7 +93,7 @@ class PolicyWorker:
                 if self.request is not None:
                     stage = "episode prediction"
                 raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
-        self._task = self.request = None
+        self._task = self.request = self.prediction_started_ns = self.prediction_finished_ns = None
         return task.result()
 
     def load(self, policy, *, service, **kwargs) -> PolicyRuntime:
@@ -119,9 +127,8 @@ class PolicyWorker:
 
         self._prepare(prepare, service, "policy preparation")
 
-    def predict(self, inputs, history, request: PredictionRequest) -> None:
+    def predict(self, inputs, rows: tuple, request: PredictionRequest) -> None:
         """提交前冻结本窗的快照引用。组帧与推理都在模型线程完成。"""
-        rows = tuple(history)
 
         def predict_window() -> tuple[np.ndarray, int]:
             started_ns = time.monotonic_ns()

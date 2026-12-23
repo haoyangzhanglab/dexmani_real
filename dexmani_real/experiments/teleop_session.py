@@ -6,14 +6,14 @@ from pathlib import Path
 
 from dexmani_real.configs.calibration_io import load_camera_transforms, load_vr_transform
 from dexmani_real.configs.teleop import DEFAULT_TASK_NAME
+from dexmani_real.data.raw.schema import NORMAL_ENDINGS, validate_task_label
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
+from dexmani_real.experiments.teleop_episode import TeleopEpisode
 from dexmani_real.paths import VR_TRANSFORM_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorChannels, SensorWorkers
-from dexmani_real.storage.schema import NORMAL_ENDINGS, validate_task_label
-from dexmani_real.teleop.episode import TeleopEpisode
 from dexmani_real.teleop.teleoperator import VRTeleoperator
 from dexmani_real.ui.audio import AudioFeedback, play_wav
 from dexmani_real.utils.validation import positive_number

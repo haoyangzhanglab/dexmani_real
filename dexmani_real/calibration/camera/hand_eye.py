@@ -91,6 +91,10 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray) -> HandEyeRe
     """由 T_base_from_eef、T_camera_from_marker 求外参，比较五种候选算法。"""
     if len(eef_poses) < MIN_SAMPLES:
         raise ValueError(f"need at least {MIN_SAMPLES} samples, have {len(eef_poses)}")
+    return _fit(eef_poses, marker_poses)
+
+
+def _fit(eef_poses: np.ndarray, marker_poses: np.ndarray) -> HandEyeResult:
     check_excitation(eef_poses[:, :3, :3])
 
     # Eye-to-Hand 必须传入 T_eef_from_base，输出才是 T_base_from_camera。
@@ -108,10 +112,13 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray) -> HandEyeRe
     return min(candidates, key=lambda result: (not result.quality_ok, result.position_rms_mm, result.rotation_rms_deg))
 
 
-def leave_one_out_errors(eef_poses: np.ndarray, marker_poses: np.ndarray, *, check_abort=None) -> list[dict]:
+def leave_one_out_errors(
+    eef_poses: np.ndarray, marker_poses: np.ndarray, *, full: HandEyeResult, check_abort=None
+) -> list[dict]:
     """每次用其余姿态重新选解，留出姿态也不参与标记安装位姿的估计。"""
-    if len(eef_poses) <= MIN_SAMPLES:
-        return []
+    if len(eef_poses) < MIN_SAMPLES:
+        return [{"status": "not_run", "error": "insufficient samples for full fit"}]
+    baseline = full.T_base_from_camera
     results: list[dict] = []
     inverse = np.linalg.inv(eef_poses)
     for i in range(len(eef_poses)):
@@ -119,10 +126,23 @@ def leave_one_out_errors(eef_poses: np.ndarray, marker_poses: np.ndarray, *, che
             check_abort()
         train = np.arange(len(eef_poses)) != i
         try:
-            fit = solve_hand_eye(eef_poses[train], marker_poses[train])
+            fit = _fit(eef_poses[train], marker_poses[train])
         except ValueError as exc:
-            results.append({"error": str(exc)})
+            results.append({"index": i, "status": "failed", "error": str(exc)})
             continue
         mm, deg = closed_loop_errors(fit.T_base_from_camera, inverse, marker_poses, reference=train)
-        results.append({"position_mm": float(mm[i]), "rotation_deg": float(deg[i]), "method": fit.method})
+        transform = fit.T_base_from_camera
+        drift = Rotation.from_matrix(baseline[:3, :3].T @ transform[:3, :3]).magnitude()
+        results.append(
+            {
+                "index": i,
+                "status": "ok",
+                "position_mm": float(mm[i]),
+                "rotation_deg": float(deg[i]),
+                "method": fit.method,
+                "quality_ok": fit.quality_ok,
+                "translation_drift_mm": float(np.linalg.norm(transform[:3, 3] - baseline[:3, 3]) * 1000),
+                "rotation_drift_deg": float(np.rad2deg(drift)),
+            }
+        )
     return results

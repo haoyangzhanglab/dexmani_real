@@ -6,16 +6,13 @@ import logging
 import time
 from typing import TYPE_CHECKING, Literal
 
-from dexmani_real.devices.commands import HandFeedbackGap
 from dexmani_real.geometry.robot_model import HandTargetRejected
 from dexmani_real.runtime import observation as obs
 from dexmani_real.teleop.retargeting.landmarks import HandShape, hand_shape
 from dexmani_real.teleop.wrist import WristTrackingLost, wrist_delta
 
 if TYPE_CHECKING:
-    from dexmani_real.devices.commands import CommandSubmission
     from dexmani_real.devices.state import RobotState
-    from dexmani_real.runtime.episode import Episode
     from dexmani_real.teleop.recovery import VRRecovery
     from dexmani_real.teleop.teleoperator import TeleopAction
 
@@ -85,7 +82,9 @@ class VRFollower:
         if unavailable:
             motion, shape = "gap", None
         else:
-            motion, shape = self._update(row, after_ns=after)
+            # 等保持回包时仍按腕包判断失跟。保持确认之前的完整帧不参加建锚。
+            since = recovery.requested_ns if recovery and after is None else after
+            motion, shape = self._update(row, after_ns=since)
         if motion == "tracking_lost":
             return motion
         if recovery is None and motion != "fresh":
@@ -105,7 +104,11 @@ class VRFollower:
         vr = row.vr
         source_ns = vr["recv_ts_ns"]
         previous = self._pair
-        if previous is not None and row.control_timestamp_ns - previous["recv_ts_ns"] >= self.config.vr_lifetime_ns:
+        # 保持后允许丢失手形参考，仍须逐拍检查同一连接的腕姿连续性。
+        if after_ns is not None and self._wrist is not None:
+            if row.control_timestamp_ns - self._wrist["wrist_recv_ts_ns"] >= self.config.vr_lifetime_ns:
+                return "tracking_lost", None
+        elif previous is not None and row.control_timestamp_ns - previous["recv_ts_ns"] >= self.config.vr_lifetime_ns:
             return "tracking_lost", None
         before_anchor = after_ns is not None and source_ns <= after_ns
         if before_anchor and self._wrist is None:
@@ -156,49 +159,3 @@ class VRFollower:
             return False
         logger.warning("VR 腕姿突变，暂停跟随。位移 %.1f mm，转角 %.1f°", displacement_m * 1e3, rotation_deg)
         return True
-
-
-def submit_vr_target(
-    episode: Episode,
-    row: obs.Observation,
-    target: TeleopAction,
-    initial: RobotState | None,
-    *,
-    source: Literal["teleop", "expert"],
-    expires_ns: int | None,
-) -> CommandSubmission | Literal["wait", "hand_feedback", "tracking_lost"]:
-    """示教和接管共用提交与缺口判定。只有示教允许按原租期重发，成功后的计数和参考由调用方更新。"""
-    if expires_ns is None:
-        episode.skip("target_expiring")
-        return "wait" if episode.finished else "tracking_lost"
-    command = target.command
-    if command is None:
-        # 接管拒解在控制权复核前已转为重新锚定，绝不能重发策略目标。
-        if source != "teleop":
-            raise ValueError("expert takeover requires a new target")
-        episode.skip("target_rejected")
-        previous = episode.targets.last
-        if previous is None:
-            episode.teleoperator.clear()
-            return "wait"
-        if not episode.teleoperator.can_wait(episode.targets):
-            return "tracking_lost"
-        command, expires_ns = previous.command, previous.arm_expires_ns
-    try:
-        submission = episode.submit_target(
-            command,
-            source=source,
-            request=target.request,
-            resend=target.command is None,
-            mapping=target.anchor_mode,
-            stream_from=row,
-            arm_expires_ns=expires_ns,
-            initial_state=initial,
-        )
-    except HandFeedbackGap:
-        episode.skip("hand_feedback")
-        return "hand_feedback"
-    if submission is not None:
-        return submission
-    episode.mark_gap()
-    return "wait" if episode.teleoperator.can_wait(episode.targets) else "hand_feedback"

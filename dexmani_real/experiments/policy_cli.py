@@ -96,7 +96,7 @@ def main(argv: list[str] | None = None, *, dagger: bool = False) -> int:
             print_config(runtime, options, sections)
             return 0
 
-        from dexmani_real.deploy.evaluate import PolicySession
+        from dexmani_real.experiments.policy_session import PolicySession
 
         session = PolicySession(runtime, **options)
         if check:

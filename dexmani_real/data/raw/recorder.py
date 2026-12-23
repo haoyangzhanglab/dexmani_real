@@ -6,15 +6,14 @@ import json
 import logging
 import threading
 import time
-from bisect import bisect_right
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
+from dexmani_real.data.raw.files import EpisodeFiles, RecordingCompletion
+from dexmani_real.data.raw.schema import CollectionSource, RecordedCommand, camera_metadata
+from dexmani_real.data.raw.writer import RawWriter
 from dexmani_real.perception.alignment import HISTORY_SAMPLES
-from dexmani_real.storage.episode_manager import EpisodeFiles, RecordingCompletion
-from dexmani_real.storage.hdf5_writer import RawWriter
-from dexmani_real.storage.schema import CollectionSource, RecordedCommand, camera_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -40,7 +39,8 @@ class EpisodeRecorder:
         self.commands: list[RecordedCommand] = []
         self.events: list[tuple[int, int, str]] = []
         self._done = threading.Event()
-        self._end = None
+        self._end_lock = threading.Lock()
+        self._end: dict[str, int] | None = None
         self.episode_id = uuid4().hex
         self._truncated_reason: str | None = None
         self.completion: RecordingCompletion | None = None
@@ -84,17 +84,15 @@ class EpisodeRecorder:
     ):
         try:
             self.collection_source = collection_source
-            raw_streams = {
+            self.streams = {
                 k: v for k, v in streams.items() if camera_snapshot is not None or k not in ("camera", "cloud")
             }
-            self.streams = raw_streams
-            self.warning_ns: list[int] = []
             self.cursor = {
                 k: max(1, s.latest_sequence + 1 - (1 if k in ("vr", "cloud") else HISTORY_SAMPLES))
                 for k, s in self.streams.items()
             }
             if hand is not None:
-                self.streams = {**raw_streams, "overcurrent": hand.io.warnings}
+                self.streams["overcurrent"] = hand.io.warnings
                 self.cursor["overcurrent"] = hand.io.warnings.latest_sequence + 1
                 effective_parameters = {**effective_parameters, **hand.tactile_metadata}
             metadata = {
@@ -108,7 +106,7 @@ class EpisodeRecorder:
             staging = self.files.reserve(self.data_dir, episode_index)
             ready = threading.Event()
             thread = threading.Thread(
-                target=self._write, args=(staging, metadata, raw_streams, ready), name="episode-writer", daemon=False
+                target=self._write, args=(staging, metadata, ready), name="episode-writer", daemon=False
             )
             self.closed.clear()
             try:
@@ -126,18 +124,14 @@ class EpisodeRecorder:
             self._hand = hand
             hand.on_hold = self._record_hand_hold
 
-    def _write(self, staging, metadata, raw_streams, ready: threading.Event) -> None:
+    def _write(self, staging, metadata, ready: threading.Event) -> None:
         try:
-            self._raw.open(staging, metadata, raw_streams)
+            self._raw.open(staging, metadata, self.streams)
             ready.set()
             while not self._done.wait(0.01):
                 self._drain()
             if self._save:
                 self._drain()
-                if self.warning_ns:
-                    clocks = [int(t["control_ns"]) for t in self.ticks]
-                    self.events.extend((t, bisect_right(clocks, t) - 1, "overcurrent") for t in self.warning_ns)
-                    self.events.sort()
                 self._raw.finish(
                     self._reason, self.ticks, self.commands, self._receipts, self.events, self._truncated_reason
                 )
@@ -158,27 +152,31 @@ class EpisodeRecorder:
         if self._save is not None:
             raise RuntimeError("cannot append after recording finish was requested")
 
-    def _sequences(self):
-        return {k: s.latest_sequence for k, s in self.streams.items()}
+    def _sequences(self, *, freeze=False):
+        # 只串行化取上限。复制和写盘不会阻塞封口或设备采样。
+        with self._end_lock:
+            if self._end is not None:
+                return self._end
+            limits = {k: s.latest_sequence for k, s in self.streams.items()}
+            if freeze:
+                self._end = limits
+            return limits
 
     def seal(self):
         if self._hand is not None:
             self._hand.on_hold = None
             self._hand = None
         # 等待操作者决定保存时，不能把下一轮准备阶段的样本写进来。
-        self._end = self._sequences()
+        return self._sequences(freeze=True)
 
     def _drain(self):
-        limits = self._end or self._sequences()
+        limits = self._sequences()
         for name, last in limits.items():
             stream = self.streams[name]
             while (start := self.cursor[name]) <= last:
                 stop = min(last + 1, start + 4) if name == "camera" else last + 1
                 rows = stream.read_range(start, stop)
-                if name == "overcurrent":
-                    self.warning_ns.extend(rows["timestamp_ns"].tolist())
-                else:
-                    self._raw.append(name, rows)
+                self._raw.append(name, rows)
                 self.cursor[name] = stop
 
     def _wait_closed(self, service) -> list[tuple[str, BaseException]] | None:
@@ -202,6 +200,8 @@ class EpisodeRecorder:
         submission_failures: Sequence[dict] = (),
         error_stages=(),
         details=None,
+        hand_hold=None,
+        warning_summary=None,
         arm_receipts: Mapping[int, dict] | None = None,
         service: Callable[[], bool] | None = None,
     ) -> RecordingCompletion | None:
@@ -228,6 +228,8 @@ class EpisodeRecorder:
                 "episode_id": self.episode_id,
                 "termination_reason": reason,
                 "termination_details": details,
+                "hand_hold": hand_hold,
+                "warning_summary": warning_summary,
                 "error_stages": error_stages,
                 "submission_failures": submission_failures,
             },

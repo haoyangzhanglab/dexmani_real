@@ -219,12 +219,12 @@ class CameraCalibrator(KeyboardJog):
             print("外参质量未达标。按 X 移除最差样本，补采后按 Enter 重算。", flush=True)
             return
 
-        held_out = leave_one_out_errors(eef, markers, check_abort=lambda: self.check_operation(cancel_epoch))
-        if held_out:
-            errors = [item["position_mm"] for item in held_out if "position_mm" in item]
-            print(
-                f"逐组留出成功 {len(errors)}/{len(held_out)}，位置误差最大 {max(errors, default=float('nan')):.2f} mm"
-            )
+        held_out = leave_one_out_errors(
+            eef, markers, full=result, check_abort=lambda: self.check_operation(cancel_epoch)
+        )
+        errors = [item["position_mm"] for item in held_out if item["status"] == "ok"]
+        summary = f"位置误差最大 {max(errors):.2f} mm" if errors else "无可用留出误差，请检查各组失败原因"
+        print(f"逐组留出成功 {len(errors)}/{len(held_out)}，{summary}", flush=True)
         intrinsics = self.camera.color_intrinsics
         metadata = {
             "width": intrinsics.width,

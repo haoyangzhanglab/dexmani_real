@@ -6,6 +6,8 @@ from dataclasses import replace
 from pathlib import Path
 from threading import TIMEOUT_MAX
 
+import numpy as np
+
 from dexmani_real.calibration.vr_heading import (
     PREPARE_S,
     TRACKING_DATA_TIMEOUT_S,
@@ -79,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(
         f"VR 朝向 {calibration.theta_deg:.2f}°，σ={calibration.std_deg:.2f}°，"
-        f"采用 {calibration.frames}/{len(forwards)} 帧，已保存到 {output_path}",
+        f"采用 {calibration.frames}/{len(forwards)} 帧，"
+        f"内点/全部接收跨度 {np.ptp(received_ns[calibration.inliers]) / 1e9:.3f}/{np.ptp(received_ns) / 1e9:.3f} s，"
+        f"已保存到 {output_path}",
         flush=True,
     )
     play_wav("轴向已标定.wav")

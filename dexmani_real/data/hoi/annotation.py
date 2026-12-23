@@ -6,12 +6,12 @@ from pathlib import Path
 import numpy as np
 
 from dexmani_real.configs.deploy import ExecutionConfig
+from dexmani_real.data.raw.hoi_annotations import write_hoi
+from dexmani_real.data.raw.reader import RawReader
+from dexmani_real.data.raw.schema import RawDataError
 from dexmani_real.geometry.camera import DepthProjector
 from dexmani_real.perception.alignment import rgbd_in_sync
 from dexmani_real.perception.hoi import HOITrackingTask, tracking_frame
-from dexmani_real.storage.hdf5_reader import RawReader
-from dexmani_real.storage.hoi_annotations import write_hoi
-from dexmani_real.storage.schema import RawDataError
 from dexmani_real.utils.validation import positive_number
 
 GAP_WINDOW_NS = 1_000_000_000

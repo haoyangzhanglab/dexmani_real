@@ -22,20 +22,16 @@ from dexmani_real.utils.log import configure_logging
 
 logger = logging.getLogger(__name__)
 
-END_KEYS: tuple[tuple[str, EndReason, str], ...] = (
-    ("esc", "estop", "estop"),
-    ("q", "quit", "quit"),
-    ("d", "operator", "discard"),
-    ("s", "operator", "stop"),
-    ("c", "operator", "stop"),
-)
-
 
 def terminal_action(keys: Sequence[str]) -> tuple[EndReason, str] | None:
-    """按键回调已经请求停止，主线程只选同批最高优先级的结束原因。"""
-    for key, reason, detail in END_KEYS:
-        if key in keys:
-            return reason, detail
+    """急停和退出优先。普通停止按键的顺序与录制决定一致。"""
+    if "esc" in keys:
+        return "estop", "estop"
+    if "q" in keys:
+        return "quit", "quit"
+    for key in keys:
+        if key in ("s", "c", "d"):
+            return "operator", "discard" if key == "d" else "stop"
     return None
 
 
@@ -96,10 +92,10 @@ class ExperimentSession(ABC):
         motion.hand_safety.warn_only.value = True
         self.startup_epoch = motion.cancel_epoch
         bindings = {
-            "s": motion.request_stop,
-            "c": motion.request_stop,
-            "d": self.request_discard,
-            "q": motion.request_quit,
+            "s": self.request_end,
+            "c": self.request_end,
+            "d": lambda: self.request_end(save=False),
+            "q": lambda: self.request_end(quit_session=True),
         }
         self.keyboard = Keyboard(motion, bindings=bindings, operation_keys=frozenset({"b", "h", "t"}))
         self.sensors: SensorWorkers | None = None
@@ -192,7 +188,7 @@ class ExperimentSession(ABC):
             self.sensors.check()
 
     def begin_episode(self, episode: Episode) -> bool:
-        """试次接纳与 D 键串行。更早的停止撤销授权，更晚的丢弃只影响本段。"""
+        """试次接纳与收尾按键串行。"""
         with self.motion.lock:
             if not self.motion.operation_current(episode.epoch):
                 return False
@@ -200,11 +196,14 @@ class ExperimentSession(ABC):
             self.episode = episode
             return True
 
-    def request_discard(self) -> None:
+    def request_end(self, *, save=True, quit_session=False) -> None:
         with self.motion.lock:
             if self.episode is not None:
-                self.episode.decide_recording(save=False)
-            self.motion.request_stop()
+                self.episode.decide_recording(save=save)
+            if quit_session:
+                self.motion.request_quit()
+            else:
+                self.motion.request_stop()
 
     def wait_for_start(self, *, poll_operator=None, audio=None) -> int | None:
         """按键唤醒后先服务设备再接纳操作。同批停止键优先，H/T 完成后重新待命。"""

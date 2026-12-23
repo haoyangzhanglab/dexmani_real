@@ -8,6 +8,7 @@ import numpy as np
 from dexmani_real.geometry import robot_model
 from dexmani_real.utils.validation import positive_number, require_integers, require_positive
 
+TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 MAX_COMMAND_HZ = 83
 MAX_CRC_RETRIES = 1
 FEEDBACK_HZ = 30
@@ -93,7 +94,6 @@ class HandConfig:
             raise ValueError("hand device_id must be an integer in [0, 255]")
 
         require_integers(self, "ki", "kd", minimum=0)
-        require_integers(self, "tactile_calibration_samples", minimum=2)
         if self.comm_type == "serial":
             require_integers(self, "baudrate", minimum=1)
         for name, values, low, high in (("kp", self.kp, 1, inf), ("tor_max", self.tor_max, 0, 400)):
@@ -110,12 +110,17 @@ class HandConfig:
             raise ValueError("hand.submission_budget_s must be at least 1 ns and below feedback_max_age_s")
         if type(self.crc_retries) is not int or not 0 <= self.crc_retries <= MAX_CRC_RETRIES:
             raise ValueError(f"hand crc_retries must be in [0, {MAX_CRC_RETRIES}]")
-        require_positive(
-            self, "max_joint_speed_rad_s", "tactile_max_age_s", "tactile_calibration_timeout_s", "home_tolerance_deg"
-        )
+        require_positive(self, "max_joint_speed_rad_s", "home_tolerance_deg")
+
+    def validate_calibration(self):
+        require_integers(self, "tactile_calibration_samples", minimum=2)
+        require_positive(self, "tactile_max_age_s", "tactile_calibration_timeout_s")
+        minimum = (self.tactile_calibration_samples + 1) * TACTILE_CALIBRATION_INTERVAL_NS
+        if int(self.tactile_calibration_timeout_s * 1e9) <= minimum:
+            raise ValueError(f"tactile calibration requires more than {minimum / 1e6:g} ms")
         for name in ("tactile_contact_limits", "tactile_residual_limits"):
             pair = getattr(self, name)
-            if len(pair) != 2:
+            if not isinstance(pair, tuple) or len(pair) != 2:
                 raise ValueError(f"hand {name} must contain two limits")
             for value in pair:
                 positive_number(f"hand.{name}", value)

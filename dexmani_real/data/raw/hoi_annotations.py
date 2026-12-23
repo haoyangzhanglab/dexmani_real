@@ -6,10 +6,10 @@ from pathlib import Path
 
 import numpy as np
 
+from dexmani_real.data.raw.schema import CAMERA_TIMING_DTYPE, RawDataError, camera_metadata
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.perception.hoi import validate_task_template
-from dexmani_real.storage.schema import CAMERA_TIMING_DTYPE, RawDataError, camera_metadata
 from dexmani_real.utils.io import atomic_file
 from dexmani_real.utils.validation import positive_number
 

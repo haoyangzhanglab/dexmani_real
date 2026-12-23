@@ -192,7 +192,7 @@ class XHandGeometry:
         effective = np.maximum(np.minimum(gaps, distance), PARAMS.pinch_lateral_scale * np.abs(separation[:, 1]))
         transition = PARAMS.pinch_release_m - PARAMS.pinch_full_m
         strength = smoothstep((PARAMS.pinch_release_m - effective) / transition)
-        weights = strength * np.exp(-np.square((gaps - gaps.min()) / PARAMS.pinch_softness_m))
+        weights = strength * np.exp(-np.square((effective - effective.min()) / PARAMS.pinch_softness_m))
         if not weights.any():
             return weights
 

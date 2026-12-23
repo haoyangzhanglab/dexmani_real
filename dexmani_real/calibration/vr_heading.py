@@ -4,7 +4,7 @@ import math
 import signal
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -30,7 +30,11 @@ MAX_HEADING_STD_DEG = 2.0
 class HeadingCalibration:
     theta_deg: float
     std_deg: float
-    frames: int
+    inliers: np.ndarray
+
+    @property
+    def frames(self) -> int:
+        return int(self.inliers.sum())
 
 
 def _mean_heading(directions: np.ndarray) -> float:
@@ -54,7 +58,8 @@ def estimate_heading(forwards: np.ndarray) -> HeadingCalibration:
     inliers = np.abs(delta) <= max(1e-12, 3 * np.sqrt(np.mean(delta**2)))
     theta = _mean_heading(directions[inliers])
     deviation = np.rad2deg(np.angle(np.exp(1j * (angles[inliers] - theta))))
-    return HeadingCalibration(float(np.rad2deg(theta)), float(deviation.std()), len(deviation))
+    valid[valid] = inliers
+    return HeadingCalibration(float(np.rad2deg(theta)), float(deviation.std()), valid)
 
 
 def save_vr_transform(
@@ -65,9 +70,18 @@ def save_vr_transform(
             f"VR heading spread σ={calibration.std_deg:.2f}° (limit {MAX_HEADING_STD_DEG:g}°). "
             "Calibration unchanged. Hold still and retry."
         )
+    if received_ns.shape != calibration.inliers.shape:
+        raise ValueError("VR heading sample and receive time counts differ")
+    used = received_ns[calibration.inliers]
+    if not len(used) or np.ptp(used) == 0:
+        raise ValueError("VR heading inliers have zero receive span. Calibration unchanged.")
     return write_json(
         {
-            **asdict(calibration),
+            "theta_deg": calibration.theta_deg,
+            "std_deg": calibration.std_deg,
+            "frames": calibration.frames,
+            "inlier_unique_receive_times": len(np.unique(used)),
+            "inlier_receive_span_s": int(np.ptp(used)) / 1e9,
             "source": source,
             "received_frames": len(received_ns),
             "unique_receive_times": len(np.unique(received_ns)),

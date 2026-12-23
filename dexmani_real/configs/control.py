@@ -5,7 +5,18 @@ from dataclasses import dataclass
 import numpy as np
 
 from dexmani_real.paths import TABLE_PLANE_RELATIVE_PATH
+from dexmani_real.utils.timing import sampling_clock_ns
 from dexmani_real.utils.validation import require_nonnegative, require_positive
+
+
+def control_period_ns(control_hz: float, hand_budget_ns: int, *, servo_hz: float | None = None) -> int:
+    """按控制拍截止的联合命令，必须留出发布和手部写入的时间。"""
+    period_ns = sampling_clock_ns(control_hz)
+    if period_ns <= hand_budget_ns:
+        raise ValueError("hand submission budget must fit strictly inside one control period")
+    if hand_budget_ns and servo_hz is not None and sampling_clock_ns(servo_hz) > period_ns:
+        raise ValueError("arm.servo_hz must support the joint control frequency")
+    return period_ns
 
 
 @dataclass(frozen=True)

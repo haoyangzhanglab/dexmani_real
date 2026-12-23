@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from dexmani_real.configs.xhand import MAX_COMMAND_HZ, HandConfig
+from dexmani_real.configs.xhand import MAX_COMMAND_HZ, TACTILE_CALIBRATION_INTERVAL_NS, HandConfig
 from dexmani_real.devices import commands
 from dexmani_real.devices.hand import feedback
 from dexmani_real.geometry.robot_model import HAND_DOF, XHAND_RATED_LIMITS, validate_hand_target
@@ -26,7 +26,6 @@ CONNECT_POLL_INTERVAL_S = 0.02
 # 读可能拿到全零或缓存帧，写不能据此确认。此期限独立于上层的反馈时效和动作截止时间。
 SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
-TACTILE_CALIBRATION_INTERVAL_NS = 20_000_000
 POSITION_MODE = 3
 # XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
 MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)
@@ -56,6 +55,8 @@ class XHand:
         self.cfg = config
         self.tactile_channels = tactile_channels
         self.io = io
+        self.request_id = 0
+        self.operation = "send"
         self.last_write_ns = 0
         self.hold_tor_max: Sequence[int] = config.tor_max
         self.consecutive_read_crc = 0
@@ -209,9 +210,6 @@ class XHand:
         self._tactile_calibration_issue = "calibration incomplete"
         timeout_ns = int(self.cfg.tactile_calibration_timeout_s * 1e9)
         sample_count = self.cfg.tactile_calibration_samples + 1  # 含独立验证样本。
-        min_timeout_ns = sample_count * TACTILE_CALIBRATION_INTERVAL_NS
-        if timeout_ns <= min_timeout_ns:
-            return fail(f"post-reset sampling requires a timeout greater than {min_timeout_ns / 1e6:g} ms")
         if self.command is None:
             raise commands.RobotError("XHand is not connected")
         baseline = self._calibration_sample(time.monotonic_ns() + timeout_ns, cancel_requested)
@@ -300,11 +298,11 @@ class XHand:
             parsed = feedback.parse_joints(raw_state) if raw_state is not None else None
         except (AttributeError, TypeError, ValueError, OverflowError) as exc:
             if warned:
-                self._report_overcurrent("read", error.error_message)
+                self._report_overcurrent("read", error.error_message, reply_ns=reply_ns)
             raise XHandError("read", code, f"invalid joint payload: {exc}") from exc
         if parsed is None:
             if warned:
-                self._report_overcurrent("read", error.error_message)
+                self._report_overcurrent("read", error.error_message, reply_ns=reply_ns)
             if raw_state is not None and not timed_out:
                 self._discard_crc(query_started_ns)
             return None
@@ -313,7 +311,9 @@ class XHand:
         warned = warned or bool(overcurrent_joint_mask.any())
         valid = not timed_out and time.monotonic_ns() < expires
         if warned:
-            self._report_overcurrent("read", error.error_message, code, overcurrent_joint_mask if valid else None)
+            self._report_overcurrent(
+                "read", error.error_message, code, overcurrent_joint_mask if valid else None, reply_ns=reply_ns
+            )
         if not valid:
             return None
         self.consecutive_read_crc = 0
@@ -398,7 +398,7 @@ class XHand:
             self.warn_limited("write_crc", "XHand write CRC; target delivery unconfirmed")
             return code
         if code == feedback.OVERCURRENT_WARNING_CODE:
-            self._report_overcurrent("send", error.error_message)
+            self._report_overcurrent("send", error.error_message, reply_ns=write.reply_ns)
         if self._serial_reply_timed_out(write.started_ns, write.reply_ns):
             raise commands.HandCommandUnconfirmed(
                 f"XHand serial write timed out (code={code}); target delivery unconfirmed"
@@ -417,14 +417,22 @@ class XHand:
         message: str,
         code: int = feedback.OVERCURRENT_WARNING_CODE,
         mask: np.ndarray | None = None,
+        *,
+        reply_ns: int | None = None,
     ) -> None:
         now = time.monotonic_ns()
         warn_only = self.io.safety.warn_only.value
         if not warn_only:
             self.io.safety.overcurrent_ns.value = now
             self.io.stop.set()
-        # 读回包即使没有可发布的关节样本，告警仍须留在时间线上。
-        self.io.warnings.write(timestamp_ns=now)
+        # 按 SDK 回包时间归属告警。解析与发布的延迟由 available_ns 单独反映。
+        self.io.warnings.write(
+            timestamp_ns=now if reply_ns is None else reply_ns,
+            operation=self.operation if operation == "send" else operation,
+            request_id=self.request_id,
+            sdk_code=code,
+            joint_mask=False if mask is None else mask,
+        )
         # 持续告警限频。写入先告警、读取后补关节编号时，两条信息均保留。
         joints = np.flatnonzero(mask).tolist() if mask is not None else []
         self.warn_limited(

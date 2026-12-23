@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from dexmani_real.storage.schema import RawDataError
+from dexmani_real.data.raw.schema import RawDataError
 from dexmani_real.utils.io import publish, write_json
 
 logger = logging.getLogger(__name__)

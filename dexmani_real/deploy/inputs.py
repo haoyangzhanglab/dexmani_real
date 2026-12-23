@@ -5,11 +5,11 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 import numpy as np
 
-from dexmani_real.deploy.model_interface import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
+from dexmani_real.deploy.worker import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.devices.hand.feedback import tactile_columns
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.perception.alignment import HISTORY_SAMPLES, Unavailable, align
-from dexmani_real.perception.features import OBSERVATION_FIELDS, RobotFeatures
+from dexmani_real.perception.features import RobotFeatures
 from dexmani_real.runtime.observation import Observation, read_control_state, source_issue
 from dexmani_real.runtime.streams import SensorChannels, capture_tick
 
@@ -18,9 +18,6 @@ class PolicyInputs:
     def __init__(self, info, runtime, *, record_rgbd: bool = False):
         self.info, self.runtime = info, runtime
         fields = info.observation_fields
-        unknown = set(fields) - OBSERVATION_FIELDS
-        if unknown:
-            raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
         self.features = RobotFeatures(fields, runtime.hand_num_points)
         # 仅需固定内外参且不录制时，启动后即可关闭相机。
         self.depth_enabled = record_rgbd or self.features.cloud_field is not None

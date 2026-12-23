@@ -15,12 +15,21 @@ from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.utils.validation import positive_number
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
+CLOUD_DTYPE = np.dtype(
+    [
+        ("request_sequence", "u8"),
+        ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)),
+        ("sequence_id", "i8"),
+        ("timestamp_ns", "i8"),
+    ]
+)
 
 
 def tracking_frame(projector: DepthProjector, row, *, source_sequence: int):
@@ -124,6 +133,28 @@ def geometry_id(*arrays: np.ndarray) -> str:
     for array in arrays:
         digest.update(np.ascontiguousarray(array).data)
     return digest.hexdigest()
+
+
+def parse_object_processing(field: dict) -> tuple[dict, dict]:
+    """从在线录制或模型元数据提取模板与跟踪设置。"""
+    names, template = field.get("object_names"), field.get("template_id")
+    if (
+        not isinstance(names, list)
+        or not names
+        or not all(isinstance(name, str) and name.strip() for name in names)
+        or len(set(names)) != len(names)
+        or not isinstance(template, str)
+        or not template.strip()
+    ):
+        raise ValueError("object_pointcloud 对象顺序或模板标识无效")
+    config, repair = field.get("tracking_config"), field.get("repair_gaps")
+    if not isinstance(config, dict) or not isinstance(repair, bool) or "hold_max_age_s" not in field:
+        raise ValueError("object_pointcloud 跟踪配置或修复模式无效")
+    return {"object_names": names, "template_id": template}, {
+        "tracking_config": config,
+        "hold_max_age_s": positive_number("object_pointcloud.hold_max_age_s", field["hold_max_age_s"]),
+        "repair_gaps": repair,
+    }
 
 
 def object_layout(template: Mapping[str, np.ndarray]) -> dict:

@@ -7,15 +7,14 @@ from collections import Counter
 import numpy as np
 
 from dexmani_real.configs.real import RealConfig
+from dexmani_real.data.raw.reader import RawReader
+from dexmani_real.data.raw.schema import JOINT_COLUMNS, JOINT_NAMES, TACTILE_FINGER_ORDER, RawDataError
 from dexmani_real.devices.hand.feedback import tactile_validity
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
-from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.perception.alignment import HISTORY_SAMPLES, Unavailable, align, interpolate_joint, visible_samples
 from dexmani_real.perception.features import RobotFeatures
 from dexmani_real.perception.hoi import transform_task_points
 from dexmani_real.perception.pointcloud import PointCloudProcessor
-from dexmani_real.storage.hdf5_reader import RawReader
-from dexmani_real.storage.schema import JOINT_COLUMNS, JOINT_NAMES, TACTILE_FINGER_ORDER
 
 logger = logging.getLogger(__name__)
 FINGERTIP_COLORS = ((255, 60, 60), (60, 255, 60), (60, 120, 255), (255, 200, 40), (220, 60, 255))
@@ -88,15 +87,23 @@ def log_points(path: str, points: np.ndarray | None, *, colors=None, radii=0.003
 
 def aligned_observations(reader, runtime, ticks, *, point_cloud, anchors):
     """策略沿用实际输入。示教按导出规则重建，有物体跟踪时绑定其来源帧。"""
+    reference = ticks["reference_ns"].copy()
+    images = ticks["image_sequence"].copy()
+    latest = ticks["camera_sequence"]
+    first = reader.stream("camera")["sequence"][0]
+    visible = (images >= np.maximum(first, latest - HISTORY_SAMPLES + 1)) & (images <= latest)
+    valid_time = (reference > 0) & (reference <= ticks["cutoff_ns"])
+    if ((images != 0) & ~(visible & valid_time)).any():
+        raise RawDataError("recorded image outside the visible camera history or invalid reference time")
+    if not reader.hand_enabled:
+        return {}, reference, images
+
     visual = "object_pointcloud" if anchors is not None else "point_cloud" if point_cloud else "rgb"
     features = RobotFeatures(("joint_state", visual), runtime.hand_num_points)
     streams = {name: reader.stream(name) for name in features.streams}
-    reference = np.zeros(len(ticks), np.int64)
-    images = np.zeros_like(reference)
     joints = {name: np.full((len(ticks), len(names)), np.nan) for name, names in JOINT_NAMES.items()}
     for i, tick in enumerate(ticks):
-        if tick["reference_ns"]:
-            reference[i], images[i] = tick["reference_ns"], tick["image_sequence"]
+        if reference[i]:
             visible = visible_samples(tick, streams, joints)
             for name, rows in visible.items():
                 try:
@@ -117,18 +124,18 @@ def aligned_observations(reader, runtime, ticks, *, point_cloud, anchors):
 
 def tactile_contact(reader, runtime, ticks, reference=None):
     """逐指展示可见触觉，没有参考或超出同一历史窗口时留空。"""
-    rows = reader.stream("hand", tactile=("aggregate",))
+    rows = reader.stream("hand")
     latest = ticks["hand_sequence"] - rows["sequence"][0]
     idx = latest
     if reference is not None:
         idx = np.minimum(latest, rows["timestamp_ns"].searchsorted(reference, side="right") - 1)
-    hand = rows[idx.clip(min=0)]
-    stamps = hand["tactile_aggregate_timestamp_ns"]
+    selected = idx.clip(min=0)
+    stamps = rows["tactile_aggregate_timestamp_ns"][selected]
     valid = tactile_validity(stamps, now_ns=ticks["cutoff_ns"][:, None], max_age_s=runtime.hand.tactile_max_age_s)
     if reference is not None:
         visible = (idx >= 0) & (latest - idx < HISTORY_SAMPLES)
         valid &= visible[:, None] & (stamps <= reference[:, None])
-    contact = hand["tactile_aggregate"]
+    contact = rows["tactile_aggregate"][selected]
     contact[~valid] = np.nan
     return contact
 
@@ -150,17 +157,16 @@ def log_channels(reader, n, submitted, origin, contact, joints, clocks):
         return rrb.TimeSeriesView(origin=path, name=path.rsplit("/", 1)[-1])
 
     tabs = []
-    targets = reader.targets[submitted]
-    actions = reader.actions[submitted]
-    for device, joint_targets, clock in (
-        ("arm", targets[:, :ARM_DOF], actions["arm_published_ns"]),
-        ("hand", targets[:, ARM_DOF:], actions["sdk_reply_ns"].max(axis=1)),
+    actions = reader.actions
+    for device, clock in (
+        ("arm", actions["arm_published_ns"][submitted]),
+        ("hand", actions["sdk_reply_ns"][submitted].max(axis=1)),
     ):
         state, action = JOINT_COLUMNS[device]
         names = [name.removeprefix("right_hand_") for name in JOINT_NAMES[device]]
         views = [chart(f"state/{state}", joints[device], names, clocks[device])]
         if submitted.size:
-            views.append(chart(f"action/{action}", joint_targets, names, clock, submitted))
+            views.append(chart(f"action/{action}", actions[f"{device}_target"][submitted], names, clock, submitted))
         tabs.append(rrb.Vertical(contents=views, name=device.title()))
     magnitude = np.hypot.reduce(contact, axis=2, dtype=np.float64)
     fingers = [f"{name} (SDK / 255)" for name in TACTILE_FINGER_ORDER.split(",")]
@@ -296,6 +302,18 @@ def print_episode_info(reader: RawReader, runtime: RealConfig, *, hoi: bool, poi
     if source["termination_details"] or source["error_stages"]:
         print(f"停止详情 {source['termination_details']}，错误阶段 {source['error_stages']}")
     print("原生样本", {name: len(ds) for name, ds in reader.datasets.items()})
+    if reader.hand_enabled:
+        affected, uncertain = reader.warning_audit
+        count = len(reader.warnings) if reader.warnings is not None else "未采集"
+        print(
+            "过流事件",
+            count,
+            "相关位置动作",
+            int(affected.sum()),
+            "未明确归属",
+            uncertain if uncertain is not None else "未采集",
+        )
+        print("末次手部保持", source["hand_hold"])
 
     def percentiles(label, ns):
         if len(ns):
@@ -330,9 +348,7 @@ def print_episode_info(reader: RawReader, runtime: RealConfig, *, hoi: bool, poi
             "采集期间累计丢帧",
             {key: int(camera[key][-1] - camera[key][0]) for key in ("color_drops", "depth_drops", "queue_drops")},
         )
-        refs, images = timing["reference_ns"], timing["image_sequence"]
-        if reader.hand_enabled:
-            _, refs, images = aligned_observations(reader, runtime, timing, point_cloud=point_cloud, anchors=anchors)
+        _, refs, images = aligned_observations(reader, runtime, timing, point_cloud=point_cloud, anchors=anchors)
         selected = images > 0
         indices = images[selected] - camera["sequence"][0]
         rgb_ns = camera["rgb_timestamp_ns"].astype(np.int64)
@@ -343,6 +359,16 @@ def print_episode_info(reader: RawReader, runtime: RealConfig, *, hoi: bool, poi
     aligned = timing["source_ns"] > 0
     percentiles("最新策略观测最早来源年龄", (timing["cutoff_ns"] - timing["source_ns"])[aligned])
     commands = reader.commands
+    matched = reader.arm_feedback_matches()
+    tracked = (commands["arm_feedback_ns"] != 0) | (commands["arm_feedback_sequence"] != 0)
+    if invalid := np.count_nonzero(tracked & ~matched):
+        print("跟踪反馈来源异常，已从偏差统计排除", invalid)
+    for field, label in (("arm_error_rad", "候选目标"), ("previous_arm_error_rad", "前一目标")):
+        errors = commands[field]
+        valid = matched & np.isfinite(errors).all(axis=1)
+        if valid.any():
+            p95 = np.percentile(np.rad2deg(np.abs(errors[valid])), 95, axis=0)
+            print(f"臂{label}与实测各轴绝对偏差 P95 (°)，{valid.sum()} 次", p95.round(3).tolist())
     sent = commands["servo_ok"]
     print("提交记录", dict(Counter(commands["kind"].astype(str).tolist())), "臂首次伺服成功", int(sent.sum()))
     percentiles("臂发布至首次伺服调用", (commands["servo_started_ns"] - commands["arm_published_ns"])[sent])

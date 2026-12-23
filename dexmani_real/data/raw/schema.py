@@ -82,8 +82,14 @@ COMMAND_DTYPE = np.dtype(
         ("arm_expires_ns", "i8"),
         ("arm_published_ns", "i8"),
         *ARM_RECEIPT_FIELDS,
+        ("arm_feedback_ns", "i8"),
+        ("arm_feedback_sequence", "i8"),
+        ("previous_command_id", "i8"),
+        ("previous_arm_error_rad", "f8", 7),
+        ("arm_error_rad", "f8", 7),
         ("arm_target", "f8", 7),
         ("hand_target", "f8", 12),
+        ("hand_request_id", "i8"),
         ("hand_feedback_ns", "i8"),
         ("hand_confirmed_ns", "i8"),
         ("sdk_started_ns", "i8", MAX_CRC_RETRIES + 1),
@@ -106,7 +112,6 @@ class RecordedCommand:
     request: np.ndarray | None = None
     request_slot: int = -1
     action_index: int = -1
-    overcurrent: bool = False
 
 
 def interruption_reason(source: dict) -> str | None:

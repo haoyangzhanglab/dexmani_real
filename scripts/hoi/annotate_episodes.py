@@ -4,8 +4,8 @@ import argparse
 from pathlib import Path
 
 from dexmani_real.configs.real import load_config
-from dexmani_real.dataprocess.annotation import annotate_episodes
-from dexmani_real.storage.episode_manager import discover_episode_dirs
+from dexmani_real.data.hoi.annotation import annotate_episodes
+from dexmani_real.data.raw.files import discover_episode_dirs
 
 
 def main(argv=None):

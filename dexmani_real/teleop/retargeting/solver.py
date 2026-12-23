@@ -70,6 +70,7 @@ class HandRetargeter:
             "feedback_tolerance_rad": robot_model.XHAND_FEEDBACK_TOLERANCE_RAD,
             **asdict(geometry.PARAMS),
             "opposition_axis": geometry.OPPOSITION.tolist(),
+            "pinch_competition": "effective_distance",
             "tip_response_m": TIP_RESPONSE_M,
             "gap_response_m": GAP_RESPONSE_M,
             "ftol_abs": self.opt.get_ftol_abs(),

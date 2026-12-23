@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        from dexmani_real.teleop.collect import TeleopSession
+        from dexmani_real.experiments.teleop_session import TeleopSession
 
         session = TeleopSession(runtime, **options)
     except (OSError, SyntaxError, KeyError, TypeError, ValueError) as exc:

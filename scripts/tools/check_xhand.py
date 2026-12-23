@@ -10,7 +10,7 @@ import numpy as np
 from dexmani_real.configs.real import load_config
 from dexmani_real.configs.xhand import HandConfig
 from dexmani_real.devices.authority import MotionAuthority
-from dexmani_real.devices.commands import FeedbackUnavailable, HandWrite, OperationCancelled, RobotError
+from dexmani_real.devices.commands import FeedbackUnavailable, OperationCancelled, RobotError
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS, TACTILE_SCALE_DIVISOR
 from dexmani_real.devices.hand.process import XHandProcess, cancel_check
 from dexmani_real.devices.hand.standstill import HAND_STABLE_SAMPLES
@@ -80,7 +80,7 @@ def next_feedback(
         time.sleep(min(0.01, (expires_ns - now) / 1e9))
 
 
-def move_hand(hand: XHandProcess, actions, check_abort, writes: list[HandWrite]) -> None:
+def move_hand(hand: XHandProcess, actions, check_abort) -> None:
     tolerance = np.deg2rad(hand.cfg.home_tolerance_deg)
     for name, target in actions:
         print(f"→ {name} (deg)", np.rad2deg(target).round(2).tolist(), flush=True)
@@ -92,7 +92,6 @@ def move_hand(hand: XHandProcess, actions, check_abort, writes: list[HandWrite])
             feedback_timestamp_ns=stamp,
             deadline_ns=min(deadline, stamp + hand.cfg.feedback_max_age_ns),
             check_abort=check_abort,
-            writes=writes,
         )
         if code != 0:
             raise RobotError(f"XHand {name} 写入告警，SDK 返回 {code}")
@@ -119,18 +118,17 @@ def run_check(config: HandConfig, actions, finger_id: int | None, cancel_request
     with ExitStack() as cleanup:
         hand = XHandProcess(config, motion=MotionAuthority(), strict_crc=True)
         cleanup.callback(hand.disconnect)
-        writes: list[HandWrite] = []
         try:
             initial = hand.connect(cancel_requested=cancel_requested)[0]
             print_feedback(initial, finger_id)
             if actions:
-                move_hand(hand, actions, cancel_check(cancel_requested), writes)
+                move_hand(hand, actions, cancel_check(cancel_requested))
         except OperationCancelled:
             if not cancel_requested():
                 raise
         finally:
             # 过流已禁止继续写入，避免清理保持覆盖原始告警。
-            if writes and not hand.io.safety.overcurrent_ns.value:
+            if hand.write_attempted and not hand.io.safety.overcurrent_ns.value:
                 hand.hold(mode="hold")
                 print("手部实测位置保持已获 SDK 确认")
 

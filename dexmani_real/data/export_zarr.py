@@ -4,6 +4,7 @@ import logging
 import math
 import os
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import KW_ONLY, InitVar, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,15 +12,22 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import zarr
 
+from dexmani_real import SCHEMA_VERSION
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.dataprocess import SUPERVISION_SOURCES, conversion
+from dexmani_real.data import SUPERVISION_SOURCES, conversion
+from dexmani_real.data.raw import schema
+from dexmani_real.data.raw.files import discover_episode_dirs
+from dexmani_real.data.raw.reader import RawReader
+from dexmani_real.data.raw.schema import RawDataError
 from dexmani_real.geometry import robot_model
-from dexmani_real.perception.features import ACTION_FIELDS, ACTION_SEMANTICS, FEATURE_FIELDS, RobotFeatures
-from dexmani_real.perception.hoi import geometry_id, object_layout
-from dexmani_real.storage import schema
-from dexmani_real.storage.episode_manager import discover_episode_dirs
-from dexmani_real.storage.hdf5_reader import RawReader
-from dexmani_real.storage.schema import RawDataError
+from dexmani_real.perception.features import (
+    ACTION_FIELDS,
+    ACTION_SEMANTICS,
+    FEATURE_FIELDS,
+    RobotFeatures,
+    hand_pointcloud_shape,
+)
+from dexmani_real.perception.hoi import geometry_id, object_layout, parse_object_processing
 from dexmani_real.utils.io import publish
 from dexmani_real.utils.timing import same_control_period
 from dexmani_real.utils.validation import positive_number
@@ -28,7 +36,6 @@ CANONICAL_FORMAT = "dexmani.real.canonical"
 logger = logging.getLogger(__name__)
 STORAGE_CHUNK_BYTES = 1024 * 1024
 STORAGE_CHUNK_MAX_ROWS = 128
-HOI_TRACKING_FIELDS = ("tracking_config", "hold_max_age_s", "repair_gaps")
 
 JOINT_FIELDS = ("joint_state", "point_cloud", "action")
 SEMANTIC_FIELDS = (*JOINT_FIELDS, "rgb", "camera_intrinsic", "camera_extrinsic")
@@ -56,6 +63,33 @@ def resolve_fields(fields=None, *, preset=None) -> tuple[str, ...]:
     if not selected or not selected.issubset(FEATURE_FIELDS):
         raise ValueError(f"fields must be nonempty and selected from {FEATURE_FIELDS}")
     return tuple(name for name in FEATURE_FIELDS if name in selected)
+
+
+def _open_real_zarr(path: str | Path, label: str):
+    root = zarr.open_group(str(Path(path).expanduser()), mode="r")
+    if root.attrs.get("format") != CANONICAL_FORMAT or root.attrs.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"{label} 需要 Real v{SCHEMA_VERSION} Zarr")
+    return root
+
+
+def check_training_zarr(path: str | Path, *, fields: Collection[str] | None = None) -> None:
+    """发布前或复用数据时核对 Real 字段，只读元数据，不加载帧。"""
+    root = _open_real_zarr(path, "训练数据")
+    data, processing = root["data"], root.attrs.get("data_processing")
+    if not isinstance(processing, dict) or not processing:
+        raise ValueError("Real Zarr 缺少 data_processing")
+    if fields is None:
+        # 复用的数据可能改过字段清单。核对声明和实际存在的 Real 字段，派生标签由使用方检查。
+        names = set(data.array_keys()) | set(root.attrs.get("fields", ()))
+        fields = names.intersection(FEATURE_FIELDS)
+    for name in resolve_fields(fields):
+        spec = processing.get(name)
+        if name not in data or not isinstance(spec, dict) or spec.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(f"{name} 缺少数据或处理参数版本不符")
+        if name == "hand_pointcloud":
+            shape, expected = data[name].shape[1:], hand_pointcloud_shape(spec)
+            if shape != expected:
+                raise ValueError(f"hand_pointcloud: Zarr {shape}, Real {expected}")
 
 
 @dataclass(eq=False)
@@ -119,8 +153,11 @@ class ZarrExporter:
             reasons = np.full(reader.num_ticks, "", "U48")
         else:
             reasons = reader.rejection.copy()
-            reasons[reader.replayable & (reader.actions["kind"] == b"resend")] = "resend"
+            reasons[(reasons == "") & (reader.actions["kind"] == b"resend")] = "resend"
             reasons[(reasons == "") & (reader.actions["source"] != owner)] = "other_owner"
+            if reader.hand_enabled:
+                affected, source["unassigned_warnings"] = reader.warning_audit
+                source["overcurrent_actions"] = int(affected.sum())
         reasons[stop:] = "outside_prefix"
         source["raw_ticks"] = reader.num_ticks
         if dagger:
@@ -134,18 +171,17 @@ class ZarrExporter:
         hoi = None
         if not self.repaired_hoi and "cloud" in reader.datasets:
             settings = reader.parameter("actual_processing", "object_pointcloud")
-            if not isinstance(settings, dict) or not settings:
+            if not isinstance(settings, dict):
                 raise RawDataError("invalid recorded object_pointcloud settings")
             with schema.raw_input():
-                layout = {k: settings[k] for k in ("object_names", "template_id")}
-                source["hoi"] = {k: settings[k] for k in HOI_TRACKING_FIELDS}
+                layout, source["hoi"] = parse_object_processing(settings)
         else:
             hoi = reader.read_hoi()
             layout = object_layout(hoi.template)
             source["hoi"] = hoi.tracking
         if self.hoi_layout is not None and layout != self.hoi_layout:
             raise RawDataError("inconsistent HOI object layout")
-        if bool(source["hoi"]["repair_gaps"]) != self.repaired_hoi:
+        if source["hoi"]["repair_gaps"] != self.repaired_hoi:
             raise RawDataError("HOI repair mode mismatch, export repaired annotations separately with --repaired-hoi")
         return hoi, layout
 
@@ -168,7 +204,7 @@ class ZarrExporter:
 
     def append(self, source_id: str, episode: Path, held_ids: set[str]) -> bool:
         """跳过固定留出集。读完、写完并关闭该 Raw 后才提交来源清单和行偏移。"""
-        with RawReader(episode) as reader:
+        with RawReader(episode, tactile=self.features.tactile_fields.values()) as reader:
             if reader.meta.get("episode_id") in held_ids:
                 return False
             task, hz = reader.task_label, reader.control_hz
@@ -192,6 +228,7 @@ class ZarrExporter:
             offset = self._write_batches(reader, inputs, hoi, plane)
             selected = offset - self.frame_count
             keep = reasons == ""
+            source["observation_warning_rows"] = {name: int(mask[keep].sum()) for name, mask in inputs.warned.items()}
             source["rejections"] = dict(Counter(reasons[~keep].tolist()))
             if not selected:
                 raise RawDataError(f"no usable rows after feature conversion {source['rejections']}")
@@ -227,7 +264,13 @@ class ZarrExporter:
     def _create_store(self, block, length, camera, control_hz, task_name):
         """直接使用首批特征的形状和类型，按时间轴分块。"""
         root = self.root = zarr.group(store=zarr.DirectoryStore(str(self.staging)), overwrite=True)
-        attrs = {"format": CANONICAL_FORMAT, "dt": 1.0 / control_hz, "task_name": task_name, "action_space": "joint"}
+        attrs = {
+            "format": CANONICAL_FORMAT,
+            "schema_version": SCHEMA_VERSION,
+            "dt": 1.0 / control_hz,
+            "task_name": task_name,
+            "action_space": "joint",
+        }
         if self.features.has_actions:
             attrs.update(
                 observation_timing="before_action", action_semantics="submitted_joint_target", **ACTION_SEMANTICS
@@ -258,14 +301,17 @@ class ZarrExporter:
     def _processing_metadata(self):
         rgb_shape = self.arrays["rgb"].shape[1:3] if self.features.rgb else None
         metadata = self.features.processing_metadata(self.runtime, self.table_plane, rgb_shape=rgb_shape)
+        if self.features.depth:
+            metadata["depth"]["depth_scale_m_per_unit"] = self.root.attrs["depth_scale_m_per_unit"]
         if self.hoi_layout is not None:
             cloud = metadata["object_pointcloud"]
             cloud.update(self.hoi_layout)
-            for key in HOI_TRACKING_FIELDS:
-                values = [source["hoi"][key] for source in self.sources.values()]
-                cloud[key] = values[0] if all(value == values[0] for value in values) else None
-                if cloud[key] is None:
-                    logger.warning("HOI %s 混用，请核对 source_metadata。", key)
+            first = next(iter(self.sources))
+            for key, value in self.sources[first]["hoi"].items():
+                cloud[key] = value
+                conflicts = [name for name, source in self.sources.items() if source["hoi"][key] != value]
+                if conflicts:
+                    raise ValueError(f"HOI {key} differs between {first} and {conflicts}, export separately")
         if self.features.tactile_fields:
             calibrations = [source["tactile_calibration"] for source in self.sources.values()]
             summary = calibrations[0]
@@ -348,7 +394,7 @@ def export_zarr(
     selected, excluded = select_episodes(input_root, sessions=sessions, include=include, exclude=exclude)
     held_ids = set()
     if holdout is not None:
-        attrs = zarr.open_group(str(Path(holdout).expanduser()), mode="r").attrs
+        attrs = _open_real_zarr(holdout, "holdout").attrs
         held_ids = {item["episode_id"] for item in attrs["source_metadata"].values()}
         if not held_ids:
             raise ValueError("empty holdout")
@@ -397,6 +443,7 @@ def export_zarr(
         if writer.features.has_actions:
             selection["supervision"] = supervision
         lengths = writer.finish(selection)
+        check_training_zarr(staging, fields=fields)
         publish(staging, target)
 
     report: dict = {"segment_lengths": lengths}

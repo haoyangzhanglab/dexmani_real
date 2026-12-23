@@ -26,6 +26,8 @@ class ArmConfig:
     joint_limit_lower: tuple[float, ...] = robot_model.XARM7_HARD_LOWER
     joint_limit_upper: tuple[float, ...] = robot_model.XARM7_HARD_UPPER
 
+    # 未标定时只记录跟踪偏差，显式限值同时约束前次目标和候选目标。
+    max_tracking_error_deg: float | None = None
     max_joint_velocity_deg_per_s: float = 180.0
     max_joint_acceleration_deg_per_s2: float = 1100.0
     max_joint_jerk_deg_per_s3: float = 12000.0
@@ -78,6 +80,8 @@ class ArmConfig:
             "standstill_position_tolerance_rad",
             "standstill_velocity_tolerance_rad_s",
         )
+        if self.max_tracking_error_deg is not None:
+            require_positive(self, "max_tracking_error_deg")
         sampling_clock_ns(self.servo_hz)
         if sampling_clock_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9):
             raise ValueError("feedback period must fit freshness budget")

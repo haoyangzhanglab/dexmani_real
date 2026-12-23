@@ -7,9 +7,10 @@ from typing import Literal
 from dexmani_real.control.ik import IKReferenceError
 from dexmani_real.devices import commands
 from dexmani_real.devices.state import RobotState
+from dexmani_real.experiments.vr import submit_vr_target, wait_for_pair
 from dexmani_real.runtime import observation as obs
 from dexmani_real.runtime.episode import EndReason, Episode
-from dexmani_real.teleop.follow import VRFollower, submit_vr_target
+from dexmani_real.teleop.follow import VRFollower
 from dexmani_real.teleop.recovery import VRRecovery
 from dexmani_real.teleop.teleoperator import TeleopAction
 from dexmani_real.teleop.wrist import StartPoseRejected
@@ -137,11 +138,8 @@ class TeleopEpisode(Episode):
             self.skip("vr_paused")
             self.send_hold(control_ns)
         else:
-            self.skip(f"vr_{decision}")
-            if decision != "pending":
-                self.mark_gap()
-            if self.targets.last is not None and not self.teleoperator.can_wait(self.targets):
-                self.pause_tracking("tracking_lost", control_ns)
+            if not wait_for_pair(self, decision):
+                self.pause_tracking("invalid" if decision == "invalid" else "tracking_lost", control_ns)
 
     def track(self, row: obs.Observation, target: TeleopAction, initial: RobotState | None) -> None:
         """复核控制权和来源，只有普通跟踪拒解才允许按原租期重发。"""
@@ -176,6 +174,7 @@ class TeleopEpisode(Episode):
         if self.finished:
             return
         if self.pause is not None:
+            self.event("vr_anchored")
             self.pause = None
             logger.info("VR 跟踪恢复，已按实测位姿重新锚定。启用 XHand 时跟随相对手形变化。")
         elif previous is None:
@@ -212,17 +211,17 @@ class TeleopEpisode(Episode):
             return None
         return self.teleoperator.deadline(self.targets, control_ns, vr)
 
-    def pause_tracking(self, reason: Literal["clutch", "tracking_lost", "hand_feedback"], control_ns: int):
+    def pause_tracking(self, reason: Literal["clutch", "tracking_lost", "hand_feedback", "invalid"], control_ns: int):
         self.event(reason)
         if self.pause is None:
             self.mark_gap()
             self.pause = VRRecovery(self.robot, self.teleoperator)
-            if reason == "hand_feedback":
+            if reason in ("hand_feedback", "invalid"):
                 self.pause.requested_ns = control_ns
         elif reason == "hand_feedback":
             # 保留当前 V 请求，通信恢复不得解除人工暂停。
             self.pause.reset(None)
-        if reason != "hand_feedback":
+        if reason not in ("hand_feedback", "invalid"):
             self.vr.reset()
             self.pause.requested_ns = None
             self.pause.window.reset()
@@ -234,7 +233,7 @@ class TeleopEpisode(Episode):
 
     def resume_tracking(self):
         if self.pause is not None and self.pause.requested_ns is None and not self.finished:
-            self.event("reanchor")
+            self.event("vr_operator_v")
             self.pause.requested_ns = time.monotonic_ns()
             logger.info("请保持腕姿和手形稳定，等待新的 VR 样本与臂手反馈。")
 

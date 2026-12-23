@@ -4,17 +4,19 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import asdict
 from typing import Literal
 
 import numpy as np
 
+from dexmani_real.data.raw.recorder import EpisodeRecorder
+from dexmani_real.data.raw.schema import CollectionSource, RecordedCommand
 from dexmani_real.devices.commands import CommandSubmission, RobotCommand
+from dexmani_real.devices.hand.feedback import WarningSummary
 from dexmani_real.devices.state import RobotState
 from dexmani_real.runtime.observation import Observation
-from dexmani_real.runtime.record import EpisodeRecorder
 from dexmani_real.runtime.streams import capture_tick, sample_streams
-from dexmani_real.storage.schema import CollectionSource, RecordedCommand
-from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S
+from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S, tick_gap
 
 logger = logging.getLogger(__name__)
 EndReason = Literal["cancelled", "operator", "quit", "estop", "failed", "duration_complete"]
@@ -42,6 +44,11 @@ class Episode(ABC):
         self.targets = self.robot.targets
         self.channels = session.sensors.channels if session.sensors else None
         self.streams = sample_streams(self.robot, self.channels)
+        self.warning_summary = None
+        self.hand_hold = None
+        if self.runtime.hand.enabled and self.robot.hand is not None:
+            self.warning_summary = WarningSummary()
+            self._warning_cursor = self.robot.hand.io.warnings.latest_sequence
         self.tick: np.ndarray | None = None
         self.gap_pending = False
 
@@ -57,10 +64,17 @@ class Episode(ABC):
             self.fail("control", exc)
             raise
         finally:
+            hand = self.robot.hand
+            previous_hold = hand.last_hold if hand is not None else None
             with self.motion.cleanup_stage(self.errors, "stop"):
                 self.robot.stop(mode="standby")
-            if self.recorder is not None:
-                self.recorder.seal()
+            end = self.recorder.seal() if self.recorder is not None else {}
+            if hand is not None:
+                reused = previous_hold is hand.last_hold and not (
+                    self.motion.estop_request or self.motion.hand_safety.fault
+                )
+                self.hand_hold = hand.hold_summary(reused=reused)
+                self._collect_warnings(end.get("overcurrent"))
             for event in self.submission_failures:
                 event.update(self.robot.arm_receipts.get(event["command_id"], {}))
                 if self.recorder is None:
@@ -168,15 +182,23 @@ class Episode(ABC):
         if self.recorder is not None:
             self.recorder.check_accepting()
 
+    def _collect_warnings(self, end=None):
+        if self.warning_summary is not None:
+            stream = self.robot.hand.io.warnings
+            self._warning_cursor = self.warning_summary.collect(
+                stream, self._warning_cursor, stream.latest_sequence if end is None else end
+            )
+
     def open_tick(self, planned_ns, phase, *, slot=None) -> bool:
         """本拍开始时合并显式中断、跳槽和实际采样间隔。Raw 与策略共用这一处断段。"""
+        self._collect_warnings()
         previous = self.tick
         tick = capture_tick(self.streams, planned_ns, phase)
         dt = self.targets.period_ns
         if previous is not None:
             tick["camera_floor"] = previous["camera_floor"]
             elapsed = planned_ns - int(previous["planned_ns"])
-            if elapsed != dt or int(tick["control_ns"]) - int(previous["control_ns"]) > 1.5 * dt:
+            if tick_gap(elapsed, int(tick["control_ns"]) - int(previous["control_ns"]), dt):
                 self.mark_gap()
             if slot is None:
                 slot = int(previous["slot"]) + elapsed // dt
@@ -246,7 +268,6 @@ class Episode(ABC):
 
         def record(attempt: CommandSubmission) -> None:
             kind = "arm_hold" if command.arm_hold else "resend" if resend else "new"
-            hand = stream_from.hand if stream_from is not None else None
             assert recorder is not None
             entry = RecordedCommand(
                 tick,
@@ -257,7 +278,6 @@ class Episode(ABC):
                 request=request,
                 request_slot=request_slot,
                 action_index=action_index,
-                overcurrent=hand is not None and bool(hand["overcurrent"][0]),
             )
             recorder.commands.append(entry)
 
@@ -272,6 +292,8 @@ class Episode(ABC):
         )
         if submission is None:
             self.skip("insufficient_budget")
+        elif self.warning_summary is not None and submission.overcurrent:
+            self.warning_summary.affected_commands += 1
         return submission
 
     def service_between_episodes(self) -> bool:
@@ -305,6 +327,8 @@ class Episode(ABC):
             submission_failures=self.submission_failures,
             error_stages=[stage for stage, _ in self.errors],
             details=self.termination_details,
+            hand_hold=self.hand_hold,
+            warning_summary=asdict(self.warning_summary) if self.warning_summary is not None else None,
             arm_receipts=self.robot.arm_receipts,
             service=None if closing else self.service_between_episodes,
         )

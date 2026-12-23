@@ -8,19 +8,19 @@ from dexmani_real.configs import calibration_io
 from dexmani_real.configs.deploy import DEFAULT_MAX_DURATION_S, DEFAULT_NUM_EPISODES, resolve_budget
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.control.ik import IKSolver
+from dexmani_real.data.raw.schema import RecordingSource, camera_metadata, validate_task_label
+from dexmani_real.deploy.hoi_worker import run_hoi_worker
 from dexmani_real.deploy.inputs import PolicyInputs
-from dexmani_real.deploy.model_interface import PolicyWorker
 from dexmani_real.deploy.preflight import VisionSetup, prepare_vision, resolve_deployment_config
 from dexmani_real.deploy.results import SessionResult, session_directory
-from dexmani_real.deploy.rollout import PolicyRollout
-from dexmani_real.deploy.vision import run_hoi_worker
+from dexmani_real.deploy.worker import PolicyWorker
 from dexmani_real.devices.commands import OperationCancelled
 from dexmani_real.devices.hand.feedback import TACTILE_CHANNELS
 from dexmani_real.devices.vr.streamer import run_vr
+from dexmani_real.experiments.policy_episode import PolicyRollout
 from dexmani_real.paths import CAMERAS_PATH
 from dexmani_real.runtime.session import ExperimentSession, terminal_action
 from dexmani_real.runtime.streams import SensorWorkers
-from dexmani_real.storage.schema import RecordingSource, camera_metadata, validate_task_label
 from dexmani_real.teleop.teleoperator import VRTeleoperator
 from dexmani_real.utils.io import write_yaml
 
@@ -93,6 +93,9 @@ class PolicySession(ExperimentSession):
                 if remaining == 0:
                     motion.request_quit()
                     break
+            if episode.result.prediction_stall:
+                motion.request_quit()
+                break
             episode.collect_model_task(episode.service_between_episodes)
             if episode.result.discarded_prediction_error:
                 motion.request_quit()
@@ -297,7 +300,8 @@ class PolicySession(ExperimentSession):
                         episode.collect_model_task()
                     except BaseException as exc:  # noqa: BLE001 — 模型关闭前的故障仍归属末轮。
                         episode.fail("episode_finalize", exc)
-                    if self.model is not None and not self.model.idle:
+                    # 超时任务由 model_close 单独报告，不覆盖已保存的人工纠正结果。
+                    if self.model is not None and not self.model.idle and not episode.result.prediction_stall:
                         episode.fail("model_pending", RuntimeError("model still running at shutdown"))
                     episode.close_recording(errors)
                     episode.report()

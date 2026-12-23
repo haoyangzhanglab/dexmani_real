@@ -8,11 +8,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from dexmani_real.configs.control import control_period_ns
 from dexmani_real.configs.deploy import ExecutionConfig
 from dexmani_real.devices.commands import COMMAND_LEASE_NS
+from dexmani_real.perception.features import OBSERVATION_FIELDS, TACTILE_CHANNEL_BY_FIELD
 from dexmani_real.perception.hoi import HOITrackingTask, object_layout
 from dexmani_real.perception.policy_layout import check_policy_layout, check_processing
-from dexmani_real.utils.timing import same_control_period, sampling_clock_ns
+from dexmani_real.utils.timing import same_control_period
 from dexmani_real.utils.validation import positive_number
 
 if TYPE_CHECKING:
@@ -45,6 +47,9 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     if not same_control_period(dt, info.control_dt_s):
         raise ValueError(f"训练周期 {info.control_dt_s:g}s 与部署周期 {dt:g}s 不一致")
     positive_number("execution.max_prediction_age_s", execution.max_prediction_age_s)
+    stall = positive_number("execution.policy_stall_timeout_s", execution.policy_stall_timeout_s)
+    if round(stall * 1e9) <= round(execution.max_prediction_age_s * 1e9):
+        raise ValueError("policy_stall_timeout_s must exceed max_prediction_age_s")
     steps = info.n_action_steps
     if mode == "sync":
         if prefetch is not None:
@@ -67,6 +72,10 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
     if not runtime.hand.enabled:
         raise ValueError("Dexterous policy deployment requires hand.enabled=true")
     fields = policy.observation_shapes
+    if unknown := set(fields) - OBSERVATION_FIELDS:
+        raise ValueError(f"Real has no live producer for requested modalities: {sorted(unknown)}")
+    if TACTILE_CHANNEL_BY_FIELD.keys() & fields.keys():
+        positive_number("hand.tactile_max_age_s", runtime.hand.tactile_max_age_s)
     hw = policy.calibrated_rgb_hw
     if hw is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
@@ -76,13 +85,11 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
         runtime.pointcloud.validate()
         policy.check_point_count(runtime.pointcloud.num_points)
     runtime.validate_robot(hand_target_hz=execution.control_hz)
-    period_ns = sampling_clock_ns(execution.control_hz)
     budget_ns = runtime.hand.submission_budget_ns
+    period_ns = control_period_ns(execution.control_hz, budget_ns, servo_hz=runtime.arm.servo_hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
     if period_ns >= COMMAND_LEASE_NS:
         raise ValueError(f"{execution.mode} requires control_dt_s < {COMMAND_LEASE_NS / 1e9:g} s (command lease)")
-    if budget_ns >= period_ns:
-        raise ValueError("hand.submission_budget_s must fit inside one policy control period")
     if max_age_ns <= budget_ns:
         raise ValueError("max_prediction_age_s must leave time for hand submission")
     if execution.prefetch_steps is not None:

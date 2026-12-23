@@ -5,6 +5,7 @@ from functools import cached_property
 
 import numpy as np
 
+from dexmani_real.devices.hand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.geometry.robot_model import ARM_DOF, HAND_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
@@ -114,6 +115,7 @@ class HandHold:
     hand_target: np.ndarray | None = None
     hand_feedback_timestamp_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
+    hand_request_id: int = 0
     hand_confirmed_ns: int | None = None
     stage: str = "hand_feedback"
 
@@ -131,7 +133,23 @@ class CommandSubmission:
     arm_published_ns: int | None = None
     hand_feedback_timestamp_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
+    hand_request_id: int = 0
     hand_confirmed_ns: int | None = None
+    feedback_overcurrent: bool = False
+    arm_tracking: dict = field(default_factory=dict)
+
+    def observe_hand(self, frame: np.ndarray | None) -> None:
+        """复查可补充过流证据，不能延长首次反馈的有效期。"""
+        if frame is None:
+            raise FeedbackUnavailable("missing hand feedback for position command")
+        if self.hand_feedback_timestamp_ns is None:
+            self.hand_feedback_timestamp_ns = int(frame["timestamp_ns"][0])
+        self.feedback_overcurrent |= bool(frame["overcurrent"][0])
+
+    @property
+    def overcurrent(self) -> bool:
+        """RPC 确认丢失时仍保留已收到的 SDK 告警。"""
+        return self.feedback_overcurrent or any(w.return_code == OVERCURRENT_WARNING_CODE for w in self.hand_writes)
 
     @cached_property
     def action_timing(self) -> tuple[int, int]:
@@ -192,8 +210,11 @@ class CommandSubmission:
             "arm_hold": bool(self.command.arm_hold),
             "requested_hand_rad": json_positions(self.command.hand_qpos),
             "arm_status": arm,
+            **self.arm_tracking,
             "arm_published_ns": self.arm_published_ns,
             "hand_status": hand,
+            "overcurrent": self.overcurrent,
+            "hand_request_id": self.hand_request_id,
             "hand_confirmed_ns": self.hand_confirmed_ns,
             "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
             "hand_writes": [asdict(write) for write in self.hand_writes],

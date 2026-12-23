@@ -4,7 +4,7 @@ import argparse
 from pathlib import Path
 
 from dexmani_real.configs.perception import DEFAULT_HAND_NUM_POINTS
-from dexmani_real.dataprocess.templates import generate_hand_template
+from dexmani_real.data.hoi.templates import generate_hand_template
 from dexmani_real.perception.features import HAND_TEMPLATE_DIR
 
 

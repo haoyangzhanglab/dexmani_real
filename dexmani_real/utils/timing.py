@@ -13,6 +13,11 @@ def same_control_period(first_s: float, second_s: float) -> bool:
     return math.isclose(first_s, second_s, rel_tol=1e-6)
 
 
+def tick_gap(planned_delta, control_delta, period_ns):
+    """标量和 Raw 整列共用断段边界，恰好 1.5 拍仍连续。"""
+    return (planned_delta != period_ns) | (control_delta * 2 > period_ns * 3)
+
+
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
     """跳到时钟网格的下一个未来时刻，不补发已错过的点。"""
     return planned_ns + max(1, (now_ns - planned_ns) // period_ns + 1) * period_ns

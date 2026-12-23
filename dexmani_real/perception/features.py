@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from dexmani_real import SCHEMA_VERSION
 from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.configs.xhand import FEEDBACK_HZ
 from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
@@ -17,6 +18,7 @@ from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.robot_model import ARM_DOF
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 from dexmani_real.paths import ASSET_DIR
+from dexmani_real.perception.hoi import geometry_id
 from dexmani_real.perception.pointcloud import PointCloudProcessor, scene_metadata
 
 if TYPE_CHECKING:
@@ -57,10 +59,19 @@ def required_joints(fields: Collection[str]) -> tuple[str, ...]:
 
 def action_metadata(name):
     return {
+        "schema_version": SCHEMA_VERSION,
         "observation_timing": "before_action",
         **ACTION_SEMANTICS,
         "geometry": "xarm7_rad_xhand_rad" if name == "action" else "base_xyz_m_rot6d_xhand_rad",
     }
+
+
+def hand_pointcloud_shape(spec: object) -> tuple[int, int]:
+    """每帧按模板点序输出 XYZ，点数由本次实验的手模板决定。"""
+    count = spec.get("num_points") if isinstance(spec, dict) else None
+    if type(count) is not int or count <= 0:
+        raise ValueError("hand_pointcloud requires a positive integer num_points")
+    return count, 3
 
 
 def hand_template_path(num_points: int, directory: Path = HAND_TEMPLATE_DIR) -> Path:
@@ -78,7 +89,10 @@ def load_hand_template(fk: HandFK, num_points: int):
     frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
     if max(frames) >= fk.model.nframes:
         raise ValueError(f"Hand template names a link missing from the FK model: {path}")
-    return points, offsets, frames
+    identity = geometry_id(
+        np.asarray(names.tolist(), dtype="<U"), offsets.astype("<i8", copy=False), points.astype("<f4", copy=False)
+    )
+    return points, offsets, frames, identity
 
 
 class RobotFeatures:
@@ -115,7 +129,7 @@ class RobotFeatures:
             self.tip_count = len(tips)
             self.frame_ids = tips
             if "hand_pointcloud" in fields:
-                self.points, self.offsets, links = load_hand_template(self.hand_fk, hand_num_points)
+                self.points, self.offsets, links, self.template_id = load_hand_template(self.hand_fk, hand_num_points)
                 self.frame_ids += links
 
     def configure_camera(self, camera, pointcloud, table_plane):
@@ -160,7 +174,7 @@ class RobotFeatures:
             metadata["point_cloud"] = scene_metadata(runtime.pointcloud, table_plane)
             metadata["point_cloud"]["max_age_s"] = float(runtime.camera.max_frame_age_s)
         if "hand_pointcloud" in self.fields:
-            metadata["hand_pointcloud"] = {"num_points": len(self.points)}
+            metadata["hand_pointcloud"] = {"num_points": len(self.points), "template_id": self.template_id}
         if self.hoi:
             metadata["object_pointcloud"] = {
                 "depth_geometry": NATIVE_RGBD,
@@ -190,7 +204,7 @@ class RobotFeatures:
             if name in ACTION_FIELDS:
                 metadata[name] = action_metadata(name)
             else:
-                metadata.setdefault(name, {})["alignment"] = alignment
+                metadata.setdefault(name, {}).update(alignment=alignment, schema_version=SCHEMA_VERSION)
         return metadata
 
     def actions(self, targets: np.ndarray) -> dict[str, np.ndarray]:

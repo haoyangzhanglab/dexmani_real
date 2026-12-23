@@ -13,6 +13,7 @@ from dexmani_real.devices.state import RobotState
 from dexmani_real.geometry import robot_model
 from dexmani_real.teleop.retargeting.landmarks import HandShape
 from dexmani_real.teleop.wrist import StartPoseRejected, wrist_delta
+from dexmani_real.utils.timing import sample_is_fresh
 
 if TYPE_CHECKING:
     from dexmani_real.teleop.follow import VRUpdate
@@ -104,7 +105,9 @@ class VRRecovery:
         """新保持清空映射和停稳历史，保留操作员的恢复请求。"""
         self.teleoperator.clear()
         self.confirmed_ns = confirmed_ns
-        self.hand_wait_until_ns: int | None = None
+        self.hand_outside_ns: int | None = None
+        self.hand_sample_ns = 0
+        self.hand_issue: ValueError | None = None
         self.arm.reset()
         if self.hand is not None:
             self.hand.reset()
@@ -117,8 +120,12 @@ class VRRecovery:
             row.require_feedback(self.robot.arm_config, self.robot.hand_config)
         after = self.confirmed_ns
         if after is None or (self.robot.hand is not None and self.robot.hand.feedback_after_ns > after):
+            self.hand_outside_ns = None
             return None
         now = time.monotonic_ns()
+        if self.hand is not None:
+            assert row.hand is not None
+            self._observe_hand(row.hand[0], after, now)
         stamp = int(row.arm["timestamp_ns"][0])
         if stamp < after:
             return None
@@ -140,6 +147,9 @@ class VRRecovery:
         """只有新的完整样本才能累计停稳时间。手形零点取最后一帧。"""
         if motion not in ("fresh", "pending") or self.robot.arm_hold_pending:
             self.window.reset()
+            # 缺包或制动期间只更新手部越界证据，不提前累计建锚所需的停稳窗口。
+            if self.hand is not None and self.confirmed_ns is not None:
+                self._observe_hand(row.hand[0], self.confirmed_ns, time.monotonic_ns())
             return False
         settled = self.observe(row) is not None
         vr = row.vr
@@ -165,29 +175,44 @@ class VRRecovery:
             return None
         return state
 
-    def _hand_start_ready(self, row: RobotState) -> bool:
-        """已停稳。实测超出操作范围时只等新反馈，不将裁剪值作为抓握锚点。"""
-        if self.hand is None:
-            return True
-        assert row.hand is not None
+    def _observe_hand(self, sample, after_ns: int, now: int) -> None:
+        """按手部查询时间累计越界，腕姿和求解时机不影响计时。"""
+        after_ns = max(after_ns, self.robot.hand.strict_after_ns)
+        stamp = int(sample["timestamp_ns"])
+        age = self.robot.hand_config.feedback_max_age_s
+        if stamp <= after_ns or not sample_is_fresh(stamp, age, now):
+            self.hand_sample_ns = 0
+            self.hand_outside_ns = None
+            return
+        if stamp == self.hand_sample_ns:
+            return
+        if self.hand_sample_ns <= after_ns or not sample_is_fresh(self.hand_sample_ns, age, stamp):
+            self.hand_outside_ns = None
+        self.hand_sample_ns = stamp
         try:
             robot_model.hand_target_from_feedback(
-                row.hand["qpos"][0],
+                sample["qpos"],
                 self.robot.hand_lower,
                 self.robot.hand_upper,
                 max_step_rad=robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD,
             )
-        except robot_model.HandTargetRejected as exc:
-            detail = str(exc)
         except ValueError as exc:
-            raise StartPoseRejected(str(exc)) from exc
+            self.hand_issue = exc.with_traceback(None)
+            if self.hand_outside_ns is None:
+                self.hand_outside_ns = stamp
         else:
-            self.hand_wait_until_ns = None
+            self.hand_issue = self.hand_outside_ns = None
+
+    def _hand_start_ready(self, row: RobotState) -> bool:
+        if self.hand is None:
             return True
-        now = time.monotonic_ns()
-        if self.hand_wait_until_ns is None:
-            self.hand_wait_until_ns = now + HAND_STANDSTILL_DWELL_NS
-            logger.warning("%s，保持并等待手部实测恢复。", detail)
-        elif now >= self.hand_wait_until_ns:
-            raise StartPoseRejected(f"手部锚定起点持续越界，{detail}")
+        assert row.hand is not None
+        if self.hand_sample_ns != int(row.hand["timestamp_ns"][0]):
+            return False
+        if self.hand_issue is None:
+            return True
+        if not isinstance(self.hand_issue, robot_model.HandTargetRejected):
+            raise StartPoseRejected(str(self.hand_issue)) from self.hand_issue
+        if self.hand_outside_ns is not None and self.hand_sample_ns - self.hand_outside_ns >= HAND_STANDSTILL_DWELL_NS:
+            raise StartPoseRejected(f"手部锚定起点持续越界，{self.hand_issue}")
         return False

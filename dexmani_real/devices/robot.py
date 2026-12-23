@@ -143,6 +143,11 @@ class Robot:
         def cancelled():
             return self.operation_cancelled(cancel_epoch, poll_operator)
 
+        try:
+            self.hand_config.validate_calibration()
+        except ValueError as exc:
+            logger.warning("触觉校准参数无效，%s", exc)
+            return False
         if cancelled():
             raise commands.OperationCancelled("tactile calibration cancelled before stopping")
         self.stop()
@@ -240,9 +245,9 @@ class Robot:
         if on_attempt is not None:
             on_attempt(attempt)
         source = stream_from if stream_from is not None else initial_state
-        if source is not None and command.hand_qpos is not None:
-            attempt.hand_feedback_timestamp_ns = int(source.hand["timestamp_ns"][0]) if source.hand is not None else 0
         try:
+            if source is not None and command.hand_qpos is not None:
+                attempt.observe_hand(source.hand)
             if not self._submit_command(attempt, initial_state):
                 if stream_from is not None:
                     return None
@@ -323,10 +328,29 @@ class Robot:
         if state is None:
             state = self.read_state()
         state.require_feedback(self.arm_config, self.hand_config)
+        attempt.stage = "arm_tracking"
+        measured = state.arm["qpos"][0]
+        if not np.isfinite(measured).all():
+            raise commands.FeedbackUnavailable("nonfinite arm feedback")
+        assert command.arm_qpos is not None
+        previous = self.targets.last
+        error = command.arm_qpos - measured
+        attempt.arm_tracking = {
+            "arm_feedback_ns": int(state.arm["timestamp_ns"][0]),
+            "arm_feedback_sequence": int(state.arm["sequence"][0]),
+            "arm_error_rad": error.tolist(),
+        }
+        peak = np.max(np.abs(error))
+        if previous is not None and previous.command.arm_qpos is not None:
+            prior = previous.command.arm_qpos - measured
+            attempt.arm_tracking.update(previous_command_id=previous.command_id, previous_arm_error_rad=prior.tolist())
+            peak = max(peak, np.max(np.abs(prior)))
+        limit = self.arm_config.max_tracking_error_deg
+        if limit is not None and peak > math.radians(limit) + 1e-9:
+            self.motion.stop_signal.set()
+            raise commands.OperationCancelled(f"arm tracking error {math.degrees(peak):.3f}° exceeds {limit:g}°")
         if command.hand_qpos is not None:
-            if attempt.hand_feedback_timestamp_ns is None:
-                assert state.hand is not None
-                attempt.hand_feedback_timestamp_ns = int(state.hand["timestamp_ns"][0])
+            attempt.observe_hand(state.hand)
             self._check_step(attempt, state)
 
     def _submit_command(self, attempt: commands.CommandSubmission, initial_state: RobotState | None) -> bool:
@@ -350,8 +374,7 @@ class Robot:
                 attempt.stage = "hand_feedback"
                 assert attempt.hand_feedback_timestamp_ns is not None
                 stamp = attempt.hand_feedback_timestamp_ns
-                # 解码或 IK 期间可能出现新告警。只复查共享帧，不给原采样续期。
-                self.read_hand()
+                attempt.observe_hand(self.read_hand())
                 attempt.submit_by_ns = min(attempt.submit_by_ns, self._hand_feedback_deadline_ns(stamp))
                 publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
             attempt.stage = "runtime_precheck"
@@ -382,7 +405,7 @@ class Robot:
                     feedback_timestamp_ns=stamp,
                     deadline_ns=attempt.submit_by_ns,
                     check_abort=self.check_motion_allowed,
-                    writes=attempt.hand_writes,
+                    attempt=attempt,
                 )
                 attempt.hand_confirmed_ns = time.monotonic_ns()
                 if code == OVERCURRENT_WARNING_CODE and not self.motion.hand_safety.warn_only.value:

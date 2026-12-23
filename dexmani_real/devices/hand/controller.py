@@ -164,9 +164,12 @@ class HandController:
                     return
                 result = error = None
                 try:
+                    self.hand.request_id, self.hand.operation = request_id, op
                     result = self.handle_request(op, deadline_ns, args)
                 except Exception as exc:  # noqa: BLE001 -- 保留可传输的 SDK 异常给请求方。
                     error = exc
+                finally:
+                    self.hand.request_id = 0
                 metadata = self.hand.tactile_metadata if op in ("calibrate", "connect") else None
                 pipe.send((request_id, result, error, metadata))
                 if op == "connect" and error is not None:

@@ -29,6 +29,16 @@ FINGER_COUNT = len(robot_model.XHAND_FINGERS)
 TACTILE_CHANNELS = ("aggregate", "dense")
 TACTILE_SCALE_DIVISOR = 255.0
 
+WARNING_DTYPE = np.dtype(
+    [
+        ("timestamp_ns", "i8"),
+        ("operation", "S32"),
+        ("request_id", "i8"),
+        ("sdk_code", "i4"),
+        ("joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
+    ]
+)
+
 HAND_STATE_DTYPE = np.dtype(
     [
         ("qpos", "<f8", robot_model.HAND_JOINT_SHAPE),
@@ -37,12 +47,47 @@ HAND_STATE_DTYPE = np.dtype(
         # 每种触觉分别保留各指最后有效样本的查询起点，0 表示无有效样本。
         ("tactile_aggregate_timestamp_ns", "<u8", (FINGER_COUNT,)),
         ("tactile_dense_timestamp_ns", "<u8", (FINGER_COUNT,)),
+        *((f"tactile_{name}_overcurrent", "?", (FINGER_COUNT,)) for name in TACTILE_CHANNELS),
         # 过流状态与关节位置共用来源时间，独立于逐指触觉缓存。
         ("overcurrent", "?"),
         ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
         ("timestamp_ns", "<u8"),
     ]
 )
+
+
+@dataclass
+class WarningSummary:
+    """单轮常量空间统计。独立读告警只记为未归属，时间窗由 Raw 审核。"""
+
+    count: int = 0
+    first_ns: int | None = None
+    last_ns: int | None = None
+    affected_commands: int = 0
+    unassigned: int = 0
+    missed: int = 0
+
+    def collect(self, stream, cursor: int, end: int) -> int:
+        if end <= cursor:
+            return cursor
+        self.count += end - cursor
+        # SharedHistory 为正在写的下一槽留一格。长时间未轮询时仍保留可读的尾部。
+        first = max(cursor + 1, stream.latest_sequence - stream.capacity + 2)
+        self.missed += min(first - 1, end) - cursor
+        if first > end:
+            self.last_ns = None
+            return end
+        try:
+            events = stream.read_range(first, end + 1)
+        except BufferError:
+            self.missed += end - first + 1
+            self.last_ns = None
+        else:
+            if self.first_ns is None and not self.missed:
+                self.first_ns = int(events["timestamp_ns"][0])
+            self.last_ns = int(events["timestamp_ns"][-1])
+            self.unassigned += int(np.count_nonzero(events["request_id"] == 0))
+        return end
 
 
 def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
@@ -53,7 +98,7 @@ def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
 
 def tactile_columns(channels) -> list[str]:
     """每个触觉载荷都与自己的采样时间一同读取。"""
-    return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns")]
+    return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns", "_overcurrent")]
 
 
 class TactileSample(NamedTuple):
@@ -82,6 +127,7 @@ class XHandState:
             mask = valid[:, None] if channel == "aggregate" else valid[:, None, None]
             np.divide(values, TACTILE_SCALE_DIVISOR, out=frame[key], where=mask)
             frame[f"{key}_timestamp_ns"][valid] = self.timestamp_ns
+            frame[f"{key}_overcurrent"][valid] = self.overcurrent or self.overcurrent_joint_mask.any()
         frame["timestamp_ns"] = self.timestamp_ns
 
 
@@ -89,6 +135,7 @@ def clear_tactile(frame: np.void) -> None:
     for channel in TACTILE_CHANNELS:
         frame[f"tactile_{channel}"] = np.nan
         frame[f"tactile_{channel}_timestamp_ns"] = 0
+        frame[f"tactile_{channel}_overcurrent"] = False
 
 
 def parse_joints(state: Any) -> tuple[np.ndarray, dict[int, Any], np.ndarray] | None:

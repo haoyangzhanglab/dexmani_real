@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 WARMUP_FRAMES = 10
+CHANNEL_NAMES = ("RGB", "depth")
 # 来源停止产帧的设备超时；消费者另用 CameraConfig.max_frame_age_s。
 SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
 
@@ -66,11 +67,15 @@ class RealSenseCamera:
         self.pipeline: rs.pipeline | None = None
         self.condition = threading.Condition()
         self.pending: deque = deque(maxlen=3)
+        self._reset_frames(0)
+
+    def _reset_frames(self, started_ns: int) -> None:
+        self.pending.clear()
         self.queue_drops = 0
         self.drops = [0, 0]
         self.callback_error: Exception | None = None
         self.last_identity: tuple[int, ...] = ()
-        self.received_ns = [0, 0] if depth_enabled else [0]
+        self.received_ns = [started_ns] * (2 if self.depth_enabled else 1)
 
     @contextmanager
     def stream(self):
@@ -82,12 +87,7 @@ class RealSenseCamera:
         context = rs.context()
         config = self._stream_config(context)
         # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
-        self.pending.clear()
-        self.queue_drops = 0
-        self.drops = [0, 0]
-        self.callback_error = None
-        self.last_identity = ()
-        self.received_ns = [time.monotonic_ns()] * len(self.received_ns)
+        self._reset_frames(time.monotonic_ns())
         self.pipeline = rs.pipeline(context)
         completed = False
         try:
@@ -97,7 +97,7 @@ class RealSenseCamera:
                 self._configure_depth(profile, device)
             self._configure_color(profile, device)
             for _ in range(WARMUP_FRAMES):
-                self.read()
+                self.wait_for_frame()
             yield self
             completed = True
         finally:
@@ -189,9 +189,9 @@ class RealSenseCamera:
             channels = [frames.get_color_frame()]
             if self.depth_enabled:
                 channels.append(frames.get_depth_frame())
-            for name, frame in zip(("RGB", "depth"), channels):
+            for i, frame in enumerate(channels):
                 if not frame:
-                    raise RuntimeError(f"RealSense frameset is missing {name}")
+                    raise RuntimeError(f"RealSense frameset is missing {CHANNEL_NAMES[i]}")
             identity = tuple(frame.get_frame_number() for frame in channels)
             with self.condition:
                 if self.callback_error is not None or identity == self.last_identity:
@@ -199,8 +199,7 @@ class RealSenseCamera:
                 for i, number in enumerate(identity):
                     previous = self.last_identity[i] if self.last_identity else -1
                     if number < 0 or number < previous:
-                        name = "RGB" if i == 0 else "depth"
-                        raise RuntimeError(f"RealSense {name} frame identity is invalid or moved backward")
+                        raise RuntimeError(f"RealSense {CHANNEL_NAMES[i]} frame identity is invalid or moved backward")
                     if number != previous:
                         if previous >= 0:
                             self.drops[i] += number - previous - 1
@@ -223,8 +222,9 @@ class RealSenseCamera:
             self.condition.wait_for(lambda: self.pending or self.callback_error, timeout=timeout_s)
             if self.callback_error is not None:
                 raise self.callback_error
-            if time.monotonic_ns() - min(self.received_ns) >= SOURCE_STALL_TIMEOUT_NS:
-                name = "RGB" if min(self.received_ns) == self.received_ns[0] else "depth"
+            oldest = min(self.received_ns)
+            if time.monotonic_ns() - oldest >= SOURCE_STALL_TIMEOUT_NS:
+                name = CHANNEL_NAMES[self.received_ns.index(oldest)]
                 raise TimeoutError(f"RealSense stopped producing new {name}")
             if not self.pending:
                 return None
@@ -254,7 +254,7 @@ class RealSenseCamera:
         )
 
     def wait_for_frame(self) -> CameraFrame:
-        """交互采样等待下一帧。底层读取负责检测停流并传播回调错误。"""
+        """预热和交互采样都等待实际到帧。底层读取负责检测停流并传播回调错误。"""
         while (frame := self.read()) is None:
             pass
         return frame

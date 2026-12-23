@@ -5,13 +5,12 @@ from typing import NamedTuple
 
 import numpy as np
 
-from dexmani_real.devices.hand.feedback import TACTILE_SCALE_DIVISOR
+from dexmani_real.data.raw.schema import RawDataError
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.perception.alignment import Unavailable, align
-from dexmani_real.perception.features import RobotFeatures
+from dexmani_real.perception.features import HAND_FK_FIELDS, RobotFeatures
 from dexmani_real.perception.hoi import transform_task_points
-from dexmani_real.storage import schema
-from dexmani_real.storage.schema import RawDataError
+from dexmani_real.utils.timing import sampling_clock_ns
 
 PROCESSING_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FRAMES = 128
@@ -25,14 +24,17 @@ class AlignedRows(NamedTuple):
     image_rows: np.ndarray
     candidates: np.ndarray
     reasons: np.ndarray
+    warned: dict[str, np.ndarray]
 
 
 def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, strict) -> AlignedRows:
     """逐拍冻结与在线相同的可见序号，只展开实际使用的特征。"""
     fields = features.fields
     ticks = reader.ticks
-    streams = {name: reader.stream(name, tactile=features.tactile_fields.values()) for name in features.streams}
-    if "arm" in streams and reader.parameter("arm", "feedback_hz") != runtime.arm.feedback_hz:
+    streams = {name: reader.stream(name) for name in features.streams}
+    if "arm" in streams and sampling_clock_ns(reader.parameter("arm", "feedback_hz")) != sampling_clock_ns(
+        runtime.arm.feedback_hz
+    ):
         raise RawDataError("arm feedback_hz differs from recording")
     if "camera" in streams and reader.parameter("camera_config", "fps") != runtime.camera.fps:
         raise RawDataError("camera fps differs from recording")
@@ -40,18 +42,21 @@ def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, stric
     image_rows = np.full(len(ticks), -1, dtype=np.int64)
     if features.has_actions:
         columns["targets"] = reader.targets
-    if features.tactile_fields and (
-        reader.meta.get("hand_tactile_scale_divisor") != TACTILE_SCALE_DIVISOR
-        or reader.meta.get("hand_tactile_finger_order") != schema.TACTILE_FINGER_ORDER
-    ):
-        raise RawDataError("unexpected tactile scale or finger order")
     first = int(streams["camera"]["sequence"][0]) if "camera" in streams else 0
     anchors = reader.hoi_camera_sequences(hoi) if features.hoi else None
+    warned = {
+        name: np.zeros(len(ticks), bool)
+        for name in fields
+        if name in ("joint_state", *HAND_FK_FIELDS, *features.tactile_fields)
+    }
     for i in np.flatnonzero(reasons == ""):
         tick = ticks[i]
         anchor = int(anchors[i]) if anchors is not None else None
         try:
-            row = align(tick, streams, features, runtime, hoi_sequence=anchor)
+            warnings: set[str] = set()
+            row = align(tick, streams, features, runtime, hoi_sequence=anchor, warnings=warnings)
+            for name, mask in warned.items():
+                mask[i] = (name if name in features.tactile_fields else "hand_qpos") in warnings
         except Unavailable as exc:
             if strict:
                 raise RawDataError(f"tick {i}: {exc}") from exc
@@ -77,7 +82,7 @@ def read_inputs(reader, features: RobotFeatures, runtime, reasons, hoi, *, stric
             camera = reader.read_camera(include_depth=features.depth, include_extrinsics=False)
     for name, vector in camera_features(intrinsic=intrinsic, base_from_color=transform).items():
         columns[name] = np.broadcast_to(vector, (len(ticks), vector.size))
-    return AlignedRows(camera, columns, image_rows, candidates, reasons)
+    return AlignedRows(camera, columns, image_rows, candidates, reasons, warned)
 
 
 def check_finite(name, values, rows, *, error=RawDataError):
@@ -95,7 +100,7 @@ def _training_fields(block, features, rows):
         block.update(features.actions(block.pop("targets")))
     output = {name: block[name] for name in features.fields}
     for name, values in output.items():
-        # 相机参数在广播前检查，物体点云在变换时检查。
+        # 相机参数在广播前检查，物体点云在读取或变换时检查。
         if values.dtype.kind == "f" and name not in ("camera_intrinsic", "camera_extrinsic", "object_pointcloud"):
             error = RawDataError if name in features.tactile_fields or name == "joint_state" else ValueError
             check_finite(f"canonical {name}", values, rows, error=error)
@@ -181,4 +186,5 @@ def feature_batches(reader, inputs: AlignedRows, features, pointcloud, table_pla
             )
         elif features.hoi:
             block["object_pointcloud"] = reader.latest("cloud", index, field="object_pointcloud")
+            check_finite("object_pointcloud", block["object_pointcloud"], rows)
         yield rows, _training_fields(block, features, rows)

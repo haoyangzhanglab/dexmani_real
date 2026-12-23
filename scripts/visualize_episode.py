@@ -6,9 +6,9 @@ import os
 from pathlib import Path
 
 from dexmani_real.configs.real import load_config
-from dexmani_real.dataprocess.visualize_episode import print_episode_info, show_episode
-from dexmani_real.storage.hdf5_reader import RawReader
-from dexmani_real.storage.schema import RawDataError
+from dexmani_real.data.raw.reader import RawReader
+from dexmani_real.data.raw.schema import RawDataError
+from dexmani_real.data.visualize_episode import print_episode_info, show_episode
 from dexmani_real.utils.log import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -26,7 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     add("--no-hoi", action="store_true", help="跳过 HOI 标注")
     args = parser.parse_args(argv)
     configure_logging()
-    with RawReader(args.episode) as reader:
+    with RawReader(args.episode, tactile=() if args.info else ("aggregate",)) as reader:
         runtime = load_config(args.config)
         if args.info:
             print_episode_info(reader, runtime, hoi=not args.no_hoi, point_cloud=args.point_cloud)

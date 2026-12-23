@@ -25,12 +25,17 @@ class Aligned:
     expiry_reason: str
 
 
-def interpolate_joint(rows, ref, name, runtime):
+def interpolate_joint(rows, ref, name, runtime, *, warnings=None):
     config = getattr(runtime, name)
     period = round(1e9 / config.feedback_hz) if name == "arm" else FEEDBACK_PERIOD_NS
     stamps = rows["timestamp_ns"]
     j = bisect_left(stamps, ref)
-    if j < len(rows) and stamps[j] == ref:
+    exact = j < len(rows) and stamps[j] == ref
+    if warnings is not None and name == "hand":
+        used = rows[j if exact else max(0, j - 1) : j + 1]
+        if used["overcurrent"].any() or used["overcurrent_joint_mask"].any():
+            warnings.add("hand_qpos")
+    if exact:
         return rows[j]["qpos"], ref
     if not j or j == len(rows):
         raise Unavailable(f"alignment_{name}_unbracketed")
@@ -99,7 +104,7 @@ def visible_samples(tick, streams, names):
     return visible
 
 
-def align(tick, streams, features, runtime, *, hoi_sequence=None):
+def align(tick, streams, features, runtime, *, hoi_sequence=None, warnings=None):
     """只按模型依赖选共同参考时间。插值右端可以晚于参考时间，必须已发布。"""
     now = int(tick["cutoff_ns"])
     visible = visible_samples(tick, streams, features.streams)
@@ -124,7 +129,7 @@ def align(tick, streams, features, runtime, *, hoi_sequence=None):
     for key in features.joint_inputs:
         name = key.removesuffix("_qpos")
         config = getattr(runtime, name)
-        values[key], stamp = interpolate_joint(visible[name], ref, name, runtime)
+        values[key], stamp = interpolate_joint(visible[name], ref, name, runtime, warnings=warnings)
         deadlines.append((stamp, config.feedback_max_age_s, f"alignment_{name}_stale"))
 
     if features.tactile_fields:
@@ -138,6 +143,8 @@ def align(tick, streams, features, runtime, *, hoi_sequence=None):
             stamps_finger = row[f"tactile_{channel}_timestamp_ns"]
             if not stamps_finger.all() or stamps_finger.max() > ref:
                 raise Unavailable(reason)
+            if warnings is not None and row[f"tactile_{channel}_overcurrent"].any():
+                warnings.add(key)
             values[key] = row[f"tactile_{channel}"]
             deadlines.append((int(stamps_finger.min()), runtime.hand.tactile_max_age_s, reason))
 

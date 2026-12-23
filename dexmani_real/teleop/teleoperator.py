@@ -48,7 +48,7 @@ class VRTeleoperator:
         # DAgger 接管沿用策略频率，末端策略还可以共用 IK 求解器。
         self.config = runtime.teleop if control_hz is None else replace(runtime.teleop, control_hz=control_hz)
         hand_budget_ns = runtime.hand.submission_budget_ns if runtime.hand.enabled else 0
-        self.period_ns = self.config.validate(hand_budget_ns=hand_budget_ns)
+        self.period_ns = self.config.validate(hand_budget_ns=hand_budget_ns, servo_hz=runtime.arm.servo_hz)
         self.period_s = self.period_ns * 1e-9
         self.renewal_ns = self.period_ns + hand_budget_ns
         runtime.vr.validate()

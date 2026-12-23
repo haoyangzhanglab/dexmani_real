@@ -13,7 +13,12 @@ from dexmani_real.configs.xhand import HandConfig
 from dexmani_real.devices import commands
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.hand.controller import HOLD_COMMANDS, POSITION_COMMANDS, run_hand
-from dexmani_real.devices.hand.feedback import HAND_STATE_DTYPE, OVERCURRENT_WARNING_CODE, TACTILE_CHANNELS
+from dexmani_real.devices.hand.feedback import (
+    HAND_STATE_DTYPE,
+    OVERCURRENT_WARNING_CODE,
+    TACTILE_CHANNELS,
+    WARNING_DTYPE,
+)
 from dexmani_real.devices.hand.xhand import CONNECT_TIMEOUT_S, SDKWrite
 from dexmani_real.geometry.robot_model import HAND_DOF
 from dexmani_real.utils.ipc import SPAWN, SharedHistory, start_worker, try_lock
@@ -34,7 +39,7 @@ class _HandIO:
         self.stream_gap_ns = SPAWN.RawValue("q", 0)
         # 每次都消费整帧，沿用 SharedHistory 的只读副本，无需在父进程逐字段重组。
         self.feedback = SharedHistory(HAND_STATE_DTYPE)
-        self.warnings = SharedHistory([("timestamp_ns", "i8")])
+        self.warnings = SharedHistory(WARNING_DTYPE, capacity=256)
         self.hold_target = SPAWN.RawArray("d", HAND_DOF)
         self.hold_feedback_ns = SPAWN.RawValue("q", 0)
         self.read_due_ns = SPAWN.RawValue("q", 0)  # 预计读完时间，0 表示当前没有在读。
@@ -60,10 +65,14 @@ class XHandProcess:
         self.on_hold: Callable[[commands.HandHold], None] | None = None
         self._fault: BaseException | None = None
         self._unconfirmed_ns = 0
-        self.hold_confirmed_ns: int | None = None
+        self.last_hold: commands.HandHold | None = None
         self.unconfirmed_hold: str | None = None
         self.feedback_timestamp_ns = 0  # 父进程实际消费的最后一帧，不能用未读取的最新时间续期。
         self.tactile_metadata: dict[str, dict] = {"tactile_reset": {}, "tactile_calibration": {}}
+
+    @property
+    def hold_confirmed_ns(self):
+        return self.last_hold.hand_confirmed_ns if self.last_hold else None
 
     @property
     def is_connected(self) -> bool:
@@ -76,6 +85,11 @@ class XHandProcess:
     @property
     def send_started_ns(self):
         return self.io.writes[0].started_ns
+
+    @property
+    def write_attempted(self) -> bool:
+        """发送间隔跨请求保留。当前写入若仍在途，也不能当作从未尝试。"""
+        return bool(self.io.next_send_ns.value or self.send_started_ns)
 
     @property
     def feedback_after_ns(self) -> int:
@@ -158,14 +172,14 @@ class XHandProcess:
         check_abort,
         mode: Literal["stream", "direct"] = "stream",
         tor_max=None,
-        writes=None,
+        attempt: commands.CommandSubmission | None = None,
     ) -> int:
         """流式跟随服从臂停止信号。回位用 direct。"""
         return self._rpc(
             mode,
             deadline_ns,
             check_abort=check_abort,
-            writes=writes,
+            attempt=attempt,
             target=target,
             tor_max=self.cfg.tor_max if tor_max is None else tor_max,
             feedback_timestamp_ns=feedback_timestamp_ns,
@@ -196,6 +210,27 @@ class XHandProcess:
         assert self.hold_confirmed_ns is not None
         return self.hold_confirmed_ns
 
+    def hold_summary(self, *, reused: bool) -> dict:
+        hold = self.last_hold
+        writes = hold.hand_writes if hold else []
+        code = writes[-1].return_code if writes else None
+        if hold and hold.hand_confirmed_ns:
+            outcome = "confirmed" if code == 0 else "confirmed_warning"
+        elif hold is None:
+            outcome = "not_attempted"
+        else:
+            outcome = "submission_unknown" if writes or self.io.closing.value else "rejected_before_write"
+        return {
+            "outcome": outcome,
+            "reused": reused and bool(hold and hold.hand_confirmed_ns),
+            "request_id": hold.hand_request_id if hold else None,
+            "attempt_ns": hold.attempt_ns if hold else None,
+            "code": code,
+            "confirmed_ns": self.hold_confirmed_ns,
+            "recovery_reason": self.io.safety.fault,
+            "recovery_after_ns": self.io.safety.recovery_after_ns,
+        }
+
     def calibrate_tactile(self, *, cancel_requested) -> bool:
         # Driver has separate pre/post sampling budgets; reset itself also calls the SDK.
         deadline = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)
@@ -220,7 +255,7 @@ class XHandProcess:
             self.tactile_metadata = metadata
         return result, error
 
-    def _rpc(self, op, deadline_ns, *, check_abort, writes=None, **args):
+    def _rpc(self, op, deadline_ns, *, check_abort, attempt=None, **args):
         self.check_error()
         with try_lock(self._rpc_lock) as acquired:
             if not acquired:
@@ -231,26 +266,22 @@ class XHandProcess:
                 check_abort()
             if time.monotonic_ns() >= deadline_ns:
                 raise commands.CommandExpired(f"XHand {op} expired before submission")
-            return self._exchange(op, args, deadline_ns, check_abort, writes=writes)
+            return self._exchange(op, args, deadline_ns, check_abort, attempt=attempt)
 
     def _record_writes(self, code: int | None, writes: list[commands.HandWrite] | None) -> int | None:
         if not self.send_started_ns and code is None:
             return None  # 写入前取消或失败，不计为未确认写入。
-        self.hold_confirmed_ns = None
         last = None
         for slot in self.io.writes:
-            if not slot.started_ns:
+            started = slot.started_ns
+            if not started:
                 break
-            last = slot
+            # 子进程最后发布 reply_ns。即使超时后又收到回包，本次快照也不再改变。
+            reply = slot.reply_ns
+            last = commands.HandWrite(reply or None, slot.return_code if reply else None, started)
             if writes is not None:
-                writes.append(
-                    commands.HandWrite(
-                        started_ns=slot.started_ns,
-                        reply_ns=slot.reply_ns or None,
-                        return_code=slot.return_code if slot.reply_ns else None,
-                    )
-                )
-        if last is not None and 0 < last.started_ns <= last.reply_ns and last.return_code == code:
+                writes.append(last)
+        if last and last.started_ns and last.reply_ns and last.started_ns <= last.reply_ns and last.return_code == code:
             return last.reply_ns
         self._unconfirmed_ns = time.monotonic_ns()
         return None
@@ -258,7 +289,6 @@ class XHandProcess:
     def _send_and_wait(self, op, args, deadline_ns, check_abort):
         """取消时通知子进程，仍在剩余时间内回收回执，避免误判已写入的动作。"""
         self.io.cancel.value = False
-        self._request_id += 1
         try:
             self.pipe.send((self._request_id, op, deadline_ns, args))
         except (BrokenPipeError, ConnectionResetError) as exc:
@@ -290,17 +320,20 @@ class XHandProcess:
             raise commands.CommandExpired("XHand command expired before SDK submission")
         raise TimeoutError(f"XHand {op} acknowledgement timed out")
 
-    def _exchange(self, op, args, deadline_ns, check_abort, *, writes):
+    def _exchange(self, op, args, deadline_ns, check_abort, *, attempt=None):
         """在请求锁内核对回包和 SDK 记录。命令过期与通道失去同步分别处理。"""
         position = op in POSITION_COMMANDS
         if position:
             ctypes.memset(self.io.writes, 0, ctypes.sizeof(self.io.writes))
+        self._request_id += 1
         hold = None
-        if op in HOLD_COMMANDS and self.on_hold is not None:
+        if op in HOLD_COMMANDS:
             self.io.hold_feedback_ns.value = 0
-            hold = commands.HandHold(time.monotonic_ns(), deadline_ns)
-            writes = hold.hand_writes
-            self.on_hold(hold)
+            self.last_hold = hold = attempt = commands.HandHold(time.monotonic_ns(), deadline_ns)
+            if self.on_hold is not None:
+                self.on_hold(hold)
+        if attempt is not None:
+            attempt.hand_request_id = self._request_id
         reply = None
         try:
             try:
@@ -311,7 +344,9 @@ class XHandProcess:
                     self.io.closing.value = True
                 if position:
                     code = reply[0] if reply is not None and reply[1] is None else None
-                    reply_ns = self._record_writes(code, writes)
+                    reply_ns = self._record_writes(code, attempt.hand_writes if attempt else None)
+                    if hold is None and (self.send_started_ns or code is not None):
+                        self.last_hold = None
                     if hold is not None and self.io.hold_feedback_ns.value:
                         hold.hand_target = np.frombuffer(self.io.hold_target).copy()
                         hold.hand_feedback_timestamp_ns = self.io.hold_feedback_ns.value
@@ -348,7 +383,6 @@ class XHandProcess:
                 if hold is not None:
                     hold.stage = "complete"
                     hold.hand_confirmed_ns = now
-                self.hold_confirmed_ns = now
                 self.unconfirmed_hold = None
                 self.io.safety.hold_failed_ns.value = 0
             # 已确认的动作必须保留回执，调用方在记录提交后检查停止。
@@ -388,7 +422,6 @@ class XHandProcess:
             return  # 缺帧等待或写入前撤销。普通停机仍可请求保持。
         self.io.stop.set()
         self.io.safety.hold_failed_ns.value = time.monotonic_ns()
-        self.hold_confirmed_ns = None
 
     def disconnect(self):
         self.io.closing.value = True

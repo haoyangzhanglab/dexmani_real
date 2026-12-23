@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from dexmani_real.dataprocess.templates import sample_template
+from dexmani_real.data.hoi.templates import sample_template
 
 
 def main(argv=None):

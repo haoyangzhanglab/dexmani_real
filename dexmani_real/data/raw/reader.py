@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterable
 from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
@@ -11,15 +12,17 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from dexmani_real import SCHEMA_VERSION
+from dexmani_real.data.raw import schema
+from dexmani_real.data.raw.files import published_raw_path
+from dexmani_real.data.raw.hoi_annotations import HOIAnnotations, load_hoi
+from dexmani_real.data.raw.schema import RawDataError, rgb_pts, termination_reason
 from dexmani_real.devices.hand import feedback
 from dexmani_real.geometry import camera as camera_geometry
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.perception.features import ACTION_SEMANTICS
-from dexmani_real.storage import schema
-from dexmani_real.storage.episode_manager import published_raw_path
-from dexmani_real.storage.hoi_annotations import HOIAnnotations, load_hoi
-from dexmani_real.storage.schema import RawDataError, rgb_pts, termination_reason
-from dexmani_real.utils.timing import sampling_clock_ns
+from dexmani_real.perception.hoi import CLOUD_DTYPE
+from dexmani_real.utils.timing import sampling_clock_ns, tick_gap
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +34,13 @@ def numeric_metadata_scalar(meta, key):
     return float(value)
 
 
-def _records(group: h5py.Group, name: str) -> h5py.Dataset:
+def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5py.Dataset:
     """控制日志和原生采样流都是一维结构化数组。检查后仍可按列读取。"""
     data = group[name]
     if not isinstance(data, h5py.Dataset) or data.ndim != 1 or not data.dtype.names:
         raise RawDataError(f"{data.name}: expected a one-dimensional record dataset")
+    if dtype is not None and data.dtype != dtype:
+        raise RawDataError(f"{name}: invalid record layout")
     return data
 
 
@@ -45,6 +50,7 @@ def _arm_confirmed(ticks, c):
         (ticks["cutoff_ns"] <= c["attempt_ns"])
         & (c["attempt_ns"] <= published)
         & (published < c["submit_by_ns"])
+        & (c["submit_by_ns"] <= c["arm_expires_ns"])
         & (published <= c["arm_taken_ns"])
         & (c["arm_taken_ns"] <= c["servo_started_ns"])
         & (c["servo_started_ns"] < c["arm_expires_ns"])
@@ -59,7 +65,7 @@ def _hand_confirmed(c):
     reply, second = c["sdk_reply_ns"].T
     code, retry_code = c["sdk_codes"].T
     confirmed = c["hand_confirmed_ns"]
-    first = (start > 0) & (c["arm_published_ns"] <= start) & (start <= reply)
+    first = (c["hand_request_id"] > 0) & (start > 0) & (c["arm_published_ns"] <= start) & (start <= reply)
     once = (code == 0) & (reply <= confirmed) & (retry == 0) & (second == 0) & (retry_code == -1)
     retried = (
         (code == feedback.COMMUNICATION_CRC_ERROR_CODE)
@@ -72,24 +78,26 @@ def _hand_confirmed(c):
 
 
 class RawReader:
-    def __init__(self, episode_path: str | Path):
+    """打开时选定触觉通道。各原生流在首次使用时按列读取，同轮只读一次。"""
+
+    def __init__(self, episode_path: str | Path, *, tactile: Iterable[str] = ()):
         self.path = published_raw_path(Path(episode_path).expanduser())
         self.rgb_path = self.path / "rgb.mp4"
+        self._tactile = feedback.tactile_columns(tactile)
         with schema.raw_input(), ExitStack() as files:
             data = files.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = data["meta"].attrs
-            ticks = data.get("control/ticks")
-            if not isinstance(ticks, h5py.Dataset) or ticks.ndim != 1 or ticks.dtype != schema.TICK_DTYPE:
+            if self.meta.get("schema_version") != SCHEMA_VERSION:
                 raise RawDataError(f"{self.path}: 旧版 Raw 仅归档，请重新采集")
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
             self.hand_enabled = bool(self.meta["hand_enabled"])
             self.camera_enabled = "camera_color_width" in self.meta
-            self.ticks = ticks[:]
-            self.commands = _records(data, "control/commands")[:]
-            self.events = _records(data, "control/events")[:]
+            self.ticks = _records(data, "control/ticks", schema.TICK_DTYPE)[:]
+            self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
+            self.events = _records(data, "control/events", schema.EVENT_DTYPE)[:]
             self.num_ticks = len(self.ticks)
-            if not self.num_ticks or self.commands.dtype != schema.COMMAND_DTYPE:
-                raise RawDataError("invalid control log")
+            if not self.num_ticks:
+                raise RawDataError("empty control log")
             if (np.diff(self.ticks["control_ns"]) <= 0).any() or (
                 self.ticks["cutoff_ns"] < self.ticks["control_ns"]
             ).any():
@@ -141,29 +149,34 @@ class RawReader:
             "termination_reason": self.termination_reason,
             "final_termination_reason": final,
             "termination_details": result.get("termination_details"),
+            "hand_hold": result.get("hand_hold"),
+            "warning_summary": result.get("warning_summary"),
             "error_stages": result["error_stages"],
             "recording_truncated_reason": self.meta.get("recording_truncated_reason"),
             "has_submission_failure_report": bool(result["submission_failures"]),
             "failure_tick": min((max(0, event["tick"]) for event in result["submission_failures"]), default=None),
         }
 
+    def _hand_fields(self, dtype) -> list[str]:
+        fields = [key for key in dtype.names if not key.startswith("tactile_")]
+        if not self._tactile:
+            return fields
+        if (
+            self.meta.get("hand_tactile_scale_divisor") != feedback.TACTILE_SCALE_DIVISOR
+            or self.meta.get("hand_tactile_finger_order") != schema.TACTILE_FINGER_ORDER
+        ):
+            raise RawDataError("unexpected tactile scale or finger order")
+        for key in self._tactile:
+            if key not in dtype.names or dtype[key] != feedback.HAND_STATE_DTYPE[key]:
+                raise RawDataError(f"missing or invalid tactile field: {key}")
+        return fields + self._tactile
+
     @schema.raw_input()
-    def stream(self, name, *, tactile=()):
-        """默认不读大块触觉载荷。按需选取触觉通道，同轮复用已读列。"""
-        rows = self._streams.get(name)
-        channels = feedback.tactile_columns(tactile) if name == "hand" else []
-        if rows is not None and set(channels).issubset(rows.dtype.names):
-            return rows
+    def stream(self, name):
+        if name in self._streams:
+            return self._streams[name]
         ds = _records(self.datasets, name)
-        if name == "hand":
-            fields = (
-                rows.dtype.names
-                if rows is not None
-                else [key for key in ds.dtype.names if not key.startswith("tactile_")]
-            )
-            rows = ds.fields(list(dict.fromkeys([*fields, *channels])))[:]
-        else:
-            rows = ds[:]
+        rows = ds.fields(self._hand_fields(ds.dtype))[:] if name == "hand" else ds[:]
         self._validate_stream(name, rows)
         self._streams[name] = rows
         return rows
@@ -172,7 +185,7 @@ class RawReader:
         clock = "recv_ts_ns" if name == "vr" else "timestamp_ns"
         stamps = rows[clock].astype(np.int64)
         if (
-            not len(rows)
+            (not len(rows) and name != "overcurrent")
             or not (np.diff(rows["sequence"]) == 1).all()
             or (np.diff(stamps) < 0).any()
             or (stamps <= 0).any()
@@ -180,6 +193,14 @@ class RawReader:
             or (np.diff(rows["available_ns"]) < 0).any()
         ):
             raise RawDataError(f"invalid {name} sequence or timestamps")
+        if name == "overcurrent":
+            dtype = feedback.WARNING_DTYPE
+            if (
+                any(k not in rows.dtype.names or rows.dtype[k] != dtype[k] for k in dtype.names or ())
+                or (rows["request_id"] < 0).any()
+            ):
+                raise RawDataError("invalid overcurrent event")
+            return
         indices = self.ticks[name + "_sequence"] - rows["sequence"][0]
         if (
             (np.diff(indices) < 0).any()
@@ -197,6 +218,19 @@ class RawReader:
             outside = (control < self.ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
             if (outside & (control != 0)).any():
                 raise RawDataError(f"invalid {name} control sample")
+        if name == "cloud":
+            if any(rows.dtype[key] != CLOUD_DTYPE[key] for key in ("sequence_id", "object_pointcloud")):
+                raise RawDataError("invalid object_pointcloud layout")
+            camera = self.stream("camera")
+            # 录制开始时可能仍缓存更早的点云。仅核验文件中实际存在的源帧。
+            source = rows["sequence_id"] - camera["sequence"][0]
+            match = (source >= 0) & (source < len(camera))
+            frames = camera[source[match]]
+            if (
+                not np.array_equal(stamps[match], frames["timestamp_ns"])
+                or (rows["available_ns"][match] < frames["available_ns"]).any()
+            ):
+                raise RawDataError("object_pointcloud timestamp disagrees with camera source")
         if name == "camera":
             if not np.array_equal(stamps, np.minimum(rows["rgb_timestamp_ns"], rows["depth_timestamp_ns"])):
                 raise RawDataError("camera timestamp must be the earlier RGB-D source")
@@ -219,18 +253,40 @@ class RawReader:
         indices = self.ticks[name + "_sequence"][rows] - stream["sequence"][0]
         return stream[indices] if field is None else stream[field][indices]
 
+    def arm_feedback_matches(self) -> np.ndarray:
+        """跟踪反馈可晚于观测截止。已发布目标还要求实测在发布前可用。"""
+        arm = self.stream("arm")
+        c = self.commands
+        idx = c["arm_feedback_sequence"] - arm["sequence"][0]
+        rows = np.flatnonzero((idx >= 0) & (idx < len(arm)))
+        samples = idx[rows]
+        published = c["arm_published_ns"][rows]
+        matched = np.zeros(len(c), dtype=bool)
+        matched[rows] = (arm["timestamp_ns"][samples] == c["arm_feedback_ns"][rows]) & (
+            (published == 0) | (arm["available_ns"][samples] <= published)
+        )
+        return matched
+
     @cached_property
     def actions(self):
         """每拍至多一条位置请求。保持可以在拍间独立下发。"""
-        c = self.commands[self.commands["kind"] != b"hand_hold"]
-        if (np.diff(c["command_id"]) <= 0).any() or any(self.meta.get(k) != v for k, v in ACTION_SEMANTICS.items()):
+        c = self.commands
+        requests = c["hand_request_id"]
+        if (requests < 0).any() or (np.diff(requests[requests != 0]) <= 0).any():
+            raise RawDataError("invalid hand request order")
+        ids = c["command_id"][c["kind"] != b"hand_hold"]
+        if (
+            (ids <= 0).any()
+            or (np.diff(ids) <= 0).any()
+            or any(self.meta.get(k) != v for k, v in ACTION_SEMANTICS.items())
+        ):
             raise RawDataError("invalid command identity or action semantics")
-        positions = c[np.isin(c["kind"], (b"new", b"resend"))]
-        idx = positions["tick"]
+        positions = np.isin(c["kind"], (b"new", b"resend"))
+        idx = c["tick"][positions]
         if len(idx) and (idx[0] < 0 or idx[-1] >= self.num_ticks or (np.diff(idx) <= 0).any()):
             raise RawDataError("invalid position command tick")
         rows = np.zeros(self.num_ticks, schema.COMMAND_DTYPE)
-        rows[idx] = positions
+        rows[idx] = c[positions]
         return rows
 
     @cached_property
@@ -238,21 +294,86 @@ class RawReader:
         return np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
 
     @cached_property
-    def overcurrent(self):
-        """上一拍结束后到本次确认时的过流，连同本拍实际使用的反馈一并排除。"""
+    def warnings(self):
+        """独立原生流没有逐拍冻结序号。缺少采集与零事件分开报告。"""
+        if "overcurrent" not in self.datasets:
+            return None
+        return self.stream("overcurrent")
+
+    @cached_property
+    def warning_audit(self) -> tuple[np.ndarray, int | None]:
+        """优先使用请求和实测来源。时间窗只提供关联证据，不推断过流原因。"""
         c = self.actions
         hand = self.stream("hand")
-        idx = self.ticks["hand_sequence"] - hand["sequence"][0]
         warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
-        events = self.events
-        stamps = np.sort(np.r_[hand["available_ns"][warning], events["timestamp_ns"][events["name"] == b"overcurrent"]])
-        cutoff = self.ticks["cutoff_ns"]
-        end = np.maximum(cutoff, c["hand_confirmed_ns"])
-        start = np.r_[int(self.ticks["control_ns"][0]) - 1, end[:-1]]
-        during = stamps.searchsorted(end, "right") > stamps.searchsorted(start, "right")
-        return (
-            warning[idx] | during | c["overcurrent"] | (c["sdk_codes"] == feedback.OVERCURRENT_WARNING_CODE).any(axis=1)
+        affected = c["overcurrent"] | (c["sdk_codes"] == feedback.OVERCURRENT_WARNING_CODE).any(axis=1)
+        for field in ("hand_sequence", "control_hand_sequence"):
+            seq = self.ticks[field]
+            used = seq > 0
+            affected[used] |= warning[seq[used] - hand["sequence"][0]]
+
+        affected &= c["kind"] != b""
+        events = self.warnings
+        if events is None:
+            return affected, None
+        # 有请求号时只按来源匹配。保持有独立请求号，不会算到同拍位置命令上。
+        ids = events["request_id"]
+        anonymous = ids == 0
+        direct = ids[~anonymous]
+        affected |= np.isin(c["hand_request_id"], direct)
+        uncertain = int(np.count_nonzero(~np.isin(direct, self.commands["hand_request_id"])))
+        stamps = events["timestamp_ns"][anonymous]
+        if len(stamps):
+            hits, ambiguous = self._warning_windows(stamps)
+            affected |= hits
+            uncertain += ambiguous
+        return affected, uncertain
+
+    @cached_property
+    def _hold_boundaries(self):
+        """按实际提交时刻分段。同一控制拍内也可能先保持再发送位置。"""
+        holds = self.commands[np.isin(self.commands["kind"], (b"arm_hold", b"hand_hold"))]
+        holds.sort(order="attempt_ns")
+        times = np.maximum(self.ticks["control_ns"], self.actions["attempt_ns"])
+        return holds, holds["attempt_ns"].searchsorted(times, "right")
+
+    def _warning_windows(self, stamps):
+        """连续动作按前开后闭关联。断段不跨过空拍或保持，重叠区排除所有相关动作。"""
+        c = self.actions
+        control = self.ticks["control_ns"]
+        valid = (c["hand_confirmed_ns"] > 0) & (c["servo_returned_ns"] > 0)
+        end = np.maximum.reduce([self.ticks["cutoff_ns"], c["hand_confirmed_ns"], c["servo_returned_ns"]])
+        start = control - 1
+        adjacent = valid[1:] & valid[:-1] & ~self.segment_breaks
+        start[1:] = np.where(adjacent, np.minimum(start[1:], end[:-1]), start[1:])
+        holds, next_hold = self._hold_boundaries
+        if len(holds):
+            last = np.maximum.reduce([holds["attempt_ns"], holds["hand_confirmed_ns"], holds["servo_returned_ns"]])
+            start = np.maximum(start, np.r_[0, np.maximum.accumulate(last)][next_hold])
+            end = np.minimum(end, np.r_[holds["attempt_ns"], np.iinfo(np.int64).max][next_hold] - 1)
+        lo, hi = stamps.searchsorted((start, end), "right")
+        hits = valid & (hi > lo)
+        # 同一个事件可能落在两条重叠的回执区间，或完全落在区间之外。
+        counts = np.zeros(len(stamps) + 1, dtype=int)
+        np.add.at(counts, lo[hits], 1)
+        np.add.at(counts, hi[hits], -1)
+        return hits, int(np.count_nonzero(counts.cumsum()[:-1] != 1))
+
+    @property
+    def overcurrent(self):
+        return self.warning_audit[0]
+
+    def _arm_out_of_order(self):
+        """臂制动可覆盖旧邮箱，只有后继为位置目标时才要求前驱成功返回。"""
+        c = self.commands
+        published = np.flatnonzero((c["arm_published_ns"] > 0) & (c["kind"] != b"hand_hold"))
+        prev, curr = published[:-1], published[1:]
+        returned = c["servo_returned_ns"][prev]
+        bad = (c["kind"][curr] != b"arm_hold") & (
+            ~c["servo_ok"][prev] | (returned <= 0) | (returned > c["arm_published_ns"][curr])
         )
+        ids = c["command_id"][np.r_[prev[bad], curr[bad]]]
+        return np.isin(self.actions["command_id"], ids)
 
     @cached_property
     def rejection(self):
@@ -262,9 +383,15 @@ class RawReader:
         reason = np.full(self.num_ticks, "", dtype="U48")
         if self.hand_enabled:
             reason[~_hand_confirmed(c)] = "hand_unconfirmed"
+            # 手部 RPC 同步返回，空拍与制动不会让两次位置提交并行。
+            positions = np.flatnonzero(c["attempt_ns"] > 0)
+            prev, curr = positions[:-1], positions[1:]
+            overlap = c["hand_confirmed_ns"][prev] > c["attempt_ns"][curr]
+            reason[prev[overlap]] = reason[curr[overlap]] = "hand_receipt_order"
             reason[self.overcurrent] = "overcurrent"
         else:
             reason[:] = "hand_disabled"
+        reason[self._arm_out_of_order()] = "arm_receipt_order"
         reason[~_arm_confirmed(self.ticks, c)] = "arm_unconfirmed"
         incomplete = c["stage"] != b"complete"
         reason[incomplete] = np.where(c["stage"][incomplete] == b"", b"incomplete", c["stage"][incomplete])
@@ -279,11 +406,21 @@ class RawReader:
     def replayable(self):
         return self.rejection == ""
 
-    def selected_ranges(self, keep: np.ndarray) -> list[list[int]]:
-        """相邻两行都入选且控制代次和来源不变时才能连段。返回 Raw 左闭右开区间。"""
+    @cached_property
+    def segment_breaks(self):
         owner, generation = self.actions["source"], self.ticks["generation"]
         breaks = (generation[:-1] != generation[1:]) | (owner[:-1] != owner[1:])
-        return schema.row_ranges(keep, breaks=breaks)
+        _, hold_count = self._hold_boundaries
+        breaks |= np.diff(hold_count) != 0
+        breaks |= np.diff(self.ticks["slot"]) != 1
+        breaks |= tick_gap(
+            np.diff(self.ticks["planned_ns"]), np.diff(self.ticks["control_ns"]), sampling_clock_ns(self.control_hz)
+        )
+        return breaks
+
+    def selected_ranges(self, keep: np.ndarray) -> list[list[int]]:
+        """返回 Raw 左闭右开区间，保持、时钟中断、代次或来源变化就断段。"""
+        return schema.row_ranges(keep, breaks=self.segment_breaks)
 
     @cached_property
     def replay_ranges(self):

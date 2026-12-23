@@ -3,6 +3,7 @@
 import logging
 import time
 from collections import deque
+from dataclasses import asdict
 from typing import Literal, cast
 
 from dexmani_real.control.ik import IKReference, IKReferenceError
@@ -12,11 +13,12 @@ from dexmani_real.deploy.scheduler import ActionScheduler, PredictionRequest, Se
 from dexmani_real.devices import commands
 from dexmani_real.devices.hand.feedback import tactile_calibration_flags
 from dexmani_real.devices.state import RobotState
+from dexmani_real.experiments.vr import submit_vr_target, wait_for_pair
 from dexmani_real.geometry.pose import DegenerateRotationError
 from dexmani_real.geometry.robot_model import HandTargetRejected, PositionLimitError, arm_reference_from_feedback
 from dexmani_real.runtime import observation as obs
 from dexmani_real.runtime.episode import EndReason, Episode
-from dexmani_real.teleop.follow import VRFollower, VRWait, submit_vr_target
+from dexmani_real.teleop.follow import VRFollower, VRWait
 from dexmani_real.teleop.recovery import VRRecovery
 from dexmani_real.teleop.teleoperator import TeleopAction
 from dexmani_real.teleop.wrist import StartPoseRejected
@@ -62,6 +64,9 @@ class PolicyRollout(Episode):
         self.input_deadline_ns: int  # 只在 input_issue 非空时生效，原因改变不续期。
         self.input_issue: str | None = None
         self.interrupted_request: PredictionRequest | None = None
+        self.stall_ns = round(self.runtime.execution.policy_stall_timeout_s * 1e9)
+        self.waiting_since_ns: int | None = None
+        self.last_window: dict | None = None
 
     def run_control(self):
         try:
@@ -91,7 +96,42 @@ class PolicyRollout(Episode):
             return False
         self.check_motion()
         self.check_recording()
-        return not (self.duration_expired() or self._input_expired())
+        return not (self.duration_expired() or self._input_expired() or self._stalled())
+
+    def _stalled(self) -> bool:
+        """清空调度器不会取消线程。人工控制不消耗策略等待预算，在途计算仍有截止。"""
+        if self.finished or self.result.prediction_stall is not None:
+            return self.finished
+        now = time.monotonic_ns()
+        started = self.model.prediction_started_ns
+        finished = self.model.prediction_finished_ns
+        if started is not None and (finished or now) - started >= self.stall_ns:
+            reason = "prediction_timeout"
+        elif (
+            self.input_issue is None
+            and self.waiting_since_ns is not None
+            and now - self.waiting_since_ns >= self.stall_ns
+        ):
+            reason = "policy_no_progress"
+        else:
+            return False
+        self.result.prediction_stall = {
+            "reason": reason,
+            "timestamp_ns": now,
+            "prediction_started_ns": started,
+            "prediction_finished_ns": finished,
+            "waiting_since_ns": self.waiting_since_ns,
+            "last_window": self.last_window,
+        }
+        self.interrupted_request = self.model.request
+        self.event(reason)
+        if self.phase in HUMAN_PHASES or self.phase in RETURN_PHASES:
+            logger.error("策略已停用，人工纠正仍可保存。%s", reason)
+            if self.phase in RETURN_PHASES:
+                self._begin_hold("EXPERT_PAUSED")
+            return False
+        self.stop(reason, reason="failed")
+        return True
 
     def prepare(self):
         session, inputs = self.session, self.inputs
@@ -135,6 +175,8 @@ class PolicyRollout(Episode):
 
     def run_control_tick(self) -> None:
         """在同一个时钟上执行人工示范或策略。只有完整提交才能更新控制参考。"""
+        if self._stalled():
+            return
         self.collect_model_task()
         if self.finished or self.target_expired() or self._input_expired():
             return
@@ -161,6 +203,8 @@ class PolicyRollout(Episode):
             if holding and self.robot.arm_hold_pending:
                 self.skip("arm_hold_pending")
                 return
+            if self.waiting_since_ns is None and self.phase != "RETURN_PENDING" and self.input_issue is None:
+                self.waiting_since_ns = time.monotonic_ns()
             previous = self.targets.last
             self._policy_tick(skipped)
         except (StartPoseRejected, IKReferenceError, HandTargetRejected) as exc:
@@ -206,13 +250,15 @@ class PolicyRollout(Episode):
         if self.finished or self.phase != phase or row.missing == "scene_interrupted":
             self.skip(row.missing or "control_changed")
             return
-        if not self._model_input_valid(row):
+        if not self._model_input_valid(row) or self._stalled() or self.phase != phase:
             return
         if waiting:
             self.skip(waiting)
             return
         # 点云计算期间到达的异步预测仍可交接到本拍。
         self.collect_model_task()
+        if self.finished or self.phase != phase:
+            return
         if self.phase in RETURN_PHASES and self._observe_return(row) is None:
             self.skip("return_pending")
             return
@@ -247,15 +293,27 @@ class PolicyRollout(Episode):
         scheduler = self.scheduler
         assert row.aligned is not None
         source_ns = row.aligned.source_ns
-        decision = scheduler.select(time.monotonic_ns(), source_ns=source_ns)
+        now = time.monotonic_ns()
+        decision = scheduler.select(now, source_ns=source_ns)
         if request := decision.request:
-            self.model.predict(self.inputs, self.history, request)
-            self.trace.requested(request, row)
+            rows = tuple(self.history)
+            self.model.predict(self.inputs, rows, request)
+            prefix_slot = scheduler.plan.request.slot if request.prefix is not None and scheduler.plan else None
+            self.trace.requested(request, rows, self.inputs.info.n_obs_steps, prefix_slot)
+        elif decision.window_end and not scheduler.active:
+            self.result.infeasible_windows += 1
+            self.last_window = {
+                "source_age_ns": now - source_ns,
+                "budget_ns": scheduler.submission_budget_ns,
+                "handoff_ns": scheduler.next_step_ns if scheduler.handoff_steps else now,
+            }
         # 拍内等待可能转交控制权。只接纳仍属当前请求的结果。
         pending = scheduler.pending
         wait_sync = scheduler.mode == "sync" and decision.window_end is None
         if wait_sync and pending is not None and self.collect_model_task(self._service_sync_wait) is pending:
             decision = scheduler.select_ready(time.monotonic_ns())
+        if self.finished or self.phase in HUMAN_PHASES:
+            return None
         if decision.window_end is not None:
             self._finish_window(decision.window_end)
             return None
@@ -327,6 +385,8 @@ class PolicyRollout(Episode):
                     or not self._model_input_valid(row, before_submission=True)
                 ):
                     return None
+            if self._stalled() or self.phase in HUMAN_PHASES:
+                return None
             submission = self.submit_target(
                 command,
                 source="policy",
@@ -344,6 +404,7 @@ class PolicyRollout(Episode):
             return None
         if submission is None:
             return None
+        self.waiting_since_ns = self.last_window = None
         self.result.policy_submissions += 1
         self.scheduler.commit()
         self._set_phase("RUNNING")
@@ -353,6 +414,11 @@ class PolicyRollout(Episode):
     def collect_model_task(self, service=None) -> PredictionRequest | None:
         """回收已完成的任务，只有当前调度器接纳的预测才返回请求。"""
         request = self.model.request
+        if service is None and request is not None:
+            # 非阻塞回收只取已观察到结束的任务，防止跨过上一轮检查后才超时。
+            if self.model.prediction_finished_ns is None:
+                return None
+            self._stalled()
         try:
             result = self.model.collect(service)
         except Exception as exc:
@@ -369,6 +435,8 @@ class PolicyRollout(Episode):
         if request is None or result is None:
             return None
         self.interrupted_request = None
+        if self.result.prediction_stall is not None:
+            return None
         actions, inference_ns = result
         accepted = self.scheduler.resolve(request, actions)
         self.trace.predicted(request, inference_ns, actions)
@@ -452,6 +520,7 @@ class PolicyRollout(Episode):
         elif self.vr is not None and phase != "RESUMING" and phase != previous:
             self.recovery.reset(self.hand_hold_ns)
         if phase == "EXPERT_PAUSED":
+            self.recovery.requested_ns = None
             logger.warning("人工跟随已暂停。保持手形稳定后按 V 重新接管，按 S 结束本轮。")
 
     def handle_intervention(self, signals) -> None:
@@ -464,13 +533,15 @@ class PolicyRollout(Episode):
             return
         if self.motion.stop_signal.is_set() or self.duration_expired():
             return
+        self.event("vr_operator_v")
         if self.phase not in HUMAN_PHASES or self.phase == "EXPERT_PAUSED":
             self.interrupted_request = self.model.request
+            self.waiting_since_ns = self.last_window = None
             self.input_issue = None
             self.recovery.requested_ns = time.monotonic_ns()
             self.vr.begin()
             self._begin_hold("TAKEOVER_PENDING")
-        elif self.result.discarded_prediction_error:
+        elif self.result.discarded_prediction_error or self.result.prediction_stall:
             logger.warning("策略已停用，按 S 保存并退出。")
             self._begin_hold("EXPERT_PAUSED")
         else:
@@ -487,19 +558,25 @@ class PolicyRollout(Episode):
         return True
 
     def _expert_pause(self, reason: VRWait | Literal["reanchor"]) -> None:
-        self.skip(f"vr_{reason}")
-        if reason == "gap":
-            self.mark_gap()
-        if reason == "wait" or (reason in ("pending", "gap") and self.teleoperator.can_wait(self.targets)):
+        if reason == "reanchor":
+            self.skip("vr_solver_rejected")
+        elif reason == "wait":
+            self.skip("vr_wait")
             return
-        self._begin_hold("TAKEOVER_PENDING" if reason == "reanchor" else "EXPERT_PAUSED")
+        elif wait_for_pair(self, reason):
+            return
+        if reason in ("reanchor", "invalid"):
+            self.event("vr_" + reason)
+            self._begin_hold("TAKEOVER_PENDING")
+        else:
+            self._begin_hold("EXPERT_PAUSED")
 
     def _expert_target(
         self, vr: VRFollower, row: obs.Observation, active: bool
     ) -> tuple[TeleopAction, RobotState | None] | VRWait | Literal["reanchor"]:
         decision = vr.source_issue(row) or vr.follow(row, None if active else self.recovery)
         if isinstance(decision, str):
-            return "reanchor" if decision == "invalid" else decision
+            return decision
         target, initial = decision
         if target.command is None:
             logger.warning("VR 目标被拒绝，重新锚定：%s", target.reason)
@@ -554,6 +631,7 @@ class PolicyRollout(Episode):
         self.trace.submitted(submission, self.scheduler.last_slot, row)
         self.teleoperator.commit(submission, target)
         if not self.finished and not active:
+            self.event("vr_anchored")
             self._set_phase("EXPERT")
             logger.info("人工控制已接管。")
 
@@ -571,6 +649,9 @@ class PolicyRollout(Episode):
         if (state := self.recovery.observe(row)) is not None:
             if row is not None:
                 self._set_phase("RETURNING")
+                # 停稳当拍就可能因首步不可行退回等待，下一次尝试不能重新计时。
+                if self.waiting_since_ns is None:
+                    self.waiting_since_ns = time.monotonic_ns()
             return state
         if self.phase == "RETURNING":
             self._begin_hold("RETURN_PENDING")
@@ -679,6 +760,8 @@ class PolicyRollout(Episode):
 
     def report(self) -> None:
         """写盘和在途推理都收尾后，补齐已登记的试次结果。"""
+        self.result.hand_hold = self.hand_hold
+        self.result.warning_summary = asdict(self.warning_summary) if self.warning_summary is not None else None
         self.result.termination_reason = self.reason
         self.result.termination_details = self.termination_details
         self.result.discard_requested = self.save_recording is False
@@ -687,5 +770,10 @@ class PolicyRollout(Episode):
         self.result.record_failures(self.submission_failures)
         self.result.errors = [error_detail(stage, exc) for stage, exc in self.errors]
         if not self.result.discard_requested:
-            self.result.trace_path = self.trace.finish(self.robot.arm_receipts)
+            raw_path = (self.result.raw or {}).get("path")
+            self.result.trace_path = self.trace.finish(
+                self.robot.arm_receipts,
+                raw_path=raw_path,
+                missing_camera=bool(raw_path and not self.session.record_rgbd and self.inputs.stream_camera),
+            )
         self.result.log()

@@ -10,14 +10,14 @@ from typing import Literal
 
 import numpy as np
 
-from dexmani_real.configs.perception import HOI_NUM_POINTS
 from dexmani_real.configs.sensor import CameraConfig
+from dexmani_real.data.raw.schema import TICK_DTYPE
 from dexmani_real.devices.authority import MotionAuthority
 from dexmani_real.devices.commands import RobotError
 from dexmani_real.devices.vr.preprocessor import VR_DTYPE
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.perception.alignment import HISTORY_SAMPLES
-from dexmani_real.storage.schema import TICK_DTYPE
+from dexmani_real.perception.hoi import CLOUD_DTYPE
 from dexmani_real.utils.ipc import SPAWN, SharedHistory, start_worker
 from dexmani_real.utils.log import raise_cleanup_errors
 
@@ -53,14 +53,7 @@ class SensorChannels:
             assert self.camera is not None
             self.hoi_request = SharedHistory([("active", "?"), ("after_ns", "u8"), ("after_sequence", "u8")])
             self.hoi_ready = SPAWN.RawValue("b", False)
-            self.cloud = SharedHistory(
-                [
-                    ("request_sequence", "u8"),
-                    ("object_pointcloud", "f4", (HOI_NUM_POINTS, 3)),
-                    ("sequence_id", "<i8"),
-                    ("timestamp_ns", "<i8"),
-                ]
-            )
+            self.cloud = SharedHistory(CLOUD_DTYPE)
 
     def request_hoi(self, *, active: bool) -> None:
         """每次启停都发布新序号，旧跟踪任务即使晚到也无法进入新一轮。"""
