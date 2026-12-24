@@ -1,30 +1,12 @@
-"""键盘笛卡尔点动与回零。"""
-
-from __future__ import annotations
-
-import logging
 import time
-from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW, XYZW_TO_WXYZ, Pose
-from dexmani_real.kinematics import IKReferenceError
-from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
-from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import ARM_HOLD, OperationCancelled, RobotCommand
-from dexmani_real.robots.xarm7.protocol import ArmStandstillTracker
-from dexmani_real.robots.xarm7_xhand import XArm7XHand
-from dexmani_real.ui.cli import close_runtime
-from dexmani_real.ui.keyboard import Keyboard, operator_home
-from dexmani_real.utils.timing import SERVICE_POLL_S, control_period_ns, next_tick_ns
-
-if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
-
-logger = logging.getLogger(__name__)
+from dexmani_real.ui.keyboard import KeyboardSession, standby_operation
+from dexmani_real.utils import SERVICE_POLL_S, next_tick_ns, require, sampling_period_ns
 
 JOG_KEY_PAIRS = (("w", "s"), ("d", "a"), ("up", "down"), ("left", "right"), ("i", "k"), ("j", "l"))
 JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
@@ -32,73 +14,43 @@ JOG_OVERRIDE_KEYS = frozenset({"q", "r", "esc"})
 JOG_CONTROL_KEYS = JOG_MOTION_KEYS | JOG_OVERRIDE_KEYS
 
 
-class KeyboardTeleoperator:
+class KeyboardTeleoperator(KeyboardSession):
     operation_keys = frozenset({"r"})
 
-    def __init__(self, runtime: RealConfig):
+    def __init__(self, runtime):
+        from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
+
         self.runtime = runtime
         config = runtime.jog
         self.target_max_age_ns = int(config.target_max_age_s * 1e9)
-        self.period_ns = control_period_ns(config.control_hz, lifetime_ns=self.target_max_age_ns)
+        self.period_ns = sampling_period_ns(config.control_hz)
+        require(self.period_ns < self.target_max_age_ns, "short jog target lifetime")
         self.solver = DifferentialIK(runtime)
         self.ik_reference: IKReference | None = None
-        self.rejection_reason: str | None = None
-        self._tracking_stop: ArmStandstillTracker | None = None
-
-    def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
-        self.motion = MotionAuthority(termination_requested=termination_requested)
-        self.robot = XArm7XHand(
-            self.runtime.arm, self.runtime.hand, motion=self.motion, check_services=self.check_services
-        )
-
-        self.keys = Keyboard(self.motion, bindings={"q": self.motion.request_quit}, operation_keys=self.operation_keys)
-        try:
-            try:
-                self.start()
-                self.run_control_loop()
-            except (OperationCancelled, IKReferenceError) as exc:
-                logger.info("Keyboard jog cancelled: %s", exc)
-            self.robot.check_health()
-            clean = self.motion.quit_requested
-        except KeyboardInterrupt:
-            self.motion.request_emergency_stop()
-            raise
-        finally:
-            close_errors = close_runtime(self.motion, self.robot, keyboard=self.keys)
-            for stage, error in close_errors:
-                logger.error("%s failed", stage, exc_info=error)
-        return int(not clean or bool(close_errors) or self.motion.estop_request)
 
     def start(self):
-        startup_epoch = self.motion.cancel_epoch
-        self.keys.start()
+        startup_epoch = self.epoch
         self.robot.connect()
         self.robot.check_health()
-        if not self.motion.operation_current(startup_epoch):
-            raise OperationCancelled("startup cancelled")
+        require(self.motion.operation_current(startup_epoch), "startup cancelled", OperationCancelled)
         self.prepare_jog(startup_epoch)
         home = "手、臂依次回位" if self.runtime.hand.enabled else "机械臂回位"
         print(f"点动就绪。WASD、方向键和 IJKL 点动，R {home}，Q 退出，Esc 急停。")
-        print("松键或拒解时减速保持。触发跟踪保护后请松开点动键，待停稳后重新按键。")
-
-    def check_services(self) -> None:
-        self.motion.poll_termination()
-        self.keys.check_health()
+        print("松键时减速保持。拒解结束点动会话。")
 
     def prepare_jog(self, cancel_epoch):
         self.ik_reference = None
         self.robot.prepare_streaming(cancel_epoch, period_ns=self.period_ns)
-        if not self.motion.streaming_allowed(cancel_epoch):
-            raise OperationCancelled("jog cancelled during preparation")
+        require(self.motion.streaming_allowed(cancel_epoch), "jog cancelled during preparation", OperationCancelled)
         self.send_target(None)
         # 启动或回位完成后都从同一入口重置点动时钟。
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
-    def run_control_loop(self) -> None:
+    def execute(self):
+        self.start()
         while self.motion.accepts_operations:
             self.robot.service_idle()
-            now_ns = time.monotonic_ns()
-            scheduled_ns = self.tick_due_ns
+            now_ns, scheduled_ns = time.monotonic_ns(), self.tick_due_ns
             if now_ns < scheduled_ns:
                 time.sleep(min(SERVICE_POLL_S, (scheduled_ns - now_ns) / 1e9))
                 continue
@@ -117,57 +69,37 @@ class KeyboardTeleoperator:
         cancel_epoch = self.keys.accept_operation()
         if cancel_epoch is None:
             return True
-        operator_home(self.robot, cancel_epoch)
+        standby_operation(self.robot, cancel_epoch)
         if self.motion.operation_current(cancel_epoch):
             self.prepare_jog(cancel_epoch)
         return True
 
     def send_target(self, target: np.ndarray | None, state=None):
         command = ARM_HOLD if target is None else RobotCommand(target)
-        return self.robot.send_action(
-            command, initial_state=state, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns
-        )
+        return self.robot.send_action(command, state=state, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns)
 
     def step(self) -> None:
-        """仅在目标提交后推进 IK 参考，松键或拒解时减速保持。"""
+        """仅在目标提交后推进 IK 参考，松键时减速保持。"""
         robot, keys, runtime = self.robot, self.keys, self.runtime
         pressed_keys = keys.snapshot() & JOG_CONTROL_KEYS
         with robot.motion.lock:
             if not robot.motion.accepts_operations or robot.motion.stop_signal.is_set():
                 raise OperationCancelled("jog authority revoked")
-
         row = robot.read_state()
         row.require_feedback(runtime.arm, runtime.hand, stage="jog feedback rejected")
         # 纯臂目标可覆盖邮箱。先让伺服取走制动，未取走时也不刷新它的期限。
         if robot.arm_hold_pending:
             return
-        if self._tracking_stop is not None:
-            settled = self._tracking_stop.observe(row.arm, observed_ns=time.monotonic_ns())
-            if settled and not pressed_keys & JOG_MOTION_KEYS:
-                self._tracking_stop = self.rejection_reason = None
-                logger.info("机械臂已停稳，可重新按键点动。")
-            self.send_target(None)
-            return
-        rejection_reason = None
         delta = jog_delta(pressed_keys, runtime.jog.delta_pos_m, runtime.jog.delta_rpy_rad)
         if delta is not None:
             step = self.solver.prepare_step(
                 self.ik_reference, row.arm["qpos"][0], control_ns=time.monotonic_ns(), period_s=self.period_ns * 1e-9
             )
             pose = jog_pose(step.eef_pose, *delta, self.solver.limits.inner_workspace)
-            result = self.solver.solve(pose, step)
-            target, rejection_reason = result.qpos, result.reason
-            if target is not None and keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
-                submission = self.send_target(target, row)
-                self.ik_reference = step.commit(submission)
-                self.rejection_reason = None
+            qpos = self.solver.solve(pose, step)
+            if keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
+                self.ik_reference = step.commit(self.send_target(qpos, row))
                 return
-        if rejection_reason == "ik_tracking_limit":
-            logger.warning("触发关节跟踪保护，请松开点动键并等待停稳。")
-            self._tracking_stop = ArmStandstillTracker(runtime.arm)
-        elif rejection_reason is not None and rejection_reason != self.rejection_reason:
-            logger.warning("Jog target rejected; braking and holding: %s", rejection_reason)
-        self.rejection_reason = rejection_reason
         self.send_target(None)
         self.ik_reference = None
 
@@ -190,8 +122,7 @@ def jog_pose(command_pose: Pose, dx: np.ndarray, drpy: np.ndarray, workspace: np
     p = command_pose.p
     # 允许从内缩范围外逐步退回；无平移输入的轴保持原位。
     lo, hi = workspace.T
-    position = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p))
-    quaternion = command_pose.q
+    position, quaternion = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p)), command_pose.q
     if drpy.any():
         rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion[WXYZ_TO_XYZW])
         quaternion = rotation.as_quat()[XYZW_TO_WXYZ]

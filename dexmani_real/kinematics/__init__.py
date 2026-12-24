@@ -1,5 +1,6 @@
-"""xArm7 与 XHand 的关节约束、正向运动学和微分逆运动学。"""
-
-
 class IKReferenceError(RuntimeError):
     """参考无法支持本段继续运动，调用方须终段。"""
+
+
+class IKTargetRejected(ValueError):
+    """目标不可达或本步无进展，遥操作可在保持后重新建锚。"""

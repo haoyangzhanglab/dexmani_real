@@ -1,5 +1,3 @@
-"""将命令与设备回执归到控制拍，找出可回放、可监督的连续片段。"""
-
 from typing import get_args
 
 import numpy as np
@@ -8,7 +6,7 @@ from dexmani_real.actions import ActionSource
 from dexmani_real.datasets.raw import schema
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
 from dexmani_real.robots.xhand import feedback
-from dexmani_real.utils.timing import tick_gap
+from dexmani_real.utils import reject_if, tick_gap
 
 _POSITION_SOURCES = tuple(source.encode() for source in get_args(ActionSource))
 _HOLD_KINDS = (b"arm_hold", b"hand_hold")
@@ -17,18 +15,15 @@ _HOLD_KINDS = (b"arm_hold", b"hand_hold")
 def actions_by_tick(commands: np.ndarray, num_ticks: int) -> np.ndarray:
     """每拍至多一条位置请求。保持可以在拍间独立下发。"""
     # 无法辨认的拍间命令可能是一次制动，忽略它会把两段轨迹拼在一起。
-    positions = np.isin(commands["kind"], (b"new", b"resend"))
-    holds = np.isin(commands["kind"], _HOLD_KINDS)
+    positions, holds = np.isin(commands["kind"], (b"new", b"resend")), np.isin(commands["kind"], _HOLD_KINDS)
     require_raw((positions | holds).all(), "unknown command kind")
-    if (commands["attempt_ns"][holds] <= 0).any():
-        raise RawDataError("invalid hold attempt_ns")
+    reject_if((commands["attempt_ns"][holds] <= 0).any(), "invalid hold attempt_ns", RawDataError)
     require_raw(np.isin(commands["source"][positions], _POSITION_SOURCES).all(), "invalid position command source")
     requests = commands["hand_request_id"]
     if (requests < 0).any() or (np.diff(requests[requests != 0]) <= 0).any():
         raise RawDataError("invalid hand request order")
     ids = commands["command_id"][commands["kind"] != b"hand_hold"]
-    if (ids <= 0).any() or (np.diff(ids) <= 0).any():
-        raise RawDataError("invalid command identity")
+    reject_if((ids <= 0).any() or (np.diff(ids) <= 0).any(), "invalid command identity", RawDataError)
     idx = commands["tick"][positions]
     if len(idx) and (idx[0] < 0 or idx[-1] >= num_ticks or (np.diff(idx) <= 0).any()):
         raise RawDataError("invalid position command tick")
@@ -44,54 +39,26 @@ def hold_boundaries(ticks: np.ndarray, commands: np.ndarray, actions: np.ndarray
     return holds, holds["attempt_ns"].searchsorted(times, "right")
 
 
-def rejection_reasons(
-    ticks: np.ndarray, commands: np.ndarray, actions: np.ndarray, *, overcurrent: np.ndarray | None
-) -> np.ndarray:
-    """每拍返回一个首要拒绝原因，空串表示回执完整且顺序正确。
-
-    commands 包含拍间保持，actions 与 ticks 逐拍对应。手被禁用时传入 None。
-    缺拍和部分提交本来就可能没有回执，因此优先保留产生它们的原因。
-    """
-    skipped = ticks["skip_reason"]
-    stage = actions["stage"]
-    arm_reasons = np.select(
-        [
-            actions["kind"] == b"",
-            stage != b"complete",
-            ~_arm_confirmed(ticks, actions),
-            _arm_out_of_order(commands, actions),
-        ],
-        [
-            np.where(skipped == b"", b"no_action", skipped),
-            np.where(stage == b"", b"incomplete", stage),
-            "arm_unconfirmed",
-            "arm_receipt_order",
-        ],
-        default="",
-    )
+def rejection_reasons(ticks, commands, actions, *, overcurrent):
+    """按优先级从低到高覆盖。缺拍和部分提交先报告原始原因。"""
+    a = actions
     if overcurrent is None:
-        return np.where(arm_reasons != "", arm_reasons, "hand_disabled")
-    hand_reasons = np.select(
-        [overcurrent, _hand_out_of_order(actions), ~_hand_confirmed(actions)],
-        ["overcurrent", "hand_receipt_order", "hand_unconfirmed"],
-        default="",
-    )
-    return np.where(arm_reasons != "", arm_reasons, hand_reasons)
-
-
-def _arm_confirmed(ticks, actions):
-    published = actions["arm_published_ns"]
-    return (
-        (ticks["cutoff_ns"] <= actions["attempt_ns"])
-        & (actions["attempt_ns"] <= published)
-        & (published < actions["submit_by_ns"])
-        & (actions["submit_by_ns"] <= actions["arm_expires_ns"])
-        & (published <= actions["arm_taken_ns"])
-        & (actions["arm_taken_ns"] <= actions["servo_started_ns"])
-        & (actions["servo_started_ns"] < actions["arm_expires_ns"])
-        & (actions["servo_started_ns"] <= actions["servo_returned_ns"])
-        & actions["servo_ok"]
-    )
+        reasons = np.full(len(a), "hand_disabled", dtype="U32")
+    else:
+        reasons = np.where(_hand_confirmed(a), "", "hand_unconfirmed").astype("U32")
+        reasons[_hand_out_of_order(a)] = "hand_receipt_order"
+        reasons[overcurrent] = "overcurrent"
+    published, taken = a["arm_published_ns"], a["arm_taken_ns"]
+    start, end = a["servo_started_ns"], a["arm_expires_ns"]
+    valid = (ticks["cutoff_ns"] <= a["attempt_ns"]) & (a["attempt_ns"] <= published)
+    valid &= (published < a["submit_by_ns"]) & (a["submit_by_ns"] <= end) & (published <= taken)
+    valid &= (taken <= start) & (start < end) & (start <= a["servo_returned_ns"]) & a["servo_ok"]
+    reasons[_arm_out_of_order(commands, a)] = "arm_receipt_order"
+    reasons[~valid] = "arm_unconfirmed"
+    stage, skip = a["stage"], ticks["skip_reason"]
+    incomplete = np.where(stage == b"", b"incomplete", stage)
+    reasons = np.where(stage == b"complete", reasons, incomplete)
+    return np.where(a["kind"] == b"", np.where(skip == b"", b"no_action", skip), reasons)
 
 
 def _hand_confirmed(actions):
@@ -101,13 +68,8 @@ def _hand_confirmed(actions):
     confirmed = actions["hand_confirmed_ns"]
     first = (actions["hand_request_id"] > 0) & (start > 0) & (actions["arm_published_ns"] <= start) & (start <= reply)
     once = (code == 0) & (reply <= confirmed) & (retry == 0) & (second == 0) & (retry_code == -1)
-    retried = (
-        (code == feedback.COMMUNICATION_CRC_ERROR_CODE)
-        & (reply <= retry)
-        & (retry <= second)
-        & (second <= confirmed)
-        & (retry_code == 0)
-    )
+    retried = (code == feedback.COMMUNICATION_CRC_ERROR_CODE) & (retry_code == 0)
+    retried &= (reply <= retry) & (retry <= second) & (second <= confirmed)
     return first & (once | retried) & (confirmed < actions["submit_by_ns"])
 
 
@@ -132,7 +94,8 @@ def _hand_out_of_order(actions):
     return rejected
 
 
-def overcurrent_mask(ticks: np.ndarray, actions: np.ndarray, hand: np.ndarray) -> np.ndarray:
+def overcurrent_mask(ticks, actions, hand, events, segment_breaks, hold_boundaries):
+    """命令告警直接按请求号归属，独立采样告警排除所有与之重叠的动作。"""
     warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
     affected = actions["overcurrent"] | (actions["sdk_codes"] == feedback.OVERCURRENT_WARNING_CODE).any(axis=1)
     for field in ("hand_sequence", "control_hand_sequence"):
@@ -140,17 +103,17 @@ def overcurrent_mask(ticks: np.ndarray, actions: np.ndarray, hand: np.ndarray) -
         used = seq > 0
         affected[used] |= warning[seq[used] - hand["sequence"][0]]
 
-    affected &= actions["kind"] != b""
-    return affected
+    ids = events["request_id"]
+    affected |= np.isin(actions["hand_request_id"], ids[ids > 0])
+    stamps = events["timestamp_ns"][ids == 0]
+    if not len(stamps):
+        return affected
 
-
-def match_warning_windows(stamps, ticks, actions, segment_breaks, hold_boundaries):
-    """连续动作按前开后闭关联。断段不跨过空拍或保持，重叠区排除所有相关动作。"""
+    # 连续动作的归属窗口前开后闭，禁止跨过保持或断段。
     control = ticks["control_ns"]
     valid = (actions["hand_confirmed_ns"] > 0) & (actions["servo_returned_ns"] > 0)
     end = np.maximum.reduce([ticks["cutoff_ns"], actions["hand_confirmed_ns"], actions["servo_returned_ns"]])
-    start = control - 1
-    adjacent = valid[1:] & valid[:-1] & ~segment_breaks
+    start, adjacent = control - 1, valid[1:] & valid[:-1] & ~segment_breaks
     start[1:] = np.where(adjacent, np.minimum(start[1:], end[:-1]), start[1:])
     holds, next_hold = hold_boundaries
     if len(holds):
@@ -158,12 +121,7 @@ def match_warning_windows(stamps, ticks, actions, segment_breaks, hold_boundarie
         start = np.maximum(start, np.r_[0, np.maximum.accumulate(last)][next_hold])
         end = np.minimum(end, np.r_[holds["attempt_ns"], np.iinfo(np.int64).max][next_hold] - 1)
     lo, hi = stamps.searchsorted((start, end), "right")
-    hits = valid & (hi > lo)
-    # 同一个事件可能落在两条重叠的回执区间，或完全落在区间之外。
-    counts = np.zeros(len(stamps) + 1, dtype=int)
-    np.add.at(counts, lo[hits], 1)
-    np.add.at(counts, hi[hits], -1)
-    return hits, int(np.count_nonzero(counts.cumsum()[:-1] != 1))
+    return affected | (valid & (hi > lo))
 
 
 def segment_breaks(ticks: np.ndarray, actions: np.ndarray, hold_count: np.ndarray, period_ns: int) -> np.ndarray:

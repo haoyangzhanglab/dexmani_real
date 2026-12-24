@@ -1,11 +1,10 @@
-"""xArm7 与 XHand 的模型文件、SDK 关节顺序和位置限位。"""
-
 from itertools import accumulate, pairwise
 from math import pi
 
 import numpy as np
 
 from dexmani_real.paths import ASSET_DIR
+from dexmani_real.utils import reject_if, require
 
 ARM_DOF = 7
 XHAND_FINGER_DOFS = (3, 3, 2, 2, 2)  # SDK 顺序，拇指至小指
@@ -16,20 +15,10 @@ ARM_JOINT_SHAPE = (ARM_DOF,)
 HAND_JOINT_SHAPE = (HAND_DOF,)
 
 XARM7_JOINT_NAMES = tuple(f"joint{i}" for i in range(1, ARM_DOF + 1))
-XHAND_SDK_JOINT_NAMES: tuple[str, ...] = (
-    "right_hand_thumb_bend_joint",
-    "right_hand_thumb_rota_joint1",
-    "right_hand_thumb_rota_joint2",
-    "right_hand_index_bend_joint",
-    *(f"right_hand_{finger}_joint{i}" for finger in ("index", "mid", "ring", "pinky") for i in (1, 2)),
-)
-XHAND_FINGERTIP_LINK_NAMES: tuple[str, ...] = (
-    "right_hand_thumb_rota_tip",
-    "right_hand_index_rota_tip",
-    "right_hand_mid_tip",
-    "right_hand_ring_tip",
-    "right_hand_pinky_tip",
-)
+XHAND_SDK_JOINT_NAMES = tuple(
+    f"right_hand_{name}" for name in ("thumb_bend_joint", "thumb_rota_joint1", "thumb_rota_joint2", "index_bend_joint")
+) + tuple(f"right_hand_{f}_joint{i}" for f in ("index", "mid", "ring", "pinky") for i in (1, 2))
+XHAND_FINGERTIP_LINK_NAMES = tuple(f"right_hand_{f}_tip" for f in ("thumb_rota", "index_rota", "mid", "ring", "pinky"))
 
 XHAND_MODEL_DIR = ASSET_DIR / "robots" / "xhand"
 XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xhand_right.urdf"
@@ -64,36 +53,23 @@ class PositionLimitError(ValueError):
 
 
 def validate_joint_limits(name: str, bounds, rated) -> None:
-    limits = np.asarray(bounds)
-    dof = len(rated[0])
-    if limits.shape != (2, dof) or limits.dtype.kind not in "iuf" or not np.isfinite(limits).all():
-        raise ValueError(f"{name} must each contain {dof} finite values")
-    lower, upper = limits
-    if (lower >= upper).any():
-        raise ValueError(f"{name} must have lower < upper")
-    if ((lower < rated[0]) | (upper > rated[1])).any():
-        raise ValueError(f"{name} exceed the rated device envelope")
+    lower, upper = np.asarray(bounds)
+    reject_if((lower >= upper).any(), f"{name} must have lower < upper")
+    reject_if(((lower < rated[0]) | (upper > rated[1])).any(), f"{name} exceed the rated device envelope")
 
 
 def validate_arm_target(qpos, lower, upper) -> np.ndarray:
     target = np.asarray(qpos, dtype=np.float64)
-    if target.shape != ARM_JOINT_SHAPE:
-        raise ValueError("arm target must have shape (7,)")
-    if not np.isfinite(target).all():
-        raise ValueError("arm target must be finite")
-    if ((target < lower) | (target > upper)).any():
-        raise PositionLimitError("arm target violates joint limits")
+    require(target.shape == ARM_JOINT_SHAPE, "arm target must have shape (7,)")
+    require(np.isfinite(target).all(), "arm target must be finite")
+    reject_if(((target < lower) | (target > upper)).any(), "arm target violates joint limits", PositionLimitError)
     return target
 
 
 def validate_hand_qpos(qpos) -> np.ndarray:
     target = np.asarray(qpos, dtype=np.float64)
-    if target.shape != HAND_JOINT_SHAPE:
-        raise ValueError(f"XHand qpos requires shape {HAND_JOINT_SHAPE} in SDK order (got {target.shape})")
-    finite = np.isfinite(target)
-    if not finite.all():
-        joints = ", ".join(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]:g}" for i in np.flatnonzero(~finite))
-        raise ValueError(f"XHand qpos has non-finite joints: {joints}")
+    reject_if(target.shape != HAND_JOINT_SHAPE, f"expected {HAND_JOINT_SHAPE} hand positions")
+    require(np.isfinite(target).all(), "nonfinite XHand joint position")
     return target
 
 
@@ -101,11 +77,8 @@ def validate_hand_feedback(qpos) -> np.ndarray:
     measured = validate_hand_qpos(qpos)
     deviation = np.maximum(XHAND_RATED_QPOS_MIN_RAD - measured, measured - XHAND_RATED_QPOS_MAX_RAD)
     if deviation.max() > XHAND_FEEDBACK_TOLERANCE_RAD:
-        joint = int(deviation.argmax())
-        raise ValueError(
-            f"XHand 实测 {XHAND_SDK_JOINT_NAMES[joint]}={measured[joint]:.6g} rad "
-            f"超出模型范围 {deviation[joint]:.6g} rad"
-        )
+        i = deviation.argmax()
+        raise ValueError(f"{XHAND_SDK_JOINT_NAMES[i]} measured {measured[i]:.6g} rad outside rated limits")
     return measured
 
 
@@ -116,11 +89,8 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
         raise HandTargetRejected(str(exc)) from exc
     outside = (target < lower) | (target > upper)
     if outside.any():
-        joints = ", ".join(
-            f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]:.12g} not in [{lower[i]:.12g}, {upper[i]:.12g}] rad"
-            for i in np.flatnonzero(outside)
-        )
-        raise HandTargetRejected(f"XHand target violates position limits: {joints}")
+        i = outside.argmax()
+        raise HandTargetRejected(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]} outside [{lower[i]}, {upper[i]}] rad")
     return target
 
 
@@ -130,11 +100,8 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
     target = np.clip(measured, lower, upper)
     delta = np.abs(target - measured)
     if delta.max() > max_step_rad:
-        joint = int(delta.argmax())
-        raise HandTargetRejected(
-            f"{XHAND_SDK_JOINT_NAMES[joint]} 进入操作范围至少需移动 {np.rad2deg(delta[joint]):.3f}°，"
-            f"首步最多允许 {np.rad2deg(max_step_rad):.3f}°"
-        )
+        name = XHAND_SDK_JOINT_NAMES[delta.argmax()]
+        raise HandTargetRejected(f"{name} requires {delta.max():.5g} rad to enter limits, allowed {max_step_rad:g}")
     return target
 
 

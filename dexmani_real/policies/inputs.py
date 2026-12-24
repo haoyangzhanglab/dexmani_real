@@ -1,5 +1,3 @@
-"""采样策略与录制所需的观测，按检查点的字段和历史长度构造模型输入。"""
-
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -8,10 +6,11 @@ import numpy as np
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.observations.alignment import HISTORY_SAMPLES, ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures
-from dexmani_real.observations.snapshot import Observation, capture_tick, read_control_state, source_issue
+from dexmani_real.observations.snapshot import Observation, capture_tick, read_control_state
 from dexmani_real.observations.spec import ObservationSpec
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.robots.xhand.feedback import tactile_columns
+from dexmani_real.utils import reject_if, require
 
 
 class PolicyInputs:
@@ -55,17 +54,14 @@ class PolicyInputs:
 
     def _scene(self, camera, key, deadline_ns, service):
         """单个任务兼作最近一帧缓存。超时或控制权改变后，迟到结果只回收不复用。"""
-        if time.monotonic_ns() >= deadline_ns:
-            raise ObservationUnavailable("scene_timeout")
+        reject_if(time.monotonic_ns() >= deadline_ns, "scene_timeout", ObservationUnavailable)
         if key != self.scene_key:
             if self.scene_task is not None:
-                if not self.scene_task.done():
-                    raise ObservationUnavailable("scene_busy")
+                require(self.scene_task.done(), "scene_busy", ObservationUnavailable)
                 self.scene_task.result()
             assert self.scene_worker is not None
             frame = camera.read_sequence(key[1], fields=("rgb", "depth"))
-            self.scene_task = self.scene_worker.submit(self.features.image, frame)
-            self.scene_key = key
+            self.scene_task, self.scene_key = self.scene_worker.submit(self.features.image, frame), key
 
         task = self.scene_task
         assert task is not None
@@ -91,33 +87,24 @@ class PolicyInputs:
                 fields = self.hand_fields
             history[name] = streams[name].read_range(max(1, end + 1 - HISTORY_SAMPLES), end + 1, fields=fields)
         cloud = channels.read_cloud(int(tick["cloud_sequence"]), payload=payload) if self.spec.hoi else None
-        camera = aligned = missing = None
+        aligned = missing = None
         try:
             aligned = align_observation(
                 tick, history, self.spec, self.runtime, hoi_sequence=cloud["sequence_id"] if cloud else None
             )
-            tick["reference_ns"], tick["source_ns"], tick["image_sequence"] = (
-                aligned.reference_ns,
-                aligned.source_ns,
-                aligned.image_sequence,
-            )
+            for name in ("reference_ns", "source_ns", "image_sequence"):
+                tick[name] = getattr(aligned, name)
             if self.spec.scene:
                 key = int(tick["generation"]), aligned.image_sequence
                 expires = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
-                camera = self._scene(streams["camera"], key, expires, service)
+                aligned.values.update(self._scene(streams["camera"], key, expires, service))
             elif payload and self.spec.rgb:
-                camera = streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",))
+                aligned.values.update(streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",)))
+            if payload and cloud is not None:
+                aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
         except ObservationUnavailable as exc:
             missing = str(exc)
-        return Observation(
-            state.arm, state.hand, int(tick["control_ns"]), camera=camera, cloud=cloud, aligned=aligned, missing=missing
-        )
-
-    def tracking_unavailable(self, channels) -> bool:
-        if not self.spec.hoi:
-            return False
-        packet = channels.read_cloud()
-        return source_issue("hoi", packet, self.runtime.execution.hoi_max_age_s, time.monotonic_ns()) is not None
+        return Observation(state.arm, state.hand, int(tick["control_ns"]), aligned=aligned, missing=missing)
 
     def stack_history(self, rows) -> dict[str, np.ndarray]:
         joints = {k: np.stack([row.aligned.values[k] for row in rows]) for k in self.spec.joint_inputs}
@@ -127,16 +114,9 @@ class PolicyInputs:
             indices = [0] * missing + list(range(len(rows)))
             arrays = {name: value[indices] for name, value in arrays.items()}
             rows = [rows[i] for i in indices]
-        for name in self.spec.tactile_fields:
-            arrays[name] = np.stack([row.aligned.values[name] for row in rows])
-        if self.spec.hoi:
-            arrays["object_pointcloud"] = np.stack([row.cloud["object_pointcloud"] for row in rows])
-        if self.spec.scene:
-            for key in rows[0].camera:
-                arrays[key] = np.stack([row.camera[key] for row in rows])
-        elif self.spec.rgb:
+        if self.spec.rgb and not self.spec.scene:
             # 只矫正当前模型窗口用到的 RGB。重复帧和段首补帧共用结果。
-            frames = {row.aligned.image_sequence: row.camera for row in rows}
+            frames = {row.aligned.image_sequence: row.aligned.values for row in rows}
             self._rgb = {
                 seq: self._rgb[seq] if seq in self._rgb else self.features.image(frame)["rgb"]
                 for seq, frame in frames.items()
@@ -144,4 +124,7 @@ class PolicyInputs:
             arrays["rgb"] = np.stack([self._rgb[row.aligned.image_sequence] for row in rows])
         for name, vector in self.camera_parameters.items():
             arrays[name] = vector[None].repeat(len(rows), axis=0)
-        return {name: arrays[name] for name in self.info.observation_fields}
+        return {
+            name: arrays[name] if name in arrays else np.stack([row.aligned.values[name] for row in rows])
+            for name in self.spec.fields
+        }

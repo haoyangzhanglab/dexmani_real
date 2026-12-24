@@ -1,7 +1,3 @@
-"""在线点云均保留对应的相机时间和序号。HOI 另保留跟踪请求序号。"""
-
-from __future__ import annotations
-
 import time
 
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector

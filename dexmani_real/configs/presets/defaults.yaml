@@ -1,8 +1,9 @@
-# 实验只需覆盖有变化的字段。周期、动作步数为 null 时沿用检查点。
+# 实验只需覆盖有变化的字段。周期、动作步数和推理步数为 null 时沿用检查点。
 run:
   num_episodes: 20
   max_duration_s: 60.0
   seed: 0
+  inference_steps: null
   device: cuda:0
 
 # 回放周期由 Raw 决定。起点容差只允许收紧，末行驻留不延长设备目标的有效期。
@@ -45,14 +46,6 @@ teleop:
     arm_samples: 3
     hand_intervals: 3
 
-# 仅供独立 XHand 运动自检。角度按 SDK 顺序，HOME 和 palm 使用 hand.home_qpos_deg。
-hand_check:
-  action_timeout_s: 2.0
-  dwell_s: 1.0
-  fist_qpos_deg: [11.85, 74.58, 40.0, -3.08, 106.02, 109.5, 109.75, 107.56, 107.66, 109.5, 109.1, 109.15]
-  v_qpos_deg: [38.32, 90.0, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23]
-  ok_qpos_deg: [49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0]
-
 hand_retargeting:
   # XHand 右手，掌系以米为单位，DexPilot 的两级投影。
   scaling: 1.2
@@ -77,16 +70,14 @@ jog:
   delta_pos_m: 0.008
   delta_rpy_rad: 0.03
 
-motion:
-  ik_target_speed_deg_s: 75.0
-  ik_singularity_threshold: 0.06
-  ik_max_joint_step_deg: 5.0
-  ik_workspace_margin_m: 0.005
-  ik_max_tracking_error_deg: 25.0
-  ik_max_rate_change_ratio: 1.3333333333333333
-
-# Pink 把平移除以 position_scale_m 后再与旋转向量合并。
 ik:
+  target_speed_deg_s: 75.0
+  singularity_threshold: 0.06
+  max_joint_step_deg: 5.0
+  workspace_margin_m: 0.005
+  max_tracking_error_deg: 25.0
+  max_rate_change_ratio: 1.3333333333333333
+  # Pink 用 position_scale_m 归一化平移误差。
   position_scale_m: 0.25
   posture_cost: 0.1
   lm_damping: 2.0
@@ -103,15 +94,9 @@ ik:
 
 # 基座系下的末端空间和场景裁剪范围分别设定，单位为米。
 environment:
-  workspace:
-    x_min: 0.25
-    x_max: 0.72
-    y_min: -0.5
-    y_max: 0.5
-    z_min: 0.05
-    z_max: 0.5
+  workspace: [0.25, -0.5, 0.05, 0.72, 0.5, 0.5]  # [xmin, ymin, zmin, xmax, ymax, zmax]
   eef_workspace_tolerance_m: 0.005
-  table_plane_path: dexmani_real/configs/calibration/table_plane.json
+  calibration_dir: dexmani_real/configs/calibration
   # null 使用随包分发的手部模板。自定义目录相对启动目录解析。
   hand_template_dir: null
 

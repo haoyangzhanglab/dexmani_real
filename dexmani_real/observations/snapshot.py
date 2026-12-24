@@ -1,74 +1,49 @@
-"""控制拍快照、VR 采样与各来源共用的时效检查。"""
-
-from __future__ import annotations
-
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
 import numpy as np
 
 from dexmani_real.configs.real import HOI_POINT_SHAPE
 from dexmani_real.observations.alignment import HISTORY_SAMPLES, AlignedObservation
 from dexmani_real.robots.commands import RobotState
+from dexmani_real.utils import fields, reject_if, sample_is_fresh
 from dexmani_real.utils.shared_memory import SPAWN, SharedMemoryRingBuffer
-from dexmani_real.utils.timing import sample_is_fresh
-
-if TYPE_CHECKING:
-    from dexmani_real.configs.real import CameraConfig
-
 
 # 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
 VR_DTYPE = np.dtype(
-    [
-        ("wrist_pos", "<f8", (3,)),
-        ("wrist_quat_wxyz", "<f8", (4,)),
-        ("landmarks", "<f8", (21, 3)),
-        ("recv_ts_ns", "<u8"),
-        *((f"{part}_{field}", "<u8") for field in ("recv_ts_ns", "sequence_id") for part in ("wrist", "landmarks")),
-        ("connection_epoch", "<u8"),
-    ],
+    [("wrist_pos", "f8", 3), ("wrist_quat_wxyz", "f8", 4), ("landmarks", "f8", (21, 3))]
+    + fields("recv_ts_ns wrist_recv_ts_ns landmarks_recv_ts_ns", "u8")
+    + fields("wrist_sequence_id landmarks_sequence_id", "u8"),
     align=True,
 )
-
 CLOUD_DTYPE = np.dtype(
-    [
-        ("request_sequence", "u8"),
-        ("object_pointcloud", "f4", HOI_POINT_SHAPE),
-        ("sequence_id", "i8"),
-        ("timestamp_ns", "i8"),
-    ]
+    [("request_sequence", "u8"), ("object_pointcloud", "f4", HOI_POINT_SHAPE)]
+    + fields("sequence_id timestamp_ns", "i8")
 )
 
 
-# Raw 保存与在线快照相同的帧组时钟和计数器。RGB 与深度载荷另存。
 CAMERA_TIMESTAMPS = ("timestamp_ns", "rgb_timestamp_ns", "depth_timestamp_ns")
-CAMERA_COUNTERS = ("color_frame_number", "color_drops", "depth_drops", "queue_drops")
 RGBD_FRAME_FIELDS = np.dtype(
-    [(key, "<u8") for key in CAMERA_TIMESTAMPS] + [(key, "<i8") for key in (*CAMERA_COUNTERS, "depth_frame_number")]
+    [(key, "<u8") for key in CAMERA_TIMESTAMPS] + fields("color_frame_number depth_frame_number", "<i8")
 )
 
 
 class SensorChannels:
-    def __init__(self, *, camera: CameraConfig | None, vr: bool, depth_enabled: bool = True, hoi: bool = False):
-        if hoi and (camera is None or not depth_enabled):
-            raise ValueError("object tracking requires an RGB-D camera channel")
+    def __init__(self, *, camera, vr: bool, hoi: bool, depth_enabled: bool = True):
+        reject_if(hoi and (camera is None or not depth_enabled), "HOI requires RGB-D")
         self.camera = None
         self.camera_clocks = CAMERA_TIMESTAMPS if depth_enabled else CAMERA_TIMESTAMPS[:2]
         if camera is not None:
             shape = camera.image_shape
-            fields: list[tuple] = [(k, RGBD_FRAME_FIELDS[k]) for k in (*self.camera_clocks, *CAMERA_COUNTERS)]
+            fields: list[tuple] = [(k, RGBD_FRAME_FIELDS[k]) for k in (*self.camera_clocks, "color_frame_number")]
             fields.append(("rgb", "u1", (*shape, 3)))
             if depth_enabled:
                 fields.append(("depth_frame_number", RGBD_FRAME_FIELDS["depth_frame_number"]))
                 fields.append(("depth", "<u2", shape))
-            self.camera = SharedMemoryRingBuffer(
-                np.dtype(fields), capacity=max(HISTORY_SAMPLES + 2, 2 * camera.fps + 4)
-            )
+            capacity = max(HISTORY_SAMPLES + 2, 2 * camera.fps + 4)
+            self.camera = SharedMemoryRingBuffer(np.dtype(fields), capacity)
 
         self.vr = SharedMemoryRingBuffer(VR_DTYPE, capacity=320) if vr else None
-        # VR worker 是唯一写者，断开即推进，下一份数据可能尚未发布。
-        self.vr_connection_epoch = SPAWN.RawValue("Q", 0) if vr else None
         self.is_running = SPAWN.RawValue("b", True)
 
         # 点云的 sequence_id 和时钟始终来自原相机帧，独立于点云自身的发布序号。
@@ -89,7 +64,6 @@ class SensorChannels:
         self.cloud.write(sequence_id=sequence, timestamp_ns=frame["timestamp_ns"], **fields)
 
     def read_cloud(self, sequence=None, *, payload=False):
-        """已发布的最近有效跟踪结果只在当前请求内可见。"""
         assert self.cloud is not None and self.hoi_request is not None
         if sequence is None:
             sequence = self.cloud.latest_sequence
@@ -111,18 +85,12 @@ def sample_streams(robot, channels):
 
 
 STREAMS = ("arm", "hand", "camera", "vr", "cloud")
+# camera_floor 为本段物体跟踪允许引用的最早相机序号。
 TICK_DTYPE = np.dtype(
-    [
-        *((key, "i8") for key in ("slot", "planned_ns", "control_ns", "cutoff_ns")),
-        ("phase", "S20"),
-        ("skip_reason", "S48"),
-        ("generation", "i8"),
-        *((name + "_sequence", "i8") for name in STREAMS),
-        ("control_arm_sequence", "i8"),
-        ("control_hand_sequence", "i8"),
-        ("camera_floor", "i8"),  # 本段物体跟踪允许引用的最早相机序号
-        *((key, "i8") for key in ("reference_ns", "source_ns", "image_sequence")),
-    ]
+    fields("slot planned_ns control_ns cutoff_ns", "i8")
+    + [("phase", "S20"), ("skip_reason", "S48"), ("generation", "i8")]
+    + [(name + "_sequence", "i8") for name in STREAMS]
+    + fields("control_arm_sequence control_hand_sequence camera_floor reference_ns source_ns image_sequence", "i8")
 )
 
 
@@ -139,9 +107,7 @@ def capture_tick(streams, planned_ns=0, phase=""):
 @dataclass(frozen=True, slots=True)
 class Observation(RobotState):
     control_timestamp_ns: int
-    camera: dict | None = None
     vr: dict | None = None
-    cloud: dict | None = None
     aligned: AlignedObservation | None = None
     missing: str | None = None
 
@@ -169,15 +135,6 @@ def read_vr_observation(channels, robot, *, tick=None) -> Observation:
     seq = channels.vr.latest_sequence if tick is None else int(tick["vr_sequence"])
     vr = channels.vr.read_sequence(seq) if seq else None
     return Observation(state.arm, state.hand, control_ns, vr=vr)
-
-
-def initial_joint_issue(row: Observation, robot, after_ns: int | None) -> str | None:
-    """启动录制后需要新关节样本，手部读写中断也必须已恢复。"""
-    if not row.sampled_since(after_ns, hand_enabled=robot.hand_config.enabled) or (
-        robot.hand is not None and (row.hand is None or int(row.hand["timestamp_ns"][0]) <= robot.hand.strict_after_ns)
-    ):
-        return "initial_joint_feedback_unavailable"
-    return None
 
 
 def source_issue(name, packet, max_age_s, now_ns, *, clock="timestamp_ns") -> str | None:

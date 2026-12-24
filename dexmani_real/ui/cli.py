@@ -1,13 +1,54 @@
-"""命令行信号处理与设备关闭顺序。"""
-
+import argparse
 import os
 import signal
 from collections.abc import Callable
-from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
 
-if TYPE_CHECKING:
-    from dexmani_real.robots.authority import MotionAuthority
+import yaml
+from pydantic_core import to_jsonable_python
+
+from dexmani_real.configs.real import load_config
+from dexmani_real.utils import configure_logging
+
+
+class ConfigParser(argparse.ArgumentParser):
+    def __init__(self, description):
+        super().__init__(description=description, allow_abbrev=False)
+        self.add_argument("--config", type=Path)
+        self.mode = self.add_mutually_exclusive_group()
+        self.mode.add_argument("--print-config", action="store_true", help="仅输出配置，不访问设备")
+
+    @contextmanager
+    def options(self):
+        opts = vars(self.parse_args())
+        preview = opts.pop("print_config")
+        try:
+            cfg = load_config(opts.pop("config"))
+            if preview:
+                payload = to_jsonable_python({"session": opts, **vars(cfg)})
+                print(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), end="")
+                self.exit()
+            configure_logging()
+            yield cfg, opts
+        except (ImportError, OSError, KeyError, TypeError, ValueError, NotImplementedError) as exc:
+            self.error(str(exc))
+
+
+def session_parser(description, *, source, modes):
+    parser = ConfigParser(description)
+    parser.set_defaults(source=source)
+    parser.add_argument(
+        "--record", choices=modes, default=modes[0], help="Raw 录制模式，state 不保存图像，默认 %(default)s"
+    )
+    parser.add_argument("--output", type=Path, help="录制或部署的根目录")
+    if source == "teleop":
+        parser.add_argument("task_name", help="任务名，用作录制目录名")
+    else:
+        parser.add_argument("policy", help="可信的模型文件或训练目录")
+        parser.add_argument("--task-dir", type=Path, help="使用物体点云时的任务目录")
+        parser.mode.add_argument("--check", action="store_true", help="加载检查点并预检，跳过设备与推理")
+    return parser
 
 
 class BackgroundShutdownTimeout(TimeoutError):
@@ -35,8 +76,7 @@ def run_session_cli(run: Callable[[Callable[[], bool]], int | None], *, defer_si
     return result or (128 + interrupted if interrupted else 0)
 
 
-def close_runtime(motion: "MotionAuthority", robot, *, keyboard, sensors=None) -> list[tuple[str, BaseException]]:
-    """请求停止并尝试关闭所有运行资源，按执行顺序返回原始异常。"""
+def close_runtime(motion, robot, *, keyboard, sensors=None) -> list[tuple[str, BaseException]]:
     errors: list[tuple[str, BaseException]] = []
     with motion.cleanup_stage(errors, "shutdown_stop"):
         motion.stop_signal.set()

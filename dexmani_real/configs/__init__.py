@@ -1,5 +1,3 @@
-"""实验参数和设备标定共用的严格标量类型。"""
-
 from typing import Annotated
 
 from pydantic import ConfigDict, Field, StrictFloat, StrictInt, StrictStr, StringConstraints

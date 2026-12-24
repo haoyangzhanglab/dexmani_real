@@ -1,7 +1,5 @@
 """统一训练标签和策略输出的动作定义。目标采用绝对关节角，或基座系末端位姿与手指关节角。"""
 
-from __future__ import annotations
-
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -11,18 +9,19 @@ import numpy as np
 
 from dexmani_real import SCHEMA_VERSION
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, encode_eef_pose, rot6d_to_quat_wxyz
+from dexmani_real.kinematics import IKTargetRejected
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.robots.commands import RobotCommand
+from dexmani_real.utils import reject_if
 
 ACTION_SEMANTICS = {
     "arm_action_semantics": "q_goal_first_servo_accepted",
     "hand_action_semantics": "q_goal_sdk_write_acknowledged",
 }
-TRAINING_ACTION_SEMANTICS = {
-    "observation_timing": "before_action",
-    "action_semantics": "submitted_joint_target",
-    **ACTION_SEMANTICS,
-}
+OBSERVATION_TIMING = "before_action"
+TRAINING_ACTION_SEMANTICS = dict(
+    ACTION_SEMANTICS, observation_timing=OBSERVATION_TIMING, action_semantics="submitted_joint_target"
+)
 ACTION_BY_MODE = {"joint": "action", "eef": "action_ee"}
 ActionSource = Literal["teleop", "expert", "policy"]
 ACTION_FIELDS = tuple(ACTION_BY_MODE.values())
@@ -36,12 +35,11 @@ MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 @dataclass(frozen=True, slots=True)
 class ActionRequest:
-    """控制器提出的原始动作。限速、IK 或重发都可能使实际目标与请求不同。"""
+    """控制器提出的原始动作。限速和 IK都可能使实际目标与请求不同。"""
 
     source: ActionSource
     values: np.ndarray
     mapping: str | None = None
-    resend: bool = False
     request_slot: int = -1
     action_index: int = -1
 
@@ -53,13 +51,8 @@ class ActionRequest:
 
 
 def action_metadata(name: str) -> dict:
-    """训练和部署必须同时匹配几何表示及提交确认条件。"""
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "observation_timing": TRAINING_ACTION_SEMANTICS["observation_timing"],
-        **ACTION_SEMANTICS,
-        "geometry": _ACTION_GEOMETRY[name],
-    }
+    base = dict(ACTION_SEMANTICS, schema_version=SCHEMA_VERSION, observation_timing=OBSERVATION_TIMING)
+    return dict(base, geometry=_ACTION_GEOMETRY[name])
 
 
 def encode_actions(targets, fields: Collection[str], *, arm_fk):
@@ -70,10 +63,6 @@ def encode_actions(targets, fields: Collection[str], *, arm_fk):
         poses = arm_fk.forward_batch(targets[:, :ARM_DOF])
         labels["action_ee"] = np.concatenate((encode_eef_pose(poses), targets[:, ARM_DOF:]), axis=1, dtype=np.float32)
     return labels
-
-
-class ActionRejected(ValueError):
-    """模型动作不可用，不能提交。"""
 
 
 def _correct_roundoff(values, lower, upper, tolerance):
@@ -91,25 +80,20 @@ def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
     return RobotCommand(arm, hand)
 
 
-def decode_action(action, robot, *, solver, measured, reference):
+def decode_action(action, robot, solver, measured, reference):
     action = np.asarray(action, dtype=np.float64)
     step = None
     if solver is None:
         arm = _correct_roundoff(action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD)
     else:
         lo, hi = solver.limits.workspace_with_tolerance.T
-        if np.any((action[:3] < lo) | (action[:3] > hi)):
-            raise ActionRejected("EEF position outside workspace tolerance")
+        reject_if(np.any((action[:3] < lo) | (action[:3] > hi)), "EEF target outside workspace", IKTargetRejected)
         rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
         target = Pose(np.clip(action[:3], *solver.limits.workspace.T), rotation)
         step = solver.prepare_step(
             reference, measured, control_ns=time.monotonic_ns(), period_s=robot.targets.period_ns * 1e-9
         )
-        result = solver.solve(target, step)
-        if result.qpos is None:
-            raise ActionRejected(result.reason)
-        arm = result.qpos
-
+        arm = solver.solve(target, step)
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
     last = robot.targets.last_joint_submission
     if last is not None:

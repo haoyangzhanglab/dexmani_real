@@ -1,5 +1,3 @@
-"""设备与传感器共用的进程启动方式和单写多读缓冲区。"""
-
 import signal
 import time
 from contextlib import contextmanager
@@ -8,6 +6,8 @@ from multiprocessing.process import BaseProcess
 
 import numpy as np
 from numpy.typing import DTypeLike
+
+from dexmani_real.utils import reject_if, require
 
 SPAWN = get_context("spawn")
 SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
@@ -36,6 +36,33 @@ def try_lock(lock, timeout_s: float = 0):
             lock.release()
 
 
+def join_worker(process, timeout, *, kill_after=None):
+    """先等待 SDK 自行退出。只有允许强制退出的非臂进程才设置 kill_after。"""
+    if process and process.pid is not None:
+        process.join(timeout)
+        if process.is_alive() and kill_after is not None:
+            process.kill()
+            process.join(kill_after)
+        reject_if(process.exitcode is None, f"{process.name}: shutdown unresolved", TimeoutError)
+        return process.exitcode
+    return None
+
+
+def close_worker(owner):
+    if owner.process is not None:
+        owner.process.close()
+        owner.process = None
+    owner.child_pipe.close()
+    owner.pipe.close()
+
+
+def wait_owner(poll, deadline, check, stage):
+    """阻塞期间每 5 ms 服务一次设备。返回时由调用者验证回复和最终时限。"""
+    while not poll(min(0.005, max(0, deadline - time.monotonic_ns()) / 1e9)):
+        check()
+        reject_if(time.monotonic_ns() >= deadline, f"{stage}: device reply timeout", TimeoutError)
+
+
 class SharedMemoryRingBuffer:
     """Linux x86_64 单写多读环形缓冲。序号从 1 开始，区间左闭右开。
 
@@ -44,8 +71,7 @@ class SharedMemoryRingBuffer:
 
     def __init__(self, dtype: DTypeLike, capacity: int = 64):
         payload: np.dtype = np.dtype(dtype)
-        if capacity < 2:
-            raise ValueError("capacity must allow a published sample and a writing slot")
+        reject_if(capacity < 2, "capacity must allow a published sample and a writing slot")
         if not payload.names or payload.hasobject:
             raise ValueError("shared samples require named fields without Python objects")
         self.field_names = payload.names
@@ -64,8 +90,7 @@ class SharedMemoryRingBuffer:
         return np.frombuffer(self.buffer, dtype=self.dtype)
 
     def write(self, **fields) -> int:
-        if fields.keys() != self._keys:
-            raise ValueError("incomplete shared sample")
+        require(fields.keys() == self._keys, "incomplete shared sample")
         seq = self.latest_sequence + 1
         row = self._rows[seq % self.capacity]
         for name, value in fields.items():
@@ -77,33 +102,24 @@ class SharedMemoryRingBuffer:
 
     def _check_retained(self, start: int, latest: int) -> None:
         # 下一个槽可能正在写入，发布序号尚未推进，不能把它当成可读的最老样本。
-        if latest - start >= self.capacity - 1:
-            raise BufferError(f"sample {start} overwritten (latest {latest})")
+        reject_if(latest - start >= self.capacity - 1, f"sample {start} overwritten (latest {latest})", BufferError)
 
     def read_range(self, start: int, stop: int, *, fields=None) -> np.ndarray:
         """读取 [start, stop) 的独立快照。可只取时钟，避免在控制线程复制整段图像。"""
         latest = self.latest_sequence
-        if start < 1 or stop > latest + 1 or stop < start:
-            raise IndexError((start, stop))
+        reject_if(start < 1 or stop > latest + 1 or stop < start, (start, stop), IndexError)
         # 先排除已丢失的区间，避免按积压量分配内存。复制期间写端仍会推进。
         self._check_retained(start, latest)
         rows = self._rows
-        i, count = start % self.capacity, stop - start
-        # 跨越环尾时分两段直拷。用下标数组取 RGB 列会额外分配整批图像。
-        first = rows[i : i + count]
-        n = len(first)
+        indices = np.arange(start, stop) % self.capacity
         if fields is None:
-            # 完整手部记录的各路触觉紧密排列，按字节复制只需遍历一次。
-            raw = first.view(np.uint8)
-            data = raw.copy() if n == count else np.concatenate((raw, rows[: count - n].view(np.uint8)))
-            result = data.view(self.dtype)
+            # 按整块字节取行，避免逐字段拷贝密集触觉。
+            result = rows.view((np.void, self.dtype.itemsize))[indices].view(self.dtype)
         else:
             names = ("sequence", "available_ns", *fields)
-            result = np.empty(count, [(key, self.dtype[key]) for key in names])
+            result = np.empty(stop - start, [(key, self.dtype[key]) for key in names])
             for key in names:
-                result[key][:n] = first[key]
-                if n < count:
-                    result[key][n:] = rows[key][: count - n]
+                result[key] = rows[key][indices]
         self._check_retained(start, self.latest_sequence)
         return result
 
@@ -124,6 +140,4 @@ class SharedMemoryRingBuffer:
 
     def latest(self, *, minimum_sequence: int = 1) -> tuple[dict, int] | None:
         seq = self.latest_sequence
-        if seq < minimum_sequence:
-            return None
-        return self.read_sequence(seq), seq
+        return None if seq < minimum_sequence else (self.read_sequence(seq), seq)

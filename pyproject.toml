@@ -9,6 +9,7 @@ description = "VR teleoperation, data collection, and policy deployment for dext
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24,<2",
+    "numba>=0.59",
     "scipy>=1.10",
     "PyYAML>=6",
     "pydantic>=2.10,<3",
@@ -31,7 +32,6 @@ control = [
 retargeting = ["dex-retargeting==0.4.6", "nlopt==2.7.1", "pin==2.7.0"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
-    "open3d==0.19.0",
     "rerun-sdk==0.22.1",
     "pyarrow==19.0.1",
 ]
@@ -80,7 +80,7 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 # Native bindings without complete stubs in the robot environment.
-module = ["open3d", "pinocchio", "pyrealsense2", "ruckig", "scipy.spatial", "scipy.spatial.transform"]
+module = ["numba", "pinocchio", "pyrealsense2", "ruckig", "scipy.spatial", "scipy.spatial.transform"]
 ignore_missing_imports = true
 
 [tool.ruff]

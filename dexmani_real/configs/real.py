@@ -1,20 +1,16 @@
-"""真机配置。YAML 提供实验默认值，标量严格校验，向量在读取时冻结为 tuple。"""
-
-from dataclasses import asdict, replace
-from math import degrees, isfinite, radians
+from math import degrees, radians
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 import yaml
-from pydantic import Field, StrictBool, StrictFloat, StrictInt
+from pydantic import AfterValidator, Field, StrictBool, StrictFloat, StrictInt
 from pydantic.dataclasses import dataclass
 
 from dexmani_real.configs import RULES, Count, Index, Name, Nonnegative, Positive
 from dexmani_real.kinematics import robot_model
-from dexmani_real.paths import PRESET_DIR
-from dexmani_real.utils import require
-from dexmani_real.utils.timing import sampling_period_ns
+from dexmani_real.paths import PRESET_DIR, PROJECT_DIR
+from dexmani_real.utils import reject_if, require, sampling_period_ns
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -31,31 +27,18 @@ def read_yaml(path: Path) -> dict:
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=_ConfigLoader)
     except (ValueError, yaml.YAMLError) as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise TypeError(f"{path}: expected a YAML mapping")
+    require(isinstance(data, dict), f"{path}: expected a YAML mapping", TypeError)
     return data
 
 
-DEFAULTS = read_yaml(PRESET_DIR / "defaults.yaml")
-DEVICES = read_yaml(PRESET_DIR / "devices.yaml")
-
-
+ArmPose = Annotated[tuple[StrictFloat, ...], Field(min_length=7, max_length=7)]
 HandPose = Annotated[tuple[StrictFloat, ...], Field(min_length=12, max_length=12)]
-DEFAULT_TASK_NAME = "test"
 MAX_COMMAND_HZ = 83
-MAX_CRC_RETRIES = 1
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
 XYZRGB_DIM = 6
 HOI_NUM_POINTS = 1024
 HOI_POINT_SHAPE = (HOI_NUM_POINTS, 3)
-HOI_MIN_POINTS_PER_OBJECT = 64
-HOI_MAX_OBJECTS = HOI_NUM_POINTS // HOI_MIN_POINTS_PER_OBJECT
-
-
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class HomingConfig:
-    max_speed_deg_s: Annotated[Positive, Field(ge=degrees(0.0001))]
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -63,9 +46,9 @@ class XArm7Config:
     ip: Name
     tcp_load_mass_kg: Nonnegative
     tcp_load_cog_mm: tuple[StrictFloat, StrictFloat, StrictFloat]
-    home_qpos: tuple[StrictFloat, ...]
-    joint_limit_lower: tuple[StrictFloat, ...] = robot_model.XARM7_HARD_LOWER
-    joint_limit_upper: tuple[StrictFloat, ...] = robot_model.XARM7_HARD_UPPER
+    home_qpos: ArmPose
+    joint_limit_lower: ArmPose = robot_model.XARM7_HARD_LOWER
+    joint_limit_upper: ArmPose = robot_model.XARM7_HARD_UPPER
     max_tracking_error_deg: Positive | None
     max_joint_velocity_deg_per_s: Annotated[Positive, Field(le=180)]
     max_joint_acceleration_deg_per_s2: Positive
@@ -75,7 +58,7 @@ class XArm7Config:
     feedback_max_age_s: Positive
     standstill_position_tolerance_rad: Positive
     standstill_velocity_tolerance_rad_s: Positive
-    homing: HomingConfig
+    home_speed_deg_s: Annotated[Positive, Field(ge=degrees(0.0001))]
 
     @property
     def max_joint_velocity_rad_per_s(self) -> float:
@@ -86,16 +69,8 @@ class XArm7Config:
         return radians(self.max_joint_acceleration_deg_per_s2)
 
     @property
-    def max_joint_jerk_rad_per_s3(self) -> float:
-        return radians(self.max_joint_jerk_deg_per_s3)
-
-    @property
     def home_speed_rad_per_s(self) -> float:
-        return min(radians(self.homing.max_speed_deg_s), self.max_joint_velocity_rad_per_s)
-
-    @property
-    def home_jerk_rad_per_s3(self) -> float:
-        return min(self.max_joint_jerk_rad_per_s3, radians(3000))
+        return min(radians(self.home_speed_deg_s), self.max_joint_velocity_rad_per_s)
 
     def within_standstill_speed(self, qvel: np.ndarray) -> bool:
         return bool(np.max(np.abs(qvel)) <= self.standstill_velocity_tolerance_rad_s)
@@ -107,8 +82,7 @@ class XArm7Config:
         if self.max_joint_velocity_rad_per_s < 0.0001 or not 0.01 <= self.max_joint_acceleration_rad_per_s2 <= 20:
             raise ValueError("arm velocity/acceleration outside limits")
         sampling_period_ns(self.servo_hz)
-        if sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9):
-            raise ValueError("feedback period must fit freshness budget")
+        reject_if(sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9), "arm feedback too slow")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -134,31 +108,18 @@ class XHandConfig:
     tactile_calibration_timeout_s: Positive
     tactile_contact_limits: tuple[Positive, Positive]
     tactile_residual_limits: tuple[Positive, Positive]
-    crc_retries: Annotated[Index, Field(le=MAX_CRC_RETRIES)]
     home_tolerance_deg: Positive
 
     def __post_init__(self):
-        if self.comm_type == "ethercat" and "/" in (self.device_name or ""):
-            raise ValueError("invalid EtherCAT interface")
+        require(self.comm_type != "ethercat" or "/" not in (self.device_name or ""), "invalid EtherCAT interface")
         limits = self.qpos_min_rad, self.qpos_max_rad
         robot_model.validate_joint_limits("hand", limits, robot_model.XHAND_RATED_LIMITS)
         robot_model.validate_hand_target(self.home_qpos_rad, *limits)
-        if (
-            self.feedback_max_age_ns <= FEEDBACK_PERIOD_NS
-            or not 1e-9 <= self.submission_budget_s < self.feedback_max_age_s
-        ):
-            raise ValueError("invalid hand feedback / submission timing")
-        required = (self.tactile_calibration_samples + 1) * self.tactile_calibration_interval_ns
+        require(self.feedback_max_age_ns > FEEDBACK_PERIOD_NS, "invalid hand feedback age")
+        require(1e-9 <= self.submission_budget_s < self.feedback_max_age_s, "invalid hand write budget")
+        required = (self.tactile_calibration_samples + 1) * round(self.tactile_calibration_interval_s * 1e9)
         if self.tactile_calibration_interval_s < 1e-9 or int(self.tactile_calibration_timeout_s * 1e9) <= required:
             raise ValueError("insufficient tactile calibration time")
-
-    def check_rate(self, hz: float):
-        if self.enabled and not 0 < hz <= MAX_COMMAND_HZ:
-            raise ValueError(f"XHand target rate must be in (0, {MAX_COMMAND_HZ}] Hz")
-
-    @property
-    def tactile_calibration_interval_ns(self) -> int:
-        return round(self.tactile_calibration_interval_s * 1e9)
 
     @property
     def submission_budget_ns(self) -> int:
@@ -175,15 +136,6 @@ class XHandConfig:
     @property
     def home_qpos_rad(self) -> np.ndarray:
         return np.deg2rad(self.home_qpos_deg)
-
-
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class HandCheckConfig:
-    action_timeout_s: Annotated[Positive, Field(ge=1e-9)]
-    dwell_s: Annotated[Positive, Field(ge=1e-9)]
-    fist_qpos_deg: HandPose
-    v_qpos_deg: HandPose
-    ok_qpos_deg: HandPose
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -209,36 +161,23 @@ class VRConfig:
     port: Annotated[Count, Field(le=65535)]
 
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class WorkspaceBounds:
-    x_min: StrictFloat
-    x_max: StrictFloat
-    y_min: StrictFloat
-    y_max: StrictFloat
-    z_min: StrictFloat
-    z_max: StrictFloat
-
-    def __post_init__(self):
-        if not (self.x_min < self.x_max and self.y_min < self.y_max and self.z_min < self.z_max):
-            raise ValueError("workspace bounds must be ordered")
-
-    def as_array(self):
-        return np.array([(self.x_min, self.x_max), (self.y_min, self.y_max), (self.z_min, self.z_max)])
+def _ordered_workspace(bounds):
+    lower, upper = np.reshape(bounds, (2, 3))
+    reject_if(np.any(lower >= upper), "workspace bounds must be ordered")
+    return bounds
 
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class MotionConfig:
-    ik_target_speed_deg_s: Positive
-    ik_singularity_threshold: Annotated[Positive, Field(lt=1)]
-    ik_max_joint_step_deg: Positive
-    ik_workspace_margin_m: Nonnegative
-    ik_max_tracking_error_deg: Positive
-    ik_max_rate_change_ratio: Annotated[StrictFloat, Field(gt=1, le=2)]
+Workspace = Annotated[tuple[StrictFloat, ...], Field(min_length=6, max_length=6), AfterValidator(_ordered_workspace)]
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class IKConfig:
-    qp_solver: ClassVar[str] = "daqp"
+    target_speed_deg_s: Positive
+    singularity_threshold: Annotated[Positive, Field(lt=1)]
+    max_joint_step_deg: Positive
+    workspace_margin_m: Nonnegative
+    max_tracking_error_deg: Positive
+    max_rate_change_ratio: Annotated[StrictFloat, Field(gt=1, le=2)]
     position_scale_m: Positive
     posture_cost: Positive
     lm_damping: Nonnegative
@@ -253,11 +192,6 @@ class IKConfig:
     edge_speed_rad_s: Positive
     edge_slowdown_m: Positive
 
-    def recording_parameters(self):
-        return dict(
-            name="Pink", qp_solver=self.qp_solver, urdf=robot_model.XARM7_XHAND_RIGHT_URDF_PATH.name, **asdict(self)
-        )
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class LandmarkConfig:
@@ -267,8 +201,7 @@ class LandmarkConfig:
     min_flexion_projection_m: Positive
 
     def __post_init__(self):
-        if self.min_bone_m >= self.max_bone_m:
-            raise ValueError("invalid bone length interval")
+        reject_if(self.min_bone_m >= self.max_bone_m, "invalid bone length interval")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -285,8 +218,7 @@ class HandRetargetingConfig:
     eta1: Positive
 
     def __post_init__(self):
-        if self.project_dist >= self.escape_dist:
-            raise ValueError("DexPilot requires project_dist < escape_dist")
+        reject_if(self.project_dist >= self.escape_dist, "DexPilot requires project_dist < escape_dist")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -298,10 +230,6 @@ class AnchorConfig:
     min_duration_s: Positive
     arm_samples: Annotated[Count, Field(ge=2)]
     hand_intervals: Count
-
-    @property
-    def hand_stability_rad(self):
-        return radians(self.hand_stability_deg)
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -336,8 +264,9 @@ class JogConfig:
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class RunConfig:
     num_episodes: Count
-    max_duration_s: Positive | None
+    max_duration_s: Positive | Literal["none"]
     seed: StrictInt
+    inference_steps: Count | None
     device: Name
 
 
@@ -360,31 +289,16 @@ class ExecutionConfig:
     hoi_start_timeout_s: Positive
 
     def __post_init__(self):
-        if (
-            self.mode == "sync"
-            and self.prefetch_steps is not None
-            or self.mode == "async"
-            and self.prefetch_steps is None
-        ):
-            raise ValueError("prefetch_steps requires async or rtc and is mandatory for async")
-        if self.mode != "rtc" and self.rtc_guidance_cap is not None:
-            raise ValueError("rtc_guidance_cap requires rtc")
-        if self.control_dt_s is not None and not isfinite(self.control_dt_s * 1e9):
-            raise ValueError("invalid control_dt_s")
-        if (
-            not isfinite(self.policy_stall_timeout_s * 1e9)
-            or not isfinite(self.max_prediction_age_s * 1e9)
-            or round(self.policy_stall_timeout_s * 1e9) <= round(self.max_prediction_age_s * 1e9)
-        ):
+        if self.mode != "rtc":
+            require((self.mode == "async") == (self.prefetch_steps is not None), "incompatible prefetch_steps")
+            require(self.rtc_guidance_cap is None, "rtc_guidance_cap requires rtc")
+        if self.policy_stall_timeout_s <= self.max_prediction_age_s:
             raise ValueError("policy_stall_timeout_s must exceed max_prediction_age_s")
 
     @property
     def control_hz(self):
         assert self.control_dt_s is not None
         return 1 / self.control_dt_s
-
-
-RTC_PRESET = ExecutionConfig(**(DEFAULTS["execution"] | read_yaml(PRESET_DIR / "rtc.yaml")["execution"]))
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -406,8 +320,7 @@ class PointCloudFilter:
     outlier_min_neighbors: Count
 
     def __post_init__(self):
-        if self.depth_range_m[0] >= self.depth_range_m[1]:
-            raise ValueError("invalid depth range")
+        reject_if(self.depth_range_m[0] >= self.depth_range_m[1], "invalid depth range")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -415,16 +328,12 @@ class PointCloudConfig:
     remove_table: StrictBool
     num_points: Count
     table_margin_m: Nonnegative | None
-    workspace: Annotated[tuple[StrictFloat, ...], Field(min_length=6, max_length=6)]
+    workspace: Workspace
     min_component_points: Annotated[Count, Field(ge=2)] | None
     filter: PointCloudFilter
 
     def __post_init__(self):
-        if self.remove_table and self.table_margin_m is None:
-            raise ValueError("missing table margin")
-        lower, upper = np.reshape(self.workspace, (2, 3))
-        if np.any(lower >= upper):
-            raise ValueError("workspace bounds must be ordered")
+        require(not self.remove_table or self.table_margin_m is not None, "missing table margin")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -444,8 +353,7 @@ class HandEyeConfig:
     max_rotation_rms_deg: Positive
 
     def __post_init__(self):
-        if self.min_detected_frames > self.capture_frames:
-            raise ValueError("too few frames for marker detection")
+        reject_if(self.min_detected_frames > self.capture_frames, "too few frames for marker detection")
 
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
@@ -485,76 +393,77 @@ class CalibrationConfig:
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class EnvironmentConfig:
-    workspace: WorkspaceBounds
+    workspace: Workspace
     eef_workspace_tolerance_m: Nonnegative
-    table_plane_path: Name | None
+    calibration_dir: Name
     hand_template_dir: Name | None
 
+    @property
+    def calibration_root(self) -> Path:
+        return (PROJECT_DIR / Path(self.calibration_dir).expanduser()).resolve()
 
-@dataclass(config=RULES, frozen=True)
+    @property
+    def eef_bounds(self):
+        return np.reshape(self.workspace, (2, 3)).T
+
+
+@dataclass(config=RULES, frozen=True, kw_only=True)
 class RealConfig:
-    execution: ExecutionConfig = ExecutionConfig(**DEFAULTS["execution"])
-    arm: XArm7Config = XArm7Config(**DEVICES["arm"])
-    hand: XHandConfig = XHandConfig(**DEVICES["hand"])
-    motion: MotionConfig = MotionConfig(**DEFAULTS["motion"])
-    teleop: TeleopConfig = TeleopConfig(**DEFAULTS["teleop"])
-    jog: JogConfig = JogConfig(**DEFAULTS["jog"])
-    vr: VRConfig = VRConfig(**DEVICES["vr"])
-    camera: CameraConfig = CameraConfig(**DEVICES["camera"])
-    pointcloud: PointCloudConfig = PointCloudConfig(**DEFAULTS["pointcloud"])
-    hand_num_points: Count = DEFAULTS["hand_num_points"]
-    hand_retargeting: HandRetargetingConfig = HandRetargetingConfig(**DEFAULTS["hand_retargeting"])
-    environment: EnvironmentConfig = EnvironmentConfig(**DEFAULTS["environment"])
-    # 只在使用物体跟踪时加载可选后端。None 使用该后端的默认设置。
+    execution: ExecutionConfig
+    arm: XArm7Config
+    hand: XHandConfig
+    teleop: TeleopConfig
+    jog: JogConfig
+    vr: VRConfig
+    camera: CameraConfig
+    pointcloud: PointCloudConfig
+    hand_num_points: Count
+    hand_retargeting: HandRetargetingConfig
+    environment: EnvironmentConfig
     hoi_tracking: Any = None
-    hoi_repair_window_s: Positive = DEFAULTS["hoi_repair_window_s"]
-    ik: IKConfig = IKConfig(**DEFAULTS["ik"])
-    run: RunConfig = RunConfig(**DEFAULTS["run"])
-    replay: ReplayConfig = ReplayConfig(**DEFAULTS["replay"])
-    calibration: CalibrationConfig = CalibrationConfig(**DEFAULTS["calibration"])
-    template_sampling: TemplateSamplingConfig = TemplateSamplingConfig(**DEFAULTS["template_sampling"])
-    hand_check: HandCheckConfig = HandCheckConfig(**DEFAULTS["hand_check"])
+    hoi_repair_window_s: Positive
+    ik: IKConfig
+    run: RunConfig
+    replay: ReplayConfig
+    calibration: CalibrationConfig
+    template_sampling: TemplateSamplingConfig
+
+    def control_period_ns(self, hz: float) -> int:
+        period = sampling_period_ns(hz)
+        if self.hand.enabled:
+            require(hz <= MAX_COMMAND_HZ, f"XHand rate must be in (0,{MAX_COMMAND_HZ}] Hz")
+            require(period > self.hand.submission_budget_ns, "hand submission budget must fit one control period")
+            require(period >= sampling_period_ns(self.arm.servo_hz), "arm.servo_hz below joint control frequency")
+        return period
 
     def load_pointcloud_plane(self) -> tuple[float, float, float, float] | None:
         if not self.pointcloud.remove_table:
             return None
         from dexmani_real.geometry.calibration import load_table_plane
 
-        return load_table_plane(self.environment.table_plane_path)
+        return load_table_plane(self.environment.calibration_root / "table_plane.json")
 
 
 def _merge(base, updates):
-    result = base.copy()
     for key, value in updates.items():
-        result[key] = (
-            _merge(result[key], value) if isinstance(result.get(key), dict) and isinstance(value, dict) else value
-        )
-    return result
+        if isinstance(base.get(key), dict) and isinstance(value, dict):
+            _merge(base[key], value)
+        else:
+            base[key] = value
 
 
 def load_config(path: str | Path | None = None) -> RealConfig:
-    if path is None:
-        return RealConfig()
-    path = Path(path).expanduser()
-    require(path.suffix in (".yaml", ".yml"), "expected YAML experiment")
-    data = _merge(DEFAULTS | DEVICES, read_yaml(path))
-    if isinstance(data["run"], dict) and data["run"]["max_duration_s"] is None:
-        raise ValueError("run.max_duration_s in YAML cannot be null")
-    if data.get("hoi_tracking") is not None:
+    settings = read_yaml(PRESET_DIR / "defaults.yaml") | read_yaml(PRESET_DIR / "devices.yaml")
+    if path is not None:
+        _merge(settings, read_yaml(Path(path).expanduser()))
+    execution = settings["execution"]
+    if isinstance(execution, dict) and execution.get("mode") == "rtc":
+        rtc = read_yaml(PRESET_DIR / "rtc.yaml")["execution"]
+        for key in ("prefetch_steps", "rtc_guidance_cap"):
+            if execution.get(key) is None:
+                execution[key] = rtc[key]
+    if settings.get("hoi_tracking") is not None:
         from cordvip_geometry import TrackingConfig
 
-        opts = data["hoi_tracking"]
-        require(isinstance(opts, dict), "hoi_tracking must be a mapping")
-        data["hoi_tracking"] = TrackingConfig(**opts)
-    return RealConfig(**data)
-
-
-def load_session_config(options: dict) -> RealConfig:
-    runtime = load_config(options.pop("config"))
-    # argparse.SUPPRESS 使显式的 seed=0 和不限时与未传参数可区分。
-    run = {key: options.pop(key) for key in vars(runtime.run) if key in options}
-    if run:
-        runtime = replace(runtime, run=replace(runtime.run, **run))
-    if "action_steps" in options:
-        runtime = replace(runtime, execution=replace(runtime.execution, action_steps=options.pop("action_steps")))
-    return runtime
+        settings["hoi_tracking"] = TrackingConfig(**settings["hoi_tracking"])
+    return RealConfig(**settings)

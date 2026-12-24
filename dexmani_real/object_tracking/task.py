@@ -1,12 +1,7 @@
-"""HOI 任务模板、坐标变换与在线/离线跟踪。"""
-
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -16,9 +11,6 @@ from dexmani_real.geometry.sampling import transform_point_segments, validate_po
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.utils import require
 
-if TYPE_CHECKING:
-    from cordvip_geometry import TrackingConfig
-
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
 
@@ -27,21 +19,14 @@ def tracking_frame(projector: DepthProjector, row, *, source_sequence: int):
     from cordvip_geometry import RGBDFrame
 
     rgb = pinhole_rgb(row["rgb"], projector.maps)
-    return RGBDFrame(
-        rgb=rgb if rgb.flags.writeable else rgb.copy(),
-        depth_m=projector.project(row["depth"]).color_z_m,
-        K=projector.color.matrix(),
-        distortion_model="distortion.none",
-        distortion_coeffs=(0.0,) * 5,
-        source_sequence=source_sequence,
-        timestamp_ns=row["timestamp_ns"],
-    )
+    depth, k = projector.project(row["depth"]).color_z_m, projector.color.matrix()
+    color = np.require(rgb, requirements=["W"])
+    return RGBDFrame(color, depth, k, "distortion.none", (0.0,) * 5, source_sequence, row["timestamp_ns"])
 
 
 def tracking_mesh_path(task: Path, name: str) -> Path:
     path = task / name / METRIC_MESH_PATH.with_name(TRACKING_MESH_NAME)
-    if not path.is_file():
-        raise FileNotFoundError(f"缺少跟踪网格 {path}，请先运行 prepare_task.py")
+    require(path.is_file(), f"缺少跟踪网格 {path}，请先运行 scripts/hoi/prepare_task.py", FileNotFoundError)
     return path
 
 
@@ -54,8 +39,7 @@ def task_objects(task):
         name = obj["name"]
         if not isinstance(name, str) or name in ("", ".", "..") or "\0" in name or Path(name).name != name:
             raise ValueError(f"非法对象名：{name!r}")
-        if name in names:
-            raise ValueError(f"重复对象名：{name!r}")
+        require(name not in names, f"重复对象名：{name!r}")
         names.add(name)
         obj.setdefault("prompt", name)
     return objects
@@ -76,20 +60,19 @@ def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], d
 class HOITrackingTask:
     """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
 
-    def __init__(self, directory: str | Path, config: TrackingConfig | None):
+    def __init__(self, directory: str | Path, config):
         from cordvip_geometry import TrackingConfig
 
-        self.directory = Path(directory).expanduser().resolve()
-        self.template, self.mesh_paths, self.prompts = load_hoi_task(self.directory)
+        self.template, self.mesh_paths, self.prompts = load_hoi_task(Path(directory).expanduser().resolve())
         self.config = config or TrackingConfig()
 
-    def settings(self, max_age_s: float, *, repair_window_s: float | None = None) -> dict:
+    def settings(self, hoi_max_age_s: float, *, repair_window_s: float | None = None) -> dict:
         from cordvip_geometry.tracking import normalized_prompts
 
         config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
         if repair_window_s is not None:
             config["repair_window_s"] = repair_window_s
-        return {"tracking_config": config, "hold_max_age_s": max_age_s, "repair_gaps": repair_window_s is not None}
+        return {"tracking_config": config, "hold_max_age_s": hoi_max_age_s, "repair_gaps": repair_window_s is not None}
 
     def check_resources(self) -> None:
         from cordvip_geometry.tracking import check_tracking_resources
@@ -103,13 +86,8 @@ class HOITrackingTask:
 
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
-    validate_point_segments(
-        template["points_local"],
-        template["object_names"],
-        template["offsets"],
-        num_points=HOI_NUM_POINTS,
-        label="HOI template",
-    )
+    points, names, offsets = template["points_local"], template["object_names"], template["offsets"]
+    validate_point_segments(points, names, offsets, num_points=HOI_NUM_POINTS, label="HOI template")
 
 
 def transform_task_points(template, poses_camera, base_from_camera):

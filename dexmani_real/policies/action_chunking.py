@@ -1,11 +1,11 @@
-"""LeRobot 的窗口代次、游标和动作来源。控制线程独占队列，推理线程只读快照。"""
+"""LeRobot 的窗口游标和动作来源。控制线程独占队列，推理线程只读快照。"""
 
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 import numpy as np
 
-from dexmani_real.utils.timing import sampling_period_ns
+from dexmani_real.utils import sampling_period_ns
 
 WindowEnd = Literal["handoff_missed", "prediction_expired"]
 
@@ -15,8 +15,6 @@ class PredictionRequest:
     """一次预测的不可变参数。slot 为观测拍，handoff_slot 为最早可切换的控制拍。"""
 
     slot: int
-    source_ns: int
-    generation: int
     handoff_slot: int
     deadline_ns: int
     first_by_ns: int
@@ -62,7 +60,7 @@ class ControlClock:
         self.started_ns: int | None = None
         self.last_slot = -1
 
-    def _slot_time(self, slot: int) -> int:
+    def slot_time(self, slot: int) -> int:
         assert self.started_ns is not None
         return self.started_ns + slot * self.dt_ns
 
@@ -71,12 +69,8 @@ class ControlClock:
         return (now_ns - self.started_ns) // self.dt_ns
 
     @property
-    def current_step_ns(self) -> int:
-        return self._slot_time(self.last_slot)
-
-    @property
     def next_step_ns(self) -> int:
-        return self._slot_time(self.last_slot + 1)
+        return self.slot_time(self.last_slot + 1)
 
     def advance(self, now_ns: int) -> int | None:
         """到槽时返回实际跳过的槽数；未到下一槽时返回 None。"""
@@ -89,11 +83,7 @@ class ControlClock:
 
 
 class ActionChunkScheduler(ControlClock):
-    """一轮只持有正在执行的动作块与至多一个待交接的预测。
-
-    advance 按时钟跳拍，select 提出预测或选步，resolve 接收推理结果。
-    只有设备完成联合提交才调用 commit。中断时 clear 不重置控制时钟。
-    """
+    """只允许一个在途预测。commit 只消耗完整提交的动作，中断清空窗口且保留时钟。"""
 
     def __init__(self, execution, future_steps, *, targets, submission_budget_ns):
         self.mode = execution.mode
@@ -105,11 +95,9 @@ class ActionChunkScheduler(ControlClock):
         super().__init__(sampling_period_ns(execution.control_hz))
         self.max_age_ns = round(execution.max_prediction_age_s * 1e9)
         self.submission_budget_ns, self.targets = submission_budget_ns, targets
-        self.generation = -1
         self.clear()
 
     def clear(self) -> None:
-        self.generation += 1
         self._chunk: ActionChunk | None = None
         self.pending: PredictionRequest | None = None
         self._pending_actions: np.ndarray | None = None
@@ -119,7 +107,6 @@ class ActionChunkScheduler(ControlClock):
         return self._chunk is not None or self.pending is not None
 
     def select(self, now_ns, *, source_ns):
-        """首拍或即将交接时发一个请求。已有推理在途时只选动作。"""
         decision = self.select_ready(now_ns)
         selected, chunk = decision.selected, self._chunk
         if self.pending or now_ns >= self.next_step_ns or decision.window_end:
@@ -132,69 +119,61 @@ class ActionChunkScheduler(ControlClock):
             index = selected.action_index
             remaining = chunk.stop - index
             if self.mode == "rtc":
-                remaining = min(remaining, self._capacity(chunk, self.last_slot))
-                prefix = chunk.actions[index:]
+                remaining = min(remaining, self._capacity(chunk.request, self.last_slot))
             if remaining > self.prefetch_steps:
                 return decision
+            if self.mode == "rtc":
+                # LeRobot ActionQueue 快照。推理后端可原地归一化，不得改写执行中的轨迹。
+                prefix = chunk.actions[index:].copy()
         handoff = self.last_slot + (remaining if chunk else self.handoff_steps)
         first_by = source_ns + self.max_age_ns
-        if max(now_ns, self._slot_time(handoff)) + self.submission_budget_ns >= first_by:
+        if max(now_ns, self.slot_time(handoff)) + self.submission_budget_ns >= first_by:
             return decision if chunk else ActionDecision(window_end="prediction_expired")
-        deadline = self._slot_time(self.last_slot + self.future_steps)
-        self.pending = PredictionRequest(
-            self.last_slot, source_ns, self.generation, handoff, deadline, first_by, index, prefix
-        )
+        deadline = self.slot_time(self.last_slot + self.future_steps)
+        self.pending = PredictionRequest(self.last_slot, handoff, deadline, first_by, index, prefix)
         return ActionDecision(selected, self.pending)
 
     def resolve(self, request: PredictionRequest, actions: np.ndarray):
-        if request is not self.pending or request.generation != self.generation or self._pending_actions is not None:
+        if request is not self.pending or self._pending_actions is not None:
             return None
         if actions.ndim != 2 or len(actions) != self.future_steps or not np.isfinite(actions).all():
             raise ValueError("invalid policy action window")
         self._pending_actions = actions
         return request
 
-    def _capacity(self, chunk, slot):
-        return self._slot_at(chunk.request.deadline_ns) - slot - self.handoff_steps
+    def _capacity(self, request, slot):
+        return request.slot + self.future_steps - slot - self.handoff_steps
 
-    def _expired(self, now):
-        chunk, pending = self._chunk, self.pending
-        return (
-            self.targets.expired(now)
-            or (chunk is not None and now >= chunk.request.deadline_ns)
-            or (
-                pending is not None
-                and now >= min(pending.first_by_ns, pending.deadline_ns - self.handoff_steps * self.dt_ns)
-            )
-        )
-
-    def adopt_at_time(self, now_ns, *, between_slots=True):
+    def _adopt_ready(self, now_ns):
         request, actions, old = self.pending, self._pending_actions, self._chunk
-        if not request or actions is None or self._expired(now_ns):
-            return False
+        if request is None or actions is None:
+            return
         slot = self._slot_at(now_ns)
         if slot < request.handoff_slot:
-            return False
+            return
         if old:
-            if between_slots and self.next_step_ns + self.dt_ns > self.targets.limit(old.request.deadline_ns):
-                return False
             if self.mode == "async" and slot > request.handoff_slot:
-                return False
-            if self.mode == "rtc" and old.cursor < old.stop and self._capacity(old, slot) > 0:
-                return False
+                return
+            if self.mode == "rtc" and old.cursor < old.stop and self._capacity(old.request, slot) > 0:
+                return
         # Async 跳过计算期间的时槽。RTC 只跳过已完整提交的前缀，拒解不消耗动作。
         offset = slot - request.slot if self.mode == "async" else old.cursor - request.prefix_start if old else 0
-        count = min(self.action_steps, self._slot_at(request.deadline_ns) - slot - self.handoff_steps)
+        count = min(self.action_steps, self._capacity(request, slot))
         if offset < 0 or count <= 0 or offset + count > len(actions):
-            return False
+            return
         self._chunk = ActionChunk(actions, request, request.first_by_ns, offset + count, offset)
         self.pending = self._pending_actions = None
-        return True
 
-    def window_end(self, now_ns) -> WindowEnd | None:
-        if self._expired(now_ns):
+    def update_window(self, now_ns, *, handoff: bool) -> WindowEnd | None:
+        """只在选取动作前交接。求解后复核时不得切换到另一份预测。"""
+        chunk, pending = self._chunk, self.pending
+        if self.targets.expired(now_ns) or (chunk and now_ns >= chunk.request.deadline_ns):
             return "prediction_expired"
-        chunk = self._chunk
+        if pending and now_ns >= min(pending.first_by_ns, pending.deadline_ns - self.handoff_steps * self.dt_ns):
+            return "prediction_expired"
+        if handoff:
+            self._adopt_ready(now_ns)
+            chunk = self._chunk
         if chunk is None:
             return None
         if chunk.cursor < chunk.stop and now_ns >= chunk.step_deadline_ns:
@@ -213,15 +192,14 @@ class ActionChunkScheduler(ControlClock):
         return None
 
     def select_ready(self, now_ns):
-        if now_ns >= self.next_step_ns:
-            return ActionDecision(window_end=self.window_end(now_ns))
-        self.adopt_at_time(now_ns, between_slots=False)
-        end, chunk = self.window_end(now_ns), self._chunk
-        if end or chunk is None:
+        on_time = now_ns < self.next_step_ns
+        end = self.update_window(now_ns, handoff=on_time)
+        chunk = self._chunk
+        if not on_time or end or chunk is None:
             return ActionDecision(window_end=end)
         i = chunk.index(self.last_slot, self.mode)
         if self.mode == "sync":
-            chunk.stop = min(chunk.stop, i + self._capacity(chunk, self.last_slot))
+            chunk.stop = min(chunk.stop, i + self._capacity(chunk.request, self.last_slot))
         if i >= chunk.stop:
             return ActionDecision()
         deadline = chunk.request.deadline_ns
@@ -232,14 +210,14 @@ class ActionChunkScheduler(ControlClock):
         by = min(chunk.step_deadline_ns, deadline)
         return ActionDecision(SelectedAction(chunk.actions[i], by, expires, chunk.request, i))
 
+    def is_current(self, request) -> bool:
+        return self._chunk is not None and self._chunk.request is request
+
     def commit(self, selected: SelectedAction):
         chunk = self._chunk
-        if (
-            not chunk
-            or chunk.request is not selected.request
-            or selected.action_index != chunk.index(self.last_slot, self.mode)
-            or selected.action_index < chunk.cursor
-        ):
+        if chunk is None or chunk.request is not selected.request:
+            raise RuntimeError("stale policy action")
+        if selected.action_index != chunk.index(self.last_slot, self.mode) or selected.action_index < chunk.cursor:
             raise RuntimeError("stale or duplicate policy action")
         chunk.cursor = selected.action_index + 1
         chunk.step_deadline_ns += self.dt_ns

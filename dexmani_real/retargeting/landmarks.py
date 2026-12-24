@@ -1,11 +1,10 @@
-"""从 HTS 右手 21 点提取与相机位置、手腕朝向无关的掌系手形。"""
-
 from functools import cached_property
 
 import numpy as np
 
 from dexmani_real.configs.real import LandmarkConfig
 from dexmani_real.kinematics.robot_model import HandTargetRejected
+from dexmani_real.utils import reject_if
 
 FINGERS = np.arange(1, 21).reshape(5, 4)
 PARENTS = FINGERS - 1
@@ -17,8 +16,7 @@ class HandShape:
 
     def __init__(self, landmarks: np.ndarray, config: LandmarkConfig):
         points = np.asarray(landmarks, dtype=np.float64)
-        if points.shape != (21, 3):
-            raise HandTargetRejected("right-hand landmarks must have shape (21, 3)")
+        reject_if(points.shape != (21, 3), "right-hand landmarks must have shape (21, 3)", HandTargetRejected)
         bones = points[FINGERS] - points[PARENTS]
         lengths = np.linalg.norm(bones, axis=2)
         if not ((lengths >= config.min_bone_m) & (lengths <= config.max_bone_m)).all():
@@ -27,19 +25,16 @@ class HandShape:
             )
 
         # 中指根方向对应掌系 +Z，小指根指向食指根对应 +Y。
-        forward = bones[2, 0] / lengths[2, 0]
-        side = points[5] - points[17]
+        forward, side = bones[2, 0] / lengths[2, 0], points[5] - points[17]
         side -= np.dot(side, forward) * forward
         span = np.linalg.norm(side)
-        if span < config.min_palm_span_m:
-            raise HandTargetRejected(f"degenerate palm: projected MCP span is below {config.min_palm_span_m} m")
+        reject_if(span < config.min_palm_span_m, "degenerate palm", HandTargetRejected)
         side /= span
         basis = np.column_stack((np.cross(side, forward), side, forward))
         bones = bones @ basis
         self.vectors = bones.sum(axis=1)
         self.bones, self.lengths = bones, lengths
-        self.proximal = bones[1:, 1]
-        self.distal = bones[1:, 2] + bones[1:, 3]
+        self.proximal, self.distal = bones[1:, 1], bones[1:, 2] + bones[1:, 3]
         for segment in (self.proximal, self.distal):
             if np.any(np.hypot(segment[:, 0], segment[:, 2]) < config.min_flexion_projection_m):
                 raise HandTargetRejected("degenerate finger in the flexion plane")

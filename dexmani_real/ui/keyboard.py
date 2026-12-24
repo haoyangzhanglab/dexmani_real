@@ -1,98 +1,49 @@
-"""全局按键事件与持续按键快照。"""
-
-import logging
 import sys
 import termios
 import threading
-import time
 from typing import Any
 
+from dexmani_real.robots import commands
 from dexmani_real.robots.authority import MotionAuthority
-from dexmani_real.robots.commands import (
-    FeedbackUnavailable,
-    HandOvercurrent,
-    HomeTimeout,
-    OperationCancelled,
-    RobotError,
-)
-from dexmani_real.robots.homing import HomePathRejected, home_robot
-from dexmani_real.utils.log import raise_cleanup_errors
-
-logger = logging.getLogger(__name__)
-
-LISTENER_START_TIMEOUT_S = 2.0
-LISTENER_STOP_TIMEOUT_S = 0.25
-
-
-def suppress_terminal_echo():
-    if not sys.stdin.isatty():
-        return None
-    saved = termios.tcgetattr(sys.stdin.fileno())
-    changed = saved.copy()
-    changed[3] &= ~(termios.ECHO | termios.ECHONL)
-    termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, changed)
-    return saved
-
-
-def restore_terminal_echo(saved):
-    if saved is not None:
-        # 丢弃全局监听期间留在终端行缓冲中的输入。
-        termios.tcsetattr(sys.stdin.fileno(), termios.TCSAFLUSH, saved)
+from dexmani_real.robots.homing import home_robot
+from dexmani_real.robots.xarm7_xhand import XArm7XHand
+from dexmani_real.ui.cli import close_runtime
+from dexmani_real.utils import logger, raise_cleanup_errors, require
 
 
 class Keyboard:
     def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings):
         self.events: list[str] = []
-        self._operation_ns = 0
-        self.polled_operation_ns = 0
         self.accepting_starts = False
         self.held_keys: set[str] = set()
         self.condition = threading.Condition(threading.Lock())
         self.listener: Any = None
-        self.active = False
-        self._emergency_event_sent = False
         self.motion = motion
         self.bindings = bindings
         # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
         self.operation_keys = operation_keys
-        self.saved_termios = None
+        self.active = False
 
-    def latch_emergency_stop(self):
+    def _key(self, key, pressed):
+        raw = getattr(key, "char", None) or getattr(key, "name", "")
+        name = (raw or "").lower()
         with self.condition:
-            if not self.active or self._emergency_event_sent:
-                return
-            self._emergency_event_sent = True
-            try:
-                self.motion.request_emergency_stop()
-            finally:
-                self.events.append("esc")
-                self.condition.notify()
-
-    def handle_key(self, name: str, pressed: bool):
-        if name == "esc" and pressed:
-            self.latch_emergency_stop()
-            return
-        with self.condition:
-            if not self.active or pressed == (name in self.held_keys):
+            if not self.active or not name or pressed == (name in self.held_keys):
                 return
             if not pressed:
                 self.held_keys.remove(name)
                 return
             self.held_keys.add(name)
-            if name in self.operation_keys:
-                if not self.accepting_starts:
-                    return
-                # 与待命循环选取的第一个操作键对应，排队时间不能算作按键前的停稳时间。
-                if not self._operation_ns:
-                    self._operation_ns = time.monotonic_ns()
-            callback = self.bindings.get(name)
-            if callback is not None:
+            if name == "esc":
+                self.motion.request_emergency_stop()
+            elif name in self.operation_keys and not self.accepting_starts:
+                return
+            if callback := self.bindings.get(name):
                 callback()
             self.events.append(name)
             self.condition.notify()
 
     def allow_start(self):
-        """主线程仅在上个操作及资源收尾结束后调用。"""
         with self.condition:
             self.accepting_starts = True
 
@@ -102,74 +53,50 @@ class Keyboard:
                 return None
             self.accepting_starts = False
             self.events = [event for event in self.events if event not in self.operation_keys]
-            self._operation_ns = 0
             with self.motion.lock:
-                if not self.motion.accepts_operations:
-                    return None
-                return self.motion.cancel_epoch
-
-    def callbacks(self, keyboard):
-        special = {
-            getattr(keyboard.Key, name): name
-            for name in ("esc", "up", "down", "left", "right", "space", "enter", "backspace")
-        }
-
-        def on_key(key, pressed):
-            try:
-                if isinstance(key, keyboard.KeyCode):
-                    name = key.char.lower() if key.char is not None else None
-                else:
-                    name = special.get(key)
-                if name is not None:
-                    self.handle_key(name, pressed)
-            except Exception:
-                self.latch_emergency_stop()
-                logger.exception("keyboard callback failed")
-
-        return lambda key: on_key(key, True), lambda key: on_key(key, False)
+                return self.motion.cancel_epoch if self.motion.accepts_operations else None
 
     def start(self):
-        if self.listener is not None:
-            raise RuntimeError("keyboard instances are single-use")
         from pynput import keyboard
 
-        is_xorg = keyboard.Listener.__module__ == "pynput.keyboard._xorg"
-        listener_type = _xorg_listener_type(keyboard, self) if is_xorg else keyboard.Listener
-        self.saved_termios = suppress_terminal_echo()
+        class Listener(keyboard.Listener):
+            # Xorg 需要收到首个 RECORD 应答。关闭也必须走独立控制连接。
+            def _handler(self, events):
+                super()._handler(events)
+                ready.set()
+
+            def _stop_platform(self):
+                if self._ready and self.is_alive():
+                    self._display_stop.record_disable_context(self._context)
+                    self._display_stop.flush()
+
+            def _run(self):
+                try:
+                    super()._run()
+                finally:
+                    if owner.active:
+                        owner.motion.request_emergency_stop()
+                    ready.set()
+
+        require(keyboard.Listener.__module__ == "pynput.keyboard._xorg", "需要 Linux Xorg 全局按键监听", RuntimeError)
+        owner, ready = self, threading.Event()
         self.active = True
-        # 监听器启动到一半时也由会话的 close_runtime 统一停止并恢复终端。
-        on_press, on_release = self.callbacks(keyboard)
-        self.listener = listener_type(on_press=on_press, on_release=on_release)
+        self.listener = Listener(on_press=lambda k: self._key(k, True), on_release=lambda k: self._key(k, False))
         self.listener.start()
-        with self.listener._condition:
-            ready = self.listener._condition.wait_for(
-                lambda: self.listener._record_ready if is_xorg else self.listener._ready, LISTENER_START_TIMEOUT_S
-            )
-        if not self.listener.is_alive():
-            self.listener.join(timeout=0)
-            raise RuntimeError("keyboard listener exited during startup")
-        if not ready:
-            raise RuntimeError("keyboard listener startup timed out")
+        require(ready.wait(2), "keyboard startup timeout", RuntimeError)
+        self.check_health()
 
     def stop(self):
         with self.condition:
             self.active = False
-            self.events.clear()
             self.held_keys.clear()
-            self.condition.notify_all()
-        errors: list[tuple[str, BaseException]] = []
-        if self.listener is not None:
-            with self.motion.cleanup_stage(errors, "listener stop"):
-                self.listener.stop()
-            with self.motion.cleanup_stage(errors, "listener join"):
-                if self.listener.ident is not None:
-                    self.listener.join(timeout=LISTENER_STOP_TIMEOUT_S)
-        with self.motion.cleanup_stage(errors, "terminal restore"):
-            restore_terminal_echo(self.saved_termios)
-            self.saved_termios = None
-        if self.listener is not None and self.listener.is_alive():
-            errors.append(("listener join", TimeoutError("keyboard listener remains active after join")))
-        raise_cleanup_errors("keyboard", errors)
+        listener = self.listener
+        if listener and listener.ident is not None:
+            listener.stop()
+            listener.join(timeout=0.25)
+            require(not listener.is_alive(), "keyboard listener shutdown timeout", TimeoutError)
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
     def poll(self, *, timeout: float) -> list[str]:
         if self.active:
@@ -178,102 +105,79 @@ class Keyboard:
             if timeout > 0:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
             events, self.events = self.events, []
-            self.polled_operation_ns, self._operation_ns = self._operation_ns, 0
             return events
 
-    def check_health(self) -> None:
-        if self.active and self.listener is not None and self.listener.is_alive():
-            return
-        if self.active:
-            self.latch_emergency_stop()
-            with self.condition:
-                self.held_keys.clear()
-        raise RobotError("keyboard listener unavailable")
+    def check_health(self):
+        if not self.active or not self.listener.is_alive():
+            self.motion.request_emergency_stop()
+            raise commands.RobotError("keyboard listener unavailable")
 
     def snapshot(self) -> frozenset[str]:
         with self.condition:
             return frozenset(self.held_keys)
 
 
-def _xorg_listener_type(keyboard, owner: Keyboard):
-    class XorgListener(keyboard.Listener):
-        _record_ready = False
+class KeyboardSession:
+    runtime: Any
+    operation_keys: frozenset[str]
+    stop_key = False
 
-        def _mark_ready(self):
-            # 关闭请求可能早于监听线程设置运行标志。
-            with self._condition:
-                if not owner.active:
-                    raise self.StopException()
-                super()._mark_ready()
+    def run(self, termination_requested=None) -> int:
+        motion = self.motion = MotionAuthority(termination_requested=termination_requested)
+        self.epoch = motion.cancel_epoch
+        bindings = {"q": motion.request_quit}
+        if self.stop_key:
+            bindings["s"] = motion.request_stop
+        self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
+        self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, motion=motion, check_services=self.check_services)
+        try:
+            self.keys.start()
+            self.execute()
+            self.robot.check_health()
+        except commands.OperationCancelled:
+            self.robot.check_health()
+            if motion.operation_current(self.epoch):
+                raise
+        except KeyboardInterrupt:
+            motion.request_emergency_stop()
+            raise
+        finally:
+            raise_cleanup_errors("keyboard session", close_runtime(motion, self.robot, keyboard=self.keys))
+        return int(motion.estop_request)
 
-        def _handler(self, events):
-            super()._handler(events)
-            if not self._record_ready:
-                # _ready 表示控制连接可用，首个 RECORD 应答才表示开始接收事件。
-                with self._condition:
-                    if owner.active and self.running:
-                        self._record_ready = True
-                        self._condition.notify()
+    def check_services(self):
+        self.motion.poll_termination()
+        self.keys.check_health()
 
-        @property
-        def running(self):
-            with self._condition:
-                return super().running
-
-        def stop(self):
-            # 先发完停止请求，再让监听线程看到 running=False 并关闭连接。
-            with self._condition:
-                super().stop()
-
-        def _stop_platform(self):
-            if self._ready and self.is_alive():
-                # RECORD 数据连接被 EnableContext 占用，复用独立的控制连接。
-                self._display_stop.record_disable_context(self._context)
-                self._display_stop.flush()
-
-    return XorgListener
+    def execute(self):
+        raise NotImplementedError
 
 
-def operator_home(robot, epoch, *, poll_operator=None, audio=None) -> None:
-    """待命和点动共用回位授权。仅在确认停机且设备健康时允许继续。"""
+def standby_operation(robot, epoch, *, poll_operator=None, audio=None, tactile=False) -> None:
+    """待命时的回位与校准。过流故障交给会话退出处理。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
             return
         robot.motion.stop_signal.set()
     if robot.operation_cancelled(epoch, poll_operator):
         return
-    logger.info("正在回初始位…")
-    if audio is not None:
-        audio.play("home")
     try:
+        if tactile:
+            if robot.hand_config.enabled:
+                logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
+                robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
+            return
+        if audio:
+            audio.play("即将回到初始姿态.wav")
         home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)
-    except (HomePathRejected, FeedbackUnavailable, HomeTimeout) as exc:
+        if audio:
+            audio.play("已经回到初始姿态.wav")
+    except (commands.HomePathRejected, commands.FeedbackUnavailable, commands.HomeTimeout) as exc:
         robot.check_health()
-        logger.warning("本次 HOME 未完成：%s", exc)
-    except OperationCancelled as exc:
+        robot.motion.hand_safety.require_ready()
+        logger.warning("操作未完成：%s", exc)
+    except commands.OperationCancelled:
         if not robot.operation_cancelled(epoch):
             raise
-        logger.info("HOME 已取消：%s", exc)
-    else:
-        logger.info("已回初始位。")
-        if audio is not None:
-            audio.play("home_done")
-    if poll_operator is not None:
-        robot.check_health()
+    if poll_operator:
         poll_operator()
-
-
-def calibrate_tactile(robot, epoch, poll_operator) -> None:
-    if not robot.hand_config.enabled:
-        logger.info("T ignored: hand is disabled")
-        return
-    logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
-    try:
-        robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
-    except HandOvercurrent:
-        robot.check_health()
-        logger.warning("触觉校准因过流中止。")
-    except OperationCancelled as exc:
-        if not robot.operation_cancelled(epoch):
-            raise
-        logger.info("触觉校准已取消：%s", exc)

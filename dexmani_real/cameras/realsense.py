@@ -1,26 +1,14 @@
-"""RealSense 原生 RGB-D 采集。每个图像通道保留首次接收时间。"""
-
-from __future__ import annotations
-
-import logging
 import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
 
 from dexmani_real.geometry.camera import CameraIntrinsics, CameraSnapshot, DepthCalibration
-from dexmani_real.utils.log import configure_logging
+from dexmani_real.utils import configure_logging, logger, reject_if, require
 
-if TYPE_CHECKING:
-    import pyrealsense2 as rs
-
-    from dexmani_real.configs.real import CameraConfig
-
-logger = logging.getLogger(__name__)
 CHANNEL_NAMES = ("RGB", "depth")
 # 来源停止产帧的设备超时；消费者另用 CameraConfig.max_frame_age_s。
 SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
@@ -28,51 +16,45 @@ SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
 
 def _intrinsics(stream, expected_shape) -> CameraIntrinsics:
     intr = stream.as_video_stream_profile().get_intrinsics()
-    if (intr.height, intr.width) != expected_shape:
-        raise ValueError(f"RealSense {stream.stream_type()} profile differs from configured shape {expected_shape}")
+    reject_if((intr.height, intr.width) != expected_shape, "mismatched RealSense resolution")
     return CameraIntrinsics(
         intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy, str(intr.model), tuple(intr.coeffs)
     )
 
 
 class RealSenseCamera:
-    def __init__(self, config: CameraConfig, *, depth_enabled: bool = True, prioritize_fps: bool = True):
-        self.config = config
-        self.depth_enabled = depth_enabled
-        self.prioritize_fps = prioritize_fps
+    def __init__(self, config, *, depth_enabled: bool = True, prioritize_fps: bool = True):
+        self.config, self.depth_enabled, self.prioritize_fps = config, depth_enabled, prioritize_fps
         self.depth_calibration: DepthCalibration | None = None
         self.active_serial: str
-        self.pipeline: rs.pipeline | None = None
+        self.pipeline = None
         self.condition = threading.Condition()
         self.pending: deque = deque(maxlen=3)
-
-    def _reset_frames(self, started_ns: int) -> None:
-        self.pending.clear()
-        self.queue_drops = 0
-        self.drops = [0, 0]
-        self.callback_error: Exception | None = None
-        self.last_identity: tuple[int, ...] = ()
-        self.received_ns = [started_ns] * (2 if self.depth_enabled else 1)
 
     @contextmanager
     def stream(self):
         """启动、预热和消费期间由同一作用域持有 SDK 上下文，退出时停止回调。"""
         import pyrealsense2 as rs
 
-        if self.pipeline is not None:
-            raise RuntimeError("RealSense is already connected")
+        reject_if(self.pipeline is not None, "RealSense is already connected", RuntimeError)
         context = rs.context()
-        config = self._stream_config(context)
+        config = self._stream_config(rs, context)
         # 发现 context 与 pipeline 一起存活，避免 L515 RGB-only 的帧号被重置。
-        self._reset_frames(time.monotonic_ns())
-        self.pipeline = rs.pipeline(context)
+        self.callback_error: Exception | None = None
+        self.last_identity: tuple[int, ...] = ()
+        self.received_ns = [time.monotonic_ns()] * (2 if self.depth_enabled else 1)
+        pipeline = self.pipeline = rs.pipeline(context)
         completed = False
         try:
-            profile = self.pipeline.start(config, self.receive_frame)
+            profile = pipeline.start(config, self.receive_frame)
             device = profile.get_device()
             if self.depth_enabled:
-                self._configure_depth(profile, device)
-            self._configure_color(profile, device)
+                self._configure_depth(rs, profile, device)
+            if self.prioritize_fps:
+                color, option = device.first_color_sensor(), rs.option.auto_exposure_priority
+                if color.supports(option):
+                    color.set_option(option, 0.0)
+            self.color_intrinsics = _intrinsics(profile.get_stream(rs.stream.color), self.config.image_shape)
             for _ in range(self.config.warmup_frames):
                 self.wait_for_frame()
             yield self
@@ -80,7 +62,7 @@ class RealSenseCamera:
         finally:
             # stop 等待在途回调退出，不能持有回调也要取得的 condition。
             try:
-                self.pipeline.stop()
+                pipeline.stop()
             except Exception:
                 if completed:
                     raise
@@ -89,21 +71,14 @@ class RealSenseCamera:
                 self.pipeline = None
                 self.pending.clear()
 
-    def _stream_config(self, context):
-        import pyrealsense2 as rs
-
-        devices = list(context.query_devices())
-        if self.config.serial is None:
-            if len(devices) != 1:
-                raise RuntimeError("Expected one RealSense camera; configure a serial otherwise")
-            self.active_serial = devices[0].get_info(rs.camera_info.serial_number)
-            if not isinstance(self.active_serial, str) or not self.active_serial.strip():
-                raise ValueError("active camera serial must be nonempty")
-        else:
-            self.active_serial = self.config.serial
-            if not any(d.get_info(rs.camera_info.serial_number) == self.active_serial for d in devices):
-                raise RuntimeError(f"No RealSense camera with serial={self.active_serial}")
-
+    def _stream_config(self, rs, context):
+        serials = [d.get_info(rs.camera_info.serial_number) for d in context.query_devices()]
+        serial = self.config.serial
+        if serial is None:
+            require(len(serials) == 1, "configure a RealSense serial", RuntimeError)
+            serial = serials[0]
+        require(isinstance(serial, str) and serial.strip() and serial in serials, f"missing RealSense {serial}")
+        self.active_serial = serial
         config = rs.config()
         config.enable_device(self.active_serial)
         streams = [(rs.stream.color, rs.format.bgr8)]
@@ -113,23 +88,10 @@ class RealSenseCamera:
             config.enable_stream(stream, self.config.width, self.config.height, pixel_format, self.config.fps)
         return config
 
-    def _configure_color(self, profile, device):
-        import pyrealsense2 as rs
-
-        if self.prioritize_fps:
-            color_sensor = device.first_color_sensor()
-            option = rs.option.auto_exposure_priority
-            if color_sensor.supports(option):
-                color_sensor.set_option(option, 0.0)
-
-        self.color_intrinsics = _intrinsics(profile.get_stream(rs.stream.color), self.config.image_shape)
-
     def snapshot(self, base_from_color: np.ndarray | None = None) -> CameraSnapshot:
         return CameraSnapshot(self.active_serial, self.color_intrinsics, self.depth_calibration, base_from_color)
 
-    def _configure_depth(self, profile, device):
-        import pyrealsense2 as rs
-
+    def _configure_depth(self, rs, profile, device):
         depth_sensor = device.first_depth_sensor()
         if device.get_info(rs.camera_info.product_line) == "L500":
             preset, confidence = self.config.l515_visual_preset, self.config.l515_confidence_threshold
@@ -153,31 +115,24 @@ class RealSenseCamera:
     def receive_frame(self, queued):
         """SDK 回调入口；按到达顺序保留最近三组，满时自动淘汰最旧的未读帧。"""
         try:
-            received = time.monotonic_ns()
-            frames = queued.as_frameset()
+            received, frames = time.monotonic_ns(), queued.as_frameset()
             channels = [frames.get_color_frame()]
             if self.depth_enabled:
                 channels.append(frames.get_depth_frame())
             for i, frame in enumerate(channels):
-                if not frame:
-                    raise RuntimeError(f"RealSense frameset is missing {CHANNEL_NAMES[i]}")
+                require(frame, f"missing RealSense {CHANNEL_NAMES[i]}", RuntimeError)
             identity = tuple(frame.get_frame_number() for frame in channels)
             with self.condition:
                 if self.callback_error is not None or identity == self.last_identity:
                     return
                 for i, number in enumerate(identity):
                     previous = self.last_identity[i] if self.last_identity else -1
-                    if number < 0 or number < previous:
-                        raise RuntimeError(f"RealSense {CHANNEL_NAMES[i]} frame identity is invalid or moved backward")
+                    reject_if(number < 0 or number < previous, "RealSense frame counter decreased", RuntimeError)
                     if number != previous:
-                        if previous >= 0:
-                            self.drops[i] += number - previous - 1
                         self.received_ns[i] = received
                 frames.keep()
                 self.last_identity = identity
-                if len(self.pending) == self.pending.maxlen:
-                    self.queue_drops += 1
-                self.pending.append((frames, identity, tuple(self.received_ns), tuple(self.drops), self.queue_drops))
+                self.pending.append((frames, identity, tuple(self.received_ns)))
                 self.condition.notify()
         except Exception as error:  # noqa: BLE001 — SDK 回调须唤醒读端，由 read() 传播首个异常。
             with self.condition:
@@ -197,26 +152,17 @@ class RealSenseCamera:
                 raise TimeoutError(f"RealSense stopped producing new {name}")
             if not self.pending:
                 return None
-            frames, identity, stamps, drops, queue_drops = self.pending.popleft()
+            frames, identity, stamps = self.pending.popleft()
 
         bgr = np.asarray(frames.get_color_frame().get_data())
         shape = self.config.image_shape
-        if bgr.dtype != np.uint8 or bgr.shape != (*shape, 3):
-            raise ValueError("camera color must be uint8 [H,W,3] matching color intrinsics")
+        reject_if(bgr.dtype != np.uint8 or bgr.shape != (*shape, 3), "expected uint8 color [H,W,3]")
         # 帧组与共享缓冲共用字段。重复图像沿用首次接收时间，组合时钟取较早一路。
-        sample: dict = {
-            "rgb": cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB),
-            "timestamp_ns": min(stamps),
-            "color_frame_number": identity[0],
-            "rgb_timestamp_ns": stamps[0],
-            "color_drops": drops[0],
-            "depth_drops": drops[1],
-            "queue_drops": queue_drops,
-        }
+        sample: dict = {"rgb": cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), "timestamp_ns": min(stamps)}
+        sample.update(color_frame_number=identity[0], rgb_timestamp_ns=stamps[0])
         if self.depth_enabled:
             depth = np.asarray(frames.get_depth_frame().get_data())
-            if depth.dtype != np.uint16 or depth.shape != shape:
-                raise ValueError("native camera depth must be uint16 [H,W] matching depth intrinsics")
+            reject_if(depth.dtype != np.uint16 or depth.shape != shape, "expected uint16 depth [H,W]")
             # SDK 会复用深度缓冲；彩色图已由 cvtColor 生成独立副本。
             sample.update(depth=depth.copy(), depth_frame_number=identity[1], depth_timestamp_ns=stamps[1])
         return sample
@@ -227,7 +173,7 @@ class RealSenseCamera:
         return frame
 
 
-def run_camera(shared, config: CameraConfig, metadata):
+def run_camera(shared, config, metadata):
     configure_logging()
     # 独立相机进程只做通道交换，无需唤醒 OpenCV 线程池。
     cv2.setNumThreads(1)

@@ -1,23 +1,22 @@
-"""加载、预热和整段推理共用一个模型线程。控制线程负责接收和取舍预测。"""
-
-from __future__ import annotations
-
 import time
-from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING
 
 from dexmani_real.robots.commands import OperationCancelled
-from dexmani_real.utils.timing import SERVICE_POLL_S
+from dexmani_real.utils import SERVICE_POLL_S, require
 
-if TYPE_CHECKING:
-    import numpy as np
-    from dexmani_policy.deployment import PolicyRuntime
+POLICY_STARTUP_TIMEOUT_S, MODEL_SHUTDOWN_TIMEOUT_S = 120.0, 5.0
 
-    from dexmani_real.policies.action_chunking import PredictionRequest
 
-POLICY_STARTUP_TIMEOUT_S = 120.0
-MODEL_SHUTDOWN_TIMEOUT_S = 5.0
+def load_checkpoint(path, runtime):
+    from dexmani_policy.deployment import load_policy
+
+    return load_policy(
+        path,
+        device=runtime.run.device,
+        seed=runtime.run.seed,
+        inference_steps=runtime.run.inference_steps,
+        action_steps=runtime.execution.action_steps,
+    )
 
 
 def wait_for_task(task, service, deadline_ns):
@@ -37,21 +36,20 @@ def wait_for_task(task, service, deadline_ns):
 class PolicyInference:
     def __init__(self):
         self.warmed_up = False
-        self.model: PolicyRuntime | None = None
+        self.model = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._task: Future | None = None
         self.prediction_started_ns: int | None = None
         self.prediction_finished_ns: int | None = None
-        self.request: PredictionRequest | None = None  # 仅预测任务携带调度请求。
+        self.request = None
         self.close_future: Future | None = None
 
     @property
     def idle(self) -> bool:
         return self._task is None
 
-    def _submit(self, work, request: PredictionRequest | None = None) -> None:
-        if not self.idle:
-            raise RuntimeError("previous policy task has not been collected")
+    def _submit(self, work, request=None) -> None:
+        require(self.idle, "previous policy task has not been collected", RuntimeError)
 
         def run():
             try:
@@ -70,34 +68,26 @@ class PolicyInference:
         self.request = request
 
     def _prepare(self, work, service, stage) -> None:
-        """加载和预热必须等到完成。取消时保留任务供段间或关闭时回收。"""
         self._submit(work)
         self.collect(service, stage=stage, timeout_s=POLICY_STARTUP_TIMEOUT_S)
-        if not self.idle:
-            raise OperationCancelled(f"{stage} cancelled")
+        require(self.idle, f"{stage} cancelled", OperationCancelled)
 
     def collect(self, service=None, *, stage="policy preparation", timeout_s=MODEL_SHUTDOWN_TIMEOUT_S):
-        """默认不阻塞。准备和段间等待时持续服务设备，取消后留给关闭流程收回。"""
         task = self._task
         if task is None or (service is None and not task.done()):
             return None
-        if service is not None:
-            deadline_ns = time.monotonic_ns() + round(timeout_s * 1e9)
-            status = wait_for_task(task, service, deadline_ns)
+        if service:
+            status = wait_for_task(task, service, time.monotonic_ns() + round(timeout_s * 1e9))
             if status == "interrupted":
                 return None
             if status == "timeout":
-                if self.request is not None:
-                    stage = "episode prediction"
-                raise TimeoutError(f"{stage} timed out after {timeout_s:g}s")
+                raise TimeoutError("prediction timed out" if self.request else f"{stage} timed out")
         self._task = self.request = self.prediction_started_ns = self.prediction_finished_ns = None
         return task.result()
 
-    def load(self, policy, *, service, **kwargs) -> PolicyRuntime:
+    def load(self, policy, runtime, *, service):
         def load_model():
-            from dexmani_policy.deployment import load_policy
-
-            self.model = load_policy(policy, **kwargs)
+            self.model = load_checkpoint(policy, runtime)
 
         self._prepare(load_model, service, "policy model load")
         assert self.model is not None
@@ -110,47 +100,29 @@ class PolicyInference:
             if not self.warmed_up:
                 execution = inputs.runtime.execution
                 history = inputs.stack_history((row,))
-                # reduce-overhead 首次编译，第二次才捕获 CUDA 图。普通和 RTC 两条路径都在准入前完成。
-                for _ in range(2 if model.info.compile_mode == "reduce-overhead" else 1):
-                    model.warmup(
-                        history,
-                        rtc_delay=execution.prefetch_steps if execution.mode == "rtc" else 0,
-                        rtc_guidance_cap=execution.rtc_guidance_cap,
-                    )
+                delay = execution.prefetch_steps if execution.mode == "rtc" else 0
+                model.warmup(history, rtc_delay=delay, rtc_guidance_cap=execution.rtc_guidance_cap)
                 self.warmed_up = True
             model.reset_episode()
 
         self._prepare(prepare, service, "policy preparation")
 
-    def predict(self, inputs, rows: tuple, request: PredictionRequest) -> None:
-        def predict_window() -> np.ndarray:
+    def predict(self, inputs, rows: tuple, request) -> None:
+        def predict_window():
             observation = inputs.stack_history(rows)
             model = self.model
             assert model is not None
+            cap = inputs.runtime.execution.rtc_guidance_cap if request.prefix is not None else 0.0
             actions = model.predict(
-                observation,
-                rtc_prefix=request.prefix,
-                delay_steps=request.delay_steps,
-                rtc_guidance_cap=inputs.runtime.execution.rtc_guidance_cap if request.prefix is not None else 0.0,
+                observation, rtc_prefix=request.prefix, delay_steps=request.delay_steps, rtc_guidance_cap=cap
             )
             # 模型可在下一次推理时复用输出。预取期间旧窗口仍用于控制与 RTC 前缀。
             return actions.copy()
 
         self._submit(predict_window, request)
 
-    def _release_model(self):
-        # PolicyRuntime 没有独立的关闭协议。在同一线程等在途任务完成后释放最后的引用。
-        self.model = None
-
-    def close(self, *, on_interrupt: Callable[[KeyboardInterrupt], None]) -> None:
-        self.close_future = self.executor.submit(self._release_model)
+    def close(self):
+        # 同一线程在最后一次推理结束后释放模型，设备关闭流程不等待无限期任务。
+        self.close_future = self.executor.submit(setattr, self, "model", None)
         self.executor.shutdown(wait=False)
-        deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S
-        while not self.close_future.done() and (remaining := deadline - time.monotonic()) > 0:
-            try:
-                wait((self.close_future,), timeout=remaining)
-            except KeyboardInterrupt as exc:
-                on_interrupt(exc)
-        if not self.close_future.done():
-            raise TimeoutError(f"model close still pending after {MODEL_SHUTDOWN_TIMEOUT_S:g}s")
-        self.close_future.result()
+        self.close_future.result(timeout=MODEL_SHUTDOWN_TIMEOUT_S)

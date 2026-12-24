@@ -1,35 +1,28 @@
-"""父进程的操作授权及设备进程共享的停止信号。"""
-
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 from dexmani_real.robots import commands
+from dexmani_real.utils import reject_if
 from dexmani_real.utils.shared_memory import SPAWN
 
 
 class HandSafety:
     def __init__(self):
         self.warn_only = SPAWN.RawValue("b", False)
-        self.overcurrent_ns = SPAWN.RawValue("q", 0)  # 仅手部进程写入。
-        self.hold_failed_ns = SPAWN.RawValue("q", 0)  # 父进程核实保持回执。
-
-    @property
-    def recovery_after_ns(self) -> int:
-        return max(self.overcurrent_ns.value, self.hold_failed_ns.value)
+        self.overcurrent = SPAWN.RawValue("b", False)  # 仅手部进程写入。
+        self.hold_failed = SPAWN.RawValue("b", False)  # 父进程核实保持回执。
 
     @property
     def fault(self) -> str | None:
-        if self.overcurrent_ns.value:
+        if self.overcurrent.value:
             return "hand_overcurrent"
-        return "hand_hold_failed" if self.hold_failed_ns.value else None
+        return "hand_hold_failed" if self.hold_failed.value else None
 
     def require_ready(self) -> None:
         reason = self.fault
-        if reason == "hand_overcurrent":
-            raise commands.HandOvercurrent(reason)
-        if reason:
-            raise commands.FeedbackUnavailable("XHand 保持失败，待命时需重新按 B")
+        reject_if(reason == "hand_overcurrent", reason, commands.HandOvercurrent)
+        reject_if(reason, "XHand 保持失败，检查设备并重启会话", commands.FeedbackUnavailable)
 
 
 class MotionAuthority:
@@ -39,8 +32,7 @@ class MotionAuthority:
         # 取消计数和流程锁仅供父进程线程使用。
         self.lock = threading.RLock()
         self.cancel_epoch = 1
-        self.stop_signal = SPAWN.Event()
-        self.emergency_signal = SPAWN.Event()
+        self.stop_signal, self.emergency_signal = SPAWN.Event(), SPAWN.Event()
         self.hand_safety = HandSafety()
 
     @property
@@ -49,7 +41,6 @@ class MotionAuthority:
 
     @property
     def accepts_operations(self) -> bool:
-        """退出或急停后禁止接纳新操作；普通停止期间仍可准备新操作。"""
         return not self.estop_request and not self.quit_requested
 
     def operation_current(self, epoch: int | None) -> bool:
@@ -57,7 +48,6 @@ class MotionAuthority:
         return self.cancel_epoch == epoch and self.accepts_operations
 
     def streaming_allowed(self, epoch: int) -> bool:
-        """与准备和回位不同，流式控制还要求停止信号已解除。"""
         return self.operation_current(epoch) and not self.stop_signal.is_set()
 
     def poll_termination(self) -> bool:

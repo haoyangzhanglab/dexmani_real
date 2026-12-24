@@ -1,9 +1,8 @@
-"""读写与 Raw 对齐的 HOI 位姿、模板和跟踪来源。"""
-
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import h5py
 import numpy as np
 
 from dexmani_real.datasets.raw.rgbd import camera_metadata
@@ -11,15 +10,12 @@ from dexmani_real.datasets.raw.schema import CAMERA_TIMING_DTYPE, RawDataError
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.object_tracking.task import validate_task_template
-from dexmani_real.utils import require
+from dexmani_real.utils import positive_number, reject_if, require
 from dexmani_real.utils.io import atomic_file
-from dexmani_real.utils.timing import positive_number
 
 
 @dataclass(frozen=True)
 class HOIAnnotations:
-    """按 Raw 行读取位姿。所有物体均有效的行才能生成场景点云。"""
-
     template: dict[str, np.ndarray]
     poses: np.ndarray
     complete: np.ndarray
@@ -28,8 +24,7 @@ class HOIAnnotations:
 
 
 def _tracking_summary(config: dict) -> dict:
-    if not isinstance(config, dict):
-        raise TypeError("HOI tracking_config must be a JSON object")
+    require(isinstance(config, dict), "HOI tracking_config must be a JSON object", TypeError)
     settings = config.copy()
     hold = settings.pop("short_hold", None)
     if not isinstance(hold, dict) or "max_age_s" not in hold or not isinstance(hold.get("held_rows"), dict):
@@ -40,45 +35,34 @@ def _tracking_summary(config: dict) -> dict:
         if not isinstance(repaired, dict) or not all(isinstance(seqs, list) for seqs in repaired.values()):
             raise ValueError("invalid HOI offline_backtrack")
         settings["repair_window_s"] = positive_number("HOI repair_window_s", settings.get("repair_window_s"))
-    return {
-        "tracking_config": settings,
-        "hold_max_age_s": positive_number("HOI short_hold.max_age_s", hold["max_age_s"]),
-        "repair_gaps": repair_gaps,
-    }
+    age = positive_number("HOI short_hold.max_age_s", hold["max_age_s"])
+    return {"tracking_config": settings, "hold_max_age_s": age, "repair_gaps": repair_gaps}
 
 
 def _source_rows(config, timing, starts, poses, complete, max_age_s):
     """保持记录存的是相机序号。只允许同段、未过期的直接观测作为锚点。"""
     sequence = timing["sequence"]
-    rows = np.arange(len(sequence))
-    held = config["short_hold"]["held_rows"]
+    rows, held = np.arange(len(sequence)), config["short_hold"]["held_rows"]
     if not held:
         return rows
     repaired = {seq for seqs in config.get("offline_backtrack", {}).values() for seq in seqs}
     ttl = int(max_age_s * 1e9)
     for key, seq in held.items():
         row = int(key)
-        if str(row) != key or not 0 <= row < len(sequence) or type(seq) is not int:
-            raise ValueError(f"invalid HOI hold mapping {key!r} -> {seq!r}")
+        reject_if(str(row) != key or not 0 <= row < len(sequence) or type(seq) is not int, "invalid HOI hold mapping")
         anchor = seq - int(sequence[0])  # Raw 读取时已验证相机序号连续。
         start = starts[np.searchsorted(starts, row, side="right") - 1]
-        if not (
-            start <= anchor < row
-            and str(anchor) not in held
-            and seq not in repaired
-            and complete[anchor]
-            and complete[row]
-            and 0 <= int(timing["available_ns"][row]) - int(timing["timestamp_ns"][anchor]) < ttl
-            and np.array_equal(poses[row], poses[anchor])
-        ):
-            raise ValueError(f"invalid HOI hold at row {row}, source camera sequence {seq}")
+        message = f"invalid HOI hold at row {row}, source camera sequence {seq}"
+        require(start <= anchor < row and str(anchor) not in held and seq not in repaired, message)
+        age = int(timing["available_ns"][row]) - int(timing["timestamp_ns"][anchor])
+        require(0 <= age < ttl and complete[anchor] and complete[row], message)
+        require(np.array_equal(poses[row], poses[anchor]), message)
         rows[row] = anchor
     return rows
 
 
 def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, np.ndarray]:
-    if poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32:
-        raise ValueError("invalid HOI object_pose_camera shape/dtype")
+    reject_if(poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32, "invalid HOI pose layout")
     require(valid.shape == (frames, objects) and valid.dtype == bool, "invalid HOI object_valid shape/dtype")
     poses, valid = np.asarray(poses), np.asarray(valid)
     used = poses[valid].astype(np.float64)
@@ -94,41 +78,23 @@ def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, n
 
 def _tracking_timing(rows: np.ndarray, segment_starts: np.ndarray) -> dict[str, np.ndarray]:
     # 只在 hoi.h5 边界转换字段名与磁盘类型。内部直接使用 Raw 原生相机行。
-    timing = np.empty(len(rows), CAMERA_TIMING_DTYPE)
-    timing["camera_ns"] = rows["timestamp_ns"]
-    timing["camera_sequence"] = rows["sequence"]
-    return {
-        "camera_timing": timing,
-        "observation_ns": rows["available_ns"].astype(np.int64, copy=False),
-        "segment_starts": segment_starts,
-    }
+    timing = np.rec.fromarrays([rows["timestamp_ns"], rows["sequence"]], dtype=CAMERA_TIMING_DTYPE)
+    stamp = rows["available_ns"].astype(np.int64, copy=False)
+    return {"camera_timing": timing, "observation_ns": stamp, "segment_starts": segment_starts}
 
 
-def write_hoi(
-    path,
-    template: dict[str, np.ndarray],
-    poses: np.ndarray,
-    camera: CameraSnapshot,
-    *,
-    timing: np.ndarray,
-    segment_starts: np.ndarray,
-    tracking_config: dict,
-    object_valid: np.ndarray,
-    overwrite=False,
-) -> None:
-    import h5py
-
-    poses, object_valid = _pose_arrays(
-        np.array(poses, dtype=np.float32, copy=True), object_valid, len(timing), len(template["object_names"])
-    )
-    _tracking_summary(tracking_config)
+def write_hoi(reader, template, result, config, *, overwrite=False):
+    path, timing = reader.path / "hoi.h5", reader.stream("camera")
+    poses, object_valid, provenance = result
+    tracking_config = config | provenance
+    _pose_arrays(poses, object_valid, len(timing), len(template["object_names"]))
     poses[~object_valid] = np.nan
-    with atomic_file(Path(path), "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
+    with atomic_file(path, "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
         data.attrs["tracking_config"] = json.dumps(tracking_config)
         data["object_pose_camera"] = poses
         data["object_valid"] = object_valid
-        data.create_group("camera").attrs.update(camera_metadata(camera))
-        for key, values in _tracking_timing(timing, segment_starts).items():
+        data.create_group("camera").attrs.update(camera_metadata(reader.calibrated_camera))
+        for key, values in _tracking_timing(timing, reader.camera_segment_starts).items():
             data[key] = values
         saved_template = data.create_group("template")
         for key, value in template.items():
@@ -139,8 +105,6 @@ def write_hoi(
 
 def load_hoi(path: Path, raw_timing: np.ndarray, segment_starts: np.ndarray, camera: CameraSnapshot) -> HOIAnnotations:
     """标定、时间表或分段发生变化后不能复用旧位姿。"""
-    import h5py
-
     with h5py.File(path, "r") as data:
         try:
             saved_camera = data["camera"].attrs
@@ -161,8 +125,7 @@ def load_hoi(path: Path, raw_timing: np.ndarray, segment_starts: np.ndarray, cam
                 data["object_pose_camera"], data["object_valid"], len(raw_timing), len(template["object_names"])
             )
             config = json.loads(data.attrs["tracking_config"])
-            tracking = _tracking_summary(config)
-            complete = valid.all(axis=1)
+            tracking, complete = _tracking_summary(config), valid.all(axis=1)
             sources = _source_rows(config, raw_timing, segment_starts, poses, complete, tracking["hold_max_age_s"])
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc

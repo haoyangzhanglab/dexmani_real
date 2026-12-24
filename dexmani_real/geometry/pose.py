@@ -1,14 +1,12 @@
-"""WXYZ 四元数、列序 rot6d 与刚体变换。"""
-
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from dexmani_real.utils import require
 
 EEF_POSE_DIM = 9  # XYZ 和旋转矩阵的前两列。
-WXYZ_TO_XYZW = np.array([1, 2, 3, 0], dtype=np.intp)
-XYZW_TO_WXYZ = np.array([3, 0, 1, 2], dtype=np.intp)
+WXYZ_TO_XYZW, XYZW_TO_WXYZ = np.array([1, 2, 3, 0], dtype=np.intp), np.array([3, 0, 1, 2], dtype=np.intp)
 ROT6D_MIN_BASIS_NORM = 1e-4
 ROT6D_MIN_ORTHOGONAL_RATIO = 1e-4
 
@@ -22,19 +20,17 @@ class DegenerateRotationError(ValueError):
 
 
 def is_proper_rotation(rotation: np.ndarray, *, atol: float):
-    """逐个判断有限的 (..., 3, 3) 矩阵是否正交且行列式为 +1。"""
     gram = rotation.swapaxes(-1, -2) @ rotation
     orthogonal = (np.abs(gram - np.eye(3)) <= atol).all(axis=(-2, -1))
     return orthogonal & (np.abs(np.linalg.det(rotation) - 1) <= atol)
 
 
-def validate_rigid_transform(value, *, label="transform"):
+def validate_rigid_transform(value, *, label):
     matrix = np.asarray(value)
     require(matrix.dtype.kind in "fiu", f"{label} must contain real numeric coefficients")
     matrix = matrix.astype(np.float64)
     require(matrix.shape == (4, 4) and np.isfinite(matrix).all(), f"{label} must be a finite (4, 4) transform")
-    if not np.allclose(matrix[3], (0, 0, 0, 1), atol=HOMOGENEOUS_ATOL, rtol=0):
-        raise ValueError(f"{label} must have homogeneous final row")
+    require(np.allclose(matrix[3], (0, 0, 0, 1), atol=HOMOGENEOUS_ATOL, rtol=0), "invalid final SE(3) row")
     require(is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL), f"{label} must have a proper SO(3) rotation")
     return matrix
 
@@ -61,8 +57,6 @@ class Pose:
 
 
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
-    from scipy.spatial.transform import Rotation
-
     return Rotation.from_matrix(rot6d_to_rotmat(r6)).as_quat()[..., XYZW_TO_WXYZ]
 
 
@@ -79,9 +73,7 @@ def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(basis, axis=-1)
     if not np.isfinite(norms).all() or (norms < ROT6D_MIN_BASIS_NORM).any():
         raise DegenerateRotationError("rot6d contains a zero or unrepresentable basis")
-
-    unit_first = basis[..., 0, :] / norms[..., :1]
-    second = basis[..., 1, :]
+    unit_first, second = basis[..., 0, :] / norms[..., :1], basis[..., 1, :]
     orthogonal_second = second - np.sum(second * unit_first, axis=-1, keepdims=True) * unit_first
     orthogonal_norm = np.linalg.norm(orthogonal_second, axis=-1, keepdims=True)
     if not np.isfinite(orthogonal_norm).all() or (orthogonal_norm / norms[..., 1:] < ROT6D_MIN_ORTHOGONAL_RATIO).any():

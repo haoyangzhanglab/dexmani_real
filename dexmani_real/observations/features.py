@@ -1,9 +1,4 @@
-"""导出和部署共用的策略特征；FK 实例归调用方独占。"""
-
-from __future__ import annotations
-
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -17,22 +12,15 @@ from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand
 from dexmani_real.observations.spec import ObservationSpec, scene_metadata
 from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
 
-if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
-
 
 class ObservationFeatures:
-    """为一组固定特征持有独立的 FK 缓冲和手部模板。"""
-
-    def __init__(self, spec: ObservationSpec, runtime: RealConfig):
-        self.runtime = runtime
-        self.spec = spec
+    def __init__(self, spec: ObservationSpec, runtime):
+        self.runtime, self.spec = runtime, spec
         self.arm_fk = XArm7Kinematics() if spec.fk_inputs else None
         if "hand_qpos" in spec.fk_inputs:
             self.hand_fk = XHandKinematics()
             tips = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in spec.fields else ()
-            self.tip_count = len(tips)
-            self.frame_ids = tips
+            self.tip_count, self.frame_ids = len(tips), tips
             if "hand_pointcloud" in spec.fields:
                 self.points, self.offsets, links, self.template_id = load_hand_template(self.hand_fk, runtime)
                 self.frame_ids += links
@@ -43,7 +31,7 @@ class ObservationFeatures:
         self.projector = DepthProjector(camera) if spec.scene or spec.depth else None
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
-    def image(self, frame):
+    def image(self, frame, *, keep_empty=False):
         spec = self.spec
         image = {}
         if spec.need_rgb:
@@ -56,12 +44,12 @@ class ObservationFeatures:
                 image["depth"] = projection.color_counts()
             if self.processor:
                 points = self.processor.process_projected(projection, rgb)
-                if not len(points):
+                if not keep_empty and not len(points):
                     return None
                 image["point_cloud"] = points
         return image
 
-    def processing_metadata(self, table_plane, *, rgb_shape=None) -> dict[str, dict]:
+    def processing_metadata(self, table_plane, *, rgb_shape) -> dict[str, dict]:
         spec, runtime = self.spec, self.runtime
         metadata: dict[str, dict] = {}
         if rgb_shape is not None or spec.depth:
@@ -81,12 +69,8 @@ class ObservationFeatures:
         if "hand_pointcloud" in spec.fields:
             metadata["hand_pointcloud"] = {"num_points": len(self.points), "template_id": self.template_id}
         if spec.hoi:
-            metadata["object_pointcloud"] = {
-                "depth_geometry": NATIVE_RGBD,
-                "num_points": HOI_NUM_POINTS,
-                "max_age_s": runtime.execution.hoi_max_age_s,
-            }
-
+            cloud = {"depth_geometry": NATIVE_RGBD, "num_points": HOI_NUM_POINTS}
+            metadata["object_pointcloud"] = dict(cloud, max_age_s=runtime.execution.hoi_max_age_s)
         alignment = spec.alignment_metadata(runtime)
         for name in spec.fields:
             metadata.setdefault(name, {}).update(alignment=alignment, schema_version=SCHEMA_VERSION)
@@ -110,18 +94,11 @@ class ObservationFeatures:
         spec = self.spec
         assert self.arm_fk is not None
         base_from_hand = poses @ self.arm_fk.eef_from_handbase
-        if "hand_pointcloud" not in spec.fields:
-            # 只需要指尖时，免去每帧五个完整的齐次矩阵及其连乘。
-            points = np.array([self.hand_fk.fingertips(q) for q in hand_qpos]).reshape(-1, self.tip_count, 3)
-            tips = points @ base_from_hand[:, :3, :3].swapaxes(-1, -2)
-            tips += base_from_hand[:, None, :3, 3]
-            return {"fingertip_xyz": tips.astype(np.float32)}
-
-        placements = np.array([self.hand_fk.forward(q, self.frame_ids) for q in hand_qpos])
-        placements = placements.reshape(-1, len(self.frame_ids), 4, 4)
+        placements = self.hand_fk.forward_batch(hand_qpos, self.frame_ids)
         links = base_from_hand[:, None] @ placements
         result = {}
         if self.tip_count:
             result["fingertip_xyz"] = links[:, : self.tip_count, :3, 3].astype(np.float32)
-        result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, links[:, self.tip_count :])
+        if "hand_pointcloud" in spec.fields:
+            result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, links[:, self.tip_count :])
         return result

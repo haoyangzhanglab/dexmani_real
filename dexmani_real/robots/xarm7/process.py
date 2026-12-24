@@ -1,332 +1,147 @@
-"""父进程提交目标和生命周期请求，SDK 调用由子进程完成。"""
-
 import time
 from collections.abc import Callable
 from multiprocessing.process import BaseProcess
 
 from dexmani_real.robots.authority import MotionAuthority
-from dexmani_real.robots.commands import OperationCancelled, RobotCommand, RobotError
+from dexmani_real.robots.commands import OperationCancelled, RobotError
 from dexmani_real.robots.xarm7 import protocol
-from dexmani_real.utils.log import raise_cleanup_errors
-from dexmani_real.utils.shared_memory import SPAWN, start_worker, try_lock
-from dexmani_real.utils.timing import sample_is_fresh
+from dexmani_real.utils import reject_if, require
+from dexmani_real.utils.shared_memory import SPAWN, close_worker, join_worker, start_worker, wait_owner
 
-STOP_REPLY_GRACE_S = 0.05
 PREPARE_TIMEOUT_NS = round((protocol.READY_TIMEOUT_S + protocol.EXECUTOR_TIMEOUT_S) * 1e9)
 EXECUTOR_TIMEOUT_NS = round(protocol.EXECUTOR_TIMEOUT_S * 1e9)
 
 
 class XArm7Process:
     def __init__(self, cfg, *, motion: MotionAuthority):
-        self.motion = motion
-        self.cfg = cfg
+        self.motion, self.cfg = motion, cfg
         self.io = protocol.ArmChannels(stop_signal=motion.stop_signal, emergency_signal=motion.emergency_signal)
         self.pipe, self.child_pipe = SPAWN.Pipe()
         self.process: BaseProcess | None = None
-        self._reported_errors: set[str] = set()
-
-    @property
-    def is_connected(self) -> bool:
-        # ready 只表示连接初始化成功；不代表已准备运动。
-        return bool(
-            self.process and self.process.is_alive() and self.io.ready.is_set() and not self.io.closing.is_set()
-        )
-
-    @property
-    def is_closed(self) -> bool:
-        return self.process is None and self.pipe.closed and self.child_pipe.closed
 
     @property
     def physical_stop_confirmed(self) -> bool:
-        return self.io.stop.is_set() and self.io.stop_observed.is_set() and not self.io.stop_failed.is_set()
-
-    @property
-    def _has_fresh_stop_observation(self) -> bool:
-        return self.physical_stop_confirmed and sample_is_fresh(
-            self.io.stop_observed_ns.value, self.cfg.feedback_max_age_s, time.monotonic_ns()
-        )
-
-    @property
-    def needs_close_stop_confirmation(self) -> bool:
-        return self.io.device_claimed.is_set() and not self._has_fresh_stop_observation
-
-    @property
-    def stop_reason(self) -> str | None:
-        if self.io.stop.is_set():
-            return self.io.stop_reason.value.decode() or None
-        return None
+        return self.io.standstill_confirmed(self.cfg)
 
     def connect(self, *, check_services: Callable[[], None]):
         from dexmani_real.robots.xarm7.controller import run_arm
 
-        if self.process is not None or self.pipe.closed:
-            raise RuntimeError("arm process is single-use")
+        reject_if(self.process is not None or self.pipe.closed, "arm process is single-use", RuntimeError)
 
-        cancel_epoch = self.motion.cancel_epoch
-        startup_deadline_ns = time.monotonic_ns() + PREPARE_TIMEOUT_NS
+        epoch, deadline = self.motion.cancel_epoch, time.monotonic_ns() + PREPARE_TIMEOUT_NS
 
-        def check_startup():
+        def check():
             self.check_error()
             check_services()
-            if self.io.stop.is_set() or self.io.closing.is_set() or not self.motion.operation_current(cancel_epoch):
+            if self.io.stop.is_set() or self.io.closing.is_set() or not self.motion.operation_current(epoch):
                 raise OperationCancelled("arm startup cancelled")
-            if time.monotonic_ns() >= startup_deadline_ns:
-                raise TimeoutError("arm initialization unresolved; owner may still be in SDK")
 
-        check_startup()
+        check()
         self.process = SPAWN.Process(
-            target=run_arm, name="xarm-owner", args=(self.cfg, self.io, self.child_pipe, startup_deadline_ns)
+            target=run_arm, name="xarm-owner", args=(self.cfg, self.io, self.child_pipe, deadline)
         )
-        try:
-            start_worker(self.process)
-            self.child_pipe.close()
-            while not self.io.ready.wait(timeout=min(0.05, max(0, startup_deadline_ns - time.monotonic_ns()) / 1e9)):
-                check_startup()
-            check_startup()
-        except BaseException as exc:
-            self._retire(exc)
-            raise
+        start_worker(self.process)
+        self.child_pipe.close()
+        wait_owner(self.io.ready.wait, deadline, check, "arm startup")
+        check()
+        reject_if(time.monotonic_ns() >= deadline, "arm startup timed out", TimeoutError)
 
-    def _retire(self, error: BaseException) -> None:
-        """不能再接纳下一次操作，晚到的设备故障由 close 报告。"""
-        if isinstance(error, KeyboardInterrupt):
-            self.motion.request_emergency_stop()
-        self.io.stop.set()
-        self.io.closing.set()
+    def check_error(self):
+        io = self.io
+        for field in (io.fault, io.stop_error, io.disconnect_error):
+            if error := field.value:
+                raise RobotError(error.decode(errors="replace"))
+        if self.process and self.process.exitcode is not None:
+            reject_if(self.process.exitcode or not io.closing.is_set(), f"arm exit {self.process.exitcode}", RobotError)
+            if io.device_claimed.is_set() and not io.sdk_stop_handled.is_set():
+                raise RobotError("owner exited without handling SDK stop")
 
-    def _owner_fault(self) -> str | None:
-        issue = self.io.fault.value.decode(errors="replace")
-        return f"xArm controller fault: {issue}" if issue else None
-
-    def _owner_exit_error(self) -> str | None:
-        exitcode = self.process.exitcode if self.process is not None else None
-        if exitcode is None:
-            return None
-        if exitcode != 0 or not self.io.closing.is_set():
-            return f"arm owner exited: {exitcode}"
-        if self.io.device_claimed.is_set() and not self.io.sdk_stop_handled.is_set():
-            return "arm owner exited without handling SDK stop"
-        return None
-
-    def _stop_error(self) -> str | None:
-        if self.io.stop_failed.is_set():
-            return self.io.stop_error.value.decode(errors="replace")
-        return None
-
-    def _raise_if_error(self, message: str | None) -> None:
-        if message is not None:
-            self._reported_errors.add(message)
-            raise RobotError(message)
-
-    def check_error(self) -> None:
-        self._raise_if_error(self._owner_fault() or self._owner_exit_error() or self._stop_error())
-
-    def _require_connected(self) -> None:
+    def _require_connected(self):
         self.check_error()
-        if not self.is_connected:
-            raise RobotError("arm owner unavailable")
+        running = self.process and self.process.is_alive()
+        require(running and self.io.ready.is_set() and not self.io.closing.is_set(), "arm unavailable", RobotError)
 
     def snapshot(self):
         self._require_connected()
         return self.io.feedback.latest_row()
 
-    def submit(self, command: RobotCommand, *, command_id: int, expires_ns: int, publish_by_ns: int) -> int:
+    def submit(self, attempt, publish_by):
         self._require_connected()
-        return self.io.publish_goal(command, command_id=command_id, expires_ns=expires_ns, publish_by_ns=publish_by_ns)
-
-    def _resume(self, cancel_epoch, *, deadline_ns):
-        """旧发布调用已返回；确认停止、清空邮箱后才恢复设备接纳。"""
-        self._require_connected()
-        self.io.stop.set()
-        self._wait_for_stop_event(
-            self.io.sdk_stop_handled,
-            "arm SDK stop",
-            deadline_ns=min(time.monotonic_ns() + EXECUTOR_TIMEOUT_NS, deadline_ns),
-        )
-        self.io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
-        with self.motion.lock:
-            self.check_error()
-            if not self.motion.operation_current(cancel_epoch) or self.io.closing.is_set():
-                raise OperationCancelled("operation cancelled before preparation")
-            if time.monotonic_ns() >= deadline_ns:
-                raise TimeoutError("arm operation deadline expired before preparation")
-            # 手部进程可在清除旧停止的同时触发新保护，前后都要核实。
-            self.motion.hand_safety.require_ready()
-            self.io.stop.clear()
-            self.motion.hand_safety.require_ready()
-
-    def _request(self, request: protocol.PrepareRequest | protocol.HomeRequest, cancel_epoch, service):
-        """普通取消确认停止并消费回复后抛出；其他失败关闭 owner。"""
-        deadline_ns = request.deadline_ns
-        reply_pending = False
-
-        # HOME 成功后 owner 主动置 stop，流式准备成功后仍须允许接收目标。
-        allowed = (
-            self.motion.streaming_allowed
-            if isinstance(request, protocol.PrepareRequest)
-            else self.motion.operation_current
+        return self.io.publish_goal(
+            attempt.command, command_id=attempt.command_id, expires_ns=attempt.arm_expires_ns, publish_by_ns=publish_by
         )
 
-        def check_cancelled():
-            self.motion.hand_safety.require_ready()
-            if not allowed(cancel_epoch):
-                raise OperationCancelled("arm operation cancelled")
+    def _request(self, request, cancel_epoch, service):
+        io, motion = self.io, self.motion
+        deadline = request.deadline_ns
+        allowed = motion.operation_current if request.samples is not None else motion.streaming_allowed
 
-        try:
-            self._resume(cancel_epoch, deadline_ns=deadline_ns)
-            service()
-            check_cancelled()
-            if time.monotonic_ns() >= deadline_ns:
-                raise TimeoutError("arm operation deadline expired before submission")
-            self.pipe.send(request)
-            reply_pending = True
-            while not self.pipe.poll(0.005):
-                service()
-                check_cancelled()
-                if time.monotonic_ns() >= deadline_ns or not self.is_connected:
-                    raise TimeoutError("arm operation unresolved before deadline")
-            error = self.pipe.recv()
-            reply_pending = False
-            if error is None or isinstance(error, Exception):
-                self.check_error()
-            if error is not None:
-                raise error
-            check_cancelled()
-        except BaseException as failure:
-            if not isinstance(failure, OperationCancelled) or self.io.emergency.is_set() or self.io.closing.is_set():
-                self._retire(failure)
-                raise
-            self.io.stop.set()
-            try:
-                self._finish_cancellation(service, reply_pending)
-            except BaseException as cleanup:
-                self._retire(cleanup)
-                raise
-            raise
-
-    def _finish_cancellation(self, service, reply_pending: bool) -> None:
-        """同一预算内等到 SDK 停止并取走本次回复，防止下一次操作读到旧回复。"""
-        deadline = time.monotonic() + protocol.EXECUTOR_TIMEOUT_S
-        while True:
+        def check():
             service()
             self._require_connected()
-            if self.io.emergency.is_set():
-                raise OperationCancelled("arm emergency stop during cancellation")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("arm cancellation unresolved: stop or lifecycle reply missing")
-            wait_s = min(0.005, remaining)
-            if reply_pending:
-                if self.pipe.poll(wait_s):
-                    error = self.pipe.recv()
-                    if error is not None and not isinstance(error, OperationCancelled):
-                        raise error
-                    reply_pending = False
-            elif self.io.sdk_stop_handled.is_set():
-                return
-            else:
-                self.io.sdk_stop_handled.wait(wait_s)
+            motion.hand_safety.require_ready()
+            require(allowed(cancel_epoch), "arm operation cancelled", OperationCancelled)
+
+        self._require_connected()
+        io.stop.set()
+        limit = min(deadline, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS)
+        wait_owner(io.sdk_stop_handled.wait, limit, self._require_connected, "arm SDK stop")
+        io.clear_goal(deadline_ns=min(deadline, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
+        with motion.lock:
+            self._require_connected()
+            require(motion.operation_current(cancel_epoch), "cancelled before preparation", OperationCancelled)
+            motion.hand_safety.require_ready()
+            io.stop.clear()
+        with motion.stop_on_error():
+            check()
+            reject_if(time.monotonic_ns() >= deadline, "arm operation expired before submission", TimeoutError)
+            self.pipe.send(request)
+            try:
+                wait_owner(self.pipe.poll, deadline, check, "arm operation")
+                error = self.pipe.recv()
+            except BaseException as exc:
+                # 未回收生命周期回复时结束当前连接，禁止后续操作误用迟到回包。
+                io.stop.set()
+                io.closing.set()
+                if isinstance(exc, OperationCancelled):
+                    raise RobotError("in-flight arm request cancelled, reconnect before reuse") from exc
+                raise
+            self.check_error()
+            if error is not None:
+                raise error
+            check()
 
     def prepare(self, cancel_epoch, *, service):
-        self._request(protocol.PrepareRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS), cancel_epoch, service)
-
-    def publish_home_hand_stamp(self, stamp):
-        value = self.io.home_hand_stamp
-        with try_lock(value.get_lock(), self.cfg.feedback_max_age_s) as acquired:
-            if not acquired:
-                raise TimeoutError("HOME hand timestamp lock unavailable")
-            value.get_obj().value = stamp
+        self._request(protocol.ArmRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS), cancel_epoch, service)
 
     def home(self, cancel_epoch, *, samples, hand_max_age_s, service, deadline_ns):
-        self._request(protocol.HomeRequest(deadline_ns, samples, hand_max_age_s), cancel_epoch, service)
+        self._request(protocol.ArmRequest(deadline_ns, samples, hand_max_age_s), cancel_epoch, service)
 
-    def _wait_for_stop_event(self, event, stage, *, deadline_ns, service=None) -> None:
-        while not event.is_set():
-            if self.process is None or not self.process.is_alive():
-                if event.is_set():
-                    break  # Owner 可能在检查期间发布结果并退出。
-                raise RobotError(f"{stage} unresolved: arm owner exited before reporting")
-            if service is not None:
+    def wait_physical_stop(self, *, service):
+        """SDK 停止成功后仍需连续实测确认。与正在关闭的 owner 共用同一份停稳结果。"""
+        io = self.io
+
+        def check():
+            self.check_error()
+            if service:
                 service()
-            remaining_ns = deadline_ns - time.monotonic_ns()
-            if remaining_ns <= 0:
-                raise TimeoutError(f"{stage} unresolved: owner reply timed out")
-            event.wait(min(0.005 if service is not None else 0.05, remaining_ns / 1e9))
-        self._raise_if_error(self._stop_error())
 
-    def wait_physical_stop(self, *, service=None) -> None:
-        try:
-            self._wait_physical_stop(service)
-        finally:
-            self.io.collect_receipts()
+        require(io.stop.is_set(), "stop not requested", OperationCancelled)
+        limit = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
+        wait_owner(io.sdk_stop_handled.wait, limit, check, "SDK stop")
+        deadline = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
+        while not self.physical_stop_confirmed:
+            check()
+            reject_if(time.monotonic_ns() >= deadline, "arm standstill unconfirmed", RobotError)
+            time.sleep(0.005)
 
-    def _wait_physical_stop(self, service):
-        if not self.io.stop.is_set():
-            raise OperationCancelled("arm stop was not requested")
-        self._wait_for_stop_event(
-            self.io.sdk_stop_handled, "arm SDK stop", deadline_ns=time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
-        )
-
-        deadline_ns = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
-        # Owner 到达采样期限后仍需发送失败回复。
-        reply_deadline_ns = deadline_ns + round(STOP_REPLY_GRACE_S * 1e9)
-        if self.is_connected and not self.io.fault.value:
-            try:
-                self.pipe.send(protocol.PhysicalStopRequest(deadline_ns))
-                while not self.pipe.poll(0.005):
-                    if not self.is_connected or self.io.fault.value:
-                        break
-                    if service is not None:
-                        service()
-                    if time.monotonic_ns() >= reply_deadline_ns:
-                        raise TimeoutError("arm physical stop unresolved: owner reply timed out")
-                else:
-                    self.pipe.recv()
-            except (BrokenPipeError, EOFError):
-                self.io.closing.set()
-            except BaseException as exc:
-                self._retire(exc)
-                raise
-        self._wait_for_stop_event(
-            self.io.stop_observed, "arm physical stop", deadline_ns=reply_deadline_ns, service=service
-        )
-        if not self._has_fresh_stop_observation:
-            raise RobotError("arm physical stop unconfirmed: observation unavailable or stale")
-
-    def close(self) -> None:
-        """回收 Owner 和管道，物理停稳确认须在关闭反馈通道前完成。"""
+    def close(self):
         self.io.stop.set()
         self.io.closing.set()
-        errors: list[tuple[str, BaseException]] = []
-        if self.process is not None and self.process.pid is not None:
-            with self.motion.cleanup_stage(errors, "join"):
-                self.process.join(protocol.EXECUTOR_TIMEOUT_S)
-        # join 后报告晚到的故障和断开错误，已经传播的故障由其调用者保留。
-        fault = self._owner_fault()
-        if fault is not None and fault not in self._reported_errors:
-            errors.insert(0, ("owner", RobotError(fault)))
-        stop_error = self._stop_error()
-        if stop_error is not None and stop_error not in self._reported_errors:
-            errors.append(("stop", RobotError(stop_error)))
-        disconnect_error = self.io.disconnect_error.value.decode(errors="replace")
-        if disconnect_error:
-            errors.append(("disconnect", RobotError(f"xArm disconnect failed: {disconnect_error}")))
-        if self.process is not None and self.process.is_alive():
-            errors.append(("join", TimeoutError("arm owner process still active; stop/disconnect unresolved")))
-        else:
-            exit_error = self._owner_exit_error()
-            if exit_error is not None and exit_error not in self._reported_errors:
-                # 有故障详情时退出码只作补充。否则进程异常退出是首要错误。
-                if fault is None:
-                    errors.insert(0, ("exit", RobotError(exit_error)))
-                else:
-                    errors.append(("exit", RobotError(exit_error)))
-            # join 只等待退出。读完退出码后释放进程句柄和两端管道。
-            if self.process is not None:
-                with self.motion.cleanup_stage(errors, "process_close"):
-                    self.process.close()
-                    self.process = None
-            for pipe in (self.child_pipe, self.pipe):
-                with self.motion.cleanup_stage(errors, "pipe"):
-                    pipe.close()
-        raise_cleanup_errors("arm", errors)
+        join_worker(self.process, protocol.EXECUTOR_TIMEOUT_S)
+        try:
+            self.check_error()
+            if self.io.device_claimed.is_set() and not self.io.stop_observed_ns.value:
+                raise RobotError("arm owner exited without physical stop confirmation")
+        finally:
+            close_worker(self)

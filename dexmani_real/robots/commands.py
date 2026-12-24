@@ -1,25 +1,18 @@
-"""臂手目标与提交回执。分别记录发布和设备确认，便于还原部分提交。"""
-
 from __future__ import annotations
 
 import time
-from dataclasses import KW_ONLY, asdict, dataclass, field
+from dataclasses import KW_ONLY, asdict, dataclass
 
 import numpy as np
 
 from dexmani_real.configs.real import XArm7Config, XHandConfig
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
-from dexmani_real.utils.timing import sample_is_fresh
+from dexmani_real.utils import error_detail, fields, require, sample_is_fresh
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
-ARM_RECEIPT_FIELDS = (
-    ("arm_taken_ns", "i8"),
-    ("servo_started_ns", "i8"),
-    ("servo_returned_ns", "i8"),
-    ("servo_ok", "?"),
-)
+ARM_RECEIPT_FIELDS = fields("arm_taken_ns servo_started_ns servo_returned_ns", "i8") + [("servo_ok", "?")]
 
 
 @dataclass(slots=True)
@@ -49,19 +42,15 @@ class CommandStream:
 
 @dataclass(frozen=True, slots=True)
 class RobotCommand:
-    """流式控制只提交臂目标、臂手联合目标或臂制动。手部保持和 HOME 独立确认。"""
-
     arm_qpos: np.ndarray | None = None
     hand_qpos: np.ndarray | None = None
     arm_hold: bool = False  # 从当前伺服参考减速到零并保持，不退出 Mode 1。
 
     def __post_init__(self):
         if self.arm_hold:
-            if self.arm_qpos is not None or self.hand_qpos is not None:
-                raise ValueError("arm hold cannot carry a position target")
+            require(self.arm_qpos is None and self.hand_qpos is None, "arm hold cannot carry a position target")
             return
-        if self.arm_qpos is None:
-            raise ValueError("streaming requires an arm target or an explicit arm hold")
+        require(self.arm_qpos is not None, "streaming requires an arm target or an explicit arm hold")
         for name in ("arm_qpos", "hand_qpos"):
             value = getattr(self, name)
             if value is not None:
@@ -81,11 +70,8 @@ def target_speeds(arm, hand) -> np.ndarray:
     return np.repeat([arm.max_joint_velocity_rad_per_s, hand.max_joint_speed_rad_s], [ARM_DOF, HAND_DOF])
 
 
-def check_target_steps(
-    delta: np.ndarray, speeds: np.ndarray, *, dt_s: float, first_row: int | None = None
-) -> np.ndarray:
-    limits = speeds * dt_s
-    steps = np.abs(delta)
+def check_target_steps(delta, speeds, *, dt_s, first_row=None):
+    limits, steps = speeds * dt_s, np.abs(delta)
     # 只为关节角减法和时钟换算留浮点余量。
     outside = ~np.isfinite(steps) | (steps > limits + 1e-9)
     if outside.any():
@@ -93,10 +79,7 @@ def check_target_steps(
         row, joint = divmod(index, len(speeds))
         name = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)[joint]
         location = "" if first_row is None else f" at row {first_row + row}"
-        raise ValueError(
-            f"target step{location}: {name} changed by {steps.flat[index]:.6g} rad, "
-            f"limit {limits[joint]:.6g} rad in {dt_s * 1000:.3f} ms"
-        )
+        raise ValueError(f"{name}{location}: step {steps.flat[index]:.6g} rad exceeds {limits[joint]:.6g}")
     return steps
 
 
@@ -115,7 +98,7 @@ class Submission:
     submit_by_ns: int
     _: KW_ONLY
     hand_feedback_timestamp_ns: int | None = None
-    hand_writes: list[HandWrite] = field(default_factory=list)
+    hand_write: HandWrite | None = None
     hand_request_id: int = 0
     hand_confirmed_ns: int | None = None
 
@@ -136,7 +119,9 @@ class CommandSubmission(Submission):
     stage: str = "validation"
     arm_published_ns: int | None = None
     feedback_overcurrent: bool = False
-    arm_tracking: dict[str, int | np.ndarray] = field(default_factory=dict)
+    arm_feedback: np.void | None = None
+    previous_command_id: int = 0
+    previous_arm_target: np.ndarray | None = None
 
     def observe_hand(self, frame: np.ndarray | None) -> None:
         """复查可补充过流证据，不能延长首次反馈的有效期。"""
@@ -149,78 +134,57 @@ class CommandSubmission(Submission):
     @property
     def overcurrent(self) -> bool:
         """RPC 确认丢失时仍保留已收到的 SDK 告警。"""
-        return self.feedback_overcurrent or any(w.return_code == OVERCURRENT_WARNING_CODE for w in self.hand_writes)
-
-    def _arm_status(self, error: BaseException) -> str | None:
-        if self.arm_published_ns is not None:
-            return "published_to_mailbox"
-        # 中断可能发生在邮箱更新和返回时间戳之间，不能推断目标未发布。
-        if self.stage == "arm_publication" and not isinstance(error, Exception):
-            return None
-        return "not_submitted"
-
-    def _hand_status(self, error: BaseException) -> str | None:
-        if self.command.hand_qpos is None:
-            return "not_requested"
-        if self.hand_confirmed_ns is not None:
-            return "sdk_reply_received"
-        if self.hand_writes:
-            return "write_attempted_unconfirmed"
-        if self.stage == "hand_submission" and isinstance(error, HandCommandUnconfirmed):
-            return None  # 进程称已提交，但本次 SDK 写入记录缺失。
-        if self.stage in {"hand_validation", "hand_feedback", "hand_submission"}:
-            return "rejected_before_write"
-        return "not_attempted"
+        return self.feedback_overcurrent or (
+            self.hand_write is not None and self.hand_write.return_code == OVERCURRENT_WARNING_CODE
+        )
 
     def failure_event(self, error: BaseException) -> dict:
-        """按实际发生的邮箱发布和 SDK 写入判定提交结果。"""
-        arm = self._arm_status(error)
-        hand = self._hand_status(error)
+        """邮箱发布只证明臂目标可见。手部 SDK 进入、回包和本进程确认分别记录。"""
+        uncertain = isinstance(error, HandCommandUnconfirmed) or not isinstance(error, Exception)
+        published = self.arm_published_ns is not None
+        arm: str | None = "published_to_mailbox" if published else "not_submitted"
+        if not published and self.stage == "arm_publication" and not isinstance(error, Exception):
+            arm = None
+        hand: str | None
+        if self.command.hand_qpos is None:
+            hand = "not_requested"
+        elif self.hand_confirmed_ns is not None:
+            hand = "sdk_reply_received"
+        elif self.hand_write:
+            hand = "write_attempted_unconfirmed"
+        elif self.stage == "hand_submission" and uncertain:
+            hand = None
+        else:
+            hand = "rejected_before_write" if self.stage.startswith("hand_") else "not_attempted"
         if arm is None or hand in (None, "write_attempted_unconfirmed"):
             outcome = "submission_unknown"
-        elif arm == "published_to_mailbox" and hand in {"sdk_reply_received", "not_requested"}:
-            # 副作用齐全也可能因确认超时或最终检查取消，不能与成功的动作标签混用。
+        elif published and hand in ("sdk_reply_received", "not_requested"):
             outcome = "rejected_after_submission"
-        elif self.arm_published_ns is not None or self.hand_confirmed_ns is not None:
+        elif published or self.hand_confirmed_ns is not None:
             outcome = "partial_submission"
         else:
             outcome = "rejected_before_any_submission"
 
-        return {
-            "command_id": self.command_id,
-            "attempt_ns": self.attempt_ns,
-            "submit_by_ns": int(self.submit_by_ns),
-            "arm_joint_names": XARM7_JOINT_NAMES,
-            "hand_joint_names": XHAND_SDK_JOINT_NAMES,
-            "arm_expires_ns": self.arm_expires_ns,
-            "requested_arm_rad": json_positions(self.command.arm_qpos),
-            "arm_hold": bool(self.command.arm_hold),
-            "requested_hand_rad": json_positions(self.command.hand_qpos),
-            "arm_status": arm,
-            **{k: json_positions(v) if isinstance(v, np.ndarray) else v for k, v in self.arm_tracking.items()},
-            "arm_published_ns": self.arm_published_ns,
-            "hand_status": hand,
-            "overcurrent": self.overcurrent,
-            "hand_request_id": self.hand_request_id,
-            "hand_confirmed_ns": self.hand_confirmed_ns,
-            "hand_feedback_timestamp_ns": self.hand_feedback_timestamp_ns,
-            "hand_writes": [asdict(write) for write in self.hand_writes],
-            "outcome": outcome,
-            "failure_stage": self.stage,
-            "exception_type": type(error).__name__,
-            "message": str(error),
-        }
+        def target(q):
+            return [float(v) if np.isfinite(v) else None for v in q.flat] if q is not None else None
 
-
-def json_positions(target: np.ndarray | None):
-    if target is None:
-        return None
-    invalid = ~np.isfinite(target)
-    if not invalid.any():
-        return target.tolist()
-    values = target.astype(object)
-    values[invalid] = target[invalid].astype(str)
-    return values.tolist()
+        return dict(
+            error_detail(self.stage, error),
+            command_id=self.command_id,
+            outcome=outcome,
+            attempt_ns=self.attempt_ns,
+            submit_by_ns=self.submit_by_ns,
+            arm_published_ns=self.arm_published_ns,
+            arm_status=arm,
+            arm_hold=self.command.arm_hold,
+            arm_target_rad=target(self.command.arm_qpos),
+            hand_status=hand,
+            hand_request_id=self.hand_request_id,
+            hand_target_rad=target(self.command.hand_qpos),
+            hand_write=asdict(self.hand_write) if self.hand_write else None,
+            hand_confirmed_ns=self.hand_confirmed_ns,
+            overcurrent=self.overcurrent,
+        )
 
 
 class OperationCancelled(RuntimeError):
@@ -231,12 +195,12 @@ class FeedbackUnavailable(OperationCancelled):
     """可信反馈暂不可用，由调用方按当前流程决定等待或停止。"""
 
 
-class HandFeedbackGap(FeedbackUnavailable):
-    """本次写入前出现反馈缺口，在线跟随可等待新反馈重新对齐。"""
-
-
 class HandOvercurrent(FeedbackUnavailable):
     """手部已触发保护，后续运动需操作者重新授权。"""
+
+
+class HomePathRejected(ValueError):
+    """机械臂回位轨迹超出运动约束。"""
 
 
 class HomeTimeout(OperationCancelled):
@@ -245,14 +209,6 @@ class HomeTimeout(OperationCancelled):
 
 class CommandExpired(OperationCancelled):
     """命令未能在租约内提交；不代表设备 SDK 故障。"""
-
-
-class HandReplyLate(CommandExpired):
-    """SDK 按时写入成功，控制进程核实本次回执时已过提交期限。"""
-
-    def __init__(self, confirmed_ns: int, deadline_ns: int):
-        self.confirmed_ns = confirmed_ns
-        super().__init__(f"XHand stream confirmation missed deadline ({confirmed_ns=}, {deadline_ns=})")
 
 
 class HandCommandUnconfirmed(OperationCancelled):

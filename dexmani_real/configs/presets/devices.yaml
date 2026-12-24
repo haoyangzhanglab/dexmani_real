@@ -13,8 +13,7 @@ arm:
   feedback_max_age_s: 0.16
   standstill_position_tolerance_rad: 0.002618
   standstill_velocity_tolerance_rad_s: 0.03
-  homing:
-    max_speed_deg_s: 45.0
+  home_speed_deg_s: 45.0
 
 hand:
   enabled: true
@@ -38,7 +37,6 @@ hand:
   tactile_calibration_timeout_s: 1.0
   tactile_contact_limits: [40.0, 40.0]
   tactile_residual_limits: [5.0, 5.0]
-  crc_retries: 1
   home_tolerance_deg: 5.0
 
 camera:
