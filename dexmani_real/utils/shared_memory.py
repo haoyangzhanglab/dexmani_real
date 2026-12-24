@@ -100,13 +100,10 @@ class SharedMemoryRingBuffer:
         else:
             names = ("sequence", "available_ns", *fields)
             result = np.empty(count, [(key, self.dtype[key]) for key in names])
-            dest = result[:n]
             for key in names:
-                dest[key] = first[key]
-            if n < count:
-                dest, second = result[n:], rows[: count - n]
-                for key in names:
-                    dest[key] = second[key]
+                result[key][:n] = first[key]
+                if n < count:
+                    result[key][n:] = rows[key][: count - n]
         self._check_retained(start, self.latest_sequence)
         return result
 

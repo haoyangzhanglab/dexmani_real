@@ -7,7 +7,6 @@ import threading
 import time
 from collections import deque
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import cv2
@@ -19,7 +18,7 @@ from dexmani_real.utils.log import configure_logging
 if TYPE_CHECKING:
     import pyrealsense2 as rs
 
-    from dexmani_real.configs.devices.sensors import CameraConfig
+    from dexmani_real.configs.real import CameraConfig
 
 logger = logging.getLogger(__name__)
 CHANNEL_NAMES = ("RGB", "depth")
@@ -27,31 +26,10 @@ CHANNEL_NAMES = ("RGB", "depth")
 SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
 
 
-@dataclass(frozen=True)
-class CameraFrame:
-    """各通道首次接收时间。只有使用 RGB-D 组合时才取较早者。"""
-
-    rgb: np.ndarray
-    depth: np.ndarray | None
-    depth_frame_number: int | None
-    color_frame_number: int
-    rgb_timestamp_ns: int
-    depth_timestamp_ns: int | None
-    color_drops: int
-    depth_drops: int
-    queue_drops: int
-
-    @property
-    def timestamp_ns(self) -> int:
-        return (
-            self.rgb_timestamp_ns
-            if self.depth_timestamp_ns is None
-            else min(self.rgb_timestamp_ns, self.depth_timestamp_ns)
-        )
-
-
-def _intrinsics(stream) -> CameraIntrinsics:
+def _intrinsics(stream, expected_shape) -> CameraIntrinsics:
     intr = stream.as_video_stream_profile().get_intrinsics()
+    if (intr.height, intr.width) != expected_shape:
+        raise ValueError(f"RealSense {stream.stream_type()} profile differs from configured shape {expected_shape}")
     return CameraIntrinsics(
         intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy, str(intr.model), tuple(intr.coeffs)
     )
@@ -67,7 +45,6 @@ class RealSenseCamera:
         self.pipeline: rs.pipeline | None = None
         self.condition = threading.Condition()
         self.pending: deque = deque(maxlen=3)
-        self._reset_frames(0)
 
     def _reset_frames(self, started_ns: int) -> None:
         self.pending.clear()
@@ -145,9 +122,7 @@ class RealSenseCamera:
             if color_sensor.supports(option):
                 color_sensor.set_option(option, 0.0)
 
-        self.color_intrinsics = _intrinsics(profile.get_stream(rs.stream.color))
-        if (self.color_intrinsics.height, self.color_intrinsics.width) != self.config.image_shape:
-            raise ValueError("RealSense color profile differs from the configured image shape")
+        self.color_intrinsics = _intrinsics(profile.get_stream(rs.stream.color), self.config.image_shape)
 
     def snapshot(self, base_from_color: np.ndarray | None = None) -> CameraSnapshot:
         return CameraSnapshot(self.active_serial, self.color_intrinsics, self.depth_calibration, base_from_color)
@@ -158,10 +133,6 @@ class RealSenseCamera:
         depth_sensor = device.first_depth_sensor()
         if device.get_info(rs.camera_info.product_line) == "L500":
             preset, confidence = self.config.l515_visual_preset, self.config.l515_confidence_threshold
-            if type(preset) is not int or not 0 <= preset <= 5:
-                raise ValueError("camera l515_visual_preset must be an integer in [0, 5]")
-            if confidence is not None and (type(confidence) is not int or not 0 <= confidence <= 3):
-                raise ValueError("camera l515_confidence_threshold must be in [0, 3] or null")
             depth_sensor.set_option(rs.option.visual_preset, preset)
             time.sleep(0.5)
             if confidence is not None:
@@ -171,9 +142,7 @@ class RealSenseCamera:
                 if depth_sensor.supports(option):
                     depth_sensor.set_option(option, value)
         stream = profile.get_stream(rs.stream.depth)
-        intr = _intrinsics(stream)
-        if (intr.height, intr.width) != self.config.image_shape:
-            raise ValueError("RealSense depth profile differs from the configured image shape")
+        intr = _intrinsics(stream, self.config.image_shape)
         extr = stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
         transform = np.eye(4)
         # librealsense 按列存储旋转矩阵，平移单位为米。
@@ -217,7 +186,7 @@ class RealSenseCamera:
                     self.pending.clear()
                     self.condition.notify()
 
-    def read(self, *, timeout_s: float = 0.3) -> CameraFrame | None:
+    def read(self, *, timeout_s: float = 0.3) -> dict | None:
         with self.condition:
             self.condition.wait_for(lambda: self.pending or self.callback_error, timeout=timeout_s)
             if self.callback_error is not None:
@@ -234,27 +203,25 @@ class RealSenseCamera:
         shape = self.config.image_shape
         if bgr.dtype != np.uint8 or bgr.shape != (*shape, 3):
             raise ValueError("camera color must be uint8 [H,W,3] matching color intrinsics")
-        depth = None
+        # 帧组与共享缓冲共用字段。重复图像沿用首次接收时间，组合时钟取较早一路。
+        sample: dict = {
+            "rgb": cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB),
+            "timestamp_ns": min(stamps),
+            "color_frame_number": identity[0],
+            "rgb_timestamp_ns": stamps[0],
+            "color_drops": drops[0],
+            "depth_drops": drops[1],
+            "queue_drops": queue_drops,
+        }
         if self.depth_enabled:
             depth = np.asarray(frames.get_depth_frame().get_data())
             if depth.dtype != np.uint16 or depth.shape != shape:
                 raise ValueError("native camera depth must be uint16 [H,W] matching depth intrinsics")
-            depth = depth.copy()
-        # SDK 缓冲在返回后可能复用；只复制实际采集的图像。
-        return CameraFrame(
-            rgb=cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB),
-            depth=depth,
-            color_frame_number=identity[0],
-            depth_frame_number=identity[1] if self.depth_enabled else None,
-            rgb_timestamp_ns=stamps[0],
-            depth_timestamp_ns=stamps[1] if self.depth_enabled else None,
-            color_drops=drops[0],
-            depth_drops=drops[1],
-            queue_drops=queue_drops,
-        )
+            # SDK 会复用深度缓冲；彩色图已由 cvtColor 生成独立副本。
+            sample.update(depth=depth.copy(), depth_frame_number=identity[1], depth_timestamp_ns=stamps[1])
+        return sample
 
-    def wait_for_frame(self) -> CameraFrame:
-        """预热和交互采样都等待实际到帧。底层读取负责检测停流并传播回调错误。"""
+    def wait_for_frame(self) -> dict:
         while (frame := self.read()) is None:
             pass
         return frame
@@ -272,5 +239,4 @@ def run_camera(shared, config: CameraConfig, metadata):
         while shared.is_running.value:
             frame = camera.read()
             if frame is not None:
-                # 通道在启动时就已按 RGB 或 RGB-D 固定字段，无需每帧重新选择载荷。
-                frames.write(**{key: getattr(frame, key) for key in frames.field_names})
+                frames.write(**frame)

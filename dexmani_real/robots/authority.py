@@ -9,8 +9,6 @@ from dexmani_real.utils.shared_memory import SPAWN
 
 
 class HandSafety:
-    """父进程和 XHand 进程共享同一份告警策略和故障时间。"""
-
     def __init__(self):
         self.warn_only = SPAWN.RawValue("b", False)
         self.overcurrent_ns = SPAWN.RawValue("q", 0)  # 仅手部进程写入。
@@ -63,7 +61,6 @@ class MotionAuthority:
         return self.operation_current(epoch) and not self.stop_signal.is_set()
 
     def poll_termination(self) -> bool:
-        """在正常服务点接纳一次外部退出请求，和操作员退出使用同一取消机制。"""
         if self.termination_requested is None or not self.termination_requested() or not self.accepts_operations:
             return False
         self.request_quit()

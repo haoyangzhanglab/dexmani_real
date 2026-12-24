@@ -36,7 +36,6 @@ def sample_mesh_surfaces(
 def validate_point_segments(
     points: np.ndarray, names: np.ndarray, offsets: np.ndarray, *, num_points: int, label: str
 ) -> None:
-    """校验固定点序模板中按对象或连杆划分的连续分段。"""
     if names.ndim != 1 or names.dtype.kind != "U" or not len(names) or len(set(names)) != len(names):
         raise ValueError(f"{label}: names must be a nonempty 1-D array of unique Unicode strings")
     if points.shape != (num_points, 3) or points.dtype != np.float32 or not np.isfinite(points).all():
@@ -83,7 +82,6 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
 
 
 def _sample_surface(mesh, num_points, seed, candidates_per_point):
-    """从已校验的网格按面积采样，再用 FPS 选出固定点序。"""
     candidate_count = candidates_per_point * num_points
     areas = mesh.area_faces
     rng = np.random.default_rng(seed)

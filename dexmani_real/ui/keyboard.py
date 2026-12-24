@@ -41,7 +41,7 @@ def restore_terminal_echo(saved):
 
 
 class Keyboard:
-    def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings=None):
+    def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings):
         self.events: list[str] = []
         self._operation_ns = 0
         self.polled_operation_ns = 0
@@ -52,7 +52,7 @@ class Keyboard:
         self.active = False
         self._emergency_event_sent = False
         self.motion = motion
-        self.bindings = dict(bindings or {})
+        self.bindings = bindings
         # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
         self.operation_keys = operation_keys
         self.saved_termios = None
@@ -97,7 +97,6 @@ class Keyboard:
             self.accepting_starts = True
 
     def accept_operation(self) -> int | None:
-        """与快停回调排序；返回主线程当前操作的取消上下文。"""
         with self.condition:
             if not self.accepting_starts or any(event in self.bindings or event == "esc" for event in self.events):
                 return None
@@ -172,8 +171,7 @@ class Keyboard:
             errors.append(("listener join", TimeoutError("keyboard listener remains active after join")))
         raise_cleanup_errors("keyboard", errors)
 
-    def poll(self, *, timeout: float = 0.05) -> tuple[list[str], bool]:
-        """事件与 stop 在同一输入临界区取快照；调用方在锁外处理。"""
+    def poll(self, *, timeout: float) -> list[str]:
         if self.active:
             self.check_health()
         with self.condition:
@@ -181,7 +179,7 @@ class Keyboard:
                 self.condition.wait_for(lambda: self.events or not self.active, timeout)
             events, self.events = self.events, []
             self.polled_operation_ns, self._operation_ns = self._operation_ns, 0
-            return events, self.motion.stop_signal.is_set()
+            return events
 
     def check_health(self) -> None:
         if self.active and self.listener is not None and self.listener.is_alive():
@@ -198,8 +196,6 @@ class Keyboard:
 
 
 def _xorg_listener_type(keyboard, owner: Keyboard):
-    """延后导入 pynput。Xorg 须等首个 RECORD 应答，并通过控制连接停止监听。"""
-
     class XorgListener(keyboard.Listener):
         _record_ready = False
 

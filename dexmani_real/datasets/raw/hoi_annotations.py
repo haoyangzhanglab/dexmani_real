@@ -11,8 +11,9 @@ from dexmani_real.datasets.raw.schema import CAMERA_TIMING_DTYPE, RawDataError
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.object_tracking.task import validate_task_template
+from dexmani_real.utils import require
 from dexmani_real.utils.io import atomic_file
-from dexmani_real.utils.validation import positive_number
+from dexmani_real.utils.timing import positive_number
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,6 @@ class HOIAnnotations:
 
 
 def _tracking_summary(config: dict) -> dict:
-    """提取导出和复用所需的跟踪设置。"""
     if not isinstance(config, dict):
         raise TypeError("HOI tracking_config must be a JSON object")
     settings = config.copy()
@@ -77,11 +77,9 @@ def _source_rows(config, timing, starts, poses, complete, max_age_s):
 
 
 def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, np.ndarray]:
-    """在载入 HDF5 数组前核对尺寸。只对标为有效的位姿检查 float32 刚体容差。"""
     if poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32:
         raise ValueError("invalid HOI object_pose_camera shape/dtype")
-    if valid.shape != (frames, objects) or valid.dtype != bool:
-        raise ValueError("invalid HOI object_valid shape/dtype")
+    require(valid.shape == (frames, objects) and valid.dtype == bool, "invalid HOI object_valid shape/dtype")
     poses, valid = np.asarray(poses), np.asarray(valid)
     used = poses[valid].astype(np.float64)
     good = np.isfinite(used).all(axis=(1, 2))
@@ -95,7 +93,6 @@ def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, n
 
 
 def _tracking_timing(rows: np.ndarray, segment_starts: np.ndarray) -> dict[str, np.ndarray]:
-    """相机来源、观测时效和连续段共同决定哪些行可以保持或回补。"""
     # 只在 hoi.h5 边界转换字段名与磁盘类型。内部直接使用 Raw 原生相机行。
     timing = np.empty(len(rows), CAMERA_TIMING_DTYPE)
     timing["camera_ns"] = rows["timestamp_ns"]
@@ -119,7 +116,6 @@ def write_hoi(
     object_valid: np.ndarray,
     overwrite=False,
 ) -> None:
-    """记录生成位姿时实际使用的 Raw 标定和时间表。"""
     import h5py
 
     poses, object_valid = _pose_arrays(
@@ -149,8 +145,7 @@ def load_hoi(path: Path, raw_timing: np.ndarray, segment_starts: np.ndarray, cam
         try:
             saved_camera = data["camera"].attrs
             for key, value in camera_metadata(camera).items():
-                if not np.array_equal(saved_camera[key], value):
-                    raise ValueError(f"HOI {key} differs from Raw")
+                require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
             for key, values in _tracking_timing(raw_timing, segment_starts).items():
                 saved = data[key]
                 if saved.dtype != values.dtype or not np.array_equal(saved[()], values):

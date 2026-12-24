@@ -19,12 +19,10 @@ def configure_logging() -> None:
 
 
 def error_detail(stage: str, error: BaseException) -> dict[str, str]:
-    """结果只存简短原因；原始 traceback 由实际错误边界记录。"""
     return {"stage": stage, "exception_type": type(error).__name__, "message": str(error)}
 
 
 def raise_cleanup_errors(resource: str, errors: list[tuple[str, BaseException]]) -> None:
-    """各项收尾都已尝试。传播首个失败并记录其他故障。"""
     if not errors:
         return
     primary = errors[0][1]

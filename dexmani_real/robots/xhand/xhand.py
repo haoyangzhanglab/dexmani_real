@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 
-from dexmani_real.configs.devices.xhand import MAX_COMMAND_HZ, XHandConfig
+from dexmani_real.configs.real import MAX_COMMAND_HZ, XHandConfig
 from dexmani_real.kinematics.robot_model import HAND_DOF, XHAND_RATED_LIMITS, validate_hand_target
 from dexmani_real.robots import commands
 from dexmani_real.robots.xhand import feedback
@@ -56,7 +56,6 @@ class XHand:
         self.calibration = TactileCalibration()
 
     def connect(self, *, cancel_requested) -> feedback.XHandState:
-        """设备发现与首帧读取共用期限；命令与上层缓存使用同一份实测状态。"""
         if self.control is not None:
             raise RuntimeError("XHand still owns a device handle; disconnect the old connection before reconnecting")
         from xhand_controller import xhand_control
@@ -153,9 +152,7 @@ class XHand:
             self.io.stream_gap_ns.value = started_ns
         self.warn_limited("read_crc", "XHand read CRC; payload discarded")
 
-    def get_state(
-        self, *, deadline_ns: int | None = None, tactile_channels: tuple[str, ...] | None = None
-    ) -> feedback.XHandState | None:
+    def get_state(self, *, deadline_ns=None, tactile_channels=None):
         """只查询一次，坏帧不更新缓存。SDK 没有采样时间，保留查询起点。"""
         if self.control is None:
             raise commands.RobotError("XHand is not connected")
@@ -187,9 +184,7 @@ class XHand:
                 self.warn_limited(name, "XHand tactile %s unavailable on fingers %s (code=%s)", name, fingers, code)
         return state
 
-    def _decode_joint_reply(
-        self, raw_state, error, *, query_started_ns: int, reply_ns: int, expires_ns: int
-    ) -> tuple[feedback.XHandState, dict[int, Any]] | None:
+    def _decode_joint_reply(self, raw_state, error, *, query_started_ns, reply_ns, expires_ns):
         """先检查通信、板卡和过流。即使位置过期，也不能丢掉本次告警。"""
         code = int(error.error_code)
         timed_out = self._serial_reply_timed_out(query_started_ns, reply_ns)
@@ -233,9 +228,7 @@ class XHand:
 
         return feedback.XHandState(qpos, query_started_ns, warned, overcurrent_joint_mask), joints
 
-    def send_position(
-        self, target: np.ndarray, *, tor_max: Sequence[int], feedback_timestamp_ns: int, deadline_ns: int, check_abort
-    ) -> int:
+    def send_position(self, target, *, tor_max: Sequence[int], feedback_timestamp_ns, deadline_ns, check_abort):
         """同一位置目标只在原截止时间内重试 CRC，成功及过流回执均须按期到达。"""
         if self.command is None:
             raise RuntimeError("XHand command path is not initialized")
@@ -349,7 +342,6 @@ class XHand:
         )
 
     def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
-        """用首帧已校验的关节位置初始化命令。"""
         command = sdk.HandCommand_t()
         joints = command.finger_command
         if len(joints) != HAND_DOF:

@@ -8,8 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from dexmani_real.configs.deploy import ReplayConfig
-from dexmani_real.configs.real import RealConfig
+from dexmani_real.configs.real import RealConfig, ReplayConfig
 from dexmani_real.datasets.raw.actions import row_ranges
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
 from dexmani_real.datasets.raw.schema import interruption_reason
@@ -17,25 +16,24 @@ from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.robots import commands
 from dexmani_real.robots.authority import MotionAuthority
+from dexmani_real.robots.commands import RobotState
 from dexmani_real.robots.homing import home_robot
-from dexmani_real.robots.state import RobotState
 from dexmani_real.robots.xarm7_xhand import XArm7XHand
 from dexmani_real.ui.cli import close_runtime
 from dexmani_real.ui.keyboard import Keyboard
-from dexmani_real.utils.timing import SERVICE_POLL_S, sampling_period_ns
+from dexmani_real.utils.timing import SERVICE_POLL_S
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class ReplayTrajectory:
-    control_hz: float
+    period_ns: int
     targets: np.ndarray  # 每行一次完整提交，臂关节在前，手关节在后。
     raw_start_row: int
     settings: ReplayConfig
 
     def check_start(self, state: RobotState) -> None:
-        """回放入口已要求启用 XHand，执行前对照两台设备的新鲜实测状态。"""
         assert state.hand is not None
         initial = np.concatenate((state.arm["qpos"][0], state.hand["qpos"][0]))
         # 要求每个关节都能确认在范围内，NaN 不能作为允许起动的证据。
@@ -52,7 +50,6 @@ def load_replay_trajectory(
     rows: Sequence[int] | None = None,
     review: bool = False,
 ) -> ReplayTrajectory:
-    """读取整段已提交目标，在连接设备前核对操作限位。"""
     if not runtime.hand.enabled:
         raise ValueError("replay requires XHand")
     # 驻留从联合提交返回算起。末行的设备租期还必须覆盖本次提交的反馈预算。
@@ -63,7 +60,8 @@ def load_replay_trajectory(
         if issue := interruption_reason(source):
             raise ValueError(f"{reader.path}: {issue}")
         hz = reader.control_hz
-        runtime.validate_robot(hand_target_hz=hz)
+        period_ns = round(1e9 / hz)
+        runtime.hand.check_rate(hz)
         if not reader.hand_enabled:
             raise ValueError("replay requires recorded XHand targets")
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
@@ -84,7 +82,7 @@ def load_replay_trajectory(
     commands.check_target_steps(
         np.diff(targets, axis=0),
         commands.target_speeds(runtime.arm, runtime.hand),
-        dt_s=sampling_period_ns(hz) * 1e-9,
+        dt_s=period_ns * 1e-9,
         first_row=start + 1,
     )
     logger.info(
@@ -98,15 +96,13 @@ def load_replay_trajectory(
         hz,
         (end - start - 1) / hz,
     )
-    trajectory = ReplayTrajectory(hz, targets, start, runtime.replay)
+    trajectory = ReplayTrajectory(period_ns, targets, start, runtime.replay)
     if review:
         _review_workspace(runtime, trajectory, measured)
     return trajectory
 
 
-def _select_replay_range(
-    segments: list[list[int]], segment: int | None, rows: Sequence[int] | None
-) -> tuple[int, int, int]:
+def _select_replay_range(segments: list[list[int]], segment, rows):
     """返回段号和 Raw 半开区间。两个端点各自合格仍不足以证明中间没有断拍。"""
     if rows is not None:
         if segment is not None:
@@ -131,7 +127,6 @@ def _format_ranges(ranges):
 
 
 def _review_workspace(runtime: RealConfig, trajectory: ReplayTrajectory, measured: np.ndarray) -> None:
-    """提示离散样本的末端越界区间，名义工作区不作为关节回放的硬限位。"""
     fk = XArm7Kinematics()
     bounds = runtime.environment.workspace.as_array()
     for label, values in (("提交目标", trajectory.targets), ("同拍实测", measured)):
@@ -143,8 +138,6 @@ def _review_workspace(runtime: RealConfig, trajectory: ReplayTrajectory, measure
 
 
 class ReplaySession:
-    """回放单个连续段。准备、逐行提交、末行驻留和可选回位共享同一次授权。"""
-
     def __init__(self, runtime: RealConfig, episode: str | Path, *, segment=None, rows=None):
         self.runtime = runtime
         self.trajectory = load_replay_trajectory(episode, runtime, segment=segment, rows=rows)
@@ -170,7 +163,7 @@ class ReplaySession:
                 self.check_input()
                 robot.connect()
                 self.check_input()
-                robot.prepare_streaming(self.epoch, control_hz=self.trajectory.control_hz)
+                robot.prepare_streaming(self.epoch, period_ns=self.trajectory.period_ns)
                 self.play()
                 robot.stop()
                 self.wait_for_home()
@@ -197,7 +190,8 @@ class ReplaySession:
 
     def check_input(self) -> None:
         motion = self.motion
-        _, stopped = self.keyboard.poll(timeout=0)
+        self.keyboard.poll(timeout=0)
+        stopped = motion.stop_signal.is_set()
         motion.poll_termination()
         if not motion.operation_current(self.epoch):
             raise commands.OperationCancelled("replay cancelled")
@@ -207,7 +201,6 @@ class ReplaySession:
             raise commands.RobotError("replay device stopped without operator input")
 
     def wait_for_feedback(self, deadline_ns: int) -> RobotState:
-        """等待下一行或末行驻留时持续检查输入和反馈，返回最近一次实测。"""
         while True:
             state = self.robot.read_state()
             self.check_input()
@@ -257,7 +250,7 @@ class ReplaySession:
         while True:
             robot.service_idle()
             motion.hand_safety.require_ready()
-            events, _ = keyboard.poll(timeout=0.05)
+            events = keyboard.poll(timeout=0.05)
             if not motion.operation_current(epoch):
                 robot.check_health()
                 return

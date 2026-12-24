@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 
 from dexmani_real import SCHEMA_VERSION
-from dexmani_real.datasets.training.zarr_dataset import check_training_data
-from dexmani_real.policies.checkpoint import check_policy_layout
+from dexmani_real.datasets.training.zarr_dataset import TrainingFields, check_training_data
+from dexmani_real.policies.preflight import check_policy_layout
 from dexmani_real.utils.timing import same_control_period
 
 if TYPE_CHECKING:
@@ -25,7 +25,6 @@ class ActionWindow(NamedTuple):
 
 
 def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: str) -> Iterator[ActionWindow]:
-    """沿用检查点的训练窗口和首帧填充，不执行训练增强、RGB 预处理或归一化。"""
     info = policy.info
     action = policy.action_key
     check_policy_layout(policy)
@@ -38,7 +37,7 @@ def iter_action_windows(path: str | Path, policy: PolicyRuntime, *, source_id: s
         store.data,
         store.attrs,
         store.episode_ends,
-        fields=(*info.observation_fields, action),
+        TrainingFields((*info.observation_fields, action)),
         expected_processing=info.data_processing,
     )
     if not same_control_period(store.attrs["dt"], info.control_dt_s):

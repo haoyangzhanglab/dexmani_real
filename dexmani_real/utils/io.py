@@ -34,7 +34,6 @@ def publish(src: str | Path, dst: str | Path) -> Path:
 def atomic_file(
     target: Path, mode: Literal["w", "wb", "w+b"], *, overwrite: bool, check_abort: Callable[[], None] | None = None
 ) -> Iterator[IO]:
-    """先写同目录临时文件，正常关闭后再按覆盖策略发布。"""
     fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
     try:
         with os.fdopen(fd, mode, encoding="utf-8" if mode == "w" else None) as stream:
@@ -65,7 +64,6 @@ def write_yaml(obj: object, path: str | Path) -> Path:
 def write_json(
     obj: object, path: str | Path, *, overwrite: bool = True, check_abort: Callable[[], None] | None = None
 ) -> Path:
-    """流式写入同目录临时文件，关闭并检查取消后原子发布。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(target, "w", overwrite=overwrite, check_abort=check_abort) as stream:

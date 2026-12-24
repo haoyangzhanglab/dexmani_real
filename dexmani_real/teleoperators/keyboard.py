@@ -15,12 +15,11 @@ from dexmani_real.kinematics import IKReferenceError
 from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import ARM_HOLD, OperationCancelled, RobotCommand
-from dexmani_real.robots.xarm7.standstill import ArmStandstillTracker
+from dexmani_real.robots.xarm7.protocol import ArmStandstillTracker
 from dexmani_real.robots.xarm7_xhand import XArm7XHand
 from dexmani_real.ui.cli import close_runtime
 from dexmani_real.ui.keyboard import Keyboard, operator_home
-from dexmani_real.utils.log import configure_logging
-from dexmani_real.utils.timing import SERVICE_POLL_S, next_tick_ns
+from dexmani_real.utils.timing import SERVICE_POLL_S, control_period_ns, next_tick_ns
 
 if TYPE_CHECKING:
     from dexmani_real.configs.real import RealConfig
@@ -37,18 +36,16 @@ class KeyboardTeleoperator:
     operation_keys = frozenset({"r"})
 
     def __init__(self, runtime: RealConfig):
-        runtime.validate_robot()
         self.runtime = runtime
         config = runtime.jog
-        self.period_ns = config.validate()
         self.target_max_age_ns = int(config.target_max_age_s * 1e9)
+        self.period_ns = control_period_ns(config.control_hz, lifetime_ns=self.target_max_age_ns)
         self.solver = DifferentialIK(runtime)
         self.ik_reference: IKReference | None = None
         self.rejection_reason: str | None = None
         self._tracking_stop: ArmStandstillTracker | None = None
 
     def run(self, termination_requested: Callable[[], bool] | None = None) -> int:
-        configure_logging()
         self.motion = MotionAuthority(termination_requested=termination_requested)
         self.robot = XArm7XHand(
             self.runtime.arm, self.runtime.hand, motion=self.motion, check_services=self.check_services
@@ -90,11 +87,11 @@ class KeyboardTeleoperator:
 
     def prepare_jog(self, cancel_epoch):
         self.ik_reference = None
-        self.robot.prepare_streaming(cancel_epoch, control_hz=self.runtime.jog.control_hz)
+        self.robot.prepare_streaming(cancel_epoch, period_ns=self.period_ns)
         if not self.motion.streaming_allowed(cancel_epoch):
             raise OperationCancelled("jog cancelled during preparation")
         self.send_target(None)
-        # 启动、回位和标定完成后都从同一入口重置点动时钟。
+        # 启动或回位完成后都从同一入口重置点动时钟。
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
     def run_control_loop(self) -> None:
@@ -107,7 +104,7 @@ class KeyboardTeleoperator:
                 continue
             self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, now_ns)
             self.keys.allow_start()
-            events = self.keys.poll(timeout=0)[0]
+            events = self.keys.poll(timeout=0)
             if not self.motion.accepts_operations:
                 return
             if self.handle_operation(events) or self.motion.stop_signal.is_set():
@@ -147,8 +144,7 @@ class KeyboardTeleoperator:
         if self._tracking_stop is not None:
             settled = self._tracking_stop.observe(row.arm, observed_ns=time.monotonic_ns())
             if settled and not pressed_keys & JOG_MOTION_KEYS:
-                self._tracking_stop = None
-                self.rejection_reason = None
+                self._tracking_stop = self.rejection_reason = None
                 logger.info("机械臂已停稳，可重新按键点动。")
             self.send_target(None)
             return
@@ -177,7 +173,6 @@ class KeyboardTeleoperator:
 
 
 def jog_delta(keys: frozenset[str], delta_pos: float, delta_rpy: float) -> tuple[np.ndarray, np.ndarray] | None:
-    """返回平移和旋转增量。无有效点动时返回 None，让控制循环减速保持。"""
     if not keys or keys & JOG_OVERRIDE_KEYS:
         return None
     directions = np.array(

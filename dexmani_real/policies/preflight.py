@@ -7,14 +7,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from dexmani_real.configs.deploy import RTC_PRESET, ExecutionConfig
+from dexmani_real.actions import ACTION_BY_MODE, ACTION_DIMS, action_metadata
+from dexmani_real.configs.real import RTC_PRESET, XYZRGB_DIM, ExecutionConfig
 from dexmani_real.object_tracking.task import HOITrackingTask
-from dexmani_real.observations.processing import check_observation_processing, object_layout
-from dexmani_real.observations.spec import POLICY_OBSERVATIONS
-from dexmani_real.policies.checkpoint import check_policy_layout
+from dexmani_real.observations import spec
+from dexmani_real.observations.spec import POLICY_OBSERVATIONS, check_observation_processing, object_layout
 from dexmani_real.robots.commands import COMMAND_LEASE_NS
 from dexmani_real.utils.timing import control_period_ns, same_control_period
-from dexmani_real.utils.validation import positive_number
 
 if TYPE_CHECKING:
     from dexmani_policy.deployment import PolicyInfo, PolicyRuntime
@@ -22,11 +21,39 @@ if TYPE_CHECKING:
     from dexmani_real.configs.real import RealConfig
     from dexmani_real.policies.inputs import PolicyInputs
 
+
+def check_policy_layout(policy: PolicyRuntime) -> None:
+    info = policy.info
+    key = ACTION_BY_MODE.get(info.action_mode)
+    if key is None:
+        raise ValueError(f"Real does not support action_mode={info.action_mode!r}; use joint or eef")
+    control_dim = ACTION_DIMS[key]
+    if info.control_action_dim != control_dim:
+        raise ValueError(f"Real {info.action_mode} requires control_action_dim={control_dim}")
+
+    training = info.data_processing
+    if policy.action_key != key or not isinstance(training, dict) or training.get(key) != action_metadata(key):
+        raise ValueError(f"{key} 的动作定义或提交确认条件不符，请重新导出、训练")
+    fixed = spec.FIXED_OBSERVATION_SHAPES.copy()
+    fields = policy.observation_shapes
+    if "hand_pointcloud" in fields:
+        fixed["hand_pointcloud"] = spec.hand_pointcloud_shape(training.get("hand_pointcloud"))
+    for name, expected in fixed.items():
+        if name not in fields:
+            continue
+        declared = fields[name]
+        if declared != expected:
+            raise ValueError(f"{name}: checkpoint {declared}, Real {expected}")
+    if "point_cloud" in fields:
+        shape = fields["point_cloud"]
+        if len(shape) != 2 or shape[-1] not in (3, XYZRGB_DIM):
+            raise ValueError(f"point_cloud: expected (N, 3) XYZ or (N, {XYZRGB_DIM}) XYZRGB, got {shape}")
+
+
 logger = logging.getLogger(__name__)
 
 
 def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> ExecutionConfig:
-    """合并检查点的训练周期、实际动作步数与 RTC 预设，再核对预测窗口。"""
     mode = execution.mode
     prefetch, cap = execution.prefetch_steps, execution.rtc_guidance_cap
     if mode == "rtc":
@@ -41,7 +68,6 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
     resolved = replace(
         execution, control_dt_s=dt, action_steps=info.n_action_steps, prefetch_steps=prefetch, rtc_guidance_cap=cap
     )
-    resolved.validate()
     if not same_control_period(dt, info.control_dt_s):
         raise ValueError(f"训练周期 {info.control_dt_s:g}s 与部署周期 {dt:g}s 不一致")
     if prefetch is not None:
@@ -55,7 +81,6 @@ def _resolve_execution(info: PolicyInfo, execution: ExecutionConfig) -> Executio
 
 
 def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> RealConfig:
-    """Policy 已确定动作步数和输出形状。这里只核对真机能提供的输入、动作布局与时序。"""
     check_policy_layout(policy)
     info = policy.info
     execution = _resolve_execution(info, runtime.execution)
@@ -67,11 +92,9 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
     hw = policy.calibrated_rgb_hw
     if hw is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
-    if "object_pointcloud" in fields:
-        positive_number("hoi_start_timeout_s", execution.hoi_start_timeout_s)
-    elif "point_cloud" in fields:
+    if "point_cloud" in fields:
         policy.check_point_count(runtime.pointcloud.num_points)
-    runtime.validate_robot(hand_target_hz=execution.control_hz)
+    runtime.hand.check_rate(execution.control_hz)
     budget_ns = runtime.hand.submission_budget_ns
     period_ns = control_period_ns(execution.control_hz, budget_ns, servo_hz=runtime.arm.servo_hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
@@ -95,8 +118,6 @@ def resolve_deployment_config(policy: PolicyRuntime, runtime: RealConfig) -> Rea
 
 @dataclass(frozen=True)
 class VisionSetup:
-    """设备启动与实验归档共用同一份预检结果。"""
-
     table_plane: tuple[float, float, float, float] | None
     hoi: HOITrackingTask | None
     processing: dict

@@ -20,7 +20,6 @@ EVENT_FILES = {
 
 
 def play_wav(filename: str) -> None:
-    """标定或会话结束时同步播报。"""
     try:
         subprocess.run(["aplay", "-q", AUDIO_DIR / filename], timeout=5, check=True)
     except (OSError, subprocess.SubprocessError) as exc:

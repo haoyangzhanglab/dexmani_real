@@ -8,15 +8,13 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from dexmani_real import SCHEMA_VERSION
-from dexmani_real.configs.perception.pointcloud import HOI_NUM_POINTS
+from dexmani_real.configs.real import HOI_NUM_POINTS
 from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
 from dexmani_real.geometry.pose import encode_eef_pose
 from dexmani_real.geometry.sampling import transform_point_segments
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
-from dexmani_real.observations.hand_template import load_hand_template
-from dexmani_real.observations.point_cloud import PointCloudProcessor
-from dexmani_real.observations.processing import scene_metadata
-from dexmani_real.observations.spec import ObservationSpec
+from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand_template
+from dexmani_real.observations.spec import ObservationSpec, scene_metadata
 from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
 
 if TYPE_CHECKING:
@@ -29,7 +27,6 @@ class ObservationFeatures:
     def __init__(self, spec: ObservationSpec, runtime: RealConfig):
         self.runtime = runtime
         self.spec = spec
-        spec.validate(runtime)
         self.arm_fk = XArm7Kinematics() if spec.fk_inputs else None
         if "hand_qpos" in spec.fk_inputs:
             self.hand_fk = XHandKinematics()
@@ -37,20 +34,16 @@ class ObservationFeatures:
             self.tip_count = len(tips)
             self.frame_ids = tips
             if "hand_pointcloud" in spec.fields:
-                self.points, self.offsets, links, self.template_id = load_hand_template(
-                    self.hand_fk, runtime.hand_num_points, runtime.environment.hand_template_dir
-                )
+                self.points, self.offsets, links, self.template_id = load_hand_template(self.hand_fk, runtime)
                 self.frame_ids += links
 
     def configure_camera(self, camera, table_plane):
-        """固定本次采集的相机参数，场景云和深度共享投影。"""
         spec = self.spec
         self.processor = PointCloudProcessor(camera, self.runtime.pointcloud, table_plane) if spec.scene else None
         self.projector = DepthProjector(camera) if spec.scene or spec.depth else None
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
     def image(self, frame):
-        """同一帧只校正和投影一次。场景为空时丢弃整组视觉特征。"""
         spec = self.spec
         image = {}
         if spec.need_rgb:
@@ -69,7 +62,6 @@ class ObservationFeatures:
         return image
 
     def processing_metadata(self, table_plane, *, rgb_shape=None) -> dict[str, dict]:
-        """训练只保留所选字段的处理参数。"""
         spec, runtime = self.spec, self.runtime
         metadata: dict[str, dict] = {}
         if rgb_shape is not None or spec.depth:

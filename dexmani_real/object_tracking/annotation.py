@@ -6,7 +6,6 @@ import numpy as np
 def annotate_episode(
     frames, tracker, prompts, timing, segment_starts, *, hoi_max_age_s: float, repair_window_s: float | None = None
 ):
-    """整轮连续跟踪。短时保持和离线修补只引用同一段的锚点。"""
     sequence = timing["sequence"]
     # Raw 来源时钟为 uint64，与有符号发布时间做差前统一为整数纳秒。
     stamps = timing["timestamp_ns"].astype(np.int64, copy=False)
@@ -37,7 +36,6 @@ def annotate_episode(
 
 
 def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_window_ns):
-    """相机来源只跟踪一次。多物体共享同一帧，超过回补窗口就释放旧引用。"""
     poses = np.full((len(times), len(prompts), 4, 4), np.nan, np.float32)
     direct = np.zeros(len(times), bool)
     valid = np.zeros(poses.shape[:2], bool)
@@ -76,7 +74,6 @@ def _track_sources(frames, tracker, prompts, times, starts, fresh, repair_window
 
 
 def _repair_gap(tracker, name, gap, times, poses, valid):
-    """单物体的时间和标注切片包含两端锚点，gap 只保存中间帧。先回溯，再从左端补齐。"""
     repaired = []
     last = len(gap) + 1
     for anchor, path in ((last, range(last - 1, 0, -1)), (0, range(1, last))):

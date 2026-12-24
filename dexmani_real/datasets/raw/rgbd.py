@@ -78,7 +78,14 @@ def intrinsics(meta, stream: str) -> CameraIntrinsics:
     matrix = parse_camera_matrix(meta[key + "intrinsics"])
     (fx, _, cx), (_, fy, cy), _ = matrix.tolist()
     calibration = CameraIntrinsics(
-        width, height, fx, fy, cx, cy, meta[key + "distortion_model"], meta[key + "distortion_coeffs"]
+        width,
+        height,
+        fx,
+        fy,
+        cx,
+        cy,
+        meta[key + "distortion_model"],
+        np.asarray(meta[key + "distortion_coeffs"]).tolist(),
     )
     # 提前拒绝无法校正的畸变模型，避免解码整段视频后才发现。
     _ = calibration.has_distortion

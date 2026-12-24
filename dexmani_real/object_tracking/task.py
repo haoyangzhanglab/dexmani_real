@@ -10,10 +10,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.configs.perception.pointcloud import HOI_NUM_POINTS
+from dexmani_real.configs.real import HOI_NUM_POINTS
 from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
 from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
 from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.utils import require
 
 if TYPE_CHECKING:
     from cordvip_geometry import TrackingConfig
@@ -23,7 +24,6 @@ TRACKING_MESH_NAME = "mesh_tracking.obj"
 
 
 def tracking_frame(projector: DepthProjector, row, *, source_sequence: int):
-    """离线标注和在线跟踪共用彩色针孔网格，深度为米制 Z_c。"""
     from cordvip_geometry import RGBDFrame
 
     rgb = pinhole_rgb(row["rgb"], projector.maps)
@@ -46,11 +46,9 @@ def tracking_mesh_path(task: Path, name: str) -> Path:
 
 
 def task_objects(task):
-    """读取有序任务对象，补齐默认 Prompt。"""
     task = Path(task)
     objects = json.loads((task / "task.json").read_text())["objects"]
-    if not objects:
-        raise ValueError("任务必须包含非空且不重复的对象")
+    require(objects, "任务必须包含非空且不重复的对象")
     names = set()
     for obj in objects:
         name = obj["name"]
@@ -70,8 +68,7 @@ def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], d
     validate_task_template(template)
     names = template["object_names"].tolist()
     prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
-    if set(names) != prompts.keys():
-        raise ValueError("模板对象与任务对象不对应")
+    require(set(names) == prompts.keys(), "模板对象与任务对象不对应")
     meshes = {name: tracking_mesh_path(task, name) for name in names}
     return template, meshes, {name: prompts[name] for name in names}
 
@@ -106,7 +103,6 @@ class HOITrackingTask:
 
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
-    """校验任务模板的固定点数和对象分段。"""
     validate_point_segments(
         template["points_local"],
         template["object_names"],
@@ -121,6 +117,5 @@ def transform_task_points(template, poses_camera, base_from_camera):
     # 在线与离线采用相同位姿精度。
     base_from_objects = np.asarray(base_from_camera)[..., None, :, :] @ np.asarray(poses_camera, dtype=np.float32)
     points = transform_point_segments(template["points_local"], template["offsets"], base_from_objects)
-    if not np.isfinite(points).all():
-        raise ValueError("HOI 变换产生非有限坐标")
+    require(np.isfinite(points).all(), "HOI 变换产生非有限坐标")
     return points

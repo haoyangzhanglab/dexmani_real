@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+import time
+from dataclasses import KW_ONLY, asdict, dataclass, field
 
 import numpy as np
 
+from dexmani_real.configs.real import XArm7Config, XHandConfig
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
+from dexmani_real.utils.timing import sample_is_fresh
 
 # 设备 owner 检查目标租期；它不代表物理停止延迟。
 COMMAND_LEASE_NS = 2_000_000_000
@@ -81,7 +84,6 @@ def target_speeds(arm, hand) -> np.ndarray:
 def check_target_steps(
     delta: np.ndarray, speeds: np.ndarray, *, dt_s: float, first_row: int | None = None
 ) -> np.ndarray:
-    """核对单步或整段目标，返回各关节的绝对变化量，供下发时刻计算复用。"""
     limits = speeds * dt_s
     steps = np.abs(delta)
     # 只为关节角减法和时钟换算留浮点余量。
@@ -98,44 +100,41 @@ def check_target_steps(
     return steps
 
 
-@dataclass
+@dataclass(frozen=True, slots=True, kw_only=True)
 class HandWrite:
-    """One host SDK invocation. A returned error object can still mean unknown delivery."""
+    """每次实际进入 SDK 的写入一条记录。回执尚未发布时返回码未知。"""
 
-    reply_ns: int | None = None
-    return_code: int | None = None
-    started_ns: int | None = None
+    started_ns: int
+    reply_ns: int | None
+    return_code: int | None
 
 
 @dataclass
-class HandHold:
-    """手部独立保持，实测与限幅后的目标来自设备进程。"""
-
+class Submission:
     attempt_ns: int
     submit_by_ns: int
-    hand_target: np.ndarray | None = None
+    _: KW_ONLY
     hand_feedback_timestamp_ns: int | None = None
     hand_writes: list[HandWrite] = field(default_factory=list)
     hand_request_id: int = 0
     hand_confirmed_ns: int | None = None
+
+
+@dataclass
+class HandHold(Submission):
+    """独立保持的目标由设备进程根据实测位置限幅。"""
+
+    hand_target: np.ndarray | None = None
     stage: str = "hand_feedback"
 
 
 @dataclass
-class CommandSubmission:
-    """submit_by_ns 限制本次提交，arm_expires_ns 限制新目标在臂端的有效期。"""
-
-    attempt_ns: int
-    submit_by_ns: int
+class CommandSubmission(Submission):
     command: RobotCommand
     arm_expires_ns: int
     command_id: int = 0
     stage: str = "validation"
     arm_published_ns: int | None = None
-    hand_feedback_timestamp_ns: int | None = None
-    hand_writes: list[HandWrite] = field(default_factory=list)
-    hand_request_id: int = 0
-    hand_confirmed_ns: int | None = None
     feedback_overcurrent: bool = False
     arm_tracking: dict[str, int | np.ndarray] = field(default_factory=dict)
 
@@ -214,7 +213,6 @@ class CommandSubmission:
 
 
 def json_positions(target: np.ndarray | None):
-    """畸形输入也保留形状，NaN 和无穷值用字符串写入严格 JSON。"""
     if target is None:
         return None
     invalid = ~np.isfinite(target)
@@ -263,3 +261,33 @@ class HandCommandUnconfirmed(OperationCancelled):
 
 class RobotError(RuntimeError):
     """设备或执行器失败，调用方须终止本次运行。"""
+
+
+@dataclass(frozen=True, slots=True)
+class RobotState:
+    arm: np.ndarray
+    hand: np.ndarray | None
+
+    def arm_fresh(self, config: XArm7Config, now_ns: int) -> bool:
+        return sample_is_fresh(self.arm["timestamp_ns"][0], config.feedback_max_age_s, now_ns)
+
+    def feedback_issue(self, arm: XArm7Config, hand: XHandConfig, *, now_ns: int | None = None) -> str | None:
+        now = time.monotonic_ns() if now_ns is None else now_ns
+        if not self.arm_fresh(arm, now):
+            return "arm_feedback_stale"
+        if hand.enabled:
+            if self.hand is None:
+                return "hand_feedback_unavailable"
+            if not sample_is_fresh(self.hand["timestamp_ns"][0], hand.feedback_max_age_s, now):
+                return "hand_timestamp_ns_unavailable_or_stale"
+        return None
+
+    def require_feedback(self, arm: XArm7Config, hand: XHandConfig, *, stage="device feedback") -> None:
+        if issue := self.feedback_issue(arm, hand):
+            raise FeedbackUnavailable(f"{stage}: {issue}")
+
+    def sampled_since(self, after_ns: int | None, *, hand_enabled: bool) -> bool:
+        return after_ns is None or (
+            int(self.arm["timestamp_ns"][0]) >= after_ns
+            and (not hand_enabled or (self.hand is not None and int(self.hand["timestamp_ns"][0]) >= after_ns))
+        )

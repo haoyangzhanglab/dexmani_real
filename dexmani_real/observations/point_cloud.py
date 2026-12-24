@@ -1,10 +1,90 @@
 """原生 RGB-D 到 xArm 基座系的 float32[N,6] XYZRGB；无有效点时返回 (0,6)。"""
 
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
 import numpy as np
 
-from dexmani_real.configs.perception.pointcloud import XYZRGB_DIM, PointCloudConfig, PointCloudFilter
-from dexmani_real.geometry.camera import CameraSnapshot, DepthProjection, depth_rays, transform_rays
-from dexmani_real.geometry.sampling import farthest_point_indices
+from dexmani_real.configs.real import XYZRGB_DIM, PointCloudConfig, PointCloudFilter, RealConfig
+from dexmani_real.geometry.camera import DepthProjection, depth_rays, transform_rays
+from dexmani_real.geometry.sampling import (
+    farthest_point_indices,
+    geometry_id,
+    sample_mesh_surfaces,
+    validate_point_segments,
+)
+from dexmani_real.kinematics.forward import XHandKinematics
+from dexmani_real.kinematics.robot_model import XHAND_RIGHT_URDF_PATH
+from dexmani_real.paths import ASSET_DIR
+from dexmani_real.utils import require
+from dexmani_real.utils.io import atomic_file
+
+HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
+
+
+def hand_template_path(runtime: RealConfig) -> Path:
+    directory = runtime.environment.hand_template_dir
+    root = HAND_TEMPLATE_DIR if directory is None else Path(directory).expanduser()
+    return root / f"hand_{runtime.hand_num_points}.npz"
+
+
+def load_hand_template(fk: XHandKinematics, runtime: RealConfig):
+    """模板中的 link 顺序决定 FK 帧顺序，点序在所有观测中固定。"""
+    path = hand_template_path(runtime)
+    with np.load(path, allow_pickle=False) as template:
+        points, names, offsets = template["points"], template["part_names"], template["part_offsets"]
+    validate_point_segments(points, names, offsets, num_points=runtime.hand_num_points, label=str(path))
+    frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
+    if max(frames) >= fk.model.nframes:
+        raise ValueError(f"Hand template names a link missing from the FK model: {path}")
+    identity = geometry_id(
+        np.asarray(names.tolist(), dtype="<U"), offsets.astype("<i8", copy=False), points.astype("<f4", copy=False)
+    )
+    return points, offsets, frames, identity
+
+
+def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
+    import trimesh
+
+    path = hand_template_path(runtime)
+    sampling = runtime.template_sampling
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"Hand template already exists: {path}; use --overwrite to regenerate")
+    meshes, names = [], []
+    for link in ET.parse(XHAND_RIGHT_URDF_PATH).findall("link[visual]"):
+        (visual,) = link.findall("visual")
+        mesh_tag = visual.find("geometry/mesh")
+        if mesh_tag is None:
+            raise ValueError(f"Hand visual requires a mesh: {link.attrib['name']}")
+        mesh = trimesh.load_mesh(XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"], process=False)
+        origin = visual.find("origin")
+        pose = origin.attrib if origin is not None else {}
+        transform = trimesh.transformations.compose_matrix(
+            scale=np.fromstring(mesh_tag.get("scale", "1 1 1"), sep=" "),
+            angles=np.fromstring(pose.get("rpy", "0 0 0"), sep=" "),
+            translate=np.fromstring(pose.get("xyz", "0 0 0"), sep=" "),
+        )
+        mesh.apply_transform(transform)
+        if not np.isfinite(mesh.vertices).all() or not np.isfinite(mesh.area) or mesh.area <= 0:
+            raise ValueError(f"Invalid hand visual mesh: {link.attrib['name']}")
+        # 默认与仿真一致，剔除辅助标记并保留 bend links。
+        if mesh.area < sampling.hand_min_area_m2:
+            continue
+        meshes.append(mesh)
+        names.append(link.attrib["name"])
+    require(meshes, f"No hand visual surfaces in {XHAND_RIGHT_URDF_PATH}")
+
+    points, offsets = sample_mesh_surfaces(
+        meshes,
+        runtime.hand_num_points,
+        seeds=range(sampling.seed, sampling.seed + len(meshes)),
+        candidates_per_point=sampling.candidates_per_point,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_file(path, "wb", overwrite=overwrite) as stream:
+        np.savez_compressed(stream, points=points, part_names=np.asarray(names), part_offsets=offsets)
+    return path
+
 
 NEIGHBORHOOD_KERNEL = np.ones((3, 3), dtype=np.uint8)
 
@@ -109,14 +189,7 @@ def radius_inliers(points: np.ndarray, config: PointCloudConfig) -> np.ndarray:
 
 
 class PointCloudProcessor:
-    """入口负责校验点云配置、归一化桌面平面。每台相机只预计算自己的投影参数。"""
-
-    def __init__(
-        self,
-        camera: CameraSnapshot,
-        config: PointCloudConfig,
-        table_plane_abcd: tuple[float, float, float, float] | None,
-    ):
+    def __init__(self, camera, config, table_plane_abcd):
         transform = camera.T_xarm_base_from_depth
         self.config = config
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
@@ -124,14 +197,12 @@ class PointCloudProcessor:
         self.rays_base = transform_rays(rays, transform[:3, :3])
         self.translation = transform[:3, 3, None, None].astype(np.float32)
         if config.remove_table:
-            if table_plane_abcd is None:
-                raise ValueError("remove_table=True requires a calibrated table plane")
+            require(table_plane_abcd is not None, "remove_table=True requires a calibrated table plane")
             plane_depth = transform.T @ table_plane_abcd
             self.table_height_per_depth = rays @ plane_depth[:3]
             self.table_offset = plane_depth[3]
 
     def process_projected(self, projection: DepthProjection, rectified_rgb: np.ndarray) -> np.ndarray:
-        """导出图像和点云时，共用同一帧的颜色矫正及遮挡判断。"""
         points, colors = self._workspace_points(projection, rectified_rgb)
         if not len(points):
             return np.empty((0, XYZRGB_DIM), dtype=np.float32)
@@ -147,9 +218,7 @@ class PointCloudProcessor:
             indices = np.resize(indices, num_points)
         return np.column_stack((points[indices], colors[indices]))
 
-    def _workspace_points(
-        self, projection: DepthProjection, rectified_rgb: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray]:
+    def _workspace_points(self, projection, rectified_rgb):
         """只保留可见且落在工作区内的点，体素分组前即可释放整帧坐标和高度图。"""
         depth_m = projection.native_m
         valid = filter_depth(depth_m, self.config.filter)

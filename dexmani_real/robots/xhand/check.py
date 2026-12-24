@@ -1,56 +1,44 @@
 """独立 XHand 检查。以写入后的新实测确认到位，并在停留期间继续检查反馈。"""
 
 import time
-from contextlib import ExitStack
 
 import numpy as np
 
-from dexmani_real.configs.devices.xhand import HandCheckConfig, XHandConfig
+from dexmani_real.configs.real import HandCheckConfig, XHandConfig
 from dexmani_real.kinematics.robot_model import XHAND_DISTAL_JOINT_IDS, validate_hand_target
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import FeedbackUnavailable, OperationCancelled, RobotError
 from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS, TACTILE_SCALE_DIVISOR
 from dexmani_real.robots.xhand.process import XHandProcess, cancel_check
-from dexmani_real.robots.xhand.standstill import HAND_STABLE_SAMPLES
+from dexmani_real.robots.xhand.protocol import HAND_STABLE_SAMPLES
 from dexmani_real.utils.timing import sample_is_fresh
 
 
-class XHandCheck:
-    """先核对整套动作，运行时默认只读首帧。"""
-
-    def __init__(
-        self, config: XHandConfig, settings: HandCheckConfig, *, move: bool = False, finger_id: int | None = None
-    ):
-        self.config, self.settings = config, settings
-        if not self.config.enabled:
-            raise ValueError("请先启用 hand.enabled")
-        self.config.validate()
-        self.finger_id = finger_id
-        self.actions = action_sequence(self.config, self.settings) if move else []
-
-    def run(self, cancel_requested) -> None:
-        with ExitStack() as cleanup:
-            hand = XHandProcess(self.config, motion=MotionAuthority(), strict_crc=True)
-            cleanup.callback(hand.disconnect)
-            try:
-                initial = hand.connect(cancel_requested=cancel_requested)[0]
-                print_feedback(initial, self.finger_id)
-                if self.actions:
-                    move_hand(hand, self.actions, self.settings, cancel_check(cancel_requested))
-            except OperationCancelled as exc:
-                # Ctrl+C 与断流或写入未确认可同时到达，不能把设备故障记成普通取消。
-                if type(exc) is not OperationCancelled or not cancel_requested():
-                    raise
-            finally:
-                # 过流已禁止继续写入，避免清理保持覆盖原始告警。
-                if hand.write_attempted and not hand.overcurrent_latched:
-                    hand.hold(mode="hold")
-                    print("手部实测位置保持已获 SDK 确认")
+def check_xhand(config: XHandConfig, settings: HandCheckConfig, cancel_requested, *, move: bool, finger_id: int | None):
+    if not config.enabled:
+        raise ValueError("请先启用 hand.enabled")
+    actions = action_sequence(config, settings) if move else []
+    hand = XHandProcess(config, motion=MotionAuthority(), strict_crc=True)
+    try:
+        initial = hand.connect(cancel_requested=cancel_requested)[0]
+        print_feedback(initial, finger_id)
+        if actions:
+            move_hand(hand, actions, settings, cancel_check(cancel_requested))
+    except OperationCancelled as exc:
+        # Ctrl+C 与断流或写入未确认可同时到达，不能把设备故障记成普通取消。
+        if type(exc) is not OperationCancelled or not cancel_requested():
+            raise
+    finally:
+        try:
+            if hand.write_attempted and not hand.overcurrent_latched:
+                hand.hold(mode="hold")
+                print("手部实测位置保持已获 SDK 确认")
+        finally:
+            hand.disconnect()
 
 
 def action_sequence(config: XHandConfig, settings: HandCheckConfig) -> list[tuple[str, np.ndarray]]:
     """在打开设备前校验整组手势，避免前半组已发送才发现后面的目标越界。"""
-    settings.validate()
     home = config.home_qpos_rad
     targets = {"HOME": home, "palm": home}
     gestures = (("fist", settings.fist_qpos_deg), ("V", settings.v_qpos_deg), ("OK", settings.ok_qpos_deg))
@@ -82,7 +70,6 @@ def print_feedback(frame, finger_id: int | None) -> None:
 def next_feedback(
     hand: XHandProcess, check_abort, *, after_ns: int = 0, deadline_ns: int | None = None
 ) -> tuple[int, np.ndarray]:
-    """只接纳指定时间和最近读 CRC 之后的新查询，等待有界。"""
     expires_ns = (after_ns or time.monotonic_ns()) + hand.cfg.feedback_max_age_ns
     while True:
         check_abort()
@@ -120,9 +107,7 @@ def move_hand(
         _confirm_position(hand, name, target, deadline, settings.dwell_s, check_abort)
 
 
-def _confirm_position(
-    hand: XHandProcess, name: str, target: np.ndarray, deadline: int, dwell_s: float, check_abort
-) -> None:
+def _confirm_position(hand, name, target, deadline, dwell_s, check_abort):
     """只统计回执后、最近一次读错误之后的独立实测帧。"""
     tolerance = np.deg2rad(hand.cfg.home_tolerance_deg)
     previous = time.monotonic_ns()

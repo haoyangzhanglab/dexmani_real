@@ -2,12 +2,15 @@
 
 import ctypes
 
-from dexmani_real.configs.devices.xhand import XHandConfig
+import numpy as np
+
+from dexmani_real.configs.real import XHandConfig
 from dexmani_real.kinematics.robot_model import HAND_DOF
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import HandWrite
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, WARNING_DTYPE
 from dexmani_real.utils.shared_memory import SPAWN, SharedMemoryRingBuffer
+from dexmani_real.utils.timing import sample_is_fresh
 
 HOLD_COMMANDS = ("hold", "stream_hold", "recover")
 POSITION_COMMANDS = ("stream", "direct", *HOLD_COMMANDS)
@@ -43,17 +46,63 @@ class HandChannels:
         """只有上一条请求已经收尾、下一条尚未发送时可以清空共享槽。"""
         ctypes.memset(self.writes, 0, ctypes.sizeof(self.writes))
 
-    def snapshot_writes(self, destination: list[HandWrite] | None) -> HandWrite | None:
-        """按调用顺序保留每次重试。未发布 reply_ns 时，返回码还不可信。"""
-        last = None
+    def snapshot_writes(self) -> list[HandWrite]:
+        """按调用顺序读取重试。先读发布标记 reply_ns，再取返回码。"""
+        writes = []
         for slot in self.writes:
-            started = slot.started_ns
-            if not started:
+            if not slot.started_ns:
                 break
             reply = slot.reply_ns
-            last = HandWrite(
-                started_ns=started, reply_ns=reply or None, return_code=slot.return_code if reply else None
+            writes.append(
+                HandWrite(
+                    started_ns=slot.started_ns, reply_ns=reply or None, return_code=slot.return_code if reply else None
+                )
             )
-            if destination is not None:
-                destination.append(last)
-        return last
+        return writes
+
+
+HAND_HOLD_TOLERANCE_RAD = 0.02
+HAND_STABLE_SAMPLES = 3
+HAND_STANDSTILL_DWELL_NS = 300_000_000
+
+
+class HandStandstillTracker:
+    def __init__(self, config: XHandConfig):
+        self.max_age_s = config.feedback_max_age_s
+        self._last_ns = 0
+        self._anchor_ns = 0
+        self._ready_ns = 0
+        self.reset()
+
+    def reset(self) -> None:
+        self.confirmed_ns = 0
+        self.anchor: np.ndarray | None = None
+        self.samples = 0
+
+    def observe(self, sample: np.void, *, after_ns: int, observed_ns: int, dwell_from_receipt: bool = False) -> bool:
+        stamp = int(sample["timestamp_ns"])
+        previous = self._last_ns
+        if stamp < previous or not sample_is_fresh(stamp, self.max_age_s, observed_ns):
+            self.reset()
+            return False
+        self._last_ns = stamp
+        q = sample["qpos"]
+        if stamp <= after_ns or not np.isfinite(q).all():
+            self.reset()
+            return False
+        if self._anchor_ns <= after_ns:
+            self.reset()
+        if stamp > previous:
+            if (
+                self.anchor is None
+                or not sample_is_fresh(previous, self.max_age_s, stamp)
+                or np.max(np.abs(q - self.anchor)) > HAND_HOLD_TOLERANCE_RAD
+            ):
+                self.anchor = q.copy()
+                self._anchor_ns = stamp
+                self._ready_ns = (observed_ns if dwell_from_receipt else stamp) + HAND_STANDSTILL_DWELL_NS
+                self.samples = 0
+            self.samples += 1
+        stable = self.samples >= HAND_STABLE_SAMPLES and stamp >= self._ready_ns
+        self.confirmed_ns = (self.confirmed_ns or observed_ns) if stable else 0
+        return stable

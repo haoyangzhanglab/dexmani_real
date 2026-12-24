@@ -3,13 +3,11 @@
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 
 import numpy as np
 
 from dexmani_real.cameras.realsense import RealSenseCamera
-from dexmani_real.configs.perception.calibration import TablePlaneConfig
-from dexmani_real.configs.perception.pointcloud import PointCloudFilter
+from dexmani_real.configs.real import PointCloudFilter, TablePlaneConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot, depth_rays
 from dexmani_real.observations.point_cloud import filter_depth
 from dexmani_real.utils.io import write_json
@@ -24,7 +22,6 @@ class TablePlaneFit:
 
 
 def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TablePlaneFit:
-    """在基座系 XYZ 点上选取主平面，再用内点迭代拟合并检查倾角。"""
     points = np.asarray(points_base, dtype=np.float64)
     if points.ndim != 2 or points.shape[1] != 3:
         raise ValueError("points_base must have shape [N,3]")
@@ -104,7 +101,6 @@ def fit_table_from_depth(
     filters: PointCloudFilter,
     config: TablePlaneConfig,
 ) -> TablePlaneFit:
-    """反投影已去重的深度帧。每帧等距取点，限制高分辨率图像的计算量。"""
     depth = camera.require_depth()
     transform = camera.T_xarm_base_from_depth
     rays = depth_rays(depth.intrinsics)
@@ -124,52 +120,49 @@ def fit_table_from_depth(
     return fit_table_plane(np.concatenate(point_batches), config)
 
 
-def save_table_plane(
-    path: str | Path,
-    fit: TablePlaneFit,
-    camera: CameraSnapshot,
-    xy_bounds: np.ndarray,
-    *,
-    config: TablePlaneConfig,
-    filters: PointCloudFilter,
-) -> None:
-    assert camera.T_xarm_base_from_color is not None
-    depth = camera.require_depth()
+def calibrate_table(runtime, camera_calibration):
+    from dexmani_real.geometry.calibration import load_camera_transforms, resolve_table_plane_path
+
+    config = runtime.calibration.table_plane
+    # 只按 XY 裁剪，场景点云的 Z 范围可能不含桌面。
+    xy_bounds = np.reshape(runtime.pointcloud.workspace, (2, 3))[:, :2]
+    path = resolve_table_plane_path(runtime.environment.table_plane_path)
+    extrinsics = load_camera_transforms(camera_calibration, serial=runtime.camera.serial)
+
+    input("请清空桌面，按 Enter 采集深度。")
+    with RealSenseCamera(runtime.camera, prioritize_fps=False).stream() as camera:
+        serial = camera.active_serial
+        snapshot = camera.snapshot(extrinsics(serial))
+        frames: dict[int, np.ndarray] = {}
+        while len(frames) < config.capture_frames:
+            frame = camera.wait_for_frame()
+            frames.setdefault(frame["depth_frame_number"], frame["depth"])
+
+    fit = fit_table_from_depth(frames.values(), snapshot, xy_bounds, runtime.pointcloud.filter, config)
+    a, b, c, d = fit.plane_abcd
+    print(f"相机 {serial}  ·  {a:.6f}x {b:+.6f}y {c:+.6f}z {d:+.6f} = 0")
+    print(f"内点 {fit.inlier_ratio:.1%}，均方根残差 {fit.rms_residual_m * 1000:.2f} mm，倾角 {fit.tilt_deg:.2f}°")
+    print("保存会更新场景点云去桌面使用的标定。")
+    if input(f"写入 {path}？[y/N] ").strip().lower() not in {"y", "yes"}:
+        return
+    assert snapshot.T_xarm_base_from_color is not None
+    depth = snapshot.require_depth()
     stats = asdict(fit)
-    a, b, c, d = stats.pop("plane_abcd")
     write_json(
         {
-            "a": a,
-            "b": b,
-            "c": c,
-            "d": d,
+            **dict(zip("abcd", stats.pop("plane_abcd"), strict=True)),
             "fit": stats,
             "settings": asdict(config),
-            "depth_filter": asdict(filters),
+            "depth_filter": asdict(runtime.pointcloud.filter),
             "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
-            "camera_serial": camera.serial,
+            "camera_serial": snapshot.serial,
             "depth_geometry": NATIVE_RGBD,
             "depth_intrinsics": asdict(depth.intrinsics),
             "depth_scale_m": depth.scale_m,
             "T_color_from_depth": depth.T_color_from_depth.tolist(),
-            "T_base_from_camera": camera.T_xarm_base_from_color.tolist(),
+            "T_base_from_camera": snapshot.T_xarm_base_from_color.tolist(),
             "xy_bounds_m": xy_bounds.tolist(),
         },
         path,
     )
-
-
-def collect_table_plane(
-    camera: RealSenseCamera,
-    snapshot: CameraSnapshot,
-    xy_bounds: np.ndarray,
-    filters: PointCloudFilter,
-    config: TablePlaneConfig,
-) -> TablePlaneFit:
-    """每个深度源帧只参与一次拟合，即使它与多张彩色图配对。"""
-    depth_frames: dict[int, np.ndarray] = {}
-    while len(depth_frames) < config.capture_frames:
-        frame = camera.wait_for_frame()
-        assert frame.depth_frame_number is not None and frame.depth is not None
-        depth_frames.setdefault(frame.depth_frame_number, frame.depth)
-    return fit_table_from_depth(depth_frames.values(), snapshot, xy_bounds, filters, config)
+    print("桌面标定已保存。")

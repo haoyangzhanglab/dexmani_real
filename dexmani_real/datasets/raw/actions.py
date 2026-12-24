@@ -6,7 +6,7 @@ import numpy as np
 
 from dexmani_real.actions import ActionSource
 from dexmani_real.datasets.raw import schema
-from dexmani_real.datasets.raw.schema import RawDataError
+from dexmani_real.datasets.raw.schema import RawDataError, require_raw
 from dexmani_real.robots.xhand import feedback
 from dexmani_real.utils.timing import tick_gap
 
@@ -19,12 +19,10 @@ def actions_by_tick(commands: np.ndarray, num_ticks: int) -> np.ndarray:
     # 无法辨认的拍间命令可能是一次制动，忽略它会把两段轨迹拼在一起。
     positions = np.isin(commands["kind"], (b"new", b"resend"))
     holds = np.isin(commands["kind"], _HOLD_KINDS)
-    if not (positions | holds).all():
-        raise RawDataError("unknown command kind")
+    require_raw((positions | holds).all(), "unknown command kind")
     if (commands["attempt_ns"][holds] <= 0).any():
         raise RawDataError("invalid hold attempt_ns")
-    if not np.isin(commands["source"][positions], _POSITION_SOURCES).all():
-        raise RawDataError("invalid position command source")
+    require_raw(np.isin(commands["source"][positions], _POSITION_SOURCES).all(), "invalid position command source")
     requests = commands["hand_request_id"]
     if (requests < 0).any() or (np.diff(requests[requests != 0]) <= 0).any():
         raise RawDataError("invalid hand request order")
@@ -40,7 +38,6 @@ def actions_by_tick(commands: np.ndarray, num_ticks: int) -> np.ndarray:
 
 
 def hold_boundaries(ticks: np.ndarray, commands: np.ndarray, actions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """按实际提交时刻分段。同一控制拍内也可能先保持再发送位置。"""
     holds = commands[np.isin(commands["kind"], _HOLD_KINDS)]
     holds.sort(order="attempt_ns")
     times = np.maximum(ticks["control_ns"], actions["attempt_ns"])
@@ -98,7 +95,6 @@ def _arm_confirmed(ticks, actions):
 
 
 def _hand_confirmed(actions):
-    """当前 Raw 只允许首写成功，或 CRC 后第二次写入成功。"""
     start, retry = actions["sdk_started_ns"].T
     reply, second = actions["sdk_reply_ns"].T
     code, retry_code = actions["sdk_codes"].T
@@ -128,7 +124,6 @@ def _arm_out_of_order(commands, actions):
 
 
 def _hand_out_of_order(actions):
-    """手部 RPC 同步返回，空拍与制动也不应让相邻位置提交重叠。"""
     positions = np.flatnonzero(actions["attempt_ns"] > 0)
     prev, curr = positions[:-1], positions[1:]
     overlap = actions["hand_confirmed_ns"][prev] > actions["attempt_ns"][curr]
@@ -138,7 +133,6 @@ def _hand_out_of_order(actions):
 
 
 def overcurrent_mask(ticks: np.ndarray, actions: np.ndarray, hand: np.ndarray) -> np.ndarray:
-    """观测和控制可能用了两份手部反馈，任一份有过流都要排除本拍目标。"""
     warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
     affected = actions["overcurrent"] | (actions["sdk_codes"] == feedback.OVERCURRENT_WARNING_CODE).any(axis=1)
     for field in ("hand_sequence", "control_hand_sequence"):

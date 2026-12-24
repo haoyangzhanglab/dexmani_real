@@ -8,9 +8,7 @@ from typing import Literal
 
 import numpy as np
 
-from dexmani_real.configs.devices.xhand import XHandConfig
 from dexmani_real.robots import commands
-from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.xhand.controller import run_hand
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE, TACTILE_CHANNELS
 from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS, HandChannels
@@ -27,9 +25,7 @@ SERIAL_DISCONNECT_TIMEOUT_S = 2.0
 
 
 class XHandProcess:
-    def __init__(
-        self, cfg: XHandConfig, *, motion: MotionAuthority, strict_crc: bool, tactile_channels=TACTILE_CHANNELS
-    ):
+    def __init__(self, cfg, *, motion, strict_crc, tactile_channels=TACTILE_CHANNELS):
         self.cfg = cfg
         self.channels = tactile_channels
         self.io = HandChannels(cfg, motion, strict_crc)
@@ -68,7 +64,6 @@ class XHandProcess:
 
     @property
     def overcurrent_latched(self) -> bool:
-        """过流已触发停机时，只有人工恢复允许再次写入。"""
         return bool(self.io.safety.overcurrent_ns.value)
 
     @property
@@ -137,7 +132,6 @@ class XHandProcess:
             raise
 
     def latest_feedback(self) -> np.ndarray:
-        """连接时先消费首帧，再允许后台采样。"""
         self.check_error()
         frame = self.io.feedback.latest_row()
         self.feedback_timestamp_ns = int(frame["timestamp_ns"][0])
@@ -154,7 +148,6 @@ class XHandProcess:
         tor_max=None,
         attempt: commands.CommandSubmission | None = None,
     ) -> int:
-        """流式跟随服从臂停止信号。回位用 direct。"""
         return self._request(
             mode,
             deadline_ns,
@@ -217,7 +210,6 @@ class XHandProcess:
         return self._request("calibrate", deadline, check_abort=cancel_check(cancel_requested))
 
     def _receive_reply(self, op: str | None = None):
-        """统一消费回执。主动请求要求编号匹配；后台检查和退出排空时允许 EOF。"""
         failure = (
             commands.HandCommandUnconfirmed if op in POSITION_COMMANDS and self.send_started_ns else commands.RobotError
         )
@@ -307,35 +299,28 @@ class XHandProcess:
             check_abort()
         return result
 
-    def _record_position(
-        self, attempt: commands.CommandSubmission | commands.HandHold | None, code: int | None
-    ) -> int | None:
-        """共享槽记录确实进过 SDK 的调用。只有末次回包与请求一致，才信任其时间。"""
-        sdk_reply_ns = None
-        if self.send_started_ns or code is not None:
-            last = self.io.snapshot_writes(attempt.hand_writes if attempt else None)
-            if (
-                last
-                and last.started_ns
-                and last.reply_ns
-                and last.started_ns <= last.reply_ns
-                and last.return_code == code
-            ):
-                sdk_reply_ns = last.reply_ns
-            else:
-                self._unconfirmed_ns = time.monotonic_ns()
-
+    def _record_position(self, attempt: commands.Submission | None, code: int | None) -> int | None:
+        """丢失 RPC 确认时仍保留 SDK 写入。只接受与本次成功回包一致的末次写入时间。"""
+        writes = self.io.snapshot_writes()
+        if attempt is not None:
+            attempt.hand_writes = writes
         if isinstance(attempt, commands.HandHold):
-            if self.io.hold_feedback_ns.value:
+            if stamp := self.io.hold_feedback_ns.value:
                 attempt.hand_target = np.frombuffer(self.io.hold_target).copy()
-                attempt.hand_feedback_timestamp_ns = self.io.hold_feedback_ns.value
+                attempt.hand_feedback_timestamp_ns = stamp
                 attempt.stage = "hand_submission"
-        elif self.send_started_ns or code is not None:
+        elif writes or code is not None:
             self.last_hold = None
-        return sdk_reply_ns
+
+        if writes:
+            last = writes[-1]
+            if last.reply_ns and last.started_ns <= last.reply_ns and last.return_code == code:
+                return last.reply_ns
+        if writes or code is not None:
+            self._unconfirmed_ns = time.monotonic_ns()
+        return None
 
     def _rejected_before_write(self, op: str, error: BaseException) -> bool:
-        """编号匹配且明确拒绝写入的回执即使迟到，也可继续使用该通道。"""
         if self.send_started_ns:
             return False
         if op == "stream":

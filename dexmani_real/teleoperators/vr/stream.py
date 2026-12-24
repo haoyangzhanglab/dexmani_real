@@ -6,21 +6,101 @@ import errno
 import logging
 import socket
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from dexmani_real.teleoperators.vr.packets import VRSample, VRSource, preprocess_packets
+from dexmani_real.geometry.pose import normalize_quat_wxyz
 from dexmani_real.utils.log import configure_logging
 
 if TYPE_CHECKING:
     import hand_tracking_sdk as hts
 
-    from dexmani_real.configs.devices.sensors import VRConfig
+    from dexmani_real.configs.real import VRConfig
+
 
 logger = logging.getLogger(__name__)
+VRSource = Literal["hand", "wrist", "head"]
+
+
+@dataclass(frozen=True, slots=True)
+class VRSample:
+    """FLU 系下的头部或右腕位姿，联合跟踪时附带同一坐标系的关键点。"""
+
+    position: np.ndarray
+    quat_wxyz: np.ndarray
+    pose_recv_ts_ns: int
+    wrist_sequence_id: int = 0
+    landmarks: np.ndarray | None = None
+    landmarks_recv_ts_ns: int = 0
+    landmarks_sequence_id: int = 0
+
+    @property
+    def recv_ts_ns(self) -> int:
+        return self.pose_recv_ts_ns if self.landmarks is None else min(self.pose_recv_ts_ns, self.landmarks_recv_ts_ns)
+
+
+def _pose_to_flu(pose: hts.WristPose | hts.HeadPose) -> tuple[np.ndarray, np.ndarray] | None:
+    from hand_tracking_sdk import unity_left_to_flu_position, unity_left_to_flu_rotation
+
+    position = np.array(unity_left_to_flu_position(pose.x, pose.y, pose.z))
+    try:
+        if not np.isfinite(position).all():
+            raise ValueError("non-finite VR position")
+        # SDK 基变换会把零四元数变成单位姿态，必须先检查原始输入。
+        qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
+    except ValueError as exc:
+        logger.warning("Invalid VR pose rejected: %s", exc)
+        return None
+    x, y, z, w = unity_left_to_flu_rotation(qx, qy, qz, qw)
+    return position, np.array([w, x, y, z])
+
+
+def preprocess_packets(
+    packets: Iterable[tuple[hts.ParsedPacket, int] | hts.TransportDisconnectedError | None], *, source: VRSource
+) -> Iterator[VRSample | hts.TransportDisconnectedError | None]:
+    import hand_tracking_sdk as hts
+
+    basis = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
+    wrist = landmarks = None
+    wrist_id = landmarks_id = wrist_ns = landmarks_ns = 0
+    for event in packets:
+        if event is None or isinstance(event, hts.TransportDisconnectedError):
+            if event is not None:
+                wrist = landmarks = None
+                wrist_ns = landmarks_ns = 0
+            yield event
+            continue
+        packet, stamp = event
+        if source == "head":
+            if not isinstance(packet, hts.HeadPosePacket) or packet.side != hts.HandSide.HEAD:
+                yield None
+                continue
+            head = _pose_to_flu(packet.data)
+            yield VRSample(*head, stamp) if head is not None else None
+            continue
+        if packet.side != hts.HandSide.RIGHT:
+            yield None
+            continue
+        # 只变换新到的分量。坏包也推进其序号和时间，禁止用旧值与下一包配对。
+        if isinstance(packet, hts.WristPacket) and stamp >= wrist_ns:
+            wrist, wrist_ns = _pose_to_flu(packet.data), stamp
+            wrist_id += 1
+        elif source == "hand" and isinstance(packet, hts.LandmarksPacket) and stamp >= landmarks_ns:
+            landmarks_ns = stamp
+            landmarks_id += 1
+            points = np.asarray(packet.data.points)
+            landmarks = points @ basis if np.isfinite(points).all() else None
+        else:
+            yield None
+            continue
+        if wrist is not None and (source == "wrist" or landmarks is not None):
+            yield VRSample(*wrist, wrist_ns, wrist_id, landmarks, landmarks_ns, landmarks_id)
+        else:
+            yield None
 
 
 def _connection_lost(error: OSError) -> bool:
@@ -34,7 +114,6 @@ def _connection_lost(error: OSError) -> bool:
 
 
 def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
-    """接收 HTS 右手事件并发布控制观测。"""
     configure_logging()
     from hand_tracking_sdk import TransportDisconnectedError
 
@@ -65,7 +144,6 @@ def run_vr(shared, config: VRConfig, *, hand_enabled: bool) -> None:
 
 
 def _receiver(config: VRConfig):
-    """使用逐行接收器以保留断连事件和原始接收时间。"""
     import hand_tracking_sdk as hts
 
     address = config.host, config.port
@@ -80,7 +158,6 @@ def _receiver(config: VRConfig):
 
 
 def _reconnect(receiver, delay, running):
-    """只有 TCP 客户端需要重连，每次阻塞前后检查退出。"""
     while running():
         time.sleep(delay)
         if not running():
@@ -95,7 +172,6 @@ def _reconnect(receiver, delay, running):
 
 
 def _receive_packets(receiver, reconnect_delay_s: float | None, running):
-    """一次读操作产生一个包、断连通知或空事件，重连前先让控制端撤销旧连接。"""
     import hand_tracking_sdk as hts
 
     while running():
@@ -122,9 +198,7 @@ def _receive_packets(receiver, reconnect_delay_s: float | None, running):
             yield packet, receiver.last_recv_ts_ns
 
 
-def iter_vr_events(
-    config: VRConfig, *, source: VRSource, running: Callable[[], bool]
-) -> Generator[VRSample | hts.TransportDisconnectedError | None, None, None]:
+def iter_vr_events(config, *, source, running: Callable[[], bool]):
     """逐行返回采样、断开或 None，保留 SDK 的接收时刻。"""
     receiver, reconnect_delay_s = _receiver(config)
     if not running():

@@ -57,7 +57,7 @@ class XArm7Kinematics:
 
 
 class XHandKinematics:
-    """XHand 掌系 FK，输入和雅可比列均按 SDK 关节顺序排列。"""
+    """XHand 掌系 FK，输入按 SDK 关节顺序排列。"""
 
     def __init__(self):
         import pinocchio as pin
@@ -69,41 +69,14 @@ class XHandKinematics:
         self.data = self.model.createData()
         # Pinocchio 原地更新 oMf，复用对应视图。每次对外返回独立的 NumPy 数组。
         self.frames = tuple(self.data.oMf)
-        self.joint_frame_ids = tuple(self.model.getFrameId(n) for n in robot_model.XHAND_SDK_JOINT_NAMES)
         self.fingertip_frame_ids = tuple(self.model.getFrameId(n) for n in robot_model.XHAND_FINGERTIP_LINK_NAMES)
         if any(fid >= self.model.nframes for fid in self.fingertip_frame_ids):
             raise ValueError("fingertip frame is missing from the hand URDF")
-        # 求解器每次迭代只需要指尖。视图随 Pinocchio 原地更新，按需复制位置和旋转。
         self._tip_positions = tuple(self.frames[i].translation for i in self.fingertip_frame_ids)
-        self._tip_rotations = tuple(self.frames[i].rotation for i in self.fingertip_frame_ids)
-        # 从末关节到指尖的单位向量，表达在各自的指尖系。拇指与四根长指的局部轴不同。
-        offsets = [self.model.frames[i].placement for i in self.fingertip_frame_ids]
-        axes = np.array([pose.rotation.T @ pose.translation for pose in offsets])
-        self.distal_lengths = np.linalg.norm(axes, axis=1)
-        if np.any(self.distal_lengths <= 0):
-            raise ValueError("XHand fingertip must be offset from its distal joint")
-        self.tip_axes = axes / self.distal_lengths[:, None]
 
     def fingertips(self, qpos: np.ndarray) -> np.ndarray:
-        """手基座系中的五个指尖位置，按拇指到小指排列。"""
         self.pin.framesForwardKinematics(self.model, self.data, qpos[self.sdk_to_urdf])
         return np.array(self._tip_positions)
-
-    def fingertip_poses(
-        self, qpos: np.ndarray, *, jacobians: bool = False
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-        """掌系指尖位置、末节单位方向和可选的空间雅可比 (5, 6, 12)，先平移后旋转。"""
-        ids = self.fingertip_frame_ids
-        tips = self.fingertips(qpos)
-        directions = np.einsum("ijk,ik->ij", np.array(self._tip_rotations), self.tip_axes)
-        jac = None
-        if jacobians:
-            pin = self.pin
-            # 省略 q，直接使用上面 FK 已更新的关节位姿。
-            pin.computeJointJacobians(self.model, self.data)
-            spatial = np.array([pin.getFrameJacobian(self.model, self.data, i, pin.LOCAL_WORLD_ALIGNED) for i in ids])
-            jac = spatial[:, :, self.sdk_indices]
-        return tips, directions, jac
 
     def forward(self, qpos: np.ndarray, frame_ids: Sequence[int]) -> np.ndarray:
         """返回选定连杆在手基座系下的齐次变换，关节按 SDK 顺序排列。"""

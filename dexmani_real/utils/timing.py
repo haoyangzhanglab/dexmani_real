@@ -1,8 +1,16 @@
 """绝对时钟调度与来源时效判断。"""
 
 import math
+from math import inf
+from numbers import Real
 
-from dexmani_real.utils.validation import positive_number
+
+def positive_number(name: str, value: float | None) -> float:
+    """实验参数允许实数，避免将 True 当作 1。"""
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < inf:
+        raise ValueError(f"{name} must be finite and positive")
+    return float(value)
+
 
 # 等待键盘、推理或写盘时，控制线程仍需定期检查反馈与取消。
 SERVICE_POLL_S = 0.005
@@ -12,17 +20,14 @@ INITIAL_STATE_TIMEOUT_S = 1.0
 
 
 def same_control_period(first_s: float, second_s: float) -> bool:
-    """允许检查点和 Raw 周期的浮点表示差异。"""
     return math.isclose(first_s, second_s, rel_tol=1e-6)
 
 
 def max_continuous_interval_ns(period_ns: int) -> float:
-    """一拍与两拍的中点。VR 腕速预算、控制断段和 Raw 重建共用这一边界。"""
     return 1.5 * period_ns
 
 
 def tick_gap(planned_delta, control_delta, period_ns):
-    """计划时钟跳拍或实际间隔超过一拍半时断段，标量和整列都可用。"""
     return (planned_delta != period_ns) | (control_delta > max_continuous_interval_ns(period_ns))
 
 
@@ -32,20 +37,23 @@ def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
 
 
 def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
-    """验证采样频率并返回整数纳秒周期。"""
     period_ns = 1e9 / positive_number(name, hz)
     if not math.isfinite(period_ns) or (rounded := round(period_ns)) < 1:
         raise ValueError(f"{name}: period must round to at least one finite nanosecond")
     return rounded
 
 
-def control_period_ns(control_hz: float, hand_budget_ns: int, *, servo_hz: float | None = None) -> int:
+def control_period_ns(
+    control_hz: float, hand_budget_ns: int = 0, *, servo_hz: float | None = None, lifetime_ns: int | None = None
+) -> int:
     """按控制拍截止的联合命令，必须留出发布和手部写入的时间。"""
     period_ns = sampling_period_ns(control_hz)
     if period_ns <= hand_budget_ns:
         raise ValueError("hand submission budget must fit strictly inside one control period")
     if hand_budget_ns and servo_hz is not None and sampling_period_ns(servo_hz, name="arm.servo_hz") > period_ns:
         raise ValueError("arm.servo_hz must support the joint control frequency")
+    if lifetime_ns is not None and lifetime_ns <= period_ns + hand_budget_ns:
+        raise ValueError("target lifetime must exceed the control period plus submission budget")
     return period_ns
 
 

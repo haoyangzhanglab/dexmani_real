@@ -38,7 +38,6 @@ class XArm7Process:
 
     @property
     def physical_stop_confirmed(self) -> bool:
-        """本次停止周期已有停稳记录；关闭复用该记录时还须核对时效。"""
         return self.io.stop.is_set() and self.io.stop_observed.is_set() and not self.io.stop_failed.is_set()
 
     @property
@@ -57,7 +56,7 @@ class XArm7Process:
             return self.io.stop_reason.value.decode() or None
         return None
 
-    def connect(self, *, check_services: Callable[[], None] | None = None):
+    def connect(self, *, check_services: Callable[[], None]):
         from dexmani_real.robots.xarm7.controller import run_arm
 
         if self.process is not None or self.pipe.closed:
@@ -68,8 +67,7 @@ class XArm7Process:
 
         def check_startup():
             self.check_error()
-            if check_services is not None:
-                check_services()
+            check_services()
             if self.io.stop.is_set() or self.io.closing.is_set() or not self.motion.operation_current(cancel_epoch):
                 raise OperationCancelled("arm startup cancelled")
             if time.monotonic_ns() >= startup_deadline_ns:
@@ -257,7 +255,6 @@ class XArm7Process:
         self._raise_if_error(self._stop_error())
 
     def wait_physical_stop(self, *, service=None) -> None:
-        """停机故障也要收取已发布的伺服结果。"""
         try:
             self._wait_physical_stop(service)
         finally:

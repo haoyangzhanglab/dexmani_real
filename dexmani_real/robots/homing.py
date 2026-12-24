@@ -9,7 +9,7 @@ import numpy as np
 from dexmani_real.kinematics.robot_model import PositionLimitError, arm_reference_from_feedback
 from dexmani_real.robots import commands
 from dexmani_real.robots.xarm7.protocol import HOME_POSITION_TOLERANCE_RAD
-from dexmani_real.robots.xhand.standstill import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
+from dexmani_real.robots.xhand.protocol import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
 from dexmani_real.utils.timing import sample_is_fresh
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,6 @@ class HomePathRejected(ValueError):
 
 
 def _plan_home(cfg, q, v, check):
-    """检查回位轨迹的关节位置极值，按伺服周期生成参考点。"""
     from dexmani_real.robots.xarm7.trajectory import calculate_home_trajectory, validate_extrema
 
     check()

@@ -21,14 +21,12 @@ from dexmani_real.observations.spec import ObservationSpec
 from dexmani_real.robots.xhand.feedback import tactile_validity
 
 if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
     from dexmani_real.datasets.raw.reader import RawEpisodeReader
 
 logger = logging.getLogger(__name__)
 
 
 def print_episode_info(reader: RawEpisodeReader, *, hoi: bool) -> None:
-    """快速查看数据来源、可用段和标注覆盖，不解码视频。"""
     source = reader.source_metadata()
     print(f"{reader.path}  ·  {reader.task_label}  ·  {source['collection_source']}")
     rgb = ("已保存" if reader.rgb_path.is_file() else "缺失") if reader.camera_enabled else "未启用"
@@ -64,10 +62,7 @@ def print_episode_info(reader: RawEpisodeReader, *, hoi: bool) -> None:
         print(f"HOI  {names}，完整场景 {annotations.complete.sum()}/{len(annotations.complete)}")
 
 
-def aligned_observations(
-    reader: RawEpisodeReader, runtime: RealConfig, ticks: np.ndarray, *, point_cloud: bool, anchors: np.ndarray | None
-) -> tuple[dict[str, np.ndarray], np.ndarray, np.ndarray]:
-    """策略沿用实际输入。示教按导出规则重建，有物体跟踪时绑定其来源帧。"""
+def aligned_observations(reader, runtime, ticks, *, point_cloud, anchors):
     reference = ticks["reference_ns"].copy()
     images = ticks["image_sequence"].copy()
     latest = ticks["camera_sequence"]
@@ -76,8 +71,6 @@ def aligned_observations(
     valid_time = (reference > 0) & (reference <= ticks["cutoff_ns"])
     if ((images != 0) & ~(visible_images & valid_time)).any():
         raise RawDataError("recorded image outside the visible camera history or invalid reference time")
-    if not reader.hand_enabled:
-        return {}, reference, images
 
     # 跨实验查阅时，默认频率可能放宽或收紧录制时的插值和配图范围。
     arm_hz, fps = reader.arm_feedback_hz, reader.camera_fps
@@ -111,9 +104,7 @@ def aligned_observations(
     return joints, reference, images
 
 
-def tactile_magnitudes(
-    reader: RawEpisodeReader, runtime: RealConfig, ticks: np.ndarray, reference: np.ndarray | None = None
-) -> tuple[np.ndarray, np.ndarray]:
+def tactile_magnitudes(reader, runtime, ticks, reference):
     """逐指展示可见触觉，没有参考或超出同一历史窗口时留空。"""
     rows = reader.stream("hand")
     latest = ticks["hand_sequence"] - rows["sequence"][0]

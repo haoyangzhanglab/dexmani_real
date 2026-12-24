@@ -11,6 +11,7 @@ dependencies = [
     "numpy>=1.24,<2",
     "scipy>=1.10",
     "PyYAML>=6",
+    "pydantic>=2.10,<3",
     "h5py>=3.8",
     "zarr>=2.16,<3",
     "av>=10",
@@ -27,7 +28,7 @@ control = [
     "qpsolvers==4.12.0",
     "daqp==0.8.7",
 ]
-retargeting = ["nlopt==2.7.1", "pin==2.7.0"]
+retargeting = ["dex-retargeting==0.4.6", "nlopt==2.7.1", "pin==2.7.0"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
     "open3d==0.19.0",
@@ -67,14 +68,14 @@ mypy_path = [
 [[tool.mypy.overrides]]
 module = [
     "dexmani_policy.*", "fpsample.*", "h5py.*", "hand_tracking_sdk.*",
-    "nlopt.*", "pink.*", "pynput.*", "scipy.sparse.*", "xarm.*",
+    "dex_retargeting.*", "nlopt.*", "pink.*", "pynput.*", "scipy.sparse.*", "xarm.*",
     "xhand_controller.*", "yaml.*", "zarr.*",
 ]
 follow_untyped_imports = true
 
 [[tool.mypy.overrides]]
 # Use these projects' signatures while leaving their internal checks to their own test suites.
-module = ["cordvip_geometry.*", "dexmani_policy.*", "hand_tracking_sdk.*"]
+module = ["dex_retargeting.*", "cordvip_geometry.*", "dexmani_policy.*", "hand_tracking_sdk.*"]
 follow_imports = "silent"
 
 [[tool.mypy.overrides]]

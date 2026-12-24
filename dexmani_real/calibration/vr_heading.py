@@ -6,36 +6,19 @@ import math
 import signal
 import time
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from dexmani_real.configs.perception.calibration import VRHeadingConfig
+from dexmani_real.configs.real import VRHeadingConfig
 from dexmani_real.geometry.pose import WXYZ_TO_XYZW
-from dexmani_real.paths import VR_TRANSFORM_PATH
-from dexmani_real.teleoperators.vr.packets import VRSample
-from dexmani_real.teleoperators.vr.stream import iter_vr_events
+from dexmani_real.teleoperators.vr.stream import VRSample, iter_vr_events
+from dexmani_real.utils import require
 from dexmani_real.utils.io import write_json
-
-if TYPE_CHECKING:
-    from dexmani_real.configs.devices.sensors import VRConfig
 
 # 接近竖直时水平投影退化，方向角没有定义。
 MIN_FORWARD_NORM = 1e-6
-
-
-@dataclass(frozen=True)
-class HeadingCalibration:
-    theta_deg: float
-    std_deg: float
-    inliers: np.ndarray
-
-    @property
-    def frames(self) -> int:
-        return int(self.inliers.sum())
 
 
 def _mean_heading(directions: np.ndarray, config: VRHeadingConfig) -> float:
@@ -47,7 +30,8 @@ def _mean_heading(directions: np.ndarray, config: VRHeadingConfig) -> float:
     return np.arctan2(mean[1], mean[0])
 
 
-def estimate_heading(forwards: np.ndarray, config: VRHeadingConfig) -> HeadingCalibration:
+def estimate_heading(forwards: np.ndarray, stamps: np.ndarray, config: VRHeadingConfig):
+    """水平朝向、角度标准差及最终内点的接收时间。角度单位为度。"""
     directions = forwards[:, :2]
     norms = np.linalg.norm(directions, axis=1)
     valid = np.isfinite(norms) & (norms >= MIN_FORWARD_NORM)
@@ -59,44 +43,12 @@ def estimate_heading(forwards: np.ndarray, config: VRHeadingConfig) -> HeadingCa
     inliers = np.abs(delta) <= max(1e-12, config.outlier_sigma * np.sqrt(np.mean(delta**2)))
     theta = _mean_heading(directions[inliers], config)
     deviation = np.rad2deg(np.angle(np.exp(1j * (angles[inliers] - theta))))
-    valid[valid] = inliers
-    return HeadingCalibration(float(np.rad2deg(theta)), float(deviation.std()), valid)
-
-
-def save_vr_transform(
-    calibration: HeadingCalibration,
-    path: str | Path = VR_TRANSFORM_PATH,
-    *,
-    source: str,
-    received_ns: np.ndarray,
-    config: VRHeadingConfig,
-) -> Path:
-    if not 0 <= calibration.std_deg <= config.max_std_deg:
-        raise ValueError(
-            f"VR heading spread σ={calibration.std_deg:.2f}° (limit {config.max_std_deg:g}°). "
-            "Calibration unchanged. Hold still and retry."
-        )
-    if received_ns.shape != calibration.inliers.shape:
-        raise ValueError("VR heading sample and receive time counts differ")
-    used = received_ns[calibration.inliers]
-    if not len(used) or np.ptp(used) == 0:
-        raise ValueError("VR heading inliers have zero receive span. Calibration unchanged.")
-    return write_json(
-        {
-            "settings": asdict(config),
-            "theta_deg": calibration.theta_deg,
-            "std_deg": calibration.std_deg,
-            "frames": calibration.frames,
-            "inlier_unique_receive_times": len(np.unique(used)),
-            "inlier_receive_span_s": int(np.ptp(used)) / 1e9,
-            "source": source,
-            "received_frames": len(received_ns),
-            "unique_receive_times": len(np.unique(received_ns)),
-            "receive_span_s": int(np.ptp(received_ns)) / 1e9,
-            "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
-        },
-        path,
-    )
+    std = float(deviation.std())
+    if not 0 <= std <= config.max_std_deg:
+        raise ValueError(f"VR heading spread σ={std:.2f}° exceeds {config.max_std_deg:g}°. Hold still and retry.")
+    used = stamps[valid][inliers]
+    require(np.ptp(used) > 0, "VR heading inliers have zero receive span. Calibration unchanged.")
+    return float(np.rad2deg(theta)), std, used
 
 
 class _ReadDeadline(Exception):
@@ -152,16 +104,31 @@ def _collect_headings(events, config: VRHeadingConfig) -> tuple[np.ndarray, np.n
     return np.asarray(forwards, dtype=np.float64).reshape(-1, 3), np.asarray(received, dtype=np.int64)
 
 
-def capture_headings(
-    vr: VRConfig, *, source: Literal["head", "wrist"], config: VRHeadingConfig
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """用同一条 HTS 连接等待首个有效姿态、准备并采样。首帧超时返回 None。"""
-    with closing(iter_vr_events(vr, source=source, running=lambda: True)) as events:
+def calibrate_heading(vr, config, ref, output):
+    from dexmani_real.ui.audio import play_wav
+
+    target = "面朝" if ref == "head" else "伸直右臂指向"
+    print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{target}机器人 +X 方向，启动追踪。")
+    with closing(iter_vr_events(vr, source=ref, running=lambda: True)) as events:
         deadline_ns = time.monotonic_ns() + int(config.tracking_timeout_s * 1e9)
-        for event in _events_until(events, deadline_ns):
-            if isinstance(event, VRSample):
-                print(
-                    f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。", flush=True
-                )
-                return _collect_headings(events, config)
-    return None
+        if not any(isinstance(event, VRSample) for event in _events_until(events, deadline_ns)):
+            raise TimeoutError(f"等待 {ref} 姿态超时")
+        print(f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。", flush=True)
+        forwards, stamps = _collect_headings(events, config)
+
+    theta, std, used = estimate_heading(forwards, stamps, config)
+    path = write_json(
+        {
+            "settings": asdict(config),
+            "theta_deg": theta,
+            "std_deg": std,
+            "frames": len(used),
+            "inlier_receive_span_s": int(np.ptp(used)) / 1e9,
+            "source": ref,
+            "received_frames": len(stamps),
+            "calibrated_at_utc": datetime.now(timezone.utc).isoformat(),
+        },
+        output,
+    )
+    print(f"VR 朝向 {theta:.2f}°，σ={std:.2f}°，采用 {len(used)}/{len(stamps)} 帧，已保存到 {path}")
+    play_wav("轴向已标定.wav")

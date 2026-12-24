@@ -56,40 +56,6 @@ HAND_STATE_DTYPE = np.dtype(
 )
 
 
-@dataclass
-class WarningSummary:
-    """单轮常量空间统计。独立读告警只记为未归属，时间窗由 Raw 审核。"""
-
-    count: int = 0
-    first_ns: int | None = None
-    last_ns: int | None = None
-    affected_commands: int = 0
-    unassigned: int = 0
-    missed: int = 0
-
-    def collect(self, stream, cursor: int, end: int) -> int:
-        if end <= cursor:
-            return cursor
-        self.count += end - cursor
-        # SharedMemoryRingBuffer 为正在写的下一槽留一格。长时间未轮询时仍保留可读的尾部。
-        first = max(cursor + 1, stream.latest_sequence - stream.capacity + 2)
-        self.missed += min(first - 1, end) - cursor
-        if first > end:
-            self.last_ns = None
-            return end
-        try:
-            events = stream.read_range(first, end + 1)
-        except BufferError:
-            self.missed += end - first + 1
-            self.last_ns = None
-        else:
-            if self.first_ns is None and not self.missed:
-                self.first_ns = int(events["timestamp_ns"][0])
-            self.last_ns = int(events["timestamp_ns"][-1])
-            self.unassigned += int(np.count_nonzero(events["request_id"] == 0))
-        return end
-
-
 def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
     """复校结果与实际偏置独立记录。回执丢失时设备明确给出 bias_applied=None。"""
     calibration = parameters["tactile_calibration"]
@@ -97,7 +63,6 @@ def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
 
 
 def tactile_columns(channels) -> list[str]:
-    """每个触觉载荷都与自己的采样时间一同读取。"""
     return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns", "_overcurrent")]
 
 
@@ -138,7 +103,7 @@ def clear_tactile(frame: np.void) -> None:
         frame[f"tactile_{channel}_overcurrent"] = False
 
 
-def parse_joints(state: Any, *, timed_out: bool = False) -> tuple[np.ndarray, dict[int, Any], np.ndarray] | None:
+def parse_joints(state: Any, *, timed_out: bool) -> tuple[np.ndarray, dict[int, Any], np.ndarray] | None:
     # 串口超时可能给出零填充帧，独立的板卡故障仍须解析和上报。
     if timed_out and not any(j.commboard_err or j.jonitboard_err for j in state.finger_state):
         return None

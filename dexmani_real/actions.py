@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import numpy as np
 
@@ -13,10 +13,6 @@ from dexmani_real import SCHEMA_VERSION
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, encode_eef_pose, rot6d_to_quat_wxyz
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.robots.commands import RobotCommand
-
-if TYPE_CHECKING:
-    from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference, IKStep
-    from dexmani_real.kinematics.forward import XArm7Kinematics
 
 ACTION_SEMANTICS = {
     "arm_action_semantics": "q_goal_first_servo_accepted",
@@ -66,16 +62,11 @@ def action_metadata(name: str) -> dict:
     }
 
 
-def encode_actions(
-    targets: np.ndarray, fields: Collection[str], *, arm_fk: XArm7Kinematics | None = None
-) -> dict[str, np.ndarray]:
-    """只编码回执合格的提交目标。用实测关节做 FK 会把跟踪滞后引入监督。"""
+def encode_actions(targets, fields: Collection[str], *, arm_fk):
     labels = {}
     if "action" in fields:
         labels["action"] = targets.astype(np.float32)
     if "action_ee" in fields:
-        if arm_fk is None:
-            raise ValueError("action_ee requires xArm7 forward kinematics")
         poses = arm_fk.forward_batch(targets[:, :ARM_DOF])
         labels["action_ee"] = np.concatenate((encode_eef_pose(poses), targets[:, ARM_DOF:]), axis=1, dtype=np.float32)
     return labels
@@ -86,13 +77,11 @@ class ActionRejected(ValueError):
 
 
 def _correct_roundoff(values, lower, upper, tolerance):
-    """仅修正端点舍入，真实越界值原样交给设备入口拒绝并记录。"""
     near = (values >= lower - tolerance) & (values <= upper + tolerance)
     return np.where(near, np.clip(values, lower, upper), values)
 
 
 def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
-    """连续限速时前次修正会传递。仅吸收各设备量程内的 float32 舍入误差。"""
     limits = robot.target_speeds * (robot.targets.period_ns * 1e-9)
     if joint:
         step = limits[:ARM_DOF]
@@ -102,10 +91,7 @@ def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
     return RobotCommand(arm, hand)
 
 
-def decode_action(
-    action: np.ndarray, robot, *, solver: DifferentialIK | None, measured: np.ndarray, reference: IKReference | None
-) -> tuple[RobotCommand, IKStep | None]:
-    """PolicyRuntime 已核对整段形状和有限值。这里只处理端点舍入与末端 IK。"""
+def decode_action(action, robot, *, solver, measured, reference):
     action = np.asarray(action, dtype=np.float64)
     step = None
     if solver is None:

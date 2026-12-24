@@ -1,1 +1,6 @@
-"""进程通信、文件发布、计时与日志。"""
+"""数据边界校验。"""
+
+
+def require(valid, message):
+    if not valid:
+        raise ValueError(message)

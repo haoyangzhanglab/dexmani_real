@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.utils import require
+
 EEF_POSE_DIM = 9  # XYZ 和旋转矩阵的前两列。
 WXYZ_TO_XYZW = np.array([1, 2, 3, 0], dtype=np.intp)
 XYZW_TO_WXYZ = np.array([3, 0, 1, 2], dtype=np.intp)
@@ -28,25 +30,20 @@ def is_proper_rotation(rotation: np.ndarray, *, atol: float):
 
 def validate_rigid_transform(value, *, label="transform"):
     matrix = np.asarray(value)
-    if matrix.dtype.kind not in "fiu":
-        raise ValueError(f"{label} must contain real numeric coefficients")
+    require(matrix.dtype.kind in "fiu", f"{label} must contain real numeric coefficients")
     matrix = matrix.astype(np.float64)
-    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
-        raise ValueError(f"{label} must be a finite (4, 4) transform")
+    require(matrix.shape == (4, 4) and np.isfinite(matrix).all(), f"{label} must be a finite (4, 4) transform")
     if not np.allclose(matrix[3], (0, 0, 0, 1), atol=HOMOGENEOUS_ATOL, rtol=0):
         raise ValueError(f"{label} must have homogeneous final row")
-    if not is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL):
-        raise ValueError(f"{label} must have a proper SO(3) rotation")
+    require(is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL), f"{label} must have a proper SO(3) rotation")
     return matrix
 
 
 def normalize_quat_wxyz(value):
     quat = np.asarray(value, dtype=np.float64)
-    if quat.shape != (4,):
-        raise ValueError("expected a (4,) WXYZ quaternion")
+    require(quat.shape == (4,), "expected a (4,) WXYZ quaternion")
     norm = float(np.linalg.norm(quat))
-    if not QUAT_NORM_EPS < norm < np.inf:
-        raise ValueError("quaternion norm must be finite and nonzero")
+    require(QUAT_NORM_EPS < norm < np.inf, "quaternion norm must be finite and nonzero")
     return quat / norm
 
 
@@ -60,8 +57,7 @@ class Pose:
     def __post_init__(self) -> None:
         self.p = np.asarray(self.p, dtype=np.float64).reshape(3)
         self.q = normalize_quat_wxyz(self.q)
-        if not np.isfinite(self.p).all():
-            raise ValueError("Pose position must be finite")
+        require(np.isfinite(self.p).all(), "Pose position must be finite")
 
 
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
@@ -78,8 +74,7 @@ def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
 def rot6d_to_rotmat(r6: np.ndarray) -> np.ndarray:
     """Gram-Schmidt 将 (...,6) 列序 rot6d 还原为 (...,3,3) 旋转矩阵。"""
     values = np.asarray(r6, dtype=np.float64)
-    if values.shape[-1:] != (6,) or not np.isfinite(values).all():
-        raise ValueError("rot6d must have finite shape (...,6)")
+    require(values.shape[-1:] == (6,) and np.isfinite(values).all(), "rot6d must have finite shape (...,6)")
     basis = values.reshape(*values.shape[:-1], 2, 3)
     norms = np.linalg.norm(basis, axis=-1)
     if not np.isfinite(norms).all() or (norms < ROT6D_MIN_BASIS_NORM).any():

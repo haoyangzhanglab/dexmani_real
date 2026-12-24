@@ -4,12 +4,11 @@ import time
 
 import numpy as np
 
-from dexmani_real.configs.devices.xhand import FEEDBACK_PERIOD_NS
+from dexmani_real.configs.real import FEEDBACK_PERIOD_NS
 from dexmani_real.kinematics.robot_model import XHAND_RATED_LIMITS, validate_hand_feedback
 from dexmani_real.robots import commands
 from dexmani_real.robots.xhand import feedback
-from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS
-from dexmani_real.robots.xhand.standstill import HandStandstillTracker
+from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS, HandStandstillTracker
 from dexmani_real.robots.xhand.tactile_calibration import calibrate_tactile
 from dexmani_real.robots.xhand.xhand import XHand
 from dexmani_real.utils.log import configure_logging
@@ -17,8 +16,6 @@ from dexmani_real.utils.timing import next_tick_ns
 
 
 class XHandController:
-    """与臂控制器一样，只有设备进程能更新采样时钟和反馈缓存。"""
-
     def __init__(self, hand: XHand):
         self.hand, self.io = hand, hand.io
         self.sample = np.zeros(1, dtype=feedback.HAND_STATE_DTYPE)[0]
@@ -53,7 +50,6 @@ class XHandController:
         self.io.feedback.write(**{key: self.sample[key] for key in self.io.feedback.field_names})
 
     def hold(self, deadline_ns, check_abort, *, requested_ns=None):
-        """保持只使用本进程的最新实测。过流停机或保持失败后须在稳定后重新按 B。"""
         hand, io = self.hand, self.io
         recovery = io.safety.recovery_after_ns
         sample = self._hold_feedback(deadline_ns, check_abort, recovery, requested_ns)

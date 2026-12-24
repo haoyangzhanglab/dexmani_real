@@ -10,17 +10,15 @@ from dataclasses import replace
 from multiprocessing.process import BaseProcess
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 from dexmani_real.robots.commands import RobotError
 from dexmani_real.utils.log import raise_cleanup_errors
 from dexmani_real.utils.shared_memory import SPAWN, start_worker
 
 if TYPE_CHECKING:
-    from dexmani_real.configs.devices.sensors import CameraConfig, VRConfig
+    from dexmani_real.configs.real import VRConfig
     from dexmani_real.geometry.camera import CameraSnapshot
     from dexmani_real.object_tracking.task import HOITrackingTask
-    from dexmani_real.observations.streams import SensorChannels
+    from dexmani_real.observations.snapshot import SensorChannels
     from dexmani_real.robots.authority import MotionAuthority
 
 logger = logging.getLogger(__name__)
@@ -36,17 +34,13 @@ WORKER_STOP_TIMEOUT_S = 1.0
 
 
 class SensorWorkers:
-    """控制线程监测进程退出，关闭时只回收本会话启动的进程。"""
-
     def __init__(self, channels: SensorChannels, check_startup: Callable[[], None]):
         self.channels = channels
         self.check_startup = check_startup
         self.processes: list[BaseProcess] = []
         self._reported_exits: set[BaseProcess] = set()
 
-    def start_camera(
-        self, config: CameraConfig, extrinsics: Callable[[str], np.ndarray | None] | None
-    ) -> CameraSnapshot:
+    def start_camera(self, config, extrinsics):
         from dexmani_real.cameras.realsense import run_camera
 
         frames = self.channels.camera

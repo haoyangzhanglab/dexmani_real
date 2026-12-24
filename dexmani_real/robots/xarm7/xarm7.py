@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from dexmani_real.configs.devices.xarm7 import XArm7Config
+from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE
 
 # 低频命令允许较慢回复；set_state 内还会查询状态，需给 3 s 停止等待留余量。
@@ -92,7 +92,6 @@ class XArm7:
         return qpos, qvel
 
     def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
-        """写入前由 owner 检查本次运动，返回通过检查的主机单调时刻。"""
         angles = qpos.tolist()
         self.api.set_timeout(SDK_STREAM_TIMEOUT_S)
         try:

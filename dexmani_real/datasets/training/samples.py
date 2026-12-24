@@ -7,17 +7,15 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from dexmani_real.configs.perception.pointcloud import HOI_POINT_SHAPE
+from dexmani_real.configs.real import HOI_POINT_SHAPE
 from dexmani_real.datasets.raw import rgbd
 from dexmani_real.datasets.raw.schema import RawDataError
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.object_tracking.task import transform_task_points
 from dexmani_real.observations.alignment import ObservationUnavailable, align_observation
-from dexmani_real.observations.spec import HAND_FK_FIELDS, ObservationSpec
+from dexmani_real.observations.spec import HAND_FK_FIELDS
 
 if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
-    from dexmani_real.datasets.raw.hoi_annotations import HOIAnnotations
     from dexmani_real.datasets.raw.reader import RawEpisodeReader
     from dexmani_real.observations.features import ObservationFeatures
 
@@ -26,26 +24,16 @@ MAX_BATCH_FRAMES = 128
 
 
 class AlignedRows(NamedTuple):
-    """按 Raw 行号索引的对齐结果。候选行固定，转换时只补记空点云的拒绝原因。"""
-
     camera: CameraSnapshot | None
     columns: dict[str, np.ndarray]
     image_rows: np.ndarray
     candidates: np.ndarray
     reasons: np.ndarray
     warned: dict[str, np.ndarray]
+    strict_missing: bool
 
 
-def align_episode(
-    reader: RawEpisodeReader,
-    spec: ObservationSpec,
-    runtime: RealConfig,
-    reasons: np.ndarray,
-    hoi: HOIAnnotations | None,
-    *,
-    strict: bool,
-) -> AlignedRows:
-    """逐拍冻结与在线相同的可见序号，只展开实际使用的特征。"""
+def align_episode(reader, spec, runtime, reasons, hoi, *, strict):
     ticks = reader.ticks
     streams = {name: reader.stream(name) for name in spec.streams}
     # 两端的频率已经各自校验。插值窗口按整纳秒比较，允许等价的浮点表示。
@@ -99,17 +87,14 @@ def align_episode(
             camera = reader.read_camera(include_depth=spec.depth, include_extrinsics=False)
     for name, vector in rgbd.camera_parameters(reader.meta, spec.fields, camera).items():
         columns[name] = np.broadcast_to(vector, (reader.num_ticks, vector.size))
-    return AlignedRows(camera, columns, image_rows, candidates, reasons, warning_rows)
+    return AlignedRows(camera, columns, image_rows, candidates, reasons, warning_rows, strict)
 
 
-def iter_observation_batches(
-    reader, inputs: AlignedRows, features: ObservationFeatures, table_plane, *, hoi, strict=False
-):
-    """按候选行分批，回填空点云的拒绝原因。相机缓冲在下一次迭代前有效。"""
+def iter_observation_batches(reader, inputs, features, table_plane, *, hoi):
     spec = features.spec
     if inputs.camera is not None:
         features.configure_camera(inputs.camera, table_plane)
-    for rows, images in _frame_batches(reader, inputs, features, strict=strict):
+    for rows, images in _frame_batches(reader, inputs, features):
         index = slice(rows[0], rows[-1] + 1) if rows[-1] - rows[0] + 1 == len(rows) else rows
         block = {name: source[index] for name, source in inputs.columns.items()}
         block.update(images)
@@ -135,7 +120,7 @@ def _batch_size(inputs: AlignedRows, features: ObservationFeatures, image: dict[
     return max(1, min(len(inputs.candidates), MAX_BATCH_FRAMES, PROCESSING_BYTES // max(1, row_bytes)))
 
 
-def _frame_batches(reader: RawEpisodeReader, inputs: AlignedRows, features: ObservationFeatures, *, strict: bool):
+def _frame_batches(reader: RawEpisodeReader, inputs: AlignedRows, features: ObservationFeatures):
     """按有效行分批。首张可用图像决定缓冲形状，避免在导出端再推导投影后的分辨率。"""
     candidates = inputs.candidates
     if inputs.camera is None:
@@ -145,11 +130,13 @@ def _frame_batches(reader: RawEpisodeReader, inputs: AlignedRows, features: Obse
         return
 
     video: dict[str, np.ndarray] = {}
-    images = _camera_rows(reader, features, inputs.image_rows[candidates], strict=strict)
+    images = _camera_rows(reader, features, inputs.image_rows[candidates])
     rows: list[int] = []
-    # strict 让解码器走到视频末尾。最后一个监督动作之后仍可能有 PTS 不一致的原生帧。
+    # zip(strict=True) 让解码器走到视频末尾。最后一个监督动作之后仍可能有 PTS 不一致的原生帧。
     for row, image in zip(candidates, images, strict=True):
         if image is None:
+            if inputs.strict_missing:
+                raise RawDataError(f"point_cloud unavailable at camera frame {inputs.image_rows[row]}")
             inputs.reasons[row] = "pointcloud_invalid"
             continue
         if not video:
@@ -190,7 +177,7 @@ def _observation_fields(block, features, rows):
     return output
 
 
-def _camera_rows(reader, features, image_rows, *, strict):
+def _camera_rows(reader, features, image_rows):
     """按视频顺序解码，按入选拍的引用顺序返回。回补可跨批复用旧锚点。"""
     last_use = np.full(len(reader.stream("camera")), -1, dtype=np.intp)
     np.maximum.at(last_use, image_rows, np.arange(len(image_rows)))
@@ -206,10 +193,7 @@ def _camera_rows(reader, features, image_rows, *, strict):
     for i, frame in enumerate(frames):
         if frame is None:
             continue
-        image = features.image(frame)
-        if image is None and strict:
-            raise RawDataError(f"point_cloud unavailable at camera frame {i}")
-        pending[i] = image
+        pending[i] = features.image(frame)
         while pos < len(image_rows) and image_rows[pos] <= i:
             src = image_rows[pos]
             yield pending.pop(src) if pos == last_use[src] else pending[src]

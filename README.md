@@ -1,63 +1,53 @@
 # DexMani Real
 
-用右手示教一次抓取，怎样得到一条能训练策略、也能追溯到真机的样本？
+DexMani Real 用 VR 右手控制 xArm7 和 XHand，把示教录成带设备回执的 Raw v2，再从中提取连续的训练片段。训练好的策略可以回到同一工位运行。操作者能在执行途中接管，纠正动作后把控制权交还给策略。
 
-DexMani Real 控制 xArm7 和右手 XHand，接收 VR 手势，采集 RealSense 图像和设备反馈。每轮录制保存为 **Raw**，其中符合条件的连续片段写入 **Zarr**。用 [DexMani Policy](https://github.com/haoyangzhanglab/dexmani_policy) 训练后，可以把检查点带回真机做闭环实验，并在策略运行时接管、补充纠正示范。
+本仓库负责采集、数据转换、部署和回放。训练和检查点加载由 `dexmani_policy` 提供。
 
-```mermaid
-flowchart LR
-    V[VR 示教] --> R[Raw 录制]
-    R --> A[审核与回放]
-    R -->|筛选、对齐、分段| Z[Zarr 训练集]
-    Z -->|训练| C[策略检查点]
-    C --> P[真机运行]
-    P -->|人工接管并录制| R
-```
+## 从手上的材料开始
 
-一次录制可以产生多个训练片段。比如一轮有 6 个控制拍，其中 1 拍重发了上次的目标，另有 1 次控制中断。若其他条件都满足，回放可以保留这次重发，训练只收 5 条新动作。[六拍示例](docs/training_data.md#六拍示例)给出了每一行的去向。
+| 我现在有 | 想完成的事 | 入口 |
+| --- | --- | --- |
+| 一份源码 | 安装所需依赖，查看本次运行参数 | [环境与配置](docs/environment.md) |
+| 一套工位 | 核对设备，标定相机、桌面和 VR 朝向 | [工位标定](docs/workcell.md) |
+| 一个要演示的任务 | 录下一轮操作，中途暂停或重新建锚 | [操作台](docs/operation.md) |
+| 一条 `episode_*` 录制 | 找出缺失回执和连续区间，判断能否回放 | [录制审查与回放](docs/recordings.md) |
+| 一批人工示范 | 选择监督来源、导出字段和留出集 | [训练集制作](docs/export.md) |
+| 一份策略检查点 | 核对输入，运行策略并收集人工纠正 | [策略部署](docs/deployment.md) |
+| 物体网格或参考图 | 生成固定点序模板，标注或在线跟踪物体 | [物体跟踪](docs/objects.md) |
+| 一个对不上的训练样本 | 从 Zarr 行号追到控制拍、设备回执和观测时间 | [数据与时序](docs/data-model.md) |
 
-## 在没有机器人的电脑上开始
+## 第一次运行
 
-在仓库根目录使用 Python 3.10 或更高版本。下列命令只安装本项目、读取配置，不需要设备、录制文件或模型权重。
+在仓库根目录、已激活的 Python 3.10 环境中执行。下面只安装基础包和预览导出参数，无需机器人、GPU 或录制。
 
 ```bash
 python -m pip install -e .
-python scripts/collect_teleop.py pick --print-config
-python scripts/export_zarr.py --fields joint_state action --print-config
-python scripts/run_policy.py --num-episodes 1 --print-config
+python scripts/export_zarr.py --preset dp3 --print-config
 ```
 
-先对照三份输出。示教会话的任务名应为 `pick`，导出字段是 `joint_state` 和 `action`，策略运行预算是 1 轮。`--print-config` 只展示当前入口涉及的参数，不能验证设备连接或检查点兼容性。
+在输出的 `session.fields` 中查找 `joint_state`、`action` 和 `point_cloud`。换成 `--preset dp`，图像字段 `rgb` 会取代场景点云。所有脚本都支持 `--help` 和 `--print-config`。
 
-## 按实验进度阅读
+## 已有录制时，先跑通最短路径
 
-| 手头有什么 | 下一步 | 完成后可以检查什么 |
-| --- | --- | --- |
-| 一套新工位 | [01　配置设备与标定坐标系](docs/setup.md) | 哪些标定随相机、桌面或 VR 朝向改变 |
-| 能稳定接收的 VR 数据 | [02　采集一次抓取](docs/teleoperation.md) | 示教如何开始、暂停、重新对齐和保存 |
-| 一个 `episode_*` 目录 | [03　审核录制与选择回放区间](docs/episodes.md) | 哪些目标有完整回执，哪些区间能连续回放 |
-| 一批原始录制 | [04　从控制拍构建训练样本](docs/training_data.md) | 观测与动作如何配对，训练行对应哪次录制 |
-| 一个策略检查点 | [05　运行策略与采集人工纠正](docs/rollout.md) | 动作窗口如何交接，哪些纠正可以进入下一版训练集 |
-| 需要手和物体几何的任务 | [06　准备模板与跟踪物体](docs/hoi.md) | 每个物体点来自哪个模板、哪帧图像和哪次位姿估计 |
+将 `EP` 改为一条正常结束、包含臂手反馈和人工动作的已发布 Raw 目录。以下命令离线执行，目标 Zarr 目录须尚未创建。
 
-各章以抓取任务 `pick` 为例。命令中的录制目录、标定与检查点都应替换为本次实验的实际路径。无需物体位姿的实验可以跳过第 06 章。
+```bash
+EP=episodes/move_block/episode_20261224_140000
+python scripts/visualize_episode.py "$EP" --info
+python scripts/export_zarr.py "$EP" --fields joint_state action --output datasets/first.zarr
+```
 
-真机采集还要安装 [Hand Tracking SDK](https://github.com/wengmister/hand-tracking-sdk)、[xArm Python SDK](https://github.com/xArm-Developer/xArm-Python-SDK) 及对应的 XHand、RealSense 绑定。各个入口需要的 Python 依赖见[环境准备](docs/setup.md#按用途安装)。
+第一条命令列出回放候选段和回执缺失原因，第二条报告实际写入的段数与帧数。两者可以不同。重发上一目标可以维持回放连续性，导出动作标签时会剔除这一拍。[六拍示例](docs/data-model.md)展示了如何从训练数据反查原始命令。
 
-## 运行前先分清入口
+## 接入真机前
 
-| 入口 | 不连接设备的方式 | 连接设备的条件 |
-| --- | --- | --- |
-| `collect_teleop.py` | `--print-config` | 正常启动即连接，`--no-record` 仍可控制真机 |
-| `run_policy.py`、`run_policy_with_dagger.py` | `--print-config` 查看参数，`--check` 加载可信模型做预检 | 带检查点正常运行时连接，等待操作者开始 |
-| `replay_episode.py` | 默认离线检查，亦可写 `--check` | **显式传入 `--execute` 后可直接开始运动** |
-| `visualize_episode.py`、`export_zarr.py` | 始终离线 | 只读取录制或生成数据集 |
+**先核对[工位和硬件急停](docs/workcell.md)，再运行设备命令。** `--no-record` 只关闭录制，`--no-hand` 只禁用灵巧手。点动、回位和 `replay_episode.py --execute` 都可能直接引起运动。键盘 `Esc` 只发出软件急停请求。
 
-**真机操作前要独立确认硬件急停、工位净空和设备状态。** 本项目的关节约束和末端工作空间检查不做整机碰撞检测。示教、策略和人工接管期间，XHand 过流告警本身不会自动停止整套臂手。键盘 `Esc` 发出软件急停请求，不能替代硬件保护。
+示教与策略会话中的 XHand 过流默认只告警。末端工作空间检查没有覆盖整臂、手指、桌面和周边物体的碰撞。操作前明确由谁监护、何时中止，以及物体失去支撑时的处置方式。
 
-## 沿一条样本读源码
+## 从源码追一拍
 
-1. [观测快照](dexmani_real/observations/snapshot.py)记录这一拍已经可见的设备样本。[对齐算法](dexmani_real/observations/alignment.py)只从可见历史中取值。
-2. [动作定义](dexmani_real/actions.py)区分控制器的原始请求与训练标签。[设备提交](dexmani_real/robots/xarm7_xhand.py)记录臂目标发布和手部写入结果。
-3. [回执审核](dexmani_real/datasets/raw/actions.py)判断哪些命令可以使用。[监督筛选](dexmani_real/datasets/training/selection.py)再根据控制权和动作类型选出训练行。
-4. [策略输入](dexmani_real/policies/inputs.py)复用观测定义。[动作调度](dexmani_real/policies/action_chunking.py)决定当前控制拍使用预测窗口中的哪一步。
+1. [单轮控制循环](dexmani_real/experiments/episode.py)记录这一拍的时间与可见样本，按控制权进入[策略执行](dexmani_real/experiments/rollout/policy.py)或[人工跟随](dexmani_real/experiments/rollout/dagger.py)。
+2. [臂手控制](dexmani_real/robots/xarm7_xhand.py)检查目标、反馈与时限，分别提交给设备。[录制器](dexmani_real/datasets/raw/recorder.py)把请求、目标和回执写入 Raw。
+3. [离线导出](dexmani_real/datasets/training/export.py)和[在线策略输入](dexmani_real/policies/inputs.py)共用[观测对齐](dexmani_real/observations/alignment.py)与[特征计算](dexmani_real/observations/features.py)。修改输入字段时，从这里核对两条路径。

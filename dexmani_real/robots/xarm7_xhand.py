@@ -15,30 +15,19 @@ from dexmani_real.kinematics.robot_model import (
     validate_hand_target,
 )
 from dexmani_real.robots import commands
-from dexmani_real.robots.authority import MotionAuthority
-from dexmani_real.robots.state import RobotState
+from dexmani_real.robots.commands import RobotState
 from dexmani_real.robots.xarm7.process import XArm7Process
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.robots.xhand.process import XHandProcess
 from dexmani_real.utils.log import raise_cleanup_errors
-from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S, sample_is_fresh, sampling_period_ns
+from dexmani_real.utils.timing import INITIAL_STATE_TIMEOUT_S, sample_is_fresh
 
 logger = logging.getLogger(__name__)
 HAND_HOME_OUTPUT_LIMIT = 150
 
 
 class XArm7XHand:
-    """统一发布臂手目标，保留请求、部分提交和后续伺服回执各自的含义。"""
-
-    def __init__(
-        self,
-        arm_config,
-        hand_config,
-        *,
-        motion: MotionAuthority,
-        check_services: Callable[[], None] | None = None,
-        strict_hand_crc: bool = False,
-    ):
+    def __init__(self, arm_config, hand_config, *, motion, check_services: Callable[[], None], strict_hand_crc=False):
         self.arm_config, self.hand_config = arm_config, hand_config
         self.arm_lower = np.asarray(arm_config.joint_limit_lower, dtype=np.float64)
         self.arm_upper = np.asarray(arm_config.joint_limit_upper, dtype=np.float64)
@@ -47,8 +36,7 @@ class XArm7XHand:
         self.hand_home_qpos = hand_config.home_qpos_rad if hand_config.enabled else None
         if self.hand_home_qpos is not None:
             self.hand_home_qpos.setflags(write=False)
-        self.motion = motion
-        self.check_services = check_services
+        self.motion, self.check_services = motion, check_services
         self.strict_hand_crc = strict_hand_crc
         self.arm: XArm7Process | None = None
         self.command_id = 0
@@ -64,8 +52,7 @@ class XArm7XHand:
             self.arm.check_error()
         if self.hand is not None:
             self.hand.check_error()
-        if self.check_services is not None:
-            self.check_services()
+        self.check_services()
 
     @property
     def stop_reason(self) -> str | None:
@@ -143,18 +130,13 @@ class XArm7XHand:
         self.arm.wait_physical_stop()
         return self.hand.recover(requested_ns, check_abort=check_abort)
 
-    def calibrate_tactile(self, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None) -> bool:
+    def calibrate_tactile(self, *, cancel_epoch: int, poll_operator: Callable[[], bool]) -> bool:
         if self.hand is None:
             raise commands.RobotError("XHand unavailable for tactile calibration")
 
         def cancelled():
             return self.operation_cancelled(cancel_epoch, poll_operator)
 
-        try:
-            self.hand_config.validate_calibration()
-        except ValueError as exc:
-            logger.warning("触觉校准参数无效，%s", exc)
-            return False
         if cancelled():
             raise commands.OperationCancelled("tactile calibration cancelled before stopping")
         self.stop()
@@ -184,7 +166,6 @@ class XArm7XHand:
         return self.arm is None or not self.arm.io.servo_accepted(last.command_id)
 
     def feedback_streams(self):
-        """交给采样和录制端的设备历史，发布者始终是各自的设备进程。"""
         assert self.arm is not None
         streams = {"arm": self.arm.io.feedback}
         if self.hand is not None:
@@ -192,39 +173,35 @@ class XArm7XHand:
         return streams
 
     def read_state(self) -> RobotState:
-        """消费来源时间不变的反馈缓存，不执行硬件查询。"""
         if not self.connected or self.arm is None:
             raise commands.RobotError("robot is not connected")
         with self.motion.stop_on_error():
             return RobotState(self.arm.snapshot(), self.read_hand())
 
     def service_feedback(self, snapshot: RobotState | None = None) -> None:
-        """刚读取臂手快照时沿用该帧。拍间只检查臂状态并消费手部反馈。"""
         with self.motion.stop_on_error():
             # read_state 已检查两个设备进程及其故障通道。
             if snapshot is None and self.arm is not None:
                 self.arm.check_error()
             frame = self.read_hand() if snapshot is None else snapshot.hand
-            if self.check_services is not None:
-                self.check_services()
+            self.check_services()
             if frame is not None and not self.motion.stop_signal.is_set():
                 self._hand_feedback_deadline_ns(int(frame["timestamp_ns"][0]))
 
     def _hand_feedback_deadline_ns(self, stamp: int) -> int:
-        """按已消费的关节样本来源时间限制写入期限。"""
         if not sample_is_fresh(stamp, self.hand_config.feedback_max_age_s, time.monotonic_ns()):
             raise commands.FeedbackUnavailable("current hand feedback unavailable/stale")
         return stamp + self.hand_config.feedback_max_age_ns
 
-    def prepare_streaming(self, cancel_epoch, *, control_hz: float, poll_operator=None):
-        period_ns = sampling_period_ns(control_hz)
+    def prepare_streaming(self, cancel_epoch, *, period_ns: int, poll_operator=None):
+        if type(period_ns) is not int or period_ns <= 0:
+            raise ValueError("expected a positive control period in nanoseconds")
 
         def service():
             interrupted = poll_operator is not None and poll_operator()
             self.service_feedback()
             return interrupted
 
-        # VR 断线会结束本轮，但不会像按键一样撤销 epoch。不能让 prepare 清掉这次停止。
         if service() or not self.motion.operation_current(cancel_epoch):
             raise commands.OperationCancelled("cancelled before streaming preparation")
         cast(XArm7Process, self.arm).prepare(cancel_epoch, service=service)
@@ -437,7 +414,6 @@ class XArm7XHand:
         return publish_by_ns
 
     def send_hand_home(self, *, feedback_timestamp_ns: int, deadline_ns: int, check_abort) -> None:
-        """提交入口已验证的固定 HOME 目标。"""
         if not self.connected or self.hand is None or not self.hand.is_connected or self.hand_home_qpos is None:
             raise commands.RobotError("hand device unavailable")
         # 回调负责完整故障与取消检查；反馈和期限仍在实际发送前独立检查。
@@ -482,9 +458,7 @@ class XArm7XHand:
         errors.sort(key=lambda item: isinstance(item[1], commands.OperationCancelled))
         raise_cleanup_errors("robot", errors)
 
-    def _stop_devices(
-        self, mode: Literal["hold", "standby", "home", "close"], errors: list[tuple[str, BaseException]]
-    ) -> None:
+    def _stop_devices(self, mode: Literal["hold", "standby", "home", "close"], errors: list[tuple[str, BaseException]]):
         """先通知臂停止，再保持手，最后等臂停稳。关闭时允许部分设备尚未连接。"""
         self.motion.stop_signal.set()
         hand = self.hand
@@ -532,7 +506,6 @@ class XArm7XHand:
             )
 
     def service_idle(self):
-        """待命和控制拍之间处理已请求的停止，再消费反馈。"""
         stop_requested = self.motion.stop_signal.is_set() or self.motion.emergency_signal.is_set()
         if stop_requested:
             need_hold = (
@@ -547,7 +520,6 @@ class XArm7XHand:
             self.service_feedback()
 
     def close(self) -> None:
-        """停机失败也要继续尝试关闭两台设备。"""
         if self.arm is None and self.hand is None:
             return
         errors: list[tuple[str, BaseException]] = []

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Sequence
 from functools import cached_property
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import cast
 
 import numpy as np
 
@@ -12,26 +13,82 @@ from dexmani_real.geometry.calibration import load_camera_transforms
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
 from dexmani_real.observations.point_cloud import PointCloudProcessor
 from dexmani_real.ui.image import ImageViewer, rgbd_panel
-from dexmani_real.ui.pointcloud import PointCloudViewer
 
-if TYPE_CHECKING:
-    from dexmani_real.cameras.realsense import RealSenseCamera
-    from dexmani_real.configs.real import RealConfig
+logger = logging.getLogger(__name__)
+
+
+class PointCloudViewer:
+    def __init__(self, *, workspace: Sequence[float], base_from_color: np.ndarray):
+        import open3d as o3d
+
+        self.o3d = o3d
+        self.vis = o3d.visualization.VisualizerWithKeyCallback()
+        self.events: list[str] = []
+        self.has_points = False
+        try:
+            title = "RealSense Point Cloud | P=cloud S=raw/processed Q/Esc=quit"
+            if not self.vis.create_window(title, width=960, height=720):
+                raise RuntimeError("Open3D could not create a window")
+            self.cloud = o3d.geometry.PointCloud()
+            self.vis.add_geometry(self.cloud, reset_bounding_box=False)
+            lower, upper = np.asarray(workspace).reshape(2, 3)
+            box = o3d.geometry.LineSet.create_from_axis_aligned_bounding_box(
+                o3d.geometry.AxisAlignedBoundingBox(lower, upper)
+            )
+            box.paint_uniform_color([0, 1, 0])
+            self.vis.add_geometry(box)
+            self.vis.add_geometry(o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.2))
+            camera = o3d.geometry.TriangleMesh.create_coordinate_frame(size=0.15)
+            camera.transform(base_from_color)
+            self.vis.add_geometry(camera)
+            options = self.vis.get_render_option()
+            options.point_size = 3.0
+            options.background_color = np.ones(3)
+            for key in ("q", "esc", "p", "s"):
+                code = 256 if key == "esc" else ord(key.upper())
+                self.vis.register_key_action_callback(code, self.key_callback(key))
+        except BaseException:
+            try:
+                self.close()
+            except BaseException:
+                logger.exception("point-cloud window cleanup also failed")
+            raise
+
+    def key_callback(self, key: str):
+        def callback(_vis, action, _mods):
+            if action == 1:
+                self.events.append(key)
+            return False
+
+        return callback
+
+    def update(self, points: np.ndarray) -> None:
+        self.cloud.points = self.o3d.utility.Vector3dVector(points[:, :3])
+        self.cloud.colors = self.o3d.utility.Vector3dVector(points[:, 3:6])
+        self.vis.update_geometry(self.cloud)
+        if len(points) and not self.has_points:
+            self.vis.reset_view_point(True)
+            self.has_points = True
+
+    def poll_events(self) -> list[str]:
+        if not self.vis.poll_events():
+            self.close()
+            return ["closed"]
+        self.vis.update_renderer()
+        events, self.events = self.events, []
+        return events
+
+    def close(self) -> None:
+        if self.vis is not None:
+            self.vis.destroy_window()
+            self.vis = None
 
 
 class RealSenseViewer:
     """一次预览共用同一条相机流，首次打开点云时才读取对应标定。"""
 
-    def __init__(
-        self,
-        camera: RealSenseCamera,
-        runtime: RealConfig,
-        *,
-        calibration_path: str | Path | None,
-        cloud: Literal["raw", "processed"] | None,
-    ):
-        self.camera = camera
-        self.runtime = runtime
+    def __init__(self, camera, runtime, *, calibration_path, cloud):
+        self.camera, self.runtime = camera, runtime
         self.calibration_path = calibration_path
         self.show_cloud_on_start = cloud is not None
         self.cloud_viewer: PointCloudViewer | None = None
@@ -39,7 +96,6 @@ class RealSenseViewer:
 
     @cached_property
     def base_from_color(self) -> np.ndarray:
-        self.runtime.pointcloud.validate()
         extrinsics = load_camera_transforms(self.calibration_path)
         return cast(np.ndarray, extrinsics(self.camera.active_serial))
 
@@ -91,9 +147,9 @@ class RealSenseViewer:
                 frame = self.camera.read()
                 if frame is None:
                     continue
-                depth = cast(np.ndarray, frame.depth)
+                depth = frame["depth"]
                 projection = projector.project(depth)
-                rectified = pinhole_rgb(frame.rgb, projector.maps)
+                rectified = pinhole_rgb(frame["rgb"], projector.maps)
                 if self.cloud_viewer is not None:
                     if self.mode == "processed":
                         cloud = self.processor.process_projected(projection, rectified)

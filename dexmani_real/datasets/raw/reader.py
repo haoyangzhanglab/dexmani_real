@@ -15,10 +15,10 @@ import numpy as np
 
 from dexmani_real import SCHEMA_VERSION
 from dexmani_real.actions import ACTION_SEMANTICS
-from dexmani_real.datasets.raw import actions, rgbd, samples, schema
-from dexmani_real.datasets.raw.files import published_raw_path
+from dexmani_real.datasets.raw import actions, rgbd, schema
 from dexmani_real.datasets.raw.hoi_annotations import HOIAnnotations, load_hoi
-from dexmani_real.datasets.raw.schema import RawDataError, termination_reason
+from dexmani_real.datasets.raw.recorder import published_raw_path
+from dexmani_real.datasets.raw.schema import RawDataError, require_raw, termination_reason
 from dexmani_real.geometry import camera as camera_geometry
 from dexmani_real.geometry.calibration import normalize_table_plane
 from dexmani_real.observations.snapshot import TICK_DTYPE
@@ -33,14 +33,11 @@ def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5p
     data = group[name]
     if not isinstance(data, h5py.Dataset) or data.ndim != 1 or not data.dtype.names:
         raise RawDataError(f"{data.name}: expected a one-dimensional record dataset")
-    if dtype is not None and data.dtype != dtype:
-        raise RawDataError(f"{name}: invalid record layout")
+    require_raw(dtype is None or data.dtype == dtype, f"{name}: invalid record layout")
     return data
 
 
 class RawEpisodeReader:
-    """打开时选定触觉通道。各原生流在首次使用时按列读取，同轮只读一次。"""
-
     def __init__(self, episode_path: str | Path, *, tactile: Iterable[str] = ()):
         self.path = published_raw_path(Path(episode_path).expanduser())
         self.rgb_path = self.path / "rgb.mp4"
@@ -55,16 +52,14 @@ class RawEpisodeReader:
                 raise RawDataError(f"{self.path}: 旧版 Raw 仅归档，请重新采集")
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
             hand_enabled = self.meta["hand_enabled"]
-            if not isinstance(hand_enabled, (bool, np.bool_)):
-                raise RawDataError("hand_enabled must be a boolean")
+            require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
             self.hand_enabled = bool(hand_enabled)
             self.camera_enabled = "camera_color_width" in self.meta
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
             self.events = _records(data, "control/events", schema.EVENT_DTYPE)
             self.num_ticks = len(self.ticks)
-            if not self.num_ticks:
-                raise RawDataError("empty control log")
+            require_raw(self.num_ticks, "empty control log")
             control_ns = self.ticks["control_ns"]
             cutoff_ns = self.ticks["cutoff_ns"]
             if (
@@ -82,10 +77,8 @@ class RawEpisodeReader:
             self._files = files.pop_all()
 
     def parameter(self, section: str, key: str):
-        """只要求当前使用的设备或模态具有对应的录制参数。"""
         values = self.parameters.get(section)
-        if not isinstance(values, dict) or key not in values:
-            raise RawDataError(f"missing effective_parameters.{section}.{key}")
+        require_raw(isinstance(values, dict) and key in values, f"missing effective_parameters.{section}.{key}")
         return values[key]
 
     @cached_property
@@ -98,7 +91,6 @@ class RawEpisodeReader:
     @cached_property
     @schema.raw_input()
     def arm_feedback_hz(self) -> float:
-        """关节插值允许的采样间隙取决于录制频率。"""
         hz = self.parameter("arm", "feedback_hz")
         sampling_period_ns(hz, name="arm.feedback_hz")
         return hz
@@ -106,11 +98,9 @@ class RawEpisodeReader:
     @cached_property
     @schema.raw_input()
     def camera_fps(self) -> int:
-        """离线标注和导出使用同一份 RGB-D 配对时限。"""
         fps = self.parameter("camera_config", "fps")
         sampling_period_ns(fps, name="camera_config.fps")
-        if int(fps) != fps:
-            raise RawDataError("camera_config.fps must be an integer")
+        require_raw(int(fps) == fps, "camera_config.fps must be an integer")
         return int(fps)
 
     @cached_property
@@ -160,60 +150,40 @@ class RawEpisodeReader:
             "failure_tick": min((max(0, event["tick"]) for event in failures), default=None),
         }
 
-    def _hand_fields(self, dtype) -> list[str]:
-        fields = [key for key in dtype.names if not key.startswith("tactile_")]
-        if not self._tactile:
-            return fields
+    @schema.raw_input()
+    def stream(self, name: str) -> np.ndarray:
+        if name in self._streams:
+            return self._streams[name]
+        ds = _records(self.datasets, name)
+        columns = schema.stream_columns(name, ds.dtype, self._tactile)
         if (
-            self.meta.get("hand_tactile_scale_divisor") != feedback.TACTILE_SCALE_DIVISOR
-            or self.meta.get("hand_tactile_finger_order") != schema.TACTILE_FINGER_ORDER
+            name == "hand"
+            and self._tactile
+            and (
+                self.meta.get("hand_tactile_scale_divisor") != feedback.TACTILE_SCALE_DIVISOR
+                or self.meta.get("hand_tactile_finger_order") != schema.TACTILE_FINGER_ORDER
+            )
         ):
             raise RawDataError("unexpected tactile scale or finger order")
-        return fields + self._tactile
-
-    @schema.raw_input()
-    def _read_stream(self, name: str, *, sources_only: bool = False) -> tuple[h5py.Dataset, np.ndarray]:
-        """点云只读来源列时也必须核对完整布局、采样时钟和来源帧。"""
-        ds = _records(self.datasets, name)
-        samples.validate_layout(name, ds.dtype, tactile=self._tactile)
-        if sources_only:
-            rows = ds.fields([key for key in ds.dtype.names if key != "object_pointcloud"])[:]
-        elif name == "hand":
-            rows = ds.fields(self._hand_fields(ds.dtype))[:]
-        else:
-            rows = ds[:]
-        samples.validate_timing(name, rows, self.ticks)
+        rows = ds.fields(columns)[:]
+        schema.validate_timing(name, rows, self.ticks)
         if name in schema.JOINT_NAMES:
-            samples.validate_joint_feedback(name, rows, self.ticks, self.meta)
+            schema.validate_joint_feedback(name, rows, self.ticks, self.meta)
         elif name == "camera":
             rgbd.validate_camera_clocks(rows)
         elif name == "cloud":
-            samples.validate_cloud_source(rows, self.stream("camera"))
-        return ds, rows
-
-    def stream(self, name: str) -> np.ndarray:
-        """显式请求原生流时返回全部样本。按控制拍取值可用 latest。"""
-        if name not in self._streams:
-            _, self._streams[name] = self._read_stream(name)
-        return self._streams[name]
-
-    @cached_property
-    def _recorded_cloud(self) -> tuple[h5py.Dataset, np.ndarray]:
-        """点云批次复用 HDF5 句柄和块缓存。"""
-        return self._read_stream("cloud", sources_only=True)
+            schema.validate_cloud_source(rows, self.stream("camera"))
+        self._streams[name] = rows
+        return rows
 
     def latest(self, name, rows=slice(None), *, field=None):
         """按控制拍冻结的序号取值。保留重复帧及调用方指定的行顺序。"""
-        if name == "cloud" and name not in self._streams:
-            dataset, stream = self._recorded_cloud
-        else:
-            dataset, stream = None, self.stream(name)
+        stream = self.stream(name)
         indices = self.ticks[name + "_sequence"][rows] - stream["sequence"][0]
-        if dataset is None or field in stream.dtype.names:
-            return stream[indices] if field is None else stream[field][indices]
-        # HDF5 每次投影大字段都要做类型转换，按批读取完整记录后再取 NumPy 视图更快。
-        clouds = samples.read_cloud_rows(dataset, indices)
-        return clouds if field is None else clouds[field]
+        if name == "cloud" and field in (None, "object_pointcloud"):
+            clouds = schema.read_cloud_rows(self.datasets[name], indices)
+            return clouds if field is None else clouds[field]
+        return stream[indices] if field is None else stream[field][indices]
 
     @cached_property
     def actions(self) -> np.ndarray:
@@ -260,8 +230,7 @@ class RawEpisodeReader:
         reasons = actions.rejection_reasons(
             self.ticks, self.commands, self.actions, overcurrent=self.warning_audit[0] if self.hand_enabled else None
         )
-        if not np.isfinite(self.targets[reasons == ""]).all():
-            raise RawDataError("nonfinite confirmed targets")
+        require_raw(np.isfinite(self.targets[reasons == ""]).all(), "nonfinite confirmed targets")
         return reasons
 
     @cached_property
@@ -297,14 +266,11 @@ class RawEpisodeReader:
     def table_plane(self) -> tuple[float, float, float, float]:
         """去桌面只能使用当次采集的标定，不能回退到当前机器上的平面。"""
         plane = self.parameters.get("table_plane_abcd")
-        if plane is None:
-            raise RawDataError("missing recorded table calibration")
+        require_raw(plane is not None, "missing recorded table calibration")
         return normalize_table_plane(plane)
 
     @schema.raw_input()
-    def read_camera(
-        self, *, include_depth: bool = True, include_extrinsics: bool = True
-    ) -> camera_geometry.CameraSnapshot:
+    def read_camera(self, *, include_depth=True, include_extrinsics=True):
         meta = self.meta
         color = rgbd.intrinsics(meta, "color")
         transform = (
@@ -315,7 +281,6 @@ class RawEpisodeReader:
 
     @cached_property
     def calibrated_camera(self) -> camera_geometry.CameraSnapshot:
-        """场景点云和 HOI 共用带外参的 RGB-D 标定。"""
         camera = self.read_camera()
         if camera.T_xarm_base_from_color is None:
             raise RawDataError(f"Raw {self.path}: point clouds require camera extrinsics")
@@ -341,8 +306,7 @@ class RawEpisodeReader:
 
     def read_hoi(self, *, expected_template: dict[str, np.ndarray] | None = None) -> HOIAnnotations:
         path = self.path / "hoi.h5"
-        if not path.is_file():
-            raise RawDataError(f"missing HOI annotations: {path}")
+        require_raw(path.is_file(), f"missing HOI annotations: {path}")
         annotations = load_hoi(path, self.stream("camera"), self.camera_segment_starts, self.calibrated_camera)
         if expected_template is not None:
             for name, values in annotations.template.items():

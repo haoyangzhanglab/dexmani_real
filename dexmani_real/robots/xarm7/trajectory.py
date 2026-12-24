@@ -5,7 +5,7 @@ from math import sqrt
 import numpy as np
 import ruckig
 
-from dexmani_real.configs.devices.xarm7 import XArm7Config
+from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.robot_model import ARM_DOF
 
@@ -32,7 +32,6 @@ class ArmTrajectory:
         self.set_start(q, v)
 
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
-        """准备时核对起点，首拍前用最新反馈更新。开始步进后沿用已生成的参考。"""
         self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
         if np.any(np.abs(v) > self.input.max_velocity[0] + 1e-8):
             raise ValueError("initial arm velocity exceeds limit")
@@ -95,7 +94,6 @@ def validate_extrema(trajectory, start, lower, upper):
 
 
 def calculate_home_trajectory(cfg: XArm7Config, q: np.ndarray, v: np.ndarray) -> ruckig.Trajectory:
-    """计算一段零加速度起步、零速度／加速度到达的离线轨迹。"""
     # 配置与反馈由 HOME 入口校验，初速还需满足规划器的 HOME 限速。
     inp = ruckig.InputParameter(ARM_DOF)
     inp.current_position = np.asarray(q).tolist()

@@ -21,14 +21,7 @@ XHAND_SDK_JOINT_NAMES: tuple[str, ...] = (
     "right_hand_thumb_rota_joint1",
     "right_hand_thumb_rota_joint2",
     "right_hand_index_bend_joint",
-    "right_hand_index_joint1",
-    "right_hand_index_joint2",
-    "right_hand_mid_joint1",
-    "right_hand_mid_joint2",
-    "right_hand_ring_joint1",
-    "right_hand_ring_joint2",
-    "right_hand_pinky_joint1",
-    "right_hand_pinky_joint2",
+    *(f"right_hand_{finger}_joint{i}" for finger in ("index", "mid", "ring", "pinky") for i in (1, 2)),
 )
 XHAND_FINGERTIP_LINK_NAMES: tuple[str, ...] = (
     "right_hand_thumb_rota_tip",
@@ -71,7 +64,6 @@ class PositionLimitError(ValueError):
 
 
 def validate_joint_limits(name: str, bounds, rated) -> None:
-    """操作限位只能在对应设备的关节范围内收窄。"""
     limits = np.asarray(bounds)
     dof = len(rated[0])
     if limits.shape != (2, dof) or limits.dtype.kind not in "iuf" or not np.isfinite(limits).all():
@@ -106,7 +98,6 @@ def validate_hand_qpos(qpos) -> np.ndarray:
 
 
 def validate_hand_feedback(qpos) -> np.ndarray:
-    """按模型范围检查反馈，保留原读数供速度检查、抓握锚定和记录使用。"""
     measured = validate_hand_qpos(qpos)
     deviation = np.maximum(XHAND_RATED_QPOS_MIN_RAD - measured, measured - XHAND_RATED_QPOS_MAX_RAD)
     if deviation.max() > XHAND_FEEDBACK_TOLERANCE_RAD:
@@ -148,7 +139,6 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
 
 
 def arm_reference_from_feedback(qpos, lower, upper) -> np.ndarray:
-    """从实测值生成规划起点，只容许边界附近的舍入误差。原始反馈和下发限位均保持不变。"""
     lower, upper = np.asarray(lower), np.asarray(upper)
     tolerance = FEEDBACK_POSITION_ROUNDOFF_RAD
     feedback = validate_arm_target(qpos, lower - tolerance, upper + tolerance)

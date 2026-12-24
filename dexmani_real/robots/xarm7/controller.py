@@ -15,7 +15,7 @@ import numpy as np
 from dexmani_real.kinematics.robot_model import ARM_DOF
 from dexmani_real.robots.commands import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
 from dexmani_real.robots.xarm7 import protocol
-from dexmani_real.robots.xarm7.standstill import ArmStandstillTracker
+from dexmani_real.robots.xarm7.protocol import ArmStandstillTracker
 from dexmani_real.robots.xarm7.trajectory import ArmTrajectory
 from dexmani_real.utils.log import configure_logging
 from dexmani_real.utils.shared_memory import try_lock
@@ -44,13 +44,8 @@ class XArm7Controller:
         )
 
     def check_lifecycle(
-        self,
-        *,
-        deadline_ns: int,
-        stage: str,
-        while_stopped: bool = False,
-        timeout_error: type[Exception] = TimeoutError,
-    ) -> int:
+        self, *, deadline_ns, stage, while_stopped=False, timeout_error: type[Exception] = TimeoutError
+    ):
         if self.pipe.poll():
             try:
                 self.pipe.recv()
@@ -141,7 +136,6 @@ class XArm7Controller:
         )
 
     def _check_home_samples(self, samples: np.ndarray) -> None:
-        """进入设备进程后，先验证父进程提供的整条参考再允许任何运动。"""
         if samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2:
             raise ValueError("invalid HOME reference array")
         if not np.all(np.isfinite(samples)):

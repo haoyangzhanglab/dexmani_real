@@ -11,7 +11,7 @@ import numpy as np
 import rerun as rr
 import rerun.blueprint as rrb
 
-from dexmani_real.configs.perception.pointcloud import XYZRGB_DIM
+from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.datasets.inspect_episode import aligned_observations, tactile_magnitudes
 from dexmani_real.datasets.raw.schema import JOINT_COLUMNS, JOINT_NAMES, TACTILE_FINGER_ORDER
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
@@ -21,23 +21,13 @@ from dexmani_real.observations.point_cloud import PointCloudProcessor
 from dexmani_real.observations.spec import ObservationSpec
 
 if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
     from dexmani_real.datasets.raw.reader import RawEpisodeReader
 
 logger = logging.getLogger(__name__)
 FINGERTIP_COLORS = ((255, 60, 60), (60, 255, 60), (60, 120, 255), (255, 200, 40), (220, 60, 255))
 
 
-def show_episode(
-    reader: RawEpisodeReader,
-    runtime: RealConfig,
-    *,
-    point_cloud: bool,
-    max_frames: int | None,
-    hoi: bool,
-    aligned: bool,
-) -> None:
-    """低维曲线按列发送，图像和点云只保留当前帧。"""
+def show_episode(reader, runtime, *, point_cloud, max_frames, hoi, aligned):
     if max_frames is not None and max_frames <= 0:
         raise ValueError("max_frames must be positive")
     if not reader.camera_enabled or not reader.hand_enabled:
@@ -64,7 +54,6 @@ def show_episode(
         logger.warning("No camera extrinsics: camera point cloud disabled")
     elif point_cloud:
         config = runtime.pointcloud
-        config.validate()
         processor = PointCloudProcessor(camera, config, reader.table_plane if config.remove_table else None)
     projector = DepthProjector(camera)
     geometry = ObservationFeatures(ObservationSpec(("fingertip_xyz", "hand_pointcloud")), runtime)
@@ -109,7 +98,6 @@ def _log_live_cloud(cloud, tick, sequence, max_age_s, origin) -> None:
 
 
 def _camera_frames(reader: RawEpisodeReader, ticks: np.ndarray, images: np.ndarray | None):
-    """原生帧归到首次看到它的控制拍。对齐模式下同一张图可被多拍引用。"""
     samples = reader.stream("camera")
     first = int(samples["sequence"][0])
     needed = np.zeros(len(samples), dtype=bool)
@@ -135,7 +123,6 @@ def _camera_frames(reader: RawEpisodeReader, ticks: np.ndarray, images: np.ndarr
 
 
 def _log_camera_frames(reader, ticks, images, annotations, camera, projector, processor) -> None:
-    """复用图像时只投影一次。彩色、深度与联合特征各用自己的来源时间。"""
     origin = int(ticks["control_ns"][0])
     scale = camera.require_depth().scale_m
     samples = reader.stream("camera")
@@ -213,8 +200,6 @@ def _log_camera_geometry(camera: CameraSnapshot) -> None:
 
 
 def _log_points(path: str, points: np.ndarray | None, *, colors=None, radii=0.003) -> None:
-    """记录调用方提供的有效 XYZ/XYZRGB；None 和空数组清除已有点。"""
-
     if points is None or not len(points):
         rr.log(path, rr.Clear(recursive=False))
         return
@@ -261,7 +246,6 @@ def _log_channels(reader, ticks, contact, joints, clocks):
 
 
 def _log_hand(geometry, arm, hand):
-    """指尖和表面点共用一次手部 FK。实测缺失时清空受影响的图层。"""
     assert geometry.arm_fk is not None
     pose = geometry.arm_fk.forward(arm) if np.isfinite(arm).all() else None
     tips = cloud = None

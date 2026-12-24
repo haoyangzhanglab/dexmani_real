@@ -10,14 +10,11 @@ from dexmani_real.observations.alignment import HISTORY_SAMPLES, ObservationUnav
 from dexmani_real.observations.features import ObservationFeatures
 from dexmani_real.observations.snapshot import Observation, capture_tick, read_control_state, source_issue
 from dexmani_real.observations.spec import ObservationSpec
-from dexmani_real.observations.streams import SensorChannels
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.robots.xhand.feedback import tactile_columns
 
 
 class PolicyInputs:
-    """冻结单拍可见数据并组装历史窗口。哪些拍属于同一段由实验循环决定。"""
-
     def __init__(self, info, runtime, *, record_rgbd: bool = False):
         self.info, self.runtime = info, runtime
         fields = info.observation_fields
@@ -26,10 +23,7 @@ class PolicyInputs:
         # 仅需固定内外参且不录制时，启动后即可关闭相机。
         self.depth_enabled = record_rgbd or self.spec.cloud_field is not None
         self.stream_camera = record_rgbd or "camera" in self.spec.streams
-        needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
-        self.camera_config = runtime.camera if needs_camera else None
-        if self.camera_config is not None:
-            self.camera_config.validate()
+        self.needs_camera = self.stream_camera or "camera_intrinsic" in fields or "camera_extrinsic" in fields
         self.needs_extrinsics = self.spec.cloud_field is not None or "camera_extrinsic" in fields
         self.camera_parameters: dict[str, np.ndarray] = {}
         self.scene_worker: ThreadPoolExecutor | None = None
@@ -39,10 +33,6 @@ class PolicyInputs:
         if "hand_qpos" in self.spec.joint_inputs:
             self.hand_fields.append("qpos")
         self.hand_fields.extend(tactile_columns(self.spec.tactile_fields.values()))
-
-    def make_channels(self, *, vr: bool) -> SensorChannels:
-        """设备启动时再分配共享内存。录制增加的载荷不改变模型输入。"""
-        return SensorChannels(camera=self.camera_config, vr=vr, hoi=self.spec.hoi, depth_enabled=self.depth_enabled)
 
     def configure_camera(self, camera: CameraSnapshot, table_plane=None) -> None:
         if self.spec.need_rgb:
@@ -124,14 +114,12 @@ class PolicyInputs:
         )
 
     def tracking_unavailable(self, channels) -> bool:
-        """控制拍之间只读取当前请求的跟踪元数据，读取完成后核对来源时效。"""
         if not self.spec.hoi:
             return False
         packet = channels.read_cloud()
         return source_issue("hoi", packet, self.runtime.execution.hoi_max_age_s, time.monotonic_ns()) is not None
 
     def stack_history(self, rows) -> dict[str, np.ndarray]:
-        """模型线程按需组帧。首次预测与断段恢复时用首帧补齐，只对真实样本计算 FK。"""
         joints = {k: np.stack([row.aligned.values[k] for row in rows]) for k in self.spec.joint_inputs}
         arrays = self.features.measured(joints)
         if missing := self.info.n_obs_steps - len(rows):

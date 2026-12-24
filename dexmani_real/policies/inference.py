@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from dexmani_real.robots.commands import OperationCancelled
 from dexmani_real.utils.timing import SERVICE_POLL_S
@@ -20,9 +20,7 @@ POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
 
-def wait_for_task(
-    task: Future, service: Callable[[], bool | None] | None, deadline_ns: int
-) -> Literal["done", "interrupted", "timeout"]:
+def wait_for_task(task, service, deadline_ns):
     """观察到完成后仍服务一次设备，先处理停止和超时，结果由任务所有者回收。"""
     while True:
         done = task.done()
@@ -37,8 +35,6 @@ def wait_for_task(
 
 
 class PolicyInference:
-    """模型线程串行执行，控制线程独占任务的提交和回收。取消控制不会撤销在途计算。"""
-
     def __init__(self):
         self.warmed_up = False
         self.model: PolicyRuntime | None = None
@@ -108,8 +104,6 @@ class PolicyInference:
         return self.model
 
     def prepare_episode(self, inputs, row, *, service):
-        """模型只预热一次。每轮从固定种子开始，轮内暂停和交还沿用随机序列。"""
-
         def prepare():
             model = self.model
             assert model is not None
@@ -129,8 +123,6 @@ class PolicyInference:
         self._prepare(prepare, service, "policy preparation")
 
     def predict(self, inputs, rows: tuple, request: PredictionRequest) -> None:
-        """提交前冻结本窗的快照引用。组帧与推理都在模型线程完成。"""
-
         def predict_window() -> np.ndarray:
             observation = inputs.stack_history(rows)
             model = self.model
@@ -151,7 +143,6 @@ class PolicyInference:
         self.model = None
 
     def close(self, *, on_interrupt: Callable[[KeyboardInterrupt], None]) -> None:
-        """与推理串行关闭。控制线程可在关闭后收回最后一段结果。"""
         self.close_future = self.executor.submit(self._release_model)
         self.executor.shutdown(wait=False)
         deadline = time.monotonic() + MODEL_SHUTDOWN_TIMEOUT_S

@@ -4,17 +4,19 @@ from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 
 import numpy as np
+from pydantic import StrictFloat
+from pydantic.dataclasses import dataclass as validated
 
+from dexmani_real.configs import RULES, Count, Name, Positive
 from dexmani_real.geometry.pose import validate_rigid_transform
+from dexmani_real.utils import require
 
 NATIVE_RGBD = "native_depth_rgbd"
 
 
 def parse_camera_matrix(values) -> np.ndarray:
-    """读取 pinhole K；容纳序列化误差并规范为 float64 矩阵。"""
     values = np.asarray(values)
-    if values.dtype.kind not in "fiu":
-        raise ValueError("camera intrinsics must contain numeric values")
+    require(values.dtype.kind in "fiu", "camera intrinsics must contain numeric values")
     matrix = values.astype(np.float64).reshape(3, 3)
     pinhole = np.array([[matrix[0, 0], 0, matrix[0, 2]], [0, matrix[1, 1], matrix[1, 2]], [0, 0, 1]])
     if (
@@ -26,28 +28,16 @@ def parse_camera_matrix(values) -> np.ndarray:
     return pinhole
 
 
-@dataclass(frozen=True)
+@validated(config=RULES, frozen=True)
 class CameraIntrinsics:
-    width: int
-    height: int
-    fx: float
-    fy: float
-    ppx: float
-    ppy: float
-    distortion_model: str
-    distortion_coeffs: tuple[float, float, float, float, float]
-
-    def __post_init__(self) -> None:
-        if any(type(v) is not int or v <= 0 for v in (self.width, self.height)):
-            raise ValueError("camera width and height must be positive integers")
-        if not np.isfinite((self.fx, self.fy, self.ppx, self.ppy)).all() or min(self.fx, self.fy) <= 0:
-            raise ValueError("camera intrinsics must be finite with positive focal lengths")
-        if not isinstance(self.distortion_model, str) or not self.distortion_model:
-            raise ValueError("camera distortion model must be a nonempty string")
-        coeffs = np.asarray(self.distortion_coeffs)
-        if coeffs.shape != (5,) or coeffs.dtype.kind not in "fiu" or not np.isfinite(coeffs).all():
-            raise ValueError("distortion_coeffs must contain five finite values")
-        object.__setattr__(self, "distortion_coeffs", tuple(map(float, coeffs)))
+    width: Count
+    height: Count
+    fx: Positive
+    fy: Positive
+    ppx: StrictFloat
+    ppy: StrictFloat
+    distortion_model: Name
+    distortion_coeffs: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat, StrictFloat]
 
     @property
     def has_distortion(self) -> bool:
@@ -63,8 +53,6 @@ class CameraIntrinsics:
 
 @dataclass(frozen=True)
 class DepthCalibration:
-    """原生 Z16 深度流。尺度为米/计数，刚体变换的平移为米。"""
-
     intrinsics: CameraIntrinsics
     scale_m: float
     T_color_from_depth: np.ndarray
@@ -93,8 +81,7 @@ class CameraSnapshot:
     T_xarm_base_from_color: np.ndarray | None
 
     def __post_init__(self):
-        if not isinstance(self.serial, str) or not self.serial.strip():
-            raise ValueError("camera serial must be nonempty")
+        require(isinstance(self.serial, str) and self.serial.strip(), "camera serial must be nonempty")
         if self.T_xarm_base_from_color is not None:
             transform = validate_rigid_transform(self.T_xarm_base_from_color, label="T_xarm_base_from_color")
             transform.setflags(write=False)
@@ -151,8 +138,7 @@ def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray
         translation = -rotation @ base_from_color[:3, 3]
         values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
     for name, vector in values.items():
-        if not np.isfinite(vector).all():
-            raise ValueError(f"nonfinite camera parameter: {name}")
+        require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
     return values
 
 
@@ -182,8 +168,6 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
 
 @dataclass(frozen=True)
 class DepthProjection:
-    """同一帧的原生深度、彩色光轴深度，以及在两个网格上对应的可见像素。"""
-
     native_m: np.ndarray
     color_z_m: np.ndarray
     scale_m: float
@@ -197,7 +181,6 @@ class DepthProjection:
         return counts.astype(np.uint16)
 
     def color_samples(self, rectified_rgb: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """在深度网格上筛选，在彩色针孔网格上取色。"""
         if rectified_rgb.shape != (*self.color_z_m.shape, 3) or rectified_rgb.dtype != np.uint8:
             raise ValueError("expected uint8 RGB matching color intrinsics")
         keep = valid.ravel()[self.depth_pixels]
@@ -237,7 +220,6 @@ class DepthProjector:
         return transform_rays(depth_rays(grid), self.proj[:, :3])
 
     def project(self, raw: np.ndarray) -> DepthProjection:
-        """先在整帧判断遮挡，再由调用方裁剪工作区和桌面。"""
         depth_m = self.depth.meters(raw)
         pixels, centers, depths, top_left, span_x, span_y = self._footprints(depth_m)
         nearest = _nearest_surface(self.color, top_left, span_x, span_y, depths)
@@ -275,7 +257,6 @@ class DepthProjector:
         return pixels, centers, depths, top_left, span_x, span_y
 
     def _pixel_bounds(self, depth_m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """按四角投影估计覆盖范围，任一角在相机后方时舍弃整个深度像素。"""
         valid = depth_m > 0
         height, width = depth_m.shape
         low = np.full((2, height, width), np.inf, dtype=np.float32)
@@ -293,9 +274,7 @@ class DepthProjector:
         return low, high, valid
 
 
-def _pixel_span(
-    center: np.ndarray, low: np.ndarray, high: np.ndarray, pixels: np.ndarray, size: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _pixel_span(center, low, high, pixels, size):
     """缩小时仍须保留中心采样，放大时仅覆盖彩色图内的像素。"""
     center = center.ravel()[pixels]
     # 高级索引已产生独立数组，原地裁剪可避免再分配两组全图范围。
@@ -303,18 +282,13 @@ def _pixel_span(
     last = high.ravel()[pixels]
     np.ceil(first, out=first)
     np.floor(last, out=last)
-    np.maximum(first, 0, out=first)
-    np.minimum(first, center, out=first)
-    np.minimum(last, size - 1, out=last)
-    np.maximum(last, center, out=last)
+    np.clip(first, 0, center, out=first)
+    np.clip(last, center, size - 1, out=last)
     last -= first
     return center.astype(np.int32), first.astype(np.int32), last.astype(np.int32)
 
 
-def _nearest_surface(
-    color: CameraIntrinsics, row_start: np.ndarray, span_x: np.ndarray, span_y: np.ndarray, depths: np.ndarray
-) -> np.ndarray:
-    """同一彩色像素被多个深度像素覆盖时，仅保留最近的表面。"""
+def _nearest_surface(color, row_start, span_x, span_y, depths):
     nearest = np.full(color.height * color.width, np.inf, dtype=np.float32)
     while row_start.size:
         np.minimum.at(nearest, row_start, depths)

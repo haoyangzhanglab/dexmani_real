@@ -5,9 +5,17 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE
-from dexmani_real.robots.commands import ARM_RECEIPT_FIELDS, CommandExpired, OperationCancelled, RobotCommand
+from dexmani_real.robots.commands import (
+    ARM_RECEIPT_FIELDS,
+    CommandExpired,
+    FeedbackUnavailable,
+    OperationCancelled,
+    RobotCommand,
+)
 from dexmani_real.utils.shared_memory import SPAWN, SharedMemoryRingBuffer, try_lock
+from dexmani_real.utils.timing import sample_is_fresh
 
 # startup 和 prepare 的基础等待预算。
 READY_TIMEOUT_S = 15.0
@@ -71,7 +79,6 @@ class ArmChannels:
         self.result_cursor = 0
 
     def collect_receipts(self):
-        """父进程在下一次提交与停机时收取结果，伺服线程不等待。"""
         stop = self.results.latest_sequence
         if self.record_receipts:
             for seq in range(self.result_cursor + 1, stop + 1):
@@ -125,7 +132,7 @@ class ArmChannels:
         result = self.results.latest()
         return result is not None and result[0]["command_id"] == command_id and result[0]["servo_ok"]
 
-    def take_goal(self, active=None):
+    def take_goal(self, active):
         with try_lock(self.goal_lock) as acquired:
             if not acquired:
                 return None  # 父进程持锁时跳过本次读取，不阻塞伺服。
@@ -142,3 +149,37 @@ class ArmChannels:
             if acquired and np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]["command_id"] == command_id:
                 return time.monotonic_ns()
         return None
+
+
+class ArmStandstillTracker:
+    def __init__(self, config: XArm7Config, *, target: np.ndarray | None = None):
+        self.config = config
+        self.target = target
+        self.reset()
+
+    def reset(self) -> None:
+        self._previous_ns: int | None = None
+        self._stable: tuple[np.ndarray, int] | None = None
+
+    def stable_since(self, timestamp_ns: int) -> bool:
+        return self._stable is not None and self._stable[1] <= timestamp_ns
+
+    def observe(self, arm_state: np.ndarray, *, observed_ns: int, require_continuous: bool = False) -> bool:
+        sample_ns = int(arm_state["timestamp_ns"][0])
+        q, v = arm_state["qpos"][0], arm_state["qvel"][0]
+        previous = self._previous_ns
+        if previous is not None and not sample_is_fresh(previous, self.config.feedback_max_age_s, observed_ns):
+            # 准备、回位和停机要求连续反馈。人工交接可从当前样本重新累计。
+            self._stable = None
+            if require_continuous:
+                raise FeedbackUnavailable("arm feedback gap exceeded freshness budget")
+        self._previous_ns = sample_ns
+        valid = self.config.within_standstill_speed(v)
+        if self.target is not None:
+            valid = valid and np.max(np.abs(q - self.target)) <= HOME_POSITION_TOLERANCE_RAD
+        if not valid:
+            self._stable = None
+            return False
+        if self._stable is None or np.max(np.abs(q - self._stable[0])) > self.config.standstill_position_tolerance_rad:
+            self._stable = q.copy(), observed_ns
+        return sample_ns - self._stable[1] >= int(STANDSTILL_DWELL_S * 1e9)

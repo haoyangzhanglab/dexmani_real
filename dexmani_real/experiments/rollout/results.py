@@ -41,8 +41,8 @@ class RolloutResult:
     errors: list[dict] = field(default_factory=list)
     discarded_prediction_error: dict | None = None
     prediction_stall: dict | None = None
-    warning_summary: dict | None = None
     hand_hold: dict | None = None
+    overcurrent_count: int = 0
     raw: dict | None = None
     tactile_calibration: dict[str, bool | None] | None = None
     submission_failures: list[dict] = field(default_factory=list)
@@ -52,7 +52,6 @@ class RolloutResult:
     discard_requested: bool = False
 
     def record_failures(self, failures):
-        """人工目标已发布即算辅助。无法判断是否发布时，留待人工复核。"""
         self.assisted = self.expert_submissions > 0
         archived = self.raw and (self.raw.get("path") or self.raw.get("submission_failure_path"))
         for event in failures:

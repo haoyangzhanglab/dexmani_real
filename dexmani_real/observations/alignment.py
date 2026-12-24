@@ -8,10 +8,9 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from dexmani_real.configs.devices.xhand import FEEDBACK_PERIOD_NS
+from dexmani_real.configs.real import FEEDBACK_PERIOD_NS
 
 if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
     from dexmani_real.observations.spec import ObservationSpec
 
 # 25/30 Hz 下保留超过半秒，覆盖反馈、触觉和跟踪的有效期。
@@ -61,7 +60,6 @@ def _nearest(stamps, ref):
 
 
 def rgbd_in_sync(camera, period_ns):
-    """timestamp_ns 是较早的通道时间。标注、跟踪和场景云使用相同的配对上限。"""
     later = np.maximum(camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"])
     return later - camera["timestamp_ns"] <= period_ns
 
@@ -96,7 +94,6 @@ def _camera_sample(camera, spec: ObservationSpec, ref, period, floor, anchor):
 
 
 def visible_samples(tick, streams, names):
-    """截到控制拍冻结的序号，在线和离线都只允许同样长度的历史。"""
     now = int(tick["cutoff_ns"])
     visible = {}
     for name in names:
@@ -109,15 +106,7 @@ def visible_samples(tick, streams, names):
     return visible
 
 
-def align_observation(
-    tick,
-    streams: dict[str, np.ndarray],
-    spec: ObservationSpec,
-    runtime: RealConfig,
-    *,
-    hoi_sequence: int | None = None,
-    warnings: set[str] | None = None,
-) -> AlignedObservation:
+def align_observation(tick, streams: dict[str, np.ndarray], spec, runtime, *, hoi_sequence=None, warnings=None):
     """只按模型依赖选共同参考时间。插值右端可以晚于参考时间，必须已发布。"""
     now = int(tick["cutoff_ns"])
     visible = visible_samples(tick, streams, spec.streams)

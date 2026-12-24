@@ -1,61 +1,13 @@
-"""实验命令行、参数预览和退出时的设备关闭顺序。"""
+"""命令行信号处理与设备关闭顺序。"""
 
-import argparse
 import os
 import signal
 from collections.abc import Callable
 from contextlib import ExitStack
-from pathlib import Path
 from typing import TYPE_CHECKING
-
-import yaml
-
-from dexmani_real.configs.io import config_values
-from dexmani_real.configs.real import RealConfig, load_config
 
 if TYPE_CHECKING:
     from dexmani_real.robots.authority import MotionAuthority
-
-# DAgger 的接管和普通示教都依赖整套映射参数。策略还使用同一组臂手和运动约束。
-ROBOT_SECTIONS = ("arm", "hand", "motion", "ik", "environment")
-TELEOP_SECTIONS = ("teleop", "vr", "hand_retargeting")
-
-
-def experiment_parser(
-    description: str | None, *, check_help: str | None = None, execute_help: str | None = None
-) -> argparse.ArgumentParser:
-    """预览、离线检查与显式执行互斥，避免预览参数时启动真机。"""
-    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
-    parser.add_argument("--config", type=Path, help="YAML 实验配置")
-    modes = parser.add_mutually_exclusive_group() if check_help or execute_help else parser
-    modes.add_argument("--print-config", action="store_true", help="只预览配置，不连接设备或写入实验结果")
-    if check_help:
-        modes.add_argument("--check", action="store_true", help=check_help)
-    if execute_help:
-        modes.add_argument("--execute", action="store_true", help=execute_help)
-    return parser
-
-
-def parse_experiment(parser: argparse.ArgumentParser, argv=None) -> tuple[RealConfig, argparse.Namespace]:
-    """把 YAML 输入错误报告为命令行错误，避免混入后续设备和算法的异常。"""
-    args = parser.parse_args(argv)
-    try:
-        return load_config(args.config), args
-    except (ImportError, OSError, TypeError, ValueError) as exc:
-        parser.error(str(exc))
-
-
-def print_config(runtime: RealConfig, options: dict, sections: tuple[str, ...]) -> None:
-    """以 YAML 显示此入口使用的设置，session 单独列出仅限命令行的参数。"""
-    preview: dict = {"session": {k: v for k, v in options.items() if k != "print_config"}}
-    for section in sections:
-        group, _, field_name = section.partition(".")
-        value = getattr(runtime, group)
-        if field_name:
-            preview.setdefault(group, {})[field_name] = getattr(value, field_name)
-        else:
-            preview[group] = value
-    print(yaml.safe_dump(config_values(preview), sort_keys=False, allow_unicode=True), end="")
 
 
 class BackgroundShutdownTimeout(TimeoutError):

@@ -5,10 +5,8 @@ from __future__ import annotations
 import logging
 import os
 from collections import Counter
-from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
 
 import numpy as np
 import zarr
@@ -17,15 +15,12 @@ from dexmani_real.actions import action_metadata, encode_actions
 from dexmani_real.datasets.raw import schema
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
 from dexmani_real.datasets.raw.schema import RawDataError
-from dexmani_real.datasets.training import samples, selection, zarr_dataset
+from dexmani_real.datasets.training import samples, zarr_dataset
 from dexmani_real.geometry.sampling import geometry_id
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.observations.features import ObservationFeatures
-from dexmani_real.observations.processing import object_layout, parse_object_processing
+from dexmani_real.observations.spec import object_layout, parse_object_processing
 from dexmani_real.utils.io import publish
-
-if TYPE_CHECKING:
-    from dexmani_real.configs.real import RealConfig
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +28,7 @@ logger = logging.getLogger(__name__)
 def export_zarr(
     input_root,
     output_path,
-    runtime: RealConfig,
+    runtime,
     *,
     fields=None,
     preset=None,
@@ -46,165 +41,142 @@ def export_zarr(
     repaired_hoi=False,
     holdout=None,
 ):
-    """将连续的有效示教段写入训练集。
-
-    先冻结字段和留出集，再逐轮对齐并写入临时目录。全部来源审核完成、
-    数组与处理参数一致后再发布，防止中途失败留下看似可训练的数据。
-    """
-    fields = selection.resolve_fields(
-        fields, preset=preset, repaired_hoi=repaired_hoi, reviewed_prefixes=reviewed_prefixes
-    )
-    if supervision not in selection.SUPERVISION_SOURCES:
-        raise ValueError(f"unknown supervision mode: {supervision!r}")
     target = Path(output_path).expanduser().absolute()
     if os.path.lexists(target):
         raise FileExistsError(target)
-    selected, excluded = selection.select_episodes(input_root, sessions=sessions, include=include, exclude=exclude)
-    held_ids = zarr_dataset.holdout_ids(holdout) if holdout is not None else set()
-    reviewed_prefixes = dict(reviewed_prefixes or {})
-    if reviewed_prefixes.keys() - selected.keys():
+    reviewed = dict(reviewed_prefixes or {})
+    selected, excluded = zarr_dataset.select_episodes(input_root, sessions=sessions, include=include, exclude=exclude)
+    if reviewed.keys() - selected.keys():
         raise ValueError("reviewed prefix refers to an unselected source")
-    logger.info("Training fields: %s", ", ".join(fields.names))
+    if supervision not in zarr_dataset.SUPERVISION_SOURCES:
+        raise ValueError(f"unknown supervision mode: {supervision!r}")
+    layout = zarr_dataset.resolve_fields(fields, preset=preset, repaired_hoi=repaired_hoi, reviewed_prefixes=reviewed)
+    held = zarr_dataset.holdout_ids(holdout) if holdout is not None else set()
+    manifest: dict = {"fields": list(layout.names), "strict_missing": strict_missing, "reviewed_prefixes": reviewed}
+    if held:
+        manifest["holdout_ids"] = sorted(held)
+    if layout.actions:
+        manifest["supervision"] = supervision
+    rejected = []
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True) as staging:
-        writer = TrainingZarrWriter(
-            Path(staging),
-            fields,
-            runtime,
-            held_ids=held_ids,
-            supervision=supervision,
-            strict_missing=strict_missing,
-            repaired_hoi=repaired_hoi,
-        )
-        rejected: list[dict[str, str]] = []
-        for index, (source_id, episode) in enumerate(selected.items(), start=1):
-            logger.info("Exporting %d/%d: %s", index, len(selected), source_id)
-            # 显式指定的示教不能静默跳过，以免实际训练集偏离实验清单。
-            required = include is not None or source_id in reviewed_prefixes
+        writer = TrainingZarrWriter(staging, layout, runtime, manifest, repaired_hoi)
+        for name, path in selected.items():
+            required = include is not None or name in reviewed
             try:
-                accepted = writer.add_episode(source_id, episode, reviewed_stop=reviewed_prefixes.get(source_id))
+                if not writer.append(name, path, reviewed.get(name), held):
+                    if required:
+                        raise ValueError(f"requested source {name} is in the holdout")
+                    excluded.add(name)
             except RawDataError as exc:
                 if required:
-                    raise RawDataError(f"required Raw {source_id}: {exc}") from exc
-                rejected.append({"episode": source_id, "reason": str(exc)})
-                logger.warning("Rejected Raw %s (%s): %s", source_id, episode, exc)
-                continue
-            if not accepted:
-                if required:
-                    raise ValueError(f"requested source {source_id} is in the holdout")
-                excluded.add(source_id)
-        if not writer.sources:
-            raise ValueError(f"all Raw episodes rejected: {rejected}")
-        manifest: dict = {
-            "fields": list(fields.names),
-            "rejected_episodes": rejected,
-            "excluded_episodes": sorted(excluded),
-            "strict_missing": writer.strict_missing,
-            "reviewed_prefixes": reviewed_prefixes,
-        }
-        if held_ids:
-            manifest["holdout_ids"] = sorted(held_ids)
-        if writer.supervision is not None:
-            manifest["supervision"] = writer.supervision
-        lengths = writer.finish(manifest)
-        zarr_dataset.check_training_zarr(staging, fields=fields.names)
+                    raise RawDataError(f"required Raw {name}: {exc}") from exc
+                rejected.append({"episode": name, "reason": str(exc)})
+                logger.warning("Rejected Raw %s: %s", path, exc)
+                writer.rollback()
+        manifest.update(rejected_episodes=rejected, excluded_episodes=sorted(excluded))
+        lengths = writer.finish()
+        root = zarr_dataset.open_real_zarr(staging)
+        zarr_dataset.check_training_data(root.get("data"), root.attrs.asdict(), root.get("meta/episode_ends"), layout)
         publish(staging, target)
-
-    logger.info("已发布 %s，共 %d 段、%d 帧", target, len(lengths), writer.frame_count)
+    logger.info("已发布 %s，共 %d 段、%d 帧", target, len(lengths), writer.count)
     return {
         "path": str(target),
         "source_metadata": writer.sources,
-        "total_frames": writer.frame_count,
+        "total_frames": writer.count,
         "segment_lengths": lengths,
         **manifest,
     }
 
 
-@dataclass(eq=False)
 class TrainingZarrWriter:
-    """持有这次导出的数组与来源清单。只有整条 Raw 读取、转换和关闭成功才登记段边界。"""
+    """按 ManiUniCon ReplayBuffer 的数据列和累计段尾布局，分批追加完整模态。"""
 
-    staging: Path
-    fields: selection.TrainingFields
-    runtime: RealConfig
-    _: KW_ONLY
-    held_ids: set[str]
-    supervision: str | None
-    strict_missing: bool
-    repaired_hoi: bool
-
-    def __post_init__(self) -> None:
-        self.root: zarr.Group
-        self.arrays: dict[str, zarr.Array]
-        if not self.fields.actions:
-            self.supervision = None
-        self.spec = self.fields.observations
-        self.observations = ObservationFeatures(self.spec, self.runtime)
-        # 使用同一 URDF 和缓冲，但监督的 FK 必须从提交目标单独计算。
-        self.action_fk = self.observations.arm_fk
-        if "action_ee" in self.fields.actions and self.action_fk is None:
-            self.action_fk = XArm7Kinematics()
-        self.table_plane = None
-        self.episode_ids: set[str] = set()
+    def __init__(self, staging, fields, runtime, manifest, repair):
+        self.staging, self.manifest = staging, manifest
+        self.actions, self.spec = fields.actions, fields.observations
+        self.runtime, self.repair = runtime, repair
+        self.features = ObservationFeatures(self.spec, runtime)
+        self.fk = self.features.arm_fk
+        if "action_ee" in self.actions and self.fk is None:
+            self.fk = XArm7Kinematics()
         self.sources: dict[str, dict] = {}
         self.segments: list[tuple[str, int, int]] = []
-        self.frame_count = 0
-        self.hoi_layout: dict | None = None
+        self.count = 0
+        self.objects = self.plane = None
+        self.root = None
+        self.arrays: dict[str, zarr.Array] = {}
 
-    def add_episode(self, source_id: str, episode: Path, *, reviewed_stop: int | None) -> bool:
-        """跳过固定留出集。读完、写完并关闭该 Raw 后才提交来源清单和行偏移。"""
-        with RawEpisodeReader(episode, tactile=self.spec.tactile_fields.values()) as reader:
-            if reader.episode_id in self.held_ids:
+    def rollback(self):
+        if not self.sources:
+            self.root = None
+            self.arrays.clear()
+        for array in self.arrays.values():
+            array.resize((self.count, *array.shape[1:]))
+
+    def append(self, name, path, stop, held) -> bool:
+        with RawEpisodeReader(path, tactile=self.spec.tactile_fields.values()) as reader:
+            if reader.episode_id in held:
                 return False
-            source = reader.source_metadata()
-            if source["episode_id"] in self.episode_ids:
-                raise ValueError(f"duplicate Raw episode identity: {source_id}")
-            reasons = selection.select_training_rows(
-                reader, source, supervision=self.supervision, reviewed_stop=reviewed_stop
-            )
-            if self.spec.tactile_fields:
-                source["tactile_calibration"] = reader.read_tactile_calibration()
-            plane = None
-            if self.spec.scene and self.runtime.pointcloud.remove_table:
-                plane = reader.table_plane
-                if self.sources and plane != self.table_plane:
-                    raise RawDataError("inconsistent recorded table calibration")
-            hoi, layout = self._hoi_source(reader, source)
-            inputs = samples.align_episode(reader, self.spec, self.runtime, reasons, hoi, strict=self.strict_missing)
-            if self.sources:
-                zarr_dataset.check_compatibility(
-                    self.root, self.arrays, inputs.camera, reader.control_hz, reader.task_label
-                )
-            offset = self._write_batches(reader, inputs, hoi, plane)
-            selected = offset - self.frame_count
-            keep = inputs.reasons == ""
-            source["observation_warning_rows"] = {name: int(mask[keep].sum()) for name, mask in inputs.warned.items()}
-            source["rejections"] = dict(Counter(inputs.reasons[~keep].tolist()))
-            if not selected:
-                raise RawDataError(f"no usable rows after feature conversion {source['rejections']}")
-            ranges = reader.selected_ranges(keep)
-            if sum(end - start for start, end in ranges) != selected:
-                raise RuntimeError("written frame count differs from selected Raw rows")
-            if hoi is not None:
-                indices = inputs.image_rows[keep]
-                # 即使物体静止，改用另一帧也会改变关节插值、触觉和配图。
-                aligned = set(self.spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
-                source["annotations"] = dict.fromkeys(sorted(aligned), geometry_id(indices, hoi.poses[indices]))
-
-        logger.info(
-            "%s 保留 %d/%d 行，%d 段，剔除 %s", source_id, selected, reader.num_ticks, len(ranges), source["rejections"]
-        )
-        self.frame_count, self.table_plane, self.hoi_layout = offset, plane, layout
-        self.segments.extend((source_id, start, end) for start, end in ranges)
-        self.sources[source_id] = source
-        self.episode_ids.add(source["episode_id"])
+            source, ranges, plane, objects = self._write_batches(reader, stop)
+        # Raw 成功关闭、所有列都追加完整后再推进回滚位置。
+        count = self.count + sum(end - start for start, end in ranges)
+        if any(a.shape[0] != count for a in self.arrays.values()):
+            raise RuntimeError("written frame count differs from selected Raw rows")
+        self.plane, self.objects = plane, objects
+        self.sources[name] = source
+        self.segments.extend((name, start, end) for start, end in ranges)
+        self.count = count
+        logger.info("%s 保留 %s 段，剔除 %s", name, len(ranges), source["rejections"])
         return True
+
+    def _write_batches(self, reader, stop):
+        spec = self.spec
+        source = reader.source_metadata()
+        if any(old["episode_id"] == source["episode_id"] for old in self.sources.values()):
+            raise ValueError(f"duplicate Raw episode identity: {reader.path}")
+        reasons = zarr_dataset.select_training_rows(
+            reader, source, supervision=self.manifest.get("supervision"), reviewed_stop=stop
+        )
+        if spec.tactile_fields:
+            source["tactile_calibration"] = reader.read_tactile_calibration()
+        plane = reader.table_plane if spec.scene and self.runtime.pointcloud.remove_table else None
+        if self.sources and plane != self.plane:
+            raise RawDataError("inconsistent recorded table calibration")
+        hoi, objects = self._hoi_source(reader, source)
+        inputs = samples.align_episode(reader, spec, self.runtime, reasons, hoi, strict=self.manifest["strict_missing"])
+        if self.sources:
+            zarr_dataset.check_compatibility(
+                self.root, self.arrays, inputs.camera, reader.control_hz, reader.task_label
+            )
+        for rows, block in samples.iter_observation_batches(reader, inputs, self.features, plane, hoi=hoi):
+            if self.actions:
+                for name, values in encode_actions(reader.targets[rows], self.actions, arm_fk=self.fk).items():
+                    samples.check_finite(f"canonical {name}", values, rows, error=ValueError)
+                    block[name] = values
+            if self.root is None:
+                self.root, self.arrays = zarr_dataset.create_store(self.staging, block, inputs.camera, reader)
+            if block.keys() != self.arrays.keys() or any(len(v) != len(rows) for v in block.values()):
+                raise ValueError("incomplete feature batch")
+            for key, values in block.items():
+                self.arrays[key].append(values)
+        keep = inputs.reasons == ""
+        source["observation_warning_rows"] = {k: int(v[keep].sum()) for k, v in inputs.warned.items()}
+        source["rejections"] = dict(Counter(inputs.reasons[~keep].tolist()))
+        if not keep.any():
+            raise RawDataError(f"no usable rows after feature conversion {source['rejections']}")
+        ranges = reader.selected_ranges(keep)
+        if hoi is not None:
+            indices = inputs.image_rows[keep]
+            aligned = set(spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
+            source["annotations"] = dict.fromkeys(sorted(aligned), geometry_id(indices, hoi.poses[indices]))
+        return source, ranges, plane, objects
 
     def _hoi_source(self, reader, source):
         if not self.spec.hoi:
             return None, None
         hoi = None
-        if not self.repaired_hoi and "cloud" in reader.datasets:
+        if not self.repair and "cloud" in reader.datasets:
             settings = reader.parameter("actual_processing", "object_pointcloud")
             if not isinstance(settings, dict):
                 raise RawDataError("invalid recorded object_pointcloud settings")
@@ -214,72 +186,40 @@ class TrainingZarrWriter:
             hoi = reader.read_hoi()
             layout = object_layout(hoi.template)
             source["hoi"] = hoi.tracking
-        if self.hoi_layout is not None and layout != self.hoi_layout:
+        if self.objects is not None and layout != self.objects:
             raise RawDataError("inconsistent HOI object layout")
-        if source["hoi"]["repair_gaps"] != self.repaired_hoi:
+        if source["hoi"]["repair_gaps"] != self.repair:
             raise RawDataError("HOI repair mode mismatch, export repaired annotations separately with --repaired-hoi")
         return hoi, layout
 
-    def _write_batches(self, reader, inputs: samples.AlignedRows, hoi, plane):
-        """按候选行数预留容量。写入失败不推进已提交的偏移。"""
-        capacity = len(inputs.candidates)
-        offset = self.frame_count
-        for rows, block in samples.iter_observation_batches(
-            reader, inputs, self.observations, plane, hoi=hoi, strict=self.strict_missing
-        ):
-            if self.fields.actions:
-                labels = encode_actions(reader.targets[rows], self.fields.actions, arm_fk=self.action_fk)
-                for name, values in labels.items():
-                    samples.check_finite(f"canonical {name}", values, rows, error=ValueError)
-                block.update(labels)
-            if offset == self.frame_count:
-                if self.sources:
-                    zarr_dataset.resize_arrays(self.arrays, offset + capacity)
-                else:
-                    self.root, self.arrays = zarr_dataset.create_store(
-                        self.staging, block, capacity, inputs.camera, reader.control_hz, reader.task_label
-                    )
-            for name, values in block.items():
-                self.arrays[name][offset : offset + len(rows)] = values
-            offset += len(rows)
-        return offset
-
-    def _processing_metadata(self):
-        rgb_shape = self.arrays["rgb"].shape[1:3] if self.spec.rgb else None
-        metadata = self.observations.processing_metadata(self.table_plane, rgb_shape=rgb_shape)
-        for name in self.fields.actions:
-            metadata[name] = action_metadata(name)
+    def finish(self):
+        root = self.root
+        if root is None:
+            raise ValueError(f"no Raw sources left after selection: {self.manifest['rejected_episodes']}")
+        size = self.arrays["rgb"].shape[1:3] if self.spec.rgb else None
+        meta = self.features.processing_metadata(self.plane, rgb_shape=size)
+        meta.update({k: action_metadata(k) for k in self.actions})
         if self.spec.depth:
-            metadata["depth"]["depth_scale_m_per_unit"] = self.root.attrs["depth_scale_m_per_unit"]
-        if self.hoi_layout is not None:
-            cloud = metadata["object_pointcloud"]
-            cloud.update(self.hoi_layout)
-            first = next(iter(self.sources))
-            for key, value in self.sources[first]["hoi"].items():
-                cloud[key] = value
-                conflicts = [name for name, source in self.sources.items() if source["hoi"][key] != value]
-                if conflicts:
-                    raise ValueError(f"HOI {key} differs between {first} and {conflicts}, export separately")
+            meta["depth"]["depth_scale_m_per_unit"] = root.attrs["depth_scale_m_per_unit"]
+        first = next(iter(self.sources.values()))
+        if self.objects is not None:
+            if any(s["hoi"] != first["hoi"] for s in self.sources.values()):
+                raise ValueError("inconsistent HOI processing, export separately")
+            meta["object_pointcloud"].update(self.objects | first["hoi"])
         if self.spec.tactile_fields:
-            calibrations = [source["tactile_calibration"] for source in self.sources.values()]
-            summary = calibrations[0]
-            if any(flags != summary for flags in calibrations):
-                summary = {"mixed": True}
+            flags = first["tactile_calibration"]
+            if any(s["tactile_calibration"] != flags for s in self.sources.values()):
+                flags = {"mixed": True}
                 logger.warning("触觉校准条件混用，请核对 source_metadata。")
-            for name in self.spec.tactile_fields:
-                metadata[name].update(summary)
-        return metadata
-
-    def finish(self, manifest):
-        # 拒绝示教不推进偏移。下一条从原偏移覆盖，末尾残留统一截掉。
-        zarr_dataset.resize_arrays(self.arrays, self.frame_count)
+            for key in self.spec.tactile_fields:
+                meta[key].update(flags)
         lengths = [end - start for _, start, end in self.segments]
-        self.root.attrs.update(
-            **manifest,
+        root.attrs.update(
+            **self.manifest,
             source_episodes=[name for name, _, _ in self.segments],
             source_row_ranges=[[start, end] for _, start, end in self.segments],
             source_metadata=self.sources,
-            data_processing=self._processing_metadata(),
+            data_processing=meta,
         )
-        self.root.create_dataset("meta/episode_ends", data=np.cumsum(lengths, dtype=np.int64))
+        root.create_dataset("meta/episode_ends", data=np.cumsum(lengths, dtype=np.int64))
         return lengths

@@ -56,7 +56,6 @@ def save_camera_calibration(
     calibration_capture: dict[str, object],
     check_abort: Callable[[], None],
 ) -> None:
-    """保存来自已连接相机、经求解器验证的外参及标定信息。"""
     cameras = _read_camera_calibrations(json_path, missing_ok=True)
     cameras[serial] = {"T_base_from_camera": T_base_from_camera.tolist(), "calibration_capture": calibration_capture}
     write_json(cameras, json_path, check_abort=check_abort)
@@ -65,12 +64,8 @@ def save_camera_calibration(
 def resolve_table_plane_path(value: str | Path | None) -> Path:
     if value is None:
         raise RuntimeError("runtime table calibration has no table_plane_path")
-    if not isinstance(value, (str, Path)) or not str(value).strip():
-        raise ValueError("table_plane_path must be a non-empty path")
     path = Path(value).expanduser()
-    if not path.is_absolute():
-        path = PROJECT_DIR / path
-    return path.resolve()
+    return (PROJECT_DIR / path).resolve()
 
 
 def load_table_plane(path: str | Path | None) -> tuple[float, float, float, float]:
@@ -82,7 +77,6 @@ def load_table_plane(path: str | Path | None) -> tuple[float, float, float, floa
 
 
 def normalize_table_plane(abcd: object) -> tuple[float, float, float, float]:
-    """距离阈值以米计。标定文件和 Raw 的平面方程都要按法向长度缩放，包括常数项。"""
     if not isinstance(abcd, (list, tuple)) or len(abcd) != 4:
         raise ValueError("table plane must contain four numeric coefficients")
     if any(isinstance(x, bool) or not isinstance(x, Real) for x in abcd):
@@ -103,7 +97,6 @@ def normalize_table_plane(abcd: object) -> tuple[float, float, float, float]:
 
 
 def load_vr_transform(path: str | Path) -> np.ndarray:
-    """从有限朝向角构造机器人基座对齐旋转。"""
     payload = json.loads(Path(path).read_text(encoding="utf-8"))
     theta_deg = float(payload["theta_deg"])
     if not np.isfinite(theta_deg):

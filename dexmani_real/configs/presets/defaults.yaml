@@ -54,16 +54,12 @@ hand_check:
   ok_qpos_deg: [49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0]
 
 hand_retargeting:
-  posture_scale_m_per_rad: 0.02
-  direction_weight: 1.0
-  pinch_weight: 20.0
-  normal_delta: 0.06
-  huber_delta_m: 0.02
-  low_pass_cutoff_hz: 0.4
-  motion_boost_hz: 2.5
-  pinch_boost_hz: 3.5
-  tip_response_m: 0.0035
-  gap_response_m: 0.003
+  # XHand 右手，掌系以米为单位，DexPilot 的两级投影。
+  scaling: 1.2
+  project_dist: 0.030
+  escape_dist: 0.050
+  eta1: 0.008
+  low_pass_cutoff_hz: 3.0
   joint_margin_rad: 0.017453292519943295  # 1°，不改变设备操作限位。
   max_evaluations: 300
   max_solve_time_s: 0.025
@@ -74,15 +70,6 @@ hand_retargeting:
     max_bone_m: 0.18
     min_palm_span_m: 0.01
     min_flexion_projection_m: 0.002
-  pinch:
-    full_m: 0.05
-    release_m: 0.085
-    min_m: 0.008
-    softness_m: 0.006
-    lateral_scale: 2.0
-    direction_full_m: 0.030
-    min_opposition_projection: 0.6
-    index_side_scale_m: 0.008  # 食指末节半宽，允许从没有邻指的一侧靠近。
 
 jog:
   control_hz: 30.0
@@ -102,23 +89,9 @@ motion:
 ik:
   position_scale_m: 0.25
   posture_cost: 0.1
-  wrist_posture_cost: 0.06
-  fine_motion_error: 0.04
-  # 小误差不追赶臂形偏移，避免手腕静止时机械臂自行运动。
-  shape_recovery_start: 0.012
-  shape_recovery_full: 0.020
-  shape_cost: 3.0
-  shape_radius_rad: 0.35
-  shape_clearance_rad: 0.2
-  rate_cost: 0.15
-  min_singular_damping_fraction: 0.25
   lm_damping: 2.0
   joint_margin_rad: 0.001
-  task_step_scale: 1.75
-  max_task_step: 0.25
-  retry_fraction: 0.3333333333333333
   goal_tolerance: 1.0e-6
-  min_step_fraction: 1.0e-3
   min_relative_progress_per_rad: 0.015
   joint_approach_s: 0.2
   workspace_approach_s: 0.1
@@ -127,9 +100,6 @@ ik:
   workspace_tolerance_fraction: 0.1
   edge_speed_rad_s: 0.2
   edge_slowdown_m: 0.01
-  # 线性解没有通过真实 FK 复核时，每次按此比例缩小关节增量。
-  backtracking_steps: 6
-  backtracking_ratio: 0.5
 
 # 基座系下的末端空间和场景裁剪范围分别设定，单位为米。
 environment:
