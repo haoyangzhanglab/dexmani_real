@@ -5,33 +5,36 @@ import logging
 import os
 from pathlib import Path
 
-from dexmani_real.configs.real import load_config
-from dexmani_real.data.raw.reader import RawReader
-from dexmani_real.data.raw.schema import RawDataError
-from dexmani_real.data.visualize_episode import print_episode_info, show_episode
+from dexmani_real.datasets.raw.schema import RawDataError
+from dexmani_real.ui import cli
 from dexmani_real.utils.log import configure_logging
 
 logger = logging.getLogger(__name__)
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add = parser.add_argument
     add("episode", type=Path, help="含 data.h5 和 episode.json 的 Raw 目录，未录制 RGB-D 时使用 --info")
-    add("--max-frames", type=int, help="最多显示的帧数")
-    add("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
+    add("--max-frames", type=int, help="最多显示的控制拍数，短预览只解码到所需的最后一张配图")
+    add("--config", type=Path, help="YAML 实验配置")
     add("--info", action="store_true", help="只打印来源、连续段、提交与标注覆盖，不启动 Rerun")
     add("--aligned", action="store_true", help="按控制拍查看插值关节和配对相机帧")
     add("--point-cloud", action=argparse.BooleanOptionalAction, default=True, help="显示相机点云，关闭后仍显示手部点云")
     add("--no-hoi", action="store_true", help="跳过 HOI 标注")
-    args = parser.parse_args(argv)
+    runtime, args = cli.parse_experiment(parser, argv)
     configure_logging()
-    with RawReader(args.episode, tactile=() if args.info else ("aggregate",)) as reader:
-        runtime = load_config(args.config)
+    from dexmani_real.datasets.raw.reader import RawEpisodeReader
+
+    with RawEpisodeReader(args.episode, tactile=() if args.info else ("aggregate",)) as reader:
         if args.info:
-            print_episode_info(reader, runtime, hoi=not args.no_hoi, point_cloud=args.point_cloud)
+            from dexmani_real.datasets.inspect_episode import print_episode_info
+
+            print_episode_info(reader, hoi=not args.no_hoi)
             return 0
         os.environ.setdefault("RUST_LOG", "error")
+        from dexmani_real.ui.episode import show_episode
+
         show_episode(
             reader,
             runtime,

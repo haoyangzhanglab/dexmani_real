@@ -1,0 +1,209 @@
+# 实验只需覆盖有变化的字段。周期、动作步数为 null 时沿用检查点。
+run:
+  num_episodes: 20
+  max_duration_s: 60.0
+  seed: 0
+  device: cuda:0
+
+# 回放周期由 Raw 决定。起点容差只允许收紧，末行驻留不延长设备目标的有效期。
+replay:
+  max_start_error_deg: 10.0
+  endpoint_dwell_s: 0.5
+
+execution:
+  control_dt_s: null
+  action_steps: null
+  mode: sync
+  prefetch_steps: null
+  rtc_guidance_cap: null
+  max_prediction_age_s: 0.25
+  policy_stall_timeout_s: 1.0
+  hoi_max_age_s: 0.25
+  hoi_start_timeout_s: 120.0
+
+# 接管沿用策略频率。腕部位置和转角分别按残差改变低通截止频率。
+teleop:
+  control_hz: 16.0
+  vr_pos_scale: 0.7
+  wrist_min_cutoff_hz: 1.25
+  wrist_position_beta_hz_per_m: 1500.0
+  wrist_rotation_beta_hz_per_rad: 4.0
+  max_position_lead_m: 0.06
+  max_rotation_lead_deg: 60.0
+  vr_max_pair_skew_s: 0.05
+  vr_stale_threshold_s: 0.5
+  target_max_age_s: 0.25
+  vr_max_wrist_speed_m_s: 1.4
+  vr_max_wrist_angular_speed_deg_s: 650.0
+  # 停稳后还要确认操作者不再移动，防止恢复首拍跳变。
+  anchor:
+    wrist_stability_m: 0.005
+    wrist_stability_deg: 3.0
+    tip_stability_m: 0.002
+    hand_stability_deg: 5.0
+    min_duration_s: 0.1
+    arm_samples: 3
+    hand_intervals: 3
+
+# 仅供独立 XHand 运动自检。角度按 SDK 顺序，HOME 和 palm 使用 hand.home_qpos_deg。
+hand_check:
+  action_timeout_s: 2.0
+  dwell_s: 1.0
+  fist_qpos_deg: [11.85, 74.58, 40.0, -3.08, 106.02, 109.5, 109.75, 107.56, 107.66, 109.5, 109.1, 109.15]
+  v_qpos_deg: [38.32, 90.0, 52.08, 6.21, 2.6, 5.0, 2.1, 5.0, 109.5, 109.5, 109.5, 109.23]
+  ok_qpos_deg: [49.0, 43.0, 48.0, 0.0, 48.0, 48.0, 0.0, 5.0, 0.0, 5.0, 0.0, 5.0]
+
+hand_retargeting:
+  posture_scale_m_per_rad: 0.02
+  direction_weight: 1.0
+  pinch_weight: 20.0
+  normal_delta: 0.06
+  huber_delta_m: 0.02
+  low_pass_cutoff_hz: 0.4
+  motion_boost_hz: 2.5
+  pinch_boost_hz: 3.5
+  tip_response_m: 0.0035
+  gap_response_m: 0.003
+  joint_margin_rad: 0.017453292519943295  # 1°，不改变设备操作限位。
+  max_evaluations: 300
+  max_solve_time_s: 0.025
+  ftol_abs: 1.0e-8
+  # 手掌坐标系和屈曲平面退化时，微小的关键点噪声会放大为关节跳变。
+  landmarks:
+    min_bone_m: 0.002
+    max_bone_m: 0.18
+    min_palm_span_m: 0.01
+    min_flexion_projection_m: 0.002
+  pinch:
+    full_m: 0.05
+    release_m: 0.085
+    min_m: 0.008
+    softness_m: 0.006
+    lateral_scale: 2.0
+    direction_full_m: 0.030
+    min_opposition_projection: 0.6
+    index_side_scale_m: 0.008  # 食指末节半宽，允许从没有邻指的一侧靠近。
+
+jog:
+  control_hz: 30.0
+  target_max_age_s: 0.25
+  delta_pos_m: 0.008
+  delta_rpy_rad: 0.03
+
+motion:
+  ik_target_speed_deg_s: 75.0
+  ik_singularity_threshold: 0.06
+  ik_max_joint_step_deg: 5.0
+  ik_workspace_margin_m: 0.005
+  ik_max_tracking_error_deg: 25.0
+  ik_max_rate_change_ratio: 1.3333333333333333
+
+# Pink 把平移除以 position_scale_m 后再与旋转向量合并。
+ik:
+  position_scale_m: 0.25
+  posture_cost: 0.1
+  wrist_posture_cost: 0.06
+  fine_motion_error: 0.04
+  # 小误差不追赶臂形偏移，避免手腕静止时机械臂自行运动。
+  shape_recovery_start: 0.012
+  shape_recovery_full: 0.020
+  shape_cost: 3.0
+  shape_radius_rad: 0.35
+  shape_clearance_rad: 0.2
+  rate_cost: 0.15
+  min_singular_damping_fraction: 0.25
+  lm_damping: 2.0
+  joint_margin_rad: 0.001
+  task_step_scale: 1.75
+  max_task_step: 0.25
+  retry_fraction: 0.3333333333333333
+  goal_tolerance: 1.0e-6
+  min_step_fraction: 1.0e-3
+  min_relative_progress_per_rad: 0.015
+  joint_approach_s: 0.2
+  workspace_approach_s: 0.1
+  joint_normal_approach_s: 0.06
+  workspace_step_fraction: 0.95
+  workspace_tolerance_fraction: 0.1
+  edge_speed_rad_s: 0.2
+  edge_slowdown_m: 0.01
+  # 线性解没有通过真实 FK 复核时，每次按此比例缩小关节增量。
+  backtracking_steps: 6
+  backtracking_ratio: 0.5
+
+# 基座系下的末端空间和场景裁剪范围分别设定，单位为米。
+environment:
+  workspace:
+    x_min: 0.25
+    x_max: 0.72
+    y_min: -0.5
+    y_max: 0.5
+    z_min: 0.05
+    z_max: 0.5
+  eef_workspace_tolerance_m: 0.005
+  table_plane_path: dexmani_real/configs/calibration/table_plane.json
+  # null 使用随包分发的手部模板。自定义目录相对启动目录解析。
+  hand_template_dir: null
+
+pointcloud:
+  remove_table: true
+  num_points: 1024
+  table_margin_m: 0.010
+  workspace: [0.15, -0.50, 0.0, 0.85, 0.50, 0.80]
+  min_component_points: 10
+  filter:
+    depth_range_m: [0.30, 1.50]
+    edge_jump_m: 0.030
+    edge_surface_band_m: 0.008
+    depth_min_support: 2
+    edge_min_support: 5
+    voxel_size_m: 0.005
+    outlier_radius_m: 0.012
+    outlier_min_neighbors: 6
+
+hand_num_points: 1024
+# 只在生成模板时使用。运行时按模板点序和内容标识匹配训练数据。
+template_sampling:
+  seed: 0
+  candidates_per_point: 8
+  hand_min_area_m2: 0.0001
+
+# 仅离线 --repair-gaps 使用，限制两端观测之间的跨度。
+hoi_repair_window_s: 1.0
+# 提供 hoi_tracking 子项时才加载可选的物体跟踪后端。
+
+# 标定结果单独保存在 calibration/ 中。这里的参数决定采样、拟合与验收。
+calibration:
+  hand_eye:
+    marker_id: 1
+    marker_size_m: 0.0982
+    capture_frames: 5
+    frame_timeout_s: 2.0
+    min_detected_frames: 4
+    max_reprojection_rms_px: 1.0
+    max_position_spread_m: 0.005
+    max_rotation_spread_deg: 3.0
+    min_samples: 10
+    min_rotation_deg: 5.0
+    min_axis_separation_deg: 15.0
+    max_position_rms_mm: 5.0
+    max_rotation_rms_deg: 3.0
+  table_plane:
+    capture_frames: 30
+    inlier_distance_m: 0.006
+    max_tilt_deg: 20.0
+    min_inlier_points: 1000
+    min_inlier_ratio: 0.20
+    max_points_per_frame: 30000
+    max_evaluated_points: 60000
+    ransac_trials: 500
+    refinement_steps: 3
+    seed: 0
+  vr_heading:
+    prepare_s: 6.0
+    tracking_timeout_s: 120.0
+    duration_s: 10.0
+    min_samples: 30
+    outlier_sigma: 3.0
+    # 手移 20 cm、默认增益 0.7 时，2° 对应约 4.9 mm 横向偏差。
+    max_std_deg: 2.0

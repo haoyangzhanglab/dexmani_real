@@ -1,0 +1,5 @@
+# 指定 RTC 的实验可以直接使用此文件，或在自己的 YAML 中只覆盖其中一项。
+execution:
+  mode: rtc
+  prefetch_steps: 1
+  rtc_guidance_cap: 10.0

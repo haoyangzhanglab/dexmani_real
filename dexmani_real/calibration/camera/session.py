@@ -1,24 +1,28 @@
 """相机标定会话。在同一窗口点动机械臂、预览 ArUco 并采样。"""
 
+from __future__ import annotations
+
 import time
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import cv2
 import numpy as np
 
 from dexmani_real.calibration.camera import aruco
-from dexmani_real.calibration.camera.hand_eye import MIN_SAMPLES, leave_one_out_errors, solve_hand_eye
-from dexmani_real.configs.calibration_io import save_camera_calibration
-from dexmani_real.configs.real import RealConfig
-from dexmani_real.devices.camera import RealSenseCamera
-from dexmani_real.devices.commands import FeedbackUnavailable, OperationCancelled
-from dexmani_real.runtime.jog import JOG_MOTION_KEYS, KeyboardJog
+from dexmani_real.calibration.camera.hand_eye import leave_one_out_errors, solve_hand_eye
+from dexmani_real.cameras.realsense import RealSenseCamera
+from dexmani_real.geometry.calibration import save_camera_calibration
+from dexmani_real.robots.commands import FeedbackUnavailable, OperationCancelled
+from dexmani_real.teleoperators.keyboard import JOG_MOTION_KEYS, KeyboardTeleoperator
 from dexmani_real.ui.image import ImageViewer
 from dexmani_real.utils.timing import sample_is_fresh
+
+if TYPE_CHECKING:
+    from dexmani_real.configs.real import RealConfig
 
 WINDOW_POLL_NS = 16_000_000
 
@@ -33,15 +37,16 @@ def _marker_preview(rgb: np.ndarray, sampler: aruco.ArucoSampler) -> tuple[np.nd
     if pose is None:
         return preview, "POSE REJECTED"
     rvec, tvec = pose
-    cv2.drawFrameAxes(preview, sampler.intrinsics, sampler.distortion, rvec, tvec, aruco.MARKER_SIZE_M / 2)
+    cv2.drawFrameAxes(preview, sampler.intrinsics, sampler.distortion, rvec, tvec, sampler.config.marker_size_m / 2)
     return preview, "OK"
 
 
-class CameraCalibrator(KeyboardJog):
-    operation_keys = KeyboardJog.operation_keys | {"space", "enter", "backspace", "x"}
+class CameraCalibrator(KeyboardTeleoperator):
+    operation_keys = KeyboardTeleoperator.operation_keys | {"space", "enter", "backspace", "x"}
 
     def __init__(self, runtime: RealConfig, *, output_path: str | Path):
         super().__init__(replace(runtime, hand=replace(runtime.hand, enabled=False)))
+        self.hand_eye = runtime.calibration.hand_eye
         self.output_path = Path(output_path).expanduser().resolve()
         self.camera = RealSenseCamera(self.runtime.camera, depth_enabled=False, prioritize_fps=False)
         self.samples: list[tuple[np.ndarray, np.ndarray]] = []
@@ -66,12 +71,14 @@ class CameraCalibrator(KeyboardJog):
         return exit_code
 
     def start(self) -> None:
-        print(f"ArUco {aruco.ARUCO_DICT_NAME}, ID={aruco.MARKER_ID}, 边长 {aruco.MARKER_SIZE_M * 1000:.1f} mm")
+        print(
+            f"ArUco {aruco.ARUCO_DICT_NAME}, ID={self.hand_eye.marker_id}, 边长 {self.hand_eye.marker_size_m * 1000:.1f} mm"
+        )
         print("将标记刚性固定在末端。拆除 XHand 或将其固定在配置的 HOME 姿态。")
         print("Space 停稳采样，Enter 求解，Backspace 撤销，X 剔除最差样本。")
         print(f"标定合格后更新外参文件：{self.output_path}")
         self.resources.enter_context(self.camera.stream())
-        self.sampler = aruco.ArucoSampler(self.camera.color_intrinsics)
+        self.sampler = aruco.ArucoSampler(self.camera.color_intrinsics, self.hand_eye)
         self.preview = np.zeros((*self.runtime.camera.image_shape, 3), dtype=np.uint8)
         self.viewer = ImageViewer("ArUco Camera Calibration")
         self.resources.callback(self.viewer.close)
@@ -102,7 +109,7 @@ class CameraCalibrator(KeyboardJog):
             marker = "STALE"
         image = self.preview.copy()
         lines = (
-            f"Marker: {marker}   Samples: {len(self.samples)}/{MIN_SAMPLES}",
+            f"Marker: {marker}   Samples: {len(self.samples)}/{self.hand_eye.min_samples}",
             "WASD/arrows/IJKL: jog   R: HOME   Q: quit   Esc: stop",
             "Space: sample   Enter: solve   Backspace: undo   X: remove worst",
             self.status if status is None else status,
@@ -145,9 +152,9 @@ class CameraCalibrator(KeyboardJog):
                 continue
             if key not in {"space", "enter"} or self.motion.stop_signal.is_set():
                 continue
-            if key == "enter" and len(self.samples) < MIN_SAMPLES:
-                self.status = f"Need at least {MIN_SAMPLES} valid samples."
-                print(f"至少需要 {MIN_SAMPLES} 组有效样本，当前 {len(self.samples)} 组。", flush=True)
+            if key == "enter" and len(self.samples) < self.hand_eye.min_samples:
+                self.status = f"Need at least {self.hand_eye.min_samples} valid samples."
+                print(f"至少需要 {self.hand_eye.min_samples} 组有效样本，当前 {len(self.samples)} 组。", flush=True)
                 continue
             cancel_epoch = self.keys.accept_operation()
             if cancel_epoch is None:
@@ -202,9 +209,9 @@ class CameraCalibrator(KeyboardJog):
     def solve_and_save(self, cancel_epoch: int) -> None:
         self.worst_sample = None
         self.show_preview("Solving hand-eye calibration...")
-        eef, markers = (np.stack(poses) for poses in zip(*self.samples))
+        eef, markers = (np.stack(poses) for poses in zip(*self.samples, strict=True))
         try:
-            result = solve_hand_eye(eef, markers)
+            result = solve_hand_eye(eef, markers, self.hand_eye)
         except ValueError as exc:
             print(f"求解失败：{exc}", flush=True)
             self.status = "Solve failed. See terminal."
@@ -220,19 +227,24 @@ class CameraCalibrator(KeyboardJog):
             return
 
         held_out = leave_one_out_errors(
-            eef, markers, full=result, check_abort=lambda: self.check_operation(cancel_epoch)
+            eef, markers, full=result, config=self.hand_eye, check_abort=lambda: self.check_operation(cancel_epoch)
         )
         errors = [item["position_mm"] for item in held_out if item["status"] == "ok"]
         summary = f"位置误差最大 {max(errors):.2f} mm" if errors else "无可用留出误差，请检查各组失败原因"
         print(f"逐组留出成功 {len(errors)}/{len(held_out)}，{summary}", flush=True)
         intrinsics = self.camera.color_intrinsics
         metadata = {
+            "settings": asdict(self.hand_eye),
             "width": intrinsics.width,
             "height": intrinsics.height,
             "intrinsics": intrinsics.matrix().tolist(),
             "distortion": list(intrinsics.distortion_coeffs),
             "distortion_model": intrinsics.distortion_model,
-            "marker": {"dictionary": aruco.ARUCO_DICT_NAME, "id": aruco.MARKER_ID, "size_m": aruco.MARKER_SIZE_M},
+            "marker": {
+                "dictionary": aruco.ARUCO_DICT_NAME,
+                "id": self.hand_eye.marker_id,
+                "size_m": self.hand_eye.marker_size_m,
+            },
             "T_base_from_eef": eef.tolist(),
             "T_camera_from_marker": markers.tolist(),
             "method": result.method,

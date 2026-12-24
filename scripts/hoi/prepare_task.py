@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from dexmani_real.data.hoi.reconstruction import prepare_task
+from dexmani_real.object_tracking.reconstruction import prepare_task
 
 
 def main(argv=None):

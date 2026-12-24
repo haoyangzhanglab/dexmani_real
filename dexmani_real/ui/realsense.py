@@ -1,18 +1,22 @@
 """RealSense 图像预览与基座系点云显示。窗口由创建它的预览流程关闭。"""
 
+from __future__ import annotations
+
 from functools import cached_property
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
-from dexmani_real.configs.calibration_io import load_camera_transforms
-from dexmani_real.configs.real import RealConfig
-from dexmani_real.devices.camera import RealSenseCamera
+from dexmani_real.geometry.calibration import load_camera_transforms
 from dexmani_real.geometry.camera import CameraSnapshot, DepthProjector, pinhole_rgb
-from dexmani_real.perception.pointcloud import DEPTH_RANGE_M, PointCloudProcessor
+from dexmani_real.observations.point_cloud import PointCloudProcessor
 from dexmani_real.ui.image import ImageViewer, rgbd_panel
 from dexmani_real.ui.pointcloud import PointCloudViewer
+
+if TYPE_CHECKING:
+    from dexmani_real.cameras.realsense import RealSenseCamera
+    from dexmani_real.configs.real import RealConfig
 
 
 class RealSenseViewer:
@@ -100,7 +104,11 @@ class RealSenseViewer:
                         xyz = points @ transform[:3, :3].T + transform[:3, 3]
                         cloud = np.column_stack((xyz, rgb))
                     self.cloud_viewer.update(cloud)
-                image_viewer.show(rgbd_panel(rectified, projection.color_z_m, depth_range_m=DEPTH_RANGE_M))
+                image_viewer.show(
+                    rgbd_panel(
+                        rectified, projection.color_z_m, depth_range_m=self.runtime.pointcloud.filter.depth_range_m
+                    )
+                )
         finally:
             if self.cloud_viewer is not None:
                 self.cloud_viewer.close()

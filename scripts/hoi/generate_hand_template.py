@@ -1,22 +1,40 @@
-"""离线生成手部 link 局部 XYZ 模板，运行时仅按 FK 变换组装。"""
+"""从 XHand 网格生成局部 XYZ 模板，导出和部署通过 FK 复用固定的点序。"""
 
-import argparse
+from dataclasses import replace
 from pathlib import Path
 
-from dexmani_real.configs.perception import DEFAULT_HAND_NUM_POINTS
-from dexmani_real.data.hoi.templates import generate_hand_template
-from dexmani_real.perception.features import HAND_TEMPLATE_DIR
+from dexmani_real.observations.hand_template import generate_hand_template, hand_template_path
+from dexmani_real.ui import cli
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--num-points", type=int, default=DEFAULT_HAND_NUM_POINTS)
-    parser.add_argument("--output-dir", type=Path, default=HAND_TEMPLATE_DIR)
-    parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args()
-    path = generate_hand_template(args.num_points, output_dir=args.output_dir, overwrite=args.overwrite)
-    print(f"Saved {path}: {args.num_points} points")
+def main(argv: list[str] | None = None) -> int:
+    parser = cli.experiment_parser(__doc__)
+    parser.add_argument("--num-points", type=int, help="覆盖 hand_num_points")
+    parser.add_argument("--output-dir", type=Path, help="覆盖 environment.hand_template_dir")
+    parser.add_argument("--overwrite", action="store_true", help="显式替换已有模板，可能改变点序")
+    runtime, args = cli.parse_experiment(parser, argv)
+    try:
+        if args.num_points is not None:
+            runtime = replace(runtime, hand_num_points=args.num_points)
+        if args.output_dir is not None:
+            environment = replace(runtime.environment, hand_template_dir=str(args.output_dir))
+            runtime = replace(runtime, environment=environment)
+        directory = runtime.environment.hand_template_dir
+        if args.print_config:
+            path = hand_template_path(runtime.hand_num_points, directory)
+            options = {"output": path, "overwrite": args.overwrite}
+            cli.print_config(
+                runtime, options, ("hand_num_points", "environment.hand_template_dir", "template_sampling")
+            )
+            return 0
+        path = generate_hand_template(
+            runtime.hand_num_points, sampling=runtime.template_sampling, output_dir=directory, overwrite=args.overwrite
+        )
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    print(f"Saved {path}: {runtime.hand_num_points} points")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

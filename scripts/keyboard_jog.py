@@ -1,26 +1,24 @@
 """键盘点动。按 R 返回配置的 HOME 姿态，启用灵巧手时先手后臂。"""
 
-import argparse
 from dataclasses import replace
-from pathlib import Path
 
-from dexmani_real.configs.real import load_config
+from dexmani_real.ui import cli
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, help="导出 CONFIG 的可信 Python 实验配置")
+    parser = cli.experiment_parser(__doc__)
     parser.add_argument("--no-hand", action="store_true", help="不连接灵巧手，按 R 只回机械臂 HOME")
-    args = parser.parse_args(argv)
-
-    runtime = load_config(args.config)
+    runtime, args = cli.parse_experiment(parser, argv)
     if args.no_hand:
         runtime = replace(runtime, hand=replace(runtime.hand, enabled=False))
 
-    from dexmani_real.runtime.jog import KeyboardJog
-    from dexmani_real.runtime.lifecycle import run_session_cli
+    if args.print_config:
+        cli.print_config(runtime, vars(args), ("jog", *cli.ROBOT_SECTIONS))
+        return 0
 
-    return run_session_cli(KeyboardJog(runtime).run)
+    from dexmani_real.teleoperators.keyboard import KeyboardTeleoperator
+
+    return cli.run_session_cli(KeyboardTeleoperator(runtime).run)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,132 @@
+"""设备与传感器共用的进程启动方式和单写多读缓冲区。"""
+
+import signal
+import time
+from contextlib import contextmanager
+from multiprocessing import get_context, resource_tracker
+from multiprocessing.process import BaseProcess
+
+import numpy as np
+from numpy.typing import DTypeLike
+
+SPAWN = get_context("spawn")
+SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
+
+
+def start_worker(process: BaseProcess) -> None:
+    """终端中断和退出信号由父进程处理，子进程继续服务停机与断开请求。"""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        # Python 3.10 首次启动资源跟踪器会解除这两个信号的屏蔽。
+        resource_tracker.ensure_running()
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous | {signal.SIGINT, signal.SIGTERM})
+        process.start()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
+def try_lock(lock, timeout_s: float = 0):
+    """有界持锁，默认立即返回是否成功。由调用点区分丢帧、沿用旧值和超时。"""
+    acquired = lock.acquire(timeout=timeout_s) if timeout_s else lock.acquire(False)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+
+
+class SharedMemoryRingBuffer:
+    """Linux x86_64 单写多读环形缓冲。序号从 1 开始，区间左闭右开。
+
+    改自 ManiUniCon SharedMemoryRingBuffer。写端不等待，读端复制后复核覆盖。
+    """
+
+    def __init__(self, dtype: DTypeLike, capacity: int = 64):
+        payload: np.dtype = np.dtype(dtype)
+        if capacity < 2:
+            raise ValueError("capacity must allow a published sample and a writing slot")
+        if not payload.names or payload.hasobject:
+            raise ValueError("shared samples require named fields without Python objects")
+        self.field_names = payload.names
+        self._keys = frozenset(self.field_names)
+        self.dtype = np.dtype([*SAMPLE_HEADER, *((key, payload[key]) for key in self.field_names)])
+        self.capacity = capacity
+        self.buffer = SPAWN.RawArray("b", capacity * self.dtype.itemsize)
+        self._sequence = SPAWN.RawValue("Q", 0)
+
+    @property
+    def latest_sequence(self) -> int:
+        return self._sequence.value
+
+    @property
+    def _rows(self):
+        return np.frombuffer(self.buffer, dtype=self.dtype)
+
+    def write(self, **fields) -> int:
+        if fields.keys() != self._keys:
+            raise ValueError("incomplete shared sample")
+        seq = self.latest_sequence + 1
+        row = self._rows[seq % self.capacity]
+        for name, value in fields.items():
+            row[name] = value
+        row["sequence"] = seq
+        row["available_ns"] = time.monotonic_ns()
+        self._sequence.value = seq
+        return seq
+
+    def _check_retained(self, start: int, latest: int) -> None:
+        # 下一个槽可能正在写入，发布序号尚未推进，不能把它当成可读的最老样本。
+        if latest - start >= self.capacity - 1:
+            raise BufferError(f"sample {start} overwritten (latest {latest})")
+
+    def read_range(self, start: int, stop: int, *, fields=None) -> np.ndarray:
+        """读取 [start, stop) 的独立快照。可只取时钟，避免在控制线程复制整段图像。"""
+        latest = self.latest_sequence
+        if start < 1 or stop > latest + 1 or stop < start:
+            raise IndexError((start, stop))
+        # 先排除已丢失的区间，避免按积压量分配内存。复制期间写端仍会推进。
+        self._check_retained(start, latest)
+        rows = self._rows
+        i, count = start % self.capacity, stop - start
+        # 跨越环尾时分两段直拷。用下标数组取 RGB 列会额外分配整批图像。
+        first = rows[i : i + count]
+        n = len(first)
+        if fields is None:
+            # 完整手部记录的各路触觉紧密排列，按字节复制只需遍历一次。
+            raw = first.view(np.uint8)
+            data = raw.copy() if n == count else np.concatenate((raw, rows[: count - n].view(np.uint8)))
+            result = data.view(self.dtype)
+        else:
+            names = ("sequence", "available_ns", *fields)
+            result = np.empty(count, [(key, self.dtype[key]) for key in names])
+            dest = result[:n]
+            for key in names:
+                dest[key] = first[key]
+            if n < count:
+                dest, second = result[n:], rows[: count - n]
+                for key in names:
+                    dest[key] = second[key]
+        self._check_retained(start, self.latest_sequence)
+        return result
+
+    def latest_row(self):
+        # 设备 connect 在发布首帧后才返回。
+        seq = self.latest_sequence
+        frame = self.read_range(seq, seq + 1)
+        frame.flags.writeable = False
+        return frame
+
+    def read_sequence(self, sequence: int, *, fields=None) -> dict:
+        sample = self.read_range(sequence, sequence + 1, fields=fields)[0]
+        result = {}
+        for key in self.field_names if fields is None else fields:
+            value = sample[key]
+            result[key] = value if isinstance(value, np.ndarray) else value.item()
+        return result
+
+    def latest(self, *, minimum_sequence: int = 1) -> tuple[dict, int] | None:
+        seq = self.latest_sequence
+        if seq < minimum_sequence:
+            return None
+        return self.read_sequence(seq), seq

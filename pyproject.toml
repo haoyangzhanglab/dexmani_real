@@ -44,7 +44,7 @@ where = ["."]
 include = ["dexmani_real*", "assets.robots.*", "assets.pointcloud_template.hand", "assets.audio"]
 
 [tool.setuptools.package-data]
-"dexmani_real.configs" = ["calibration/*.json"]
+"dexmani_real.configs" = ["calibration/*.json", "presets/*.yaml"]
 "assets.robots.xarm7.meshes.collision" = ["*.obj"]
 "assets.robots.xarm7.meshes.visual" = ["*.glb"]
 "assets.robots.xhand" = ["*.urdf", "*.srdf"]
@@ -55,12 +55,32 @@ include = ["dexmani_real*", "assets.robots.*", "assets.pointcloud_template.hand"
 "assets.audio" = ["*.wav"]
 
 [tool.mypy]
+files = ["dexmani_real", "scripts"]
 explicit_package_bases = true
 check_untyped_defs = true
+# Editable installs can use import hooks that mypy cannot follow.
+mypy_path = [
+    "$MYPY_CONFIG_FILE_DIR/third_party/cordvip_geometry/src",
+    "$MYPY_CONFIG_FILE_DIR/../dexmani_policy",
+]
 
 [[tool.mypy.overrides]]
-module = ["h5py.*", "pink.*", "zarr.*"]
+module = [
+    "dexmani_policy.*", "fpsample.*", "h5py.*", "hand_tracking_sdk.*",
+    "nlopt.*", "pink.*", "pynput.*", "scipy.sparse.*", "xarm.*",
+    "xhand_controller.*", "yaml.*", "zarr.*",
+]
 follow_untyped_imports = true
+
+[[tool.mypy.overrides]]
+# Use these projects' signatures while leaving their internal checks to their own test suites.
+module = ["cordvip_geometry.*", "dexmani_policy.*", "hand_tracking_sdk.*"]
+follow_imports = "silent"
+
+[[tool.mypy.overrides]]
+# Native bindings without complete stubs in the robot environment.
+module = ["open3d", "pinocchio", "pyrealsense2", "ruckig", "scipy.spatial", "scipy.spatial.transform"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 120

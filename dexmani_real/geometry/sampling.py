@@ -1,11 +1,22 @@
 """网格表面采样、点云最远点采样与分段模板变换。"""
 
+import hashlib
 from itertools import pairwise
 
 import numpy as np
 
 
-def sample_mesh_surfaces(meshes, num_points: int, *, seeds, minimum: int = 0) -> tuple[np.ndarray, np.ndarray]:
+def geometry_id(*arrays: np.ndarray) -> str:
+    """只标识可独立重算的几何数据，忽略文件封装差异。"""
+    digest = hashlib.sha256()
+    for array in arrays:
+        digest.update(np.ascontiguousarray(array).data)
+    return digest.hexdigest()
+
+
+def sample_mesh_surfaces(
+    meshes, num_points: int, *, seeds, candidates_per_point: int, minimum: int = 0
+) -> tuple[np.ndarray, np.ndarray]:
     """按面积分配点数，余数相同时保留输入顺序。返回各网格局部坐标和分段起点。"""
     areas = np.asarray([mesh.area for mesh in meshes], dtype=np.float64)
     quota = (num_points - minimum * len(areas)) * (areas / areas.sum())
@@ -15,7 +26,10 @@ def sample_mesh_surfaces(meshes, num_points: int, *, seeds, minimum: int = 0) ->
     counts[order[: num_points - int(counts.sum())]] += 1
     if np.any(counts <= 0):
         raise ValueError("Point budget leaves a surface without samples; increase num_points")
-    clouds = [_sample_surface(mesh, int(count), seed) for mesh, count, seed in zip(meshes, counts, seeds, strict=True)]
+    clouds = [
+        _sample_surface(mesh, int(count), seed, candidates_per_point)
+        for mesh, count, seed in zip(meshes, counts, seeds, strict=True)
+    ]
     return np.concatenate(clouds), np.r_[0, np.cumsum(counts)]
 
 
@@ -68,9 +82,9 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
     return np.concatenate((indices[np.sort(first)], remaining))
 
 
-def _sample_surface(mesh, num_points, seed):
+def _sample_surface(mesh, num_points, seed, candidates_per_point):
     """从已校验的网格按面积采样，再用 FPS 选出固定点序。"""
-    candidate_count = 8 * num_points
+    candidate_count = candidates_per_point * num_points
     areas = mesh.area_faces
     rng = np.random.default_rng(seed)
     indices = rng.choice(len(mesh.faces), candidate_count, p=areas / areas.sum())

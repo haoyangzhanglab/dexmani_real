@@ -1,1 +1,1 @@
-"""实验参数和标定。用 configs.real 中的 RealConfig 组合各项设置。"""
+"""用 configs.real.load_config 组合设备、控制、感知和部署参数。"""

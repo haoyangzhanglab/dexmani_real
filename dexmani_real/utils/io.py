@@ -7,11 +7,8 @@ import os
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from numbers import Integral, Real
 from pathlib import Path
 from typing import IO, Literal
-
-import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -54,19 +51,6 @@ def atomic_file(
         except BaseException:
             logger.exception("Temporary file cleanup also failed: %s", temporary)
         raise
-
-
-def config_values(value):
-    """在归档边界将实验配置中的实数和向量转换成 JSON、YAML 共用的值。"""
-    if isinstance(value, dict):
-        return {key: config_values(item) for key, item in value.items()}
-    if isinstance(value, np.ndarray):
-        return config_values(value.tolist())
-    if isinstance(value, (tuple, list)):
-        return [config_values(item) for item in value]
-    if isinstance(value, Real) and not isinstance(value, bool):
-        return int(value) if isinstance(value, Integral) else float(value)
-    return value
 
 
 def write_yaml(obj: object, path: str | Path) -> Path:

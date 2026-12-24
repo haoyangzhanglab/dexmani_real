@@ -3,7 +3,6 @@
 from dataclasses import dataclass, replace
 from functools import cached_property, lru_cache
 
-import cv2
 import numpy as np
 
 from dexmani_real.geometry.pose import validate_rigid_transform
@@ -118,6 +117,8 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
     """固定 K、分辨率和 optical 轴的针孔网格；None 表示恒等映射。"""
     if not intrinsics.has_distortion:
         return None
+    import cv2
+
     matrix = intrinsics.matrix()
     maps = cv2.initUndistortRectifyMap(
         matrix,
@@ -133,7 +134,11 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
 
 
 def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
-    return rgb if maps is None else cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
+    if maps is None:
+        return rgb
+    import cv2
+
+    return cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
 
 
 def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None) -> dict[str, np.ndarray]:
@@ -196,7 +201,7 @@ class DepthProjection:
         if rectified_rgb.shape != (*self.color_z_m.shape, 3) or rectified_rgb.dtype != np.uint8:
             raise ValueError("expected uint8 RGB matching color intrinsics")
         keep = valid.ravel()[self.depth_pixels]
-        colors = rectified_rgb.reshape(-1, 3)[self.color_pixels[keep]]
+        colors = rectified_rgb.reshape(-1, 3).take(self.color_pixels[keep], axis=0)
         return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
 
 
@@ -233,51 +238,98 @@ class DepthProjector:
 
     def project(self, raw: np.ndarray) -> DepthProjection:
         """先在整帧判断遮挡，再由调用方裁剪工作区和桌面。"""
-        k = self.color
         depth_m = self.depth.meters(raw)
+        pixels, centers, depths, top_left, span_x, span_y = self._footprints(depth_m)
+        nearest = _nearest_surface(self.color, top_left, span_x, span_y, depths)
+        if self.outside_color is not None:
+            nearest[self.outside_color] = 0
+        # 同一条可见性索引保留原生点与颜色的对应关系，等深时保留所有命中点。
+        visible = np.flatnonzero(depths == nearest[centers])
+        return DepthProjection(
+            depth_m,
+            nearest.reshape(self.color.height, self.color.width),
+            self.depth.scale_m,
+            pixels[visible],
+            centers[visible],
+        )
+
+    def _footprints(self, depth_m: np.ndarray) -> tuple[np.ndarray, ...]:
+        """返回有效深度像素、投影中心、光轴深度和覆盖矩形。栅格化前释放整帧的角点坐标。"""
+        color = self.color
         coords = self.uvw * depth_m
         coords += self.offset
         u, v, z = coords
-        valid = (depth_m > 0) & (z > 0)
-        np.divide(u, z, out=u, where=valid)
-        np.divide(v, z, out=v, where=valid)
-        np.rint(u, out=u)
-        np.rint(v, out=v)
-        valid &= (u >= 0) & (u < k.width) & (v >= 0) & (v < k.height)
-        # 用投影四角的包围盒近似像素覆盖范围，不跨深度边缘插值。
+        # 空洞和相机后方的点不会进入栅格。整行相除避免逐像素对不规则空洞做分支。
+        with np.errstate(divide="ignore", invalid="ignore"):
+            coords[:2] /= z
+            np.rint(coords[:2], out=coords[:2])
+            low, high, valid = self._pixel_bounds(depth_m)
+        valid &= (z > 0) & np.isfinite(z) & (u >= 0) & (u < color.width) & (v >= 0) & (v < color.height)
+
+        pixels = np.flatnonzero(valid)
+        depths = z.ravel()[pixels]
+        x, left, span_x = _pixel_span(u, low[0], high[0], pixels, color.width)
+        y, top, span_y = _pixel_span(v, low[1], high[1], pixels, color.height)
+        centers = np.multiply(y, color.width, dtype=np.intp) + x
+        top_left = np.multiply(top, color.width, dtype=np.intp) + left
+        return pixels, centers, depths, top_left, span_x, span_y
+
+    def _pixel_bounds(self, depth_m: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """按四角投影估计覆盖范围，任一角在相机后方时舍弃整个深度像素。"""
+        valid = depth_m > 0
         height, width = depth_m.shape
-        lo = np.full((2, height, width), np.inf, dtype=np.float32)
-        hi = -lo
+        low = np.full((2, height, width), np.inf, dtype=np.float32)
+        high = -low
+        corner = np.empty_like(self.uvw)
         for dy, dx in ((0, 0), (0, 1), (1, 0), (1, 1)):
-            corner = self._corners[:, dy : dy + height, dx : dx + width] * depth_m
+            rays = self._corners[:, dy : dy + height, dx : dx + width]
+            np.multiply(rays, depth_m, out=corner)
             corner += self.offset
             valid &= corner[2] > 0
-            np.divide(corner[:2], corner[2], out=corner[:2], where=valid)
-            np.minimum(lo, corner[:2], out=lo)
-            np.maximum(hi, corner[:2], out=hi)
-        # 缩小时仍保留中心采样。投影重叠时取离彩色相机最近的表面。
-        left = np.minimum(np.ceil(lo[0]), u).clip(0, k.width - 1)[valid].astype(np.intp)
-        right = np.maximum(np.floor(hi[0]), u).clip(0, k.width - 1)[valid].astype(np.intp)
-        top = np.minimum(np.ceil(lo[1]), v).clip(0, k.height - 1)[valid].astype(np.intp)
-        bottom = np.maximum(np.floor(hi[1]), v).clip(0, k.height - 1)[valid].astype(np.intp)
-        nearest = np.full(k.height * k.width, np.inf, dtype=np.float32)
-        depths = z[valid]
-        max_width = 1 + (right - left).max(initial=-1)
-        max_height = 1 + (bottom - top).max(initial=-1)
-        for dy in range(max_height):
-            for dx in range(max_width):
-                keep = (top + dy <= bottom) & (left + dx <= right)
-                dst = (top[keep] + dy) * k.width + left[keep] + dx
-                np.minimum.at(nearest, dst, depths[keep])
-        nearest[~np.isfinite(nearest)] = 0
-        if self.outside_color is not None:
-            nearest[self.outside_color] = 0
-        dst = v[valid].astype(np.intp) * k.width + u[valid].astype(np.intp)
-        visible = depths == nearest[dst]
-        return DepthProjection(
-            depth_m,
-            nearest.reshape(k.height, k.width),
-            self.depth.scale_m,
-            np.flatnonzero(valid)[visible],
-            dst[visible],
-        )
+            corner[:2] /= corner[2]
+            np.minimum(low, corner[:2], out=low)
+            np.maximum(high, corner[:2], out=high)
+        valid &= np.isfinite(low[0]) & np.isfinite(low[1]) & np.isfinite(high[0]) & np.isfinite(high[1])
+        return low, high, valid
+
+
+def _pixel_span(
+    center: np.ndarray, low: np.ndarray, high: np.ndarray, pixels: np.ndarray, size: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """缩小时仍须保留中心采样，放大时仅覆盖彩色图内的像素。"""
+    center = center.ravel()[pixels]
+    # 高级索引已产生独立数组，原地裁剪可避免再分配两组全图范围。
+    first = low.ravel()[pixels]
+    last = high.ravel()[pixels]
+    np.ceil(first, out=first)
+    np.floor(last, out=last)
+    np.maximum(first, 0, out=first)
+    np.minimum(first, center, out=first)
+    np.minimum(last, size - 1, out=last)
+    np.maximum(last, center, out=last)
+    last -= first
+    return center.astype(np.int32), first.astype(np.int32), last.astype(np.int32)
+
+
+def _nearest_surface(
+    color: CameraIntrinsics, row_start: np.ndarray, span_x: np.ndarray, span_y: np.ndarray, depths: np.ndarray
+) -> np.ndarray:
+    """同一彩色像素被多个深度像素覆盖时，仅保留最近的表面。"""
+    nearest = np.full(color.height * color.width, np.inf, dtype=np.float32)
+    while row_start.size:
+        np.minimum.at(nearest, row_start, depths)
+        # 大多数投影只覆盖一个采样点，向右或向下扩展时只需保留仍有覆盖的像素。
+        wider = np.flatnonzero(span_x > 0)
+        dx = 1
+        while wider.size:
+            np.minimum.at(nearest, row_start[wider] + dx, depths[wider])
+            wider = wider[span_x[wider] > dx]
+            dx += 1
+
+        taller = np.flatnonzero(span_y > 0)
+        row_start = row_start[taller] + color.width
+        span_x = span_x[taller]
+        span_y = span_y[taller] - 1
+        depths = depths[taller]
+    nearest[~np.isfinite(nearest)] = 0
+    return nearest

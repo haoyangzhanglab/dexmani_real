@@ -7,8 +7,15 @@ import threading
 import time
 from typing import Any
 
-from dexmani_real.devices.authority import MotionAuthority
-from dexmani_real.devices.commands import RobotError
+from dexmani_real.robots.authority import MotionAuthority
+from dexmani_real.robots.commands import (
+    FeedbackUnavailable,
+    HandOvercurrent,
+    HomeTimeout,
+    OperationCancelled,
+    RobotError,
+)
+from dexmani_real.robots.homing import HomePathRejected, home_robot
 from dexmani_real.utils.log import raise_cleanup_errors
 
 logger = logging.getLogger(__name__)
@@ -229,3 +236,48 @@ def _xorg_listener_type(keyboard, owner: Keyboard):
                 self._display_stop.flush()
 
     return XorgListener
+
+
+def operator_home(robot, epoch, *, poll_operator=None, audio=None) -> None:
+    """待命和点动共用回位授权。仅在确认停机且设备健康时允许继续。"""
+    with robot.motion.lock:
+        if not robot.motion.operation_current(epoch):
+            return
+        robot.motion.stop_signal.set()
+    if robot.operation_cancelled(epoch, poll_operator):
+        return
+    logger.info("正在回初始位…")
+    if audio is not None:
+        audio.play("home")
+    try:
+        home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)
+    except (HomePathRejected, FeedbackUnavailable, HomeTimeout) as exc:
+        robot.check_health()
+        logger.warning("本次 HOME 未完成：%s", exc)
+    except OperationCancelled as exc:
+        if not robot.operation_cancelled(epoch):
+            raise
+        logger.info("HOME 已取消：%s", exc)
+    else:
+        logger.info("已回初始位。")
+        if audio is not None:
+            audio.play("home_done")
+    if poll_operator is not None:
+        robot.check_health()
+        poll_operator()
+
+
+def calibrate_tactile(robot, epoch, poll_operator) -> None:
+    if not robot.hand_config.enabled:
+        logger.info("T ignored: hand is disabled")
+        return
+    logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
+    try:
+        robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
+    except HandOvercurrent:
+        robot.check_health()
+        logger.warning("触觉校准因过流中止。")
+    except OperationCancelled as exc:
+        if not robot.operation_cancelled(epoch):
+            raise
+        logger.info("触觉校准已取消：%s", exc)
