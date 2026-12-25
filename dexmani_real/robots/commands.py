@@ -146,9 +146,6 @@ class OperationCancelled(RuntimeError):
 class FeedbackUnavailable(OperationCancelled):
     """可信反馈暂不可用，由调用方按当前流程决定等待或停止。"""
 
-class HandOvercurrent(FeedbackUnavailable):
-    """手部已触发保护，后续运动需操作者重新授权。"""
-
 class HomePathRejected(ValueError):
     """机械臂回位轨迹超出运动约束。"""
 

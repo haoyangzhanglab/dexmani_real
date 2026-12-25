@@ -9,33 +9,31 @@ from dexmani_real.robots import commands
 from dexmani_real.utils import SERVICE_POLL_S, reject_if
 
 def run_policy_tick(trial, skipped):
-    scheduler, phase = trial.clock, trial.phase
-    if trial.waiting_since_ns is None and phase != "RETURN_PENDING":
+    scheduler, generation = trial.clock, trial.generation
+    if trial.waiting_since_ns is None and trial.phase == "POLICY":
         trial.waiting_since_ns = time.monotonic_ns()
-    if phase == "RUNNING" and trial.targets.last and skipped * scheduler.dt_ns >= scheduler.max_age_ns:
+    if trial.phase == "POLICY" and trial.targets.last and skipped * scheduler.dt_ns >= scheduler.max_age_ns:
         return trial.stop("prediction_expired")
-    if "camera" not in trial.inputs.spec.streams and trial.recording_camera_issue():
-        return
     discard = trial.model.request is not None and trial.model.request is not scheduler.pending  # 接管前的推理可结束，结果作废。
     deadline = trial.tick_deadline() - scheduler.submission_budget_ns
 
     row = trial.inputs.get_observation(trial.hoi, trial.robot, trial.streams, tick=trial.tick, payload=not discard,
-                                       deadline_ns=deadline, service=lambda: trial.service_control(phase=phase))
-    if trial.reason or trial.phase != phase:
+                                       deadline_ns=deadline, service=lambda: trial.service_control(generation=generation))
+    if trial.reason or trial.generation != generation:
         return trial.skip("control_changed")
     if not check_inputs(trial, row):
         return
     if discard:
         return trial.skip("discard_pending")
     collect_prediction(trial)
-    if phase in dagger.RETURN_PHASES and dagger.observe_return(trial, row) is None:
+    if trial.phase == "HOLD" and dagger.observe_return(trial, row) is None:
         return trial.skip("return_pending")
     scheduler.history.append(row)
     trial.check_motion()
     if not trial.should_end():
         execute_prediction(trial, row)
 
-def select_action(trial, source_ns, phase):
+def select_action(trial, source_ns, generation):
     scheduler, now = trial.clock, time.monotonic_ns()
     selected = scheduler.select_ready(now)
     if request := scheduler.prefetch(now, source_ns, selected):
@@ -45,7 +43,7 @@ def select_action(trial, source_ns, phase):
         return selected
 
     def wait_sync():
-        return (trial.service_control(phase=phase) and scheduler.pending is pending
+        return (trial.service_control(generation=generation) and scheduler.pending is pending
                 and trial.robot.hand.submission_fits(trial.tick_deadline(pending.first_by_ns)))
 
     if collect_prediction(trial, wait_sync) is pending:
@@ -53,10 +51,10 @@ def select_action(trial, source_ns, phase):
     return selected
 
 def execute_prediction(trial, row):
-    phase = trial.phase
-    selected = select_action(trial, row.aligned.source_ns, phase)
-    if trial.reason or trial.phase != phase:
-        return
+    generation = trial.generation
+    selected = select_action(trial, row.aligned.source_ns, generation)
+    if trial.reason or trial.generation != generation:
+        return trial.skip("control_changed")
     if selected is None:
         return trial.skip("prediction_pending")
     submit_by = trial.tick_deadline(selected.prediction_by_ns)
@@ -69,29 +67,28 @@ def execute_prediction(trial, row):
         return trial.stop(str(exc))
     if submission is not None:
         trial.clock.commit(selected)
-        trial.waiting_since_ns = None
         trial.policy_submissions += 1
-        trial.set_phase("RUNNING")
+        trial.activate("POLICY")
         trial.ik_reference = step.commit(submission) if step is not None else None
 
 def send_policy_action(trial, row, command, selected, submit_by):
     robot, scheduler = trial.robot, trial.clock
     latest = submit_by - scheduler.submission_budget_ns
+    generation = trial.generation
     due = robot.earliest_submission_ns(command)  # 推理可能压缩相邻指令的实际间隔。只在本拍内等待，不追发。
     while (now := time.monotonic_ns()) < due < latest:
-        if not trial.service_control(min(SERVICE_POLL_S, (due - now) / 1e9)) or selected.request is not scheduler.current:
-            return None
-        check_tracking(trial)
+        if not trial.service_control(min(SERVICE_POLL_S, (due - now) / 1e9), generation=generation):
+            return trial.skip("control_changed")
+    if trial.control_changed() or selected.request is not scheduler.current:
+        return trial.skip("control_changed")
     initial = None
-    if trial.phase == "RETURNING" and (initial := dagger.observe_return(trial)) is None:
-        return None
+    if trial.phase == "HOLD" and (initial := dagger.observe_return(trial)) is None:
+        return trial.skip("return_pending")
     if trial.targets.last_joint_submission is None:
         initial = robot.require_feedback(initial)
         arm, hand = initial.arm["qpos"], initial.hand["qpos"]
         command = correct_model_step(command.arm_qpos, command.hand_qpos, robot, arm, hand, joint=trial.session.solver is None)
     req = selected.request
-    if trial.control_changed() or req is not scheduler.current:
-        return None
     trial.check_motion()
     if not check_inputs(trial, row):
         return None
@@ -105,16 +102,8 @@ def send_policy_action(trial, row, command, selected, submit_by):
 
 def collect_prediction(trial, service=None, *, closing=False):
     model, request = trial.model, trial.model.request
-    try:
-        actions = model.collect(service)
-    except Exception as exc:
-        if request is None or not model.discarded or model.request is not None:
-            raise
-        trial.session.errors.append(("discarded_prediction", exc))  # 接管已作废这次预测。停用出错的策略，保留已确认的人工纠正。
-        trial.motion.request_quit()
-        trial.stop("discarded_prediction_failed", reason="quit")
-        return None
-    reject_if(closing and model.request is not None and not model.discarded, "prediction unfinished at shutdown", TimeoutError)
+    actions = model.collect(service)
+    reject_if(closing and model.request is not None, "prediction unfinished at shutdown", TimeoutError)
     return trial.clock.resolve(request, actions) if request and actions is not None and not trial.reason else None
 
 def check_inputs(trial, row) -> bool:
@@ -123,7 +112,7 @@ def check_inputs(trial, row) -> bool:
     check_stall(trial)
     if issue := row.alignment_issue():
         trial.skip(issue)
-        if trial.phase == "RETURN_PENDING" and issue == "hoi_before_segment":  # 只等有效的跟踪追上新段，禁用上一段点云。
+        if trial.phase == "HOLD" and issue == "hoi_before_segment":  # 只等有效的跟踪追上新段，禁用上一段点云。
             return False
         raise commands.FeedbackUnavailable(f"model_input_{issue}")
     return True

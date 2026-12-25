@@ -123,10 +123,6 @@ template_sampling:
   candidates_per_point: 8
   hand_min_area_m2: 0.0001
 
-# 仅离线 --repair-gaps 使用，限制两端观测之间的跨度。
-hoi_repair_window_s: 1.0
-# 提供 hoi_tracking 子项时才加载可选的物体跟踪后端。
-
 # 标定结果单独保存在 calibration/ 中。这里的参数决定采样、拟合与验收。
 calibration:
   hand_eye:

@@ -75,7 +75,7 @@ class VRRecovery:
             self.reset()
             return None
         if self.hand is None:
-            return row if self.arm.stable_since(stamp) else None  # 纯臂模式沿用三个新腕包的恢复窗口，实测也要推进且整个窗口内停稳。
+            return row if self.arm.stable_since(stamp) else None
         assert row.hand is not None
         hand_settled = self.hand.observe(row.hand, observed_ns=now)
         return row if settled and hand_settled else None
@@ -126,7 +126,7 @@ class VRTeleoperator:
 
     def follow(self, row, recovery: VRRecovery | None):
         motion, shape = self._update_pair(row, after_ns=recovery.after_ns if recovery else 0)
-        if motion == "tracking_lost" or (recovery is None and motion != "fresh"):
+        if motion in ("wrist_jump", "expired") or (recovery is None and motion != "fresh"):
             return motion
         if recovery and not recovery.ready(row, motion, shape):
             return "wait"
@@ -134,32 +134,36 @@ class VRTeleoperator:
             target = self.get_action(row, shape, reanchor=recovery is not None)
         except (WristTrackingLost, robot_model.HandTargetRejected, IKTargetRejected) as exc:
             logger.warning("%s", exc)
-            return "tracking_lost"
+            if isinstance(exc, WristTrackingLost):
+                return "wrist_jump"
+            return "ik_rejected" if isinstance(exc, IKTargetRejected) else "hand_rejected"
         return target, recovery.recheck() if recovery else None
 
     def _update_pair(self, row, *, after_ns):  # 只有各路序号和来源时间都推进，才能用这组样本生成新目标。
         vr, previous = row.vr, self.last_pair
         if vr["recv_ts_ns"] <= after_ns:
-            return "gap", None
+            return "before_anchor", None
         expired = previous and row.control_timestamp_ns - previous["recv_ts_ns"] >= self.vr_lifetime_ns
-        if expired or not self._track_wrist(row):  # 未配对的腕包也检查速度，不能等手形到达后才发现跳变。
-            return "tracking_lost", None
+        if expired:
+            return "expired", None
+        if not self._track_wrist(row):  # 未配对的腕包也检查速度，不能等手形到达后才发现跳变。
+            return "wrist_jump", None
         age = row.control_timestamp_ns - vr["recv_ts_ns"]
         if age >= self.max_source_age_ns:
-            return "gap", None
+            return "source_too_old", None
         shape = None
         if self.hand_retargeter:
             if abs(vr["wrist_recv_ts_ns"] - vr["landmarks_recv_ts_ns"]) > self.config.vr_max_pair_skew_s * 1e9:
-                return "gap", None
+                return "pair_skew", None
             if previous is None or vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]:
                 try:
                     shape = HandShape(vr["landmarks"], self.hand_retargeter.config.landmarks)
                 except robot_model.HandTargetRejected:
-                    return "invalid", None
+                    return "invalid_landmarks", None
         if previous and any(vr[seq] <= previous[seq] or vr[t] <= previous[t] for seq, t in self._source_fields):
-            return ("pending" if age <= self.max_interval_ns else "gap"), shape
+            return ("pending" if age <= self.max_interval_ns else "pair_stalled"), shape
         self.last_pair = vr
-        return ("fresh", shape) if previous else ("gap", None)
+        return ("fresh", shape) if previous else ("start", None)
 
     def _track_wrist(self, row) -> bool:  # 按独立的腕包序号更新运动参考。重复的腕包不能缩短下一次测速间隔。
         prev, vr, cfg = self._last_wrist_sample, row.vr, self.config

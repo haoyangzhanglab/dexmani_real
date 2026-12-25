@@ -1,6 +1,5 @@
 from collections.abc import Collection, Mapping
 import numpy as np
-from dexmani_real import SCHEMA_VERSION
 from dexmani_real.configs.real import FEEDBACK_HZ, HOI_NUM_POINTS, HOI_POINT_SHAPE, PointCloudConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
 from dexmani_real.geometry.pose import EEF_POSE_DIM, encode_eef_pose
@@ -9,7 +8,7 @@ from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
 from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand_template
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, TACTILE_SCALE_DIVISOR
-from dexmani_real.utils import positive_number, require, require_value
+from dexmani_real.utils import require, require_value
 
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
 HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud")
@@ -76,24 +75,24 @@ class ObservationSpec:
 
 def scene_metadata(scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None) -> dict:
     config = scene.model_dump(mode="json", exclude={"filter"})
+    if not scene.remove_table:
+        config.pop("table_margin_m")
     metadata: dict = {"xyz_unit": "m", "depth_geometry": NATIVE_RGBD, "config": config, **scene.filter.model_dump(mode="json")}
     if scene.remove_table:
         metadata["table_plane_abcd"] = list(require_value(table_plane_abcd, "remove_table requires a table plane"))
     return metadata
 
-def object_layout(template: Mapping[str, np.ndarray]) -> dict:  # 训练与部署共用模板的对象顺序、分段和点序。
+def object_processing(template: Mapping[str, np.ndarray], tracking_config: dict) -> dict:  # 训练与部署共用模板的对象顺序、分段和点序。
     identity = geometry_id(template["offsets"].astype("<i8", copy=False), template["points_local"])
-    return {"object_names": template["object_names"].tolist(), "template_id": identity}
+    return {"object_names": template["object_names"].tolist(), "template_id": identity, "tracking_config": tracking_config}
 
 def parse_object_processing(field):
     names, template = field.get("object_names"), field.get("template_id")
     require(isinstance(names, list) and names and len(set(names)) == len(names), "invalid object names")
     require(all(isinstance(n, str) and n.strip() for n in names + [template]), "invalid object template")
-    config, repair = field.get("tracking_config"), field.get("repair_gaps")
-    require(isinstance(config, dict) and type(repair) is bool, "invalid object tracking config")
-    age = positive_number("object hold_max_age_s", field.get("hold_max_age_s"))
-    settings = {"tracking_config": config, "repair_gaps": repair, "hold_max_age_s": age}
-    return {"object_names": names, "template_id": template}, settings
+    config = field.get("tracking_config")
+    require(isinstance(config, dict), "invalid object tracking config")
+    return {"object_names": names, "template_id": template, "tracking_config": config}
 
 class ObservationFeatures:
     def __init__(self, spec: ObservationSpec, runtime):
@@ -149,7 +148,7 @@ class ObservationFeatures:
                 "depth_geometry": NATIVE_RGBD, "num_points": HOI_NUM_POINTS, "max_age_s": runtime.execution.hoi_max_age_s
             }
         alignment = spec.alignment_metadata(runtime)
-        return {k: dict(metadata.get(k, {}), alignment=alignment, schema_version=SCHEMA_VERSION) for k in spec.fields}
+        return {k: dict(metadata.get(k, {}), alignment=alignment) for k in spec.fields}
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         spec, result = self.spec, {}

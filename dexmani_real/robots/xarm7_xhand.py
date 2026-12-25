@@ -7,14 +7,16 @@ from typing import Literal
 import numpy as np
 from dexmani_real import utils
 from dexmani_real.kinematics import robot_model
+from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.robots import commands
 from dexmani_real.robots.xarm7.process import XArm7Process
 from dexmani_real.robots.xhand.process import XHandProcess
 from dexmani_real.utils import reject_if, require, require_value
 
 class XArm7XHand:
-    def __init__(self, arm_config, hand_config, *, motion, check_services: Callable[[], None]):
+    def __init__(self, arm_config, hand_config, eef_bounds_m, *, motion, check_services: Callable[[], None]):
         self.arm_config, self.hand_config = arm_config, hand_config
+        self.fk, self.eef_bounds_m = XArm7Kinematics(), eef_bounds_m
         self.arm_lower, self.arm_upper = np.array([arm_config.joint_limit_lower, arm_config.joint_limit_upper])
         self.hand_lower, self.hand_upper = np.array([hand_config.qpos_min_rad, hand_config.qpos_max_rad])
         self.motion, self.check_services = motion, check_services
@@ -44,7 +46,7 @@ class XArm7XHand:
     def connect(self, *, tactile_channels: tuple[str, ...] = ()):
         reject_if(self.arm is not None or self.hand is not None, "robot already connected", commands.RobotError)
         cancel_epoch = self.motion.cancel_epoch
-        arm = self.arm = XArm7Process(self.arm_config, motion=self.motion)
+        arm = self.arm = XArm7Process(self.arm_config, self.eef_bounds_m, motion=self.motion)
 
         def check():
             self.check_health()
@@ -54,6 +56,7 @@ class XArm7XHand:
 
         arm.connect(check_abort=check)
         if self.hand_config.enabled:
+            utils.logger.warning("XHand 过流在示教和策略控制期间仅告警，待命、回位、复校和回放时请求停止。请核对设备保护设置。")
             self.hand = XHandProcess(self.hand_config, tactile_channels=tactile_channels, motion=self.motion)
             self.hand.connect(check_abort=check)
         self.connected, deadline = True, time.monotonic() + utils.INITIAL_STATE_TIMEOUT_S
@@ -76,14 +79,7 @@ class XArm7XHand:
         hand.calibrate_tactile(check_abort=check)
 
     def read_hand(self) -> np.void | None:
-        """保留原始告警标志。要求停机的操作仍禁止使用过流反馈运动。"""
-        if self.hand is None:
-            return None
-        frame = self.hand.latest_feedback()
-        if not self.motion.hand_safety.warn_only.value and frame["overcurrent"] and not self.motion.stop_signal.is_set():
-            self.motion.stop_signal.set()
-            raise commands.HandOvercurrent("XHand feedback reported overcurrent")
-        return frame
+        return self.hand.latest_feedback() if self.hand is not None else None
 
     @property
     def arm_hold_pending(self) -> bool:
@@ -188,7 +184,9 @@ class XArm7XHand:
 
     def _check_position(self, attempt: commands.CommandSubmission, state: commands.RobotState | None) -> None:
         command = attempt.command
-        robot_model.validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
+        target = robot_model.validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
+        attempt.stage = "arm_workspace"
+        require(self.fk.in_workspace(target, self.eef_bounds_m), "arm target outside workspace", commands.OperationCancelled)
         if command.hand_qpos is not None:
             attempt.stage = "hand_validation"
             robot_model.validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
@@ -196,6 +194,7 @@ class XArm7XHand:
         attempt.stage, attempt.arm_feedback = "arm_tracking", state.arm
         measured = state.arm["qpos"]
         require(np.isfinite(measured).all(), "nonfinite arm feedback", commands.FeedbackUnavailable)
+        require(self.fk.in_workspace(measured, self.eef_bounds_m), "arm feedback outside workspace", commands.FeedbackUnavailable)
         if (limit := self.arm_config.max_tracking_error_deg) is not None:
             previous = self.targets.last
             targets = (command.arm_qpos, previous.command.arm_qpos if previous else None)

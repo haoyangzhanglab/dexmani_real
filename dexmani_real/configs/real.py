@@ -338,6 +338,11 @@ class EnvironmentConfig(Config):
     hand_template_dir: Name | None
 
     @property
+    def eef_bounds_m(self) -> np.ndarray:
+        """基座系 custom_eef_link 的最终容许范围，形状为 [下界/上界, xyz]。"""
+        return np.reshape(self.workspace, (2, 3)) + np.array([[-1.0], [1.0]]) * self.eef_workspace_tolerance_m
+
+    @property
     def calibration_root(self) -> Path:
         return (PROJECT_DIR / Path(self.calibration_dir).expanduser()).resolve()
 
@@ -354,7 +359,6 @@ class RealConfig(Config):
     hand_retargeting: HandRetargetingConfig
     environment: EnvironmentConfig
     hoi_tracking: Any = None
-    hoi_repair_window_s: Positive
     ik: IKConfig
     run: RunConfig
     replay: ReplayConfig

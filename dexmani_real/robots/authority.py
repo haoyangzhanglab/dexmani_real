@@ -3,12 +3,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partialmethod
 from dexmani_real.robots import commands
-from dexmani_real.utils import reject_if
 from dexmani_real.utils.shared_memory import SPAWN
 
 class HandSafety:
     def __init__(self):
-        # 过流由手部进程锁存，保持失败由父进程确认。
+        # 仅实验控制期间允许过流告警。故障一旦锁存，切换模式或清除普通停止信号均不能恢复运动。
         self.warn_only, self.overcurrent, self.hold_failed = (SPAWN.RawValue("b", False) for _ in range(3))
 
     @property
@@ -18,9 +17,8 @@ class HandSafety:
         return "hand_hold_failed" if self.hold_failed.value else None
 
     def require_ready(self) -> None:
-        reason = self.fault
-        reject_if(reason == "hand_overcurrent", reason, commands.HandOvercurrent)
-        reject_if(reason, "XHand 保持失败，检查设备并重启会话", commands.FeedbackUnavailable)
+        if fault := self.fault:
+            raise commands.FeedbackUnavailable(f"{fault}，检查 XHand 并重启会话")
 
 class MotionAuthority:
     def __init__(self, *, termination_requested: Callable[[], bool] | None = None):

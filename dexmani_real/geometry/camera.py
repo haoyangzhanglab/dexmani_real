@@ -92,12 +92,12 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
 def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
     return rgb if maps is None else cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
 
-def camera_features(fields, intrinsic, base_from_color) -> dict[str, np.ndarray]:
+def camera_features(fields, camera: CameraSnapshot) -> dict[str, np.ndarray]:
     values = {}
     if "camera_intrinsic" in fields:
-        values["camera_intrinsic"] = np.asarray(intrinsic, dtype=np.float32).ravel()
+        values["camera_intrinsic"] = camera.color.matrix().astype(np.float32).ravel()
     if "camera_extrinsic" in fields:
-        require(base_from_color is not None, "missing camera extrinsics")
+        base_from_color = require_value(camera.T_xarm_base_from_color, "missing camera extrinsics")
         rotation = base_from_color[:3, :3].T  # Raw 保存 color → base，策略使用其逆变换 base → color 的 [R | t]。
         values["camera_extrinsic"] = np.column_stack((rotation, -rotation @ base_from_color[:3, 3])).astype(np.float32).ravel()
     for name, vector in values.items():

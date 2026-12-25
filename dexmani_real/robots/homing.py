@@ -14,7 +14,7 @@ def _hand_sample(robot):
     robot.motion.hand_safety.require_ready()
     frame = require_value(robot.read_hand(), "HOME hand feedback unavailable", commands.FeedbackUnavailable)
     robot.hand_feedback_deadline_ns(int(frame["timestamp_ns"]))
-    reject_if(frame["overcurrent"], "hand_home_overcurrent", commands.HandOvercurrent)
+    reject_if(frame["overcurrent"], "hand_home_overcurrent", commands.FeedbackUnavailable)
     return frame
 
 def _stopped_arm(robot):
@@ -46,7 +46,7 @@ def home_hand(robot, check) -> np.ndarray:
             if tracker is None or tracker.samples < HAND_STABLE_SAMPLES:
                 _stopped_arm(robot)
                 code = robot.hand.send_home(stamp, deadline, check)
-                reject_if(code == OVERCURRENT_WARNING_CODE, "hand_home_overcurrent", commands.HandOvercurrent)
+                reject_if(code == OVERCURRENT_WARNING_CODE, "hand_home_overcurrent", commands.FeedbackUnavailable)
                 if tracker is None:
                     tracker = HandStandstillTracker(cfg, time.monotonic_ns())
             last = stamp
@@ -72,6 +72,11 @@ def _home_arm(robot, hand_anchor, cancel_epoch, check):
     if np.max(np.abs(q - home)) > HOME_POSITION_TOLERANCE_RAD:
         from dexmani_real.robots.xarm7.trajectory import plan_home
         samples = plan_home(cfg, q, v, check_motion)
+        for i, point in enumerate(samples):
+            if i % 64 == 0:
+                check_motion()
+            require(robot.fk.in_workspace(point, robot.eef_bounds_m), f"HOME sample {i} outside workspace",
+                    commands.HomePathRejected)
 
         def execution_service():
             return robot.service_feedback() if robot.motion.stop_signal.is_set() else check_motion()
@@ -97,6 +102,8 @@ def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | 
     stop("home")
     try:
         check()
+        start, _ = _stopped_arm(robot)
+        require(robot.fk.in_workspace(start, robot.eef_bounds_m), "HOME start outside workspace", commands.HomePathRejected)
         anchor = home_hand(robot, check) if robot.hand_config.enabled else None
         _home_arm(robot, anchor, cancel_epoch, check)
     except KeyboardInterrupt:

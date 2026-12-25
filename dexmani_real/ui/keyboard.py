@@ -123,7 +123,8 @@ class KeyboardSession:
         if bindings is None:
             bindings = {"q": motion.request_quit, "s": motion.request_stop} if self.stop_key else {"q": motion.request_quit}
         self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
-        self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, motion=motion, check_services=self.check_services)
+        self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, self.runtime.environment.eef_bounds_m, motion=motion,
+                                check_services=self.check_services)
         return motion
 
     def close_devices(self, sensors=None) -> list[tuple[str, BaseException]]:
@@ -161,7 +162,7 @@ class KeyboardSession:
         raise NotImplementedError
 
 def standby_operation(robot, epoch, poll_operator=None, audio=None, *, tactile=False) -> None:
-    """待命时的回位与校准。过流故障交给会话退出处理。"""
+    """待命时的回位与触觉校准。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
             return

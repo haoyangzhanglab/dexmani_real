@@ -30,6 +30,10 @@ class XArm7Kinematics:
         self.pin.forwardKinematics(self.model, self.data, np.asarray(qpos, dtype=np.float64))
         return self.pin.updateFramePlacement(self.model, self.data, self.eef_frame_id).homogeneous
 
+    def in_workspace(self, qpos: np.ndarray, bounds_m: np.ndarray) -> bool:
+        xyz = self.forward(qpos)[:3, 3]
+        return bool(((bounds_m[0] <= xyz) & (xyz <= bounds_m[1])).all())
+
     def forward_batch(self, qpos: np.ndarray) -> np.ndarray:
         return np.array([self.forward(q) for q in qpos]).reshape(-1, 4, 4)
 

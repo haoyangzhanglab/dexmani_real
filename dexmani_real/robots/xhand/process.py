@@ -2,7 +2,7 @@ import time
 from collections.abc import Callable
 import numpy as np
 from dexmani_real.robots import commands
-from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE, TACTILE_CHANNELS
+from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS, HandChannels
 from dexmani_real.robots.xhand.tactile_calibration import unconfirmed_calibration
 from dexmani_real.robots.xhand.xhand import CONNECT_TIMEOUT_S, run_hand
@@ -131,6 +131,7 @@ class XHandProcess(DeviceProcess):
         result = self._receive(self._request_id)
         if op not in POSITION_COMMANDS:
             reject_if(time.monotonic_ns() >= deadline, f"late XHand {op} reply", TimeoutError)
+            self.io.safety.require_ready()
             check_abort()
             return result
 
@@ -139,11 +140,9 @@ class XHandProcess(DeviceProcess):
         require(matched, "missing matching XHand write", commands.HandCommandUnconfirmed)
         if op == "stream":
             attempt.hand_confirmed_ns = confirmed  # 迟到的真实回执也要写进部分提交报告。
-            if result == OVERCURRENT_WARNING_CODE and not self.io.safety.warn_only.value:
-                raise commands.HandOvercurrent("XHand overcurrent")
         reject_if(confirmed >= deadline, "late XHand confirmation", commands.CommandExpired)
+        self.io.safety.require_ready()
         if op in HOLD_COMMANDS:
-            self.io.safety.require_ready()
             attempt.stage, attempt.hand_confirmed_ns = "complete", confirmed
         return result
 

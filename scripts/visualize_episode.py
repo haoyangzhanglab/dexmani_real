@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
-from dexmani_real.datasets.raw.schema import JOINT_NAMES, TACTILE_FINGER_ORDER, RawDataError, interruption_reason
+from dexmani_real.datasets.raw.schema import JOINT_NAMES, TACTILE_FINGER_ORDER, RawDataError
 from dexmani_real.object_tracking.task import transform_task_points
 from dexmani_real.observations.features import ObservationFeatures, ObservationSpec
 from dexmani_real.ui.cli import ConfigParser
@@ -15,24 +15,26 @@ from dexmani_real.utils import logger, require
 FINGERTIP_COLORS = ((255, 60, 60), (60, 255, 60), (60, 120, 255), (255, 200, 40), (220, 60, 255))
 
 def print_episode_info(reader, annotations):
-    source = reader.source_metadata()
+    source = reader.source_metadata
     print(reader.path, reader.task_label, reader.num_ticks, "ticks @", reader.control_hz, "Hz")
-    print(source["collection_source"], interruption_reason(source) or source["final_termination_reason"])
-    if failures := Counter(filter(None, reader.rejection)):
-        print("未通过回放检查", dict(failures))
+    print(source["collection_source"], source["termination_reason"])
+    if reader.replay_issue:
+        print("本轮不可回放", reader.replay_issue)
+    elif failures := Counter(filter(None, reader.replay_rejection)):
+        print("不参与回放的控制拍", dict(failures))
     for index, (start, stop) in enumerate(reader.replay_ranges):
         owner = reader.actions["source"][start].decode()
         print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
     if annotations is not None:
         names = ", ".join(annotations.template["object_names"])
-        print(f"HOI  {names}，完整场景 {annotations.complete.sum()}/{len(annotations.complete)}")
+        print(f"HOI  {names}，直接跟踪到的完整场景 {annotations.complete.sum()}/{len(annotations.complete)}")
 
 def show_episode(reader, runtime, annotations, max_frames):
     require("camera" in reader.datasets and reader.hand_enabled, "viewer needs RGB-D and XHand. Try --info")
     require(max_frames is None or max_frames > 0, "max_frames must be positive")
     ticks = reader.ticks[:max_frames]
     states = {name: reader.latest(name, slice(len(ticks))) for name in JOINT_NAMES}
-    camera = reader.calibrated_camera if annotations is not None else reader.read_camera()
+    camera = reader.camera
     fields = ["fingertip_xyz", "hand_pointcloud", "rgb", "depth"]
     plane = None
     if camera.T_xarm_base_from_color is None:
@@ -126,7 +128,7 @@ def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
         names = [name.removeprefix("right_hand_") for name in joint_names]
         chart(f"state/{device}_qpos", states[device]["qpos"], names, states[device]["timestamp_ns"])
         if submitted.size:
-            clock = actions["arm_published_ns"] if device == "arm" else actions["sdk_reply_ns"][:, 0]
+            clock = actions["arm_published_ns"] if device == "arm" else actions["sdk_reply_ns"]
             targets = actions[f"{device}_target"][submitted]
             chart(f"action/action_{device}_joint_target", targets, names, clock[submitted], submitted)
     hand = states["hand"]

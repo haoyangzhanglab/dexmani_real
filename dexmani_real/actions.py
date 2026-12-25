@@ -5,7 +5,6 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 import numpy as np
-from dexmani_real import SCHEMA_VERSION
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, encode_eef_pose, rot6d_to_quat_wxyz
 from dexmani_real.kinematics import IKTargetRejected
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
@@ -26,7 +25,7 @@ MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 @dataclass(frozen=True, slots=True)
 class ActionRequest:
-    """控制器提出的原始动作。限速和 IK都可能使实际目标与请求不同。"""
+    """控制器提出的原始动作。限速和 IK 都可能使实际目标与请求不同。"""
     source: ActionSource
     values: np.ndarray
     mapping: str | None = None
@@ -39,8 +38,7 @@ class ActionRequest:
         object.__setattr__(self, "values", values)
 
 def action_metadata(name: str) -> dict:
-    base = dict(ACTION_SEMANTICS, schema_version=SCHEMA_VERSION, observation_timing=OBSERVATION_TIMING)
-    return dict(base, geometry=_ACTION_GEOMETRY[name])
+    return dict(ACTION_SEMANTICS, observation_timing=OBSERVATION_TIMING, geometry=_ACTION_GEOMETRY[name])
 
 def encode_actions(targets, fields: Collection[str], *, arm_fk):
     labels = {}
@@ -52,7 +50,7 @@ def encode_actions(targets, fields: Collection[str], *, arm_fk):
     return labels
 
 def _correct_roundoff(values, lower, upper, tolerance):
-    return np.where(((values >= lower - tolerance) & (values <= upper + tolerance)), np.clip(values, lower, upper), values)
+    return np.where((values >= lower - tolerance) & (values <= upper + tolerance), np.clip(values, lower, upper), values)
 
 def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
     limits = robot.target_speeds * (robot.targets.period_ns * 1e-9)

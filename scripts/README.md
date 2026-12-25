@@ -1,59 +1,57 @@
 # 实验脚本速查
 
-按需安装[项目依赖](../pyproject.toml)，在**仓库根目录**运行命令。示例任务名为 `lift_cube`。`workcell.yaml` 是本机配置文件，只需填写与[配置预设](../dexmani_real/configs/presets/)不同的参数。
+在**仓库根目录**运行命令。示例任务为 `lift_cube`。用 `--help` 查看脚本选项。
 
-所有脚本都支持 `--help`。除 [prepare_task.py](hoi/prepare_task.py) 外，均支持 `--config` 和 `--print-config`。预览配置时仍需提供必填参数，不连接设备。
+先离线预览[默认配置](../dexmani_real/configs/presets/)，核对设备和工作区。后续示例中的 `workcell.yaml` 是本机配置文件，只需填写有变化的参数。沿用默认配置时可省略 `--config workcell.yaml`。
 
 ```bash
-python scripts/collect_teleop.py lift_cube --config workcell.yaml --print-config
+python scripts/collect_teleop.py lift_cube --print-config
 ```
 
-## 设备检查与标定
+## 设备与标定
 
-**点动和相机外参标定会控制机械臂。** 操作前核对工位配置、负载和硬件急停。运行格式为 `python scripts/<脚本路径> --config workcell.yaml`。标定结果保存在 `environment.calibration_dir`。
+**键盘点动和相机外参标定会驱动机械臂。** 操作前核对负载、活动空间和硬件急停。末端工作区限制无法覆盖所有连杆和手指的碰撞风险。
 
-| 脚本 | 用途与操作 |
+按需运行下表脚本，例如 `python scripts/tools/check_xhand.py --config workcell.yaml`。标定结果保存在 `environment.calibration_dir`。
+
+| 脚本 | 操作 |
 | --- | --- |
-| [tools/check_xhand.py](tools/check_xhand.py) | 读取关节角和各触觉通道的有效指尖数，随后断开，不下发动作。 |
+| [tools/check_xhand.py](tools/check_xhand.py) | 只读取关节角和指尖触觉，不发送动作。 |
 | [tools/view_realsense.py](tools/view_realsense.py) | 预览 RGB-D。`P` 开关点云，`S` 切换原始与处理后的点云。 |
-| [keyboard_jog.py](keyboard_jog.py) | 用 `WASD`、方向键和 `IJKL` 点动，`R` 回位。启用 XHand 时，手先于臂回位。 |
-| [calibrate_camera.py](calibrate_camera.py) | 将标记固定在末端，点动到不同姿态。空格采样，`Enter` 求解，合格后更新 `cameras.json`。 |
-| [calibrate_table_plane.py](calibrate_table_plane.py) | 先标定相机外参，再清空桌面。`Enter` 采集深度，确认后写入 `table_plane.json`。 |
-| [calibrate_vr_heading.py](calibrate_vr_heading.py) | 面朝机器人 +X 方向，用头显标定。加 `--ref wrist` 时伸直右臂指向 +X。结果写入 `vr_transform.json`。 |
+| [keyboard_jog.py](keyboard_jog.py) | 用 `WASD`、方向键和 `IJKL` 点动，`R` 回位。 |
+| [calibrate_vr_heading.py](calibrate_vr_heading.py) | 启动手部追踪（HTS），面朝机器人 +X 方向。使用 `--ref wrist` 时伸直右臂指向 +X。 |
+| [calibrate_camera.py](calibrate_camera.py) | 将标记固定在末端，变换姿态后按空格采样，按 `Enter` 求解并保存合格的外参。 |
+| [calibrate_table_plane.py](calibrate_table_plane.py) | 完成相机外参标定后清空桌面，按 `Enter` 采集深度，确认后保存。 |
 
-## 采集示教与部署策略
+## 采集示教
 
-**VR 示教会连接真机。** 先完成 VR 朝向标定并启动手部追踪（HTS）。录制示教时，`run.max_duration_s` 需设为有限时长。
+**以下命令连接真机。** 先完成 VR 朝向标定并启动 HTS。每轮录制需设定时长上限，`run.max_duration_s` 默认为 60 秒。
 
 ```bash
 python scripts/collect_teleop.py lift_cube --config workcell.yaml
 ```
 
-**策略预检**只加载模型并检查配置，不连接设备或执行推理。将 `POLICY` 指向可信的检查点或训练目录。使用物体点云时加 `--task-dir tasks/lift_cube`。
+默认将状态和 RGB-D 保存到 `episodes/lift_cube/episode_<时间戳>/`。只录状态用 `--record state`。**`--record none` 只关闭录制，仍会控制真机。**
 
-```bash
-POLICY=../dexmani_policy/experiments/lift_cube/checkpoints/latest.pt
-python scripts/run_policy.py "$POLICY" --config workcell.yaml --check
-python scripts/run_policy_with_dagger.py "$POLICY" --config workcell.yaml --check
-```
+### 示教与策略运行按键
 
-预检通过后，选择一个入口，**去掉 `--check` 即连接真机**。DAgger 接管也需要 VR 标定和 HTS。
+| 按键 | 操作 |
+| --- | --- |
+| `B` | 开始一轮 |
+| `S` 或 `C` | 结束本轮并保存录制 |
+| `D` | 丢弃本轮 |
+| `H` | 待命时回位 |
+| `T` | 待命时校准触觉，保持五指无接触 |
+| 空格 | 暂停人工跟随。普通 VR 示教中途暂停会导致整轮无法导出 |
+| `V` | 暂停后恢复跟随。在 DAgger 中按一次接管，再按一次交还策略 |
+| `Q` | 退出会话 |
+| `Esc` | 请求软件急停 |
 
-| 入口 | `--record` 可选值（粗体为默认值） | 默认输出目录 |
-| --- | --- | --- |
-| [VR 示教](collect_teleop.py) | **`rgbd`**、`state`、`none` | `episodes/<任务名>/episode_<时间戳>/` |
-| [策略执行](run_policy.py) | **`none`**、`state`、`rgbd` | `rollouts/session_<时间戳>/` |
-| [DAgger 接管](run_policy_with_dagger.py) | **`rgbd`**、`state` | `rollouts/session_<时间戳>/` |
-
-- `--output` 指定输出根目录。`rgbd` 录制状态和图像，`state` 不保存图像。**`none` 仅关闭 Raw 录制，仍会控制真机。**
-- `B` 开始，`S` 或 `C` 结束并请求保存，`D` 丢弃本轮，`Q` 退出。`Esc` 请求软件急停。
-- 人工控制时按空格暂停，停稳后按 `V` 恢复。DAgger 中，策略运行时按 `V` 接管，人工控制时按 `V` 交还。
-
-策略会话的 `run_config.yaml` 记录实际配置，`session_result.json` 汇总各轮结果。录制保存在 `episode_001/` 等子目录。排查提交失败时查看 `submission_failures`，若有文件引用，按 `command_id` 在对应的 `episode.json` 中查找详情。
+**XHand 过流时**，示教、策略执行和 DAgger 单轮运行期间只告警并记录。待命、回位、触觉校准和真机回放时会请求停止并锁存故障，需检查设备并重启会话。
 
 ## 查看与回放
 
-将 `EP` 换成含 `data.h5` 和 `episode.json` 的单轮 Raw 目录。以下两条命令均为离线操作。
+将 `EP` 换成实际的单轮 Raw 目录。先查看摘要，再从列出的候选段中选择一段。以下两条命令均为离线操作。
 
 ```bash
 EP=episodes/lift_cube/episode_20260115_103000_000001
@@ -61,36 +59,57 @@ python scripts/visualize_episode.py "$EP" --info
 python scripts/replay_episode.py "$EP" --config workcell.yaml --segment 0
 ```
 
-- [录制摘要](visualize_episode.py)列出结束原因、回放检查失败原因和候选段。含 RGB-D 和 XHand 数据时，去掉 `--info` 可用 Rerun 预览。
-- [回放预检](replay_episode.py)的段号和行号均从 0 开始。可将 `--segment 0` 换成 `--rows 12 28`，选取同一候选段内的行区间 `[12, 28)`。
-
-**加 `--execute` 会直接启动真机回放。** 请先核对轨迹和起始姿态。
+- 录制包含 RGB-D 和 XHand 数据时，去掉 `--info` 可用 Rerun 预览。
+- 段号和行号从 0 开始。用 `--rows 12 28` 替换 `--segment 0`，可选取同一候选段内的第 12 至 27 行。
+- **加 `--execute` 会直接启动真机回放。** 请先核对轨迹和起始姿态。回放会排除受过流影响的动作。
 
 ## 导出训练集
 
-[export_zarr.py](export_zarr.py) 接受单轮 Raw 目录或含多轮录制的目录。`--output` 必须指向尚不存在的目录。以下示例只导出关节状态和动作。
+输入可以是一轮 Raw 或包含多轮录制的目录。`--output` 必须指向新目录。下面的示例导出动作前的实测关节角 `joint_state` 和已确认的关节目标 `action`。
 
 ```bash
 python scripts/export_zarr.py episodes/lift_cube --config workcell.yaml \
   --fields joint_state action --output datasets/lift_cube_joints.zarr
 ```
 
-`joint_state` 是动作前的实测关节角，`action` 是通过设备回执检查的关节目标。默认使用人工示教，DAgger 录制只取专家接管片段。导出纯策略录制的动作时加 `--supervision policy`。
-
-也可用 `--preset <名称>` 代替 `--fields`。预设默认选用 `dp3`，均包含 `joint_state` 和 `action`。
+需要视觉观测时，用 `--preset <名称>` 替换 `--fields joint_state action`。所有预设都包含上述两个字段。
 
 | 预设 | 额外观测 |
 | --- | --- |
 | `dp` | RGB 图像 |
-| `dp3` | 场景点云 |
+| `dp3`（默认） | 场景点云 |
 | `flowmatch` | 场景点云、RGB 图像、相机内外参 |
-| `cordvip` | 手部点云和物体点云 |
+| `cordvip` | 手部点云和[物体点云](#物体点云标注) |
 
-导出场景点云需要录制时的 RGB-D 和相机外参。启用去桌面时，还需要该轮录制保存的桌面标定。
+导出场景点云需要录制时的 RGB-D 和相机外参。启用去桌面时，该轮还需保存桌面标定。
 
-## 离线标注物体点云
+### 选择训练数据
 
-为 `cordvip` 补充物体轨迹时，录制需包含 RGB-D 和相机外参。安装物体跟踪依赖，在任务目录准备 `task.json`。每个物体可提供米制网格，也可提供参考图和尺度信息。
+- 导出动作时默认选取人工示教和 DAgger 接管片段。没有人工接管的 DAgger 轮次会跳过。
+- 导出纯策略录制的动作时加 `--supervision policy`。只导出观测时，默认保留所有通过验收的动作拍。
+- 用 `--include` 指定必须导出的录制，用 `--holdout` 排除已有 Zarr 中的录制，避免训练集与留出集重叠。
+
+### 查看验收结果
+
+示例报告为 `datasets/lift_cube_joints.export_report.json`。即使只导出关节，也会检查该轮录制的全部数据流。异常结束、丢拍、回执缺失或对齐失败会拒绝整轮，报告中列出原因。**单独出现 XHand 过流告警不影响导出。**
+
+## 策略部署与接管
+
+将 `POLICY` 指向可信的检查点或训练目录。使用物体点云时加 `--task-dir tasks/lift_cube`。以下命令分别预检普通策略和 DAgger，均不连接设备或执行推理。
+
+```bash
+POLICY=../dexmani_policy/experiments/lift_cube/checkpoints/latest.pt
+python scripts/run_policy.py "$POLICY" --config workcell.yaml --check
+python scripts/run_policy_with_dagger.py "$POLICY" --config workcell.yaml --check
+```
+
+选择一个入口，**去掉 `--check` 即连接真机**。DAgger 需要 VR 朝向标定和 HTS。
+
+普通策略默认不录制 Raw，DAgger 默认录制 RGB-D。两者均可指定 `--record state` 或 `--record rgbd`。录制保存在 `rollouts/session_<时间戳>/episode_001/` 等子目录。操作见[运行按键](#示教与策略运行按键)。
+
+## 物体点云标注
+
+为 `cordvip` 离线补充物体轨迹时，录制需包含 RGB-D 和相机外参。安装物体跟踪依赖，在任务目录准备 `task.json`，为每个物体提供米制网格，或参考图和尺度信息。
 
 ```bash
 TASK=tasks/lift_cube
@@ -99,4 +118,4 @@ python scripts/hoi/sample_template.py "$TASK" --config workcell.yaml
 python scripts/hoi/annotate_episodes.py episodes/lift_cube "$TASK" --config workcell.yaml
 ```
 
-[物体模板](hoi/sample_template.py)保存在任务目录的 `hoi/template.npz`，[轨迹标注](hoi/annotate_episodes.py)写入每轮录制的 `hoi.h5`。手部默认使用随包模板。需要[重新采样](hoi/generate_hand_template.py)时，先设置 `environment.hand_template_dir`。导出与部署应使用同一份模板。
+物体模板保存到任务目录的 `hoi/template.npz`，轨迹写入每轮录制的 `hoi.h5`。导出和部署应使用同一份模板。手部默认使用随包模板，如需[重新采样](hoi/generate_hand_template.py)，先设置 `environment.hand_template_dir`。

@@ -26,7 +26,6 @@ HAND_STATE_DTYPE = np.dtype([
     ("tactile_aggregate", "f4", (FINGER_COUNT, 3)),
     ("tactile_dense", "f4", (FINGER_COUNT, 120, 3)),
     *((f"tactile_{name}_timestamp_ns", "u8", FINGER_COUNT) for name in TACTILE_CHANNELS),
-    *((f"tactile_{name}_overcurrent", "?", FINGER_COUNT) for name in TACTILE_CHANNELS),
     # 过流状态与关节共用来源时间。
     ("overcurrent", "?"),
     ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
@@ -38,7 +37,7 @@ def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
     return {key: parameters["tactile_calibration"][key] for key in ("calibrated", "bias_applied")}
 
 def tactile_columns(channels) -> list[str]:
-    return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns", "_overcurrent")]
+    return [f"tactile_{channel}{suffix}" for channel in channels for suffix in ("", "_timestamp_ns")]
 
 class TactileSample(NamedTuple):
     values: np.ndarray
@@ -60,11 +59,11 @@ class XHandState(NamedTuple):
             # 将手指轴移到末尾，两种触觉都能直接广播同一维度的有效掩码。
             np.divide(values.T, TACTILE_SCALE_DIVISOR, out=frame[key].T, where=valid)
             frame[f"{key}_timestamp_ns"][valid] = self.timestamp_ns
-            frame[f"{key}_overcurrent"][valid] = self.overcurrent
 
 def clear_tactile(frame: np.void) -> None:
-    for key in tactile_columns(TACTILE_CHANNELS):
-        frame[key] = np.nan if frame[key].dtype.kind == "f" else 0
+    for channel in TACTILE_CHANNELS:
+        frame[f"tactile_{channel}"] = np.nan
+        frame[f"tactile_{channel}_timestamp_ns"] = 0
 
 def parse_joints(state, *, timed_out: bool):
     raw = state.finger_state  # 超时的零填充帧没有有效关节 ID。独立的板卡故障仍须上报。

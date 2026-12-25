@@ -28,7 +28,6 @@ class PolicyInference:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._task: Future | None = None
         self.close_future: Future | None = None
-        self.discarded = False  # 设备交接只能废弃在途结果，不能取消 SDK / GPU 任务。
         self.request = self.prediction_started_ns = self.prediction_finished_ns = None
 
     def _submit(self, work, *, request=None, service=None, stage="prediction"):
@@ -47,7 +46,7 @@ class PolicyInference:
         if request is not None:
             self.prediction_started_ns = time.monotonic_ns()
         self._task, self.request = self.executor.submit(run), request
-        self.discarded, self._stage = False, stage
+        self._stage = stage
         if service:
             result = self.collect(service, timeout_s=POLICY_STARTUP_TIMEOUT_S)
             require(self._task is None, f"{stage} cancelled", OperationCancelled)

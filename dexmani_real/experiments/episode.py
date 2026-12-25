@@ -3,6 +3,7 @@ from functools import partial
 from typing import Literal
 import numpy as np
 from dexmani_real.datasets.raw.recorder import EpisodeRecorder
+from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS
 from dexmani_real.experiments.rollout import dagger, policy
 from dexmani_real.kinematics import IKReferenceError
 from dexmani_real.kinematics.robot_model import HandTargetRejected, arm_reference_from_feedback
@@ -32,24 +33,25 @@ class Trial:
         self.deadline_ns: int | None = None
         self.started_utc, self.duration_s = None, 0.0
         self.policy_submissions = self.expert_submissions = self.overcurrent_count = 0
+        self.expert_requested = False
         self.tactile_calibration: dict | None = None
 
         channels = session.sensors.channels if session.sensors else None
         self.streams = obs.sample_streams(self.robot, channels)
         self.hoi = channels if "cloud" in self.streams else None
         self.tick: np.ndarray | None = None
-        self.gap_pending = False
+        self.generation = 0
+        self.new_segment = False
         if self.teleoperator:
             self.teleoperator.clear()
         self.hand_hold, self.ik_reference = None, None
         self.waiting_since_ns: int | None = None
         self._warning_start = self.robot.hand.io.warnings.latest_sequence if self.robot.hand else 0
-        if self.demo:
-            self.clock = ControlClock(self.teleoperator.period_ns)
-            self.phase: dagger.ControlPhase = "EXPERT"
-        else:
-            self.clock = ActionChunkScheduler(self.runtime, self.inputs.info, self.targets)
-            self.phase = "RUNNING"
+        self.clock = (ControlClock(self.teleoperator.period_ns) if self.demo else ActionChunkScheduler(
+            self.runtime, self.inputs.info, self.targets))
+        owner: dagger.Owner = "EXPERT" if self.demo else "POLICY"
+        self.phase: dagger.ControlPhase = owner
+        self.desired: dagger.Owner | None = owner
         self.next_arm_hold_ns = 0  # 准备时已离合，首拍即发布保持。
         self.recovery: VRRecovery | None = None
 
@@ -120,9 +122,10 @@ class Trial:
                 row = self.inputs.get_observation(self.hoi, self.robot, self.streams, tick=tick, payload=not self.model.warmed_up,
                                                   service=self._poll_preparation)
             self.robot.service_feedback(row)
-            issue = self.robot.feedback_issue(row) or self.recording_camera_issue()
+            issue = self.robot.feedback_issue(row) or self.recording_issue(tick)
             issue = issue or (self.teleoperator.packet_issue(row) if self.demo else row.alignment_issue())
-            issue = issue or (None if row.sampled_since(after_ns) else "initial_joint_feedback_unavailable")
+            if not issue and not row.sampled_since(after_ns):
+                issue = "initial_joint_feedback_unavailable"
             reject_if(time.monotonic_ns() >= deadline, issue or "initial_observation_timeout", commands.FeedbackUnavailable)
             if not issue:
                 if not self.demo:
@@ -130,7 +133,7 @@ class Trial:
                 return row
             time.sleep(SERVICE_POLL_S)
 
-    def service_control(self, timeout=0, *, phase=None):
+    def service_control(self, timeout=0, *, generation=None):
         self.session.poll_operator(timeout=timeout)
         self.robot.service_feedback()
         if self.should_end():
@@ -138,65 +141,79 @@ class Trial:
         self.check_motion()
         if not self.demo:
             policy.check_stall(self)
-        if phase is not None and phase == self.phase:
+        if generation is not None:
+            if generation != self.generation:
+                return False
             policy.check_tracking(self)
-        return phase is None or phase == self.phase
+        return True
 
     def run_control_tick(self):
         if not self.demo:
             policy.collect_prediction(self)
         if self.should_end():
             return
-        holding = self.phase not in ("RUNNING", "EXPERT")
+        holding = self.phase == "HOLD"
         if holding:
             self.refresh_hold()
         clock = self.clock
         skipped = clock.advance(time.monotonic_ns())
-        if skipped is not None:
-            demo_phase = "PAUSED" if holding else "TELEOP"
-            self.open_tick(demo_phase if self.demo else self.phase)
         try:
             if skipped is None:
                 return self.observe_transition()
-            if self.phase in dagger.HUMAN_PHASES:
-                return dagger.run_expert_tick(self)
+            self.open_tick(skipped)
             if holding and self.robot.arm_hold_pending:
                 return self.skip("arm_hold_pending")
+            if self.desired is None:
+                return self.skip("expert_paused")
+            if self.desired == "EXPERT":
+                return dagger.run_expert_tick(self)
             previous = self.targets.last
             policy.run_policy_tick(self, skipped)
         except (StartPoseRejected, IKReferenceError, HandTargetRejected, WindowEnded) as exc:
             return self.stop(str(exc))
-        unchanged = self.phase == "RUNNING" and self.targets.last is previous and not self.motion.stop_signal.is_set()
+        # 策略本拍没有提交新目标时，旧目标必须能覆盖下拍的联合提交。
+        unchanged = self.phase == "POLICY" and self.targets.last is previous and not self.motion.stop_signal.is_set()
         renewal_ns = clock.next_step_ns + self.runtime.hand.submission_budget_ns
         if unchanged and not self.should_end() and self.targets.expired(renewal_ns):
             self.stop("handoff_missed")
 
-    def observe_transition(self):  # 未到下一控制拍时只推进停稳判定和健康检查。
-        if self.phase not in dagger.HUMAN_PHASES:
+    def observe_transition(self):
+        if self.desired == "POLICY":
             policy.check_tracking(self)
-        if self.phase in dagger.RETURN_PHASES:
+        if self.phase != "HOLD" or self.desired is None or self.robot.arm_hold_pending:
+            return
+        if self.desired == "POLICY":
             dagger.observe_return(self)
-        elif self.phase == "TAKEOVER_PENDING" and not self.robot.arm_hold_pending:
-            assert self.recovery
+        else:
+            assert self.recovery is not None
             self.recovery.observe()
 
-    def open_tick(self, phase):
+    def open_tick(self, skipped):
         planned_ns, previous = self.clock.slot_time(self.clock.last_slot), self.tick
-        tick = obs.capture_tick(self.streams, planned_ns, phase)
-        if previous is not None:
-            tick["camera_floor"], tick["generation"] = previous["camera_floor"], previous["generation"]
-            elapsed = planned_ns - int(previous["planned_ns"])
-            if tick_gap(elapsed, int(tick["control_ns"] - previous["control_ns"]), self.clock.dt_ns):
-                self.mark_gap()
-        if self.gap_pending:
+        tick = obs.capture_tick(self.streams, planned_ns, self.phase)
+        tick["slot"], tick["generation"] = self.clock.last_slot, self.generation
+        if self.new_segment:
             floor = int(previous["camera_sequence"]) + 1 if previous is not None else 0
             tick["camera_floor"] = max(int(tick["camera_sequence"]), floor)
-            tick["generation"], self.gap_pending = int(tick["generation"]) + 1, False
-            if self.recovery:
-                self.recovery.reset()
-        tick["slot"], self.tick = self.clock.last_slot, tick
-        if self.recorder:
-            self.recorder.ticks.append(tick)  # 保留本拍引用，求解或下发期间仍可能补记跳过原因。
+            self.new_segment = False
+        elif previous is not None:
+            tick["camera_floor"] = previous["camera_floor"]
+        self.tick = tick
+        if skipped and isinstance(self.clock, ActionChunkScheduler):
+            self.clock.invalidate()
+        if not self.recorder:
+            return
+        self.recorder.ticks.append(tick)
+        if self.recorder.first_issue is not None:
+            return
+        issue = self.recording_issue(tick)
+        if previous is not None and tick_gap(planned_ns - int(previous["planned_ns"]),
+                                             int(tick["control_ns"] - previous["control_ns"]), self.clock.dt_ns):
+            issue = "control_gap"
+        if issue:
+            self.recorder.first_issue = issue
+            self.event(issue)
+            logger.warning("录制异常 %s，若保存 Raw，导出时将拒绝本轮", issue)
 
     def tick_deadline(self, extra_ns=None):
         return self.targets.limit(min(x for x in (self.clock.next_step_ns, self.deadline_ns, extra_ns) if x is not None))
@@ -218,33 +235,34 @@ class Trial:
             self.robot.check_motion_allowed()
             raise commands.OperationCancelled("operation cancelled")
 
-    def recording_camera_issue(self):
-        if not self.session.record_rgbd:
-            return None
-        camera = self.streams["camera"]
-        seq = camera.latest_sequence if self.tick is None else int(self.tick["camera_sequence"])
-        packet = camera.read_sequence(seq, fields=("timestamp_ns", )) if seq else None
-        issue = obs.source_issue("camera_source", packet, self.runtime.camera.max_frame_age_s)
-        if issue and self.tick is not None:  # 准备阶段可等待新帧，正式录制时缺帧需要标记截断。
-            assert self.recorder
-            self.recorder.truncated = issue
-            self.stop(issue)
-        return issue
+    def recording_issue(self, tick):
+        if self.session.record_rgbd:
+            camera = self.streams["camera"]
+            seq = int(tick["camera_sequence"])
+            packet = camera.read_sequence(seq, fields=("timestamp_ns", )) if seq else None
+            if issue := obs.source_issue("camera_source", packet, self.runtime.camera.max_frame_age_s):
+                return issue
+        if self.tick is not None and self.robot.hand and self.session.tactile_channels:
+            if not tick["hand_sequence"]:
+                return "tactile_unavailable"
+            fields = [f"tactile_{k}_timestamp_ns" for k in self.session.tactile_channels]
+            packet = self.streams["hand"].read_sequence(int(tick["hand_sequence"]), fields=fields)
+            for key in fields:
+                if time.monotonic_ns() - int(packet[key].min()) >= round(self.runtime.hand.tactile_max_age_s * 1e9):
+                    return key.removesuffix("_timestamp_ns") + "_stale"
+        return None
 
     def event(self, name, stamp_ns=None):
         if name and self.recorder:
             self.recorder.events.append((stamp_ns if stamp_ns is not None else time.monotonic_ns(), self.recorder.tick_index, name))
 
-    def mark_gap(self):
-        if not self.gap_pending:
-            self.event("gap")
-            self.gap_pending = True
-            if isinstance(self.clock, ActionChunkScheduler):
-                self.clock.invalidate()
-
     def skip(self, reason):
+        if self.reason is not None:
+            return
         assert self.tick is not None
         self.tick["skip_reason"] = reason
+        if self.phase == "HOLD":
+            self.tick["phase"], self.tick["generation"] = self.phase, self.generation
 
     def submit_target(self, command, arm_expires_ns, request=None, *, submit_by_ns=None, origin=None, state=None):
         recorder = self.recorder
@@ -264,35 +282,38 @@ class Trial:
                                             state=state)
         return submission if submission is not None else self.skip("insufficient_budget")
 
-    def set_phase(self, phase: dagger.ControlPhase) -> None:
-        if phase == self.phase:
+    def activate(self, owner: dagger.Owner) -> None:
+        """保持期间只有第一条完整提交的动作才能确认交接。"""
+        self.waiting_since_ns = None
+        if self.phase == owner:
             return
-        if phase == "RETURNING" and self.waiting_since_ns is None:
-            self.waiting_since_ns = time.monotonic_ns()  # 交还首步未提交时，再次停稳不能重置超时。
-        self.phase = phase
-        self.event(phase)
-        logger.info("控制状态 %s", phase)
+        self.phase, self.recovery = owner, None
+        self.generation += 1
+        assert self.tick is not None
+        self.tick["phase"], self.tick["generation"] = owner, self.generation
+        self.event(owner)
+        logger.info("控制状态 %s", owner)
 
     def control_changed(self) -> bool:
-        phase = self.phase
+        generation = self.generation
         if self.teleoperator:
             self.session.poll_operator()
-        return self.phase != phase or self.should_end()
+        return self.generation != generation or self.should_end()
 
-    def begin_hold(self, phase: dagger.ControlPhase, *, event=None):
-        """交接时同时作废预测和 IK 参考。普通丢帧只作废预测。"""
-        if phase == self.phase or self.should_end():
+    def begin_hold(self, desired: dagger.Owner | None, *, event):
+        if (self.phase == "HOLD" and self.desired == desired) or self.should_end():
             return
         self.event(event)
-        if phase == "TAKEOVER_PENDING" and self.model:
-            self.model.discarded, self.waiting_since_ns = True, None
-        braking = self.phase in ("RUNNING", "EXPERT") or self.recovery is None
-        self.ik_reference = None
+        self.expert_requested |= desired == "EXPERT"
+        braking = self.phase != "HOLD" or self.recovery is None
+        self.ik_reference = self.waiting_since_ns = None
         self.teleoperator.clear()
-        self.mark_gap()
-        self.set_phase(phase)
+        if isinstance(self.clock, ActionChunkScheduler):
+            self.clock.invalidate()
+        self.generation += 1
+        self.phase, self.desired, self.new_segment = "HOLD", desired, True
         self.recovery = None if braking else VRRecovery(self.robot, self.teleoperator)
-        if phase == "EXPERT_PAUSED":
+        if desired is None:
             logger.warning("人工跟随暂停。保持稳定后按 V 接管，或按 S 结束。")
         if braking and self.clock.started_ns is not None:
             self.refresh_hold()
@@ -322,6 +343,8 @@ class Trial:
         elif not self.demo:
             self.reason = "preparation_failed" if reason == "failed" else "start_cancelled"
         self.termination_details = detail
+        if self.recorder and self.reason in NORMAL_ENDINGS:
+            self.recorder.mark_stop_before_submission()
         logger.info("第 %s 轮结束 %s (%s)", self.index, self.reason, detail)
         if isinstance(self.clock, ActionChunkScheduler):
             self.clock.invalidate()
@@ -379,19 +402,16 @@ class Trial:
     def summary(self):
         return {
             "termination_reason": self.reason, "termination_details": self.termination_details, "hand_hold": self.hand_hold,
-            "submission_failures": self.submission_failures
+            "submission_failures": self.submission_failures, "overcurrent_count": self.overcurrent_count
         }
 
     def report(self):
-        interventions = [e for e in self.submission_failures if e["source"] == "expert"]
-        assisted = bool(self.expert_submissions or any(e["arm_published_ns"] is not None for e in interventions))
-        uncertain = any(e["outcome"] == "submission_unknown" for e in interventions)
         raw = self.recorder and self.recorder.raw
         fields = ("index", "started_utc", "duration_s", "policy_submissions", "expert_submissions", "tactile_calibration",
-                  "overcurrent_count")
+                  "expert_requested")
         report = self.summary() | {k: getattr(self, k) for k in fields}
-        report.update(assisted=None if uncertain and not assisted else assisted, discard_requested=self.save_recording is False,
-                      raw=raw, errors=[error_detail(*error) for error in self.errors])
+        report.update(discard_requested=self.save_recording is False, raw=raw,
+                      errors=[error_detail(*error) for error in self.errors])
         if self.submission_failures and raw and raw["status"] == "published":
             report["submission_failures"] = [{"command_id": e["command_id"], "episode": f'{raw["path"]}/episode.json'}
                                              for e in self.submission_failures]

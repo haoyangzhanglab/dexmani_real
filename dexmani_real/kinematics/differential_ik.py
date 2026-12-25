@@ -24,7 +24,7 @@ class IKLimits:
         self.approach_joints = self.joints + np.column_stack((margin, -margin))
         self.workspace, tolerance = np.reshape(environment.workspace, (2, 3)).T, environment.eef_workspace_tolerance_m
         margin = np.array([-tolerance, tolerance])
-        self.workspace_with_tolerance = self.workspace + margin
+        self.workspace_with_tolerance = environment.eef_bounds_m.T
         self.approach_workspace = self.workspace + self.ik.workspace_tolerance_fraction * margin
         self.inner_workspace = self.workspace + self.ik.workspace_margin_m * np.array([1, -1])
         reject_if((self.inner_workspace[:, 0] >= self.inner_workspace[:, 1]).any(), "empty IK workspace")

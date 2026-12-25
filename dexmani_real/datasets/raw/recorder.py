@@ -12,7 +12,6 @@ from uuid import uuid4
 import av
 import h5py
 import numpy as np
-from dexmani_real import SCHEMA_VERSION
 from dexmani_real.actions import ACTION_SEMANTICS, ActionRequest
 from dexmani_real.datasets.raw import rgbd, schema
 from dexmani_real.observations.alignment import HISTORY_SAMPLES
@@ -36,7 +35,7 @@ def reserve(directory, index):  # 以暂存目录独占本轮名称，提交时�
         raise FileExistsError(target)
     return staging, target
 
-def _arm_fields(row, attempt, previous, receipt):
+def _arm_fields(row, attempt, receipt):
     for key in ("command_id", "overcurrent", "arm_expires_ns", "arm_published_ns"):
         row[key] = getattr(attempt, key) or 0
     for key, value in receipt.items():
@@ -47,16 +46,12 @@ def _arm_fields(row, attempt, previous, receipt):
     if (sample := attempt.arm_feedback) is None:
         return
     row["arm_feedback_ns"], row["arm_feedback_sequence"] = sample["timestamp_ns"], sample["sequence"]
-    row["arm_error_rad"] = arm - sample["qpos"]
-    if previous is not None and previous.command.arm_qpos is not None:
-        row["previous_command_id"], row["previous_arm_error_rad"] = previous.command_id, previous.command.arm_qpos - sample["qpos"]
 
 def command_rows(commands, receipts):
     rows = np.zeros(len(commands), schema.COMMAND_DTYPE)
-    for key in ("arm_target", "hand_target", "request", "previous_arm_error_rad", "arm_error_rad"):
+    for key in ("arm_target", "hand_target", "request"):
         rows[key].fill(np.nan)
-    rows["sdk_codes"] = rows["request_slot"] = rows["action_index"] = -1
-    previous = None
+    rows["sdk_code"] = rows["request_slot"] = rows["action_index"] = -1
     for row, (tick, attempt, request) in zip(rows, commands, strict=True):
         row["tick"] = tick
         if request:
@@ -71,14 +66,12 @@ def command_rows(commands, receipts):
         for key in ("stage", "attempt_ns", "submit_by_ns", "hand_confirmed_ns", "hand_request_id", "hand_feedback_ns"):
             row[key] = getattr(attempt, key) or 0
         if isinstance(attempt, CommandSubmission):
-            _arm_fields(row, attempt, previous, receipts[attempt.command_id])
-            if attempt.stage == "complete":
-                previous = attempt
+            _arm_fields(row, attempt, receipts[attempt.command_id])
         if (hand := attempt.hand_target) is not None and hand.shape == row["hand_target"].shape:
             row["hand_target"] = hand
         if write := attempt.hand_write:
-            row["sdk_started_ns"][0], row["sdk_reply_ns"][0] = write.started_ns, write.reply_ns or 0
-            row["sdk_codes"][0] = write.return_code if write.return_code is not None else -1
+            row["sdk_started_ns"], row["sdk_reply_ns"] = write.started_ns, write.reply_ns or 0
+            row["sdk_code"] = write.return_code if write.return_code is not None else -1
     return rows
 
 class EpisodeRecorder:
@@ -92,7 +85,7 @@ class EpisodeRecorder:
         self.events: list[tuple[int, int, str]] = []
         self.errors: list[tuple[str, BaseException]] = []
         self.raw: dict = {"status": "pending"}
-        self.truncated: str | None = None
+        self.first_issue: str | None = None
         self.lock, self.done = threading.Lock(), threading.Event()
         self.end: dict | None = None
         self.streams: dict = {}
@@ -117,6 +110,13 @@ class EpisodeRecorder:
             self.receipts[attempt.command_id] = {}  # 已登记的指令才接收首次伺服结果。
         self.commands.append((self.tick_index, attempt, request))  # 提交前登记，部分写入也保留同一回执。
 
+    def mark_stop_before_submission(self):
+        """保留正常停止时尚未提交的末拍，不能覆盖已有的跳拍原因或提交证据。"""
+        if not self.ticks or (self.commands and self.commands[-1][0] == self.tick_index):
+            return
+        if not self.ticks[-1]["skip_reason"]:
+            self.ticks[-1]["skip_reason"] = "stopped_before_submit"
+
     def start(self, streams, metadata, camera_snapshot, hand, episode_index=None):
         require(self.job is None and not self.done.is_set(), "recorder is single-use", RuntimeError)
         self.source = metadata["collection_source"]
@@ -129,6 +129,9 @@ class EpisodeRecorder:
         if hand:
             self.streams["overcurrent"], self.cursor["overcurrent"] = hand.io.warnings, hand.io.warnings.latest_sequence + 1
             metadata["effective_parameters"] = metadata["effective_parameters"] | hand.tactile_metadata
+        metadata["recorded_streams"] = json.dumps(sorted(self.streams))
+        metadata["tactile_channels"] = json.dumps(hand.channels if hand else ())
+        logger.info("Raw 录制流 %s，触觉 %s", metadata["recorded_streams"], metadata["tactile_channels"])
         self.staging, self.target = reserve(self.directory, episode_index)
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer")
         ready: Future = Future()
@@ -153,8 +156,7 @@ class EpisodeRecorder:
             params = json.dumps(metadata["effective_parameters"], allow_nan=False)
             names = {f"{k}_joint_names": json.dumps(v) for k, v in schema.JOINT_NAMES.items()}
             attrs.update(metadata | ACTION_SEMANTICS | names | {"effective_parameters": params})
-            attrs.update(schema_version=SCHEMA_VERSION, control_hz=self.control_hz, joint_units="rad",
-                         termination_reason="recording_incomplete", hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
+            attrs.update(control_hz=self.control_hz, joint_units="rad", hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
                          hand_tactile_scale_divisor=TACTILE_SCALE_DIVISOR)
             group, self.datasets = data.create_group("streams"), {}
             for name, stream in self.streams.items():
@@ -173,16 +175,13 @@ class EpisodeRecorder:
             control["ticks"] = np.asarray(self.ticks, dtype=TICK_DTYPE)
             control["commands"] = command_rows(self.commands, self.receipts)
             control["events"] = np.asarray(self.events, dtype=schema.EVENT_DTYPE)
-            if self.truncated:
-                attrs["recording_truncated_reason"] = self.truncated
-            attrs["termination_reason"] = schema.termination_reason(self.reason, data.filename)
 
     def _open_camera(self, stack, video_path: Path, metadata, group):
         shape = metadata["camera_depth_height"], metadata["camera_depth_width"]
         self.depth = group.create_dataset("depth", (0, *shape), maxshape=(None, *shape), dtype="u2", chunks=(1, *shape),
                                           shuffle=True, compression="gzip", compression_opts=1)
         self.video = stack.enter_context(av.open(str(video_path), "w", format="mp4"))
-        fps = metadata["effective_parameters"]["camera_config"]["fps"]
+        fps = metadata["effective_parameters"]["camera"]["fps"]
         self.stream = cast(av.video.stream.VideoStream, self.video.add_stream("libx264rgb", rate=fps))
         self.stream.width, self.stream.height = metadata["camera_color_width"], metadata["camera_color_height"]
         self.stream.pix_fmt, self.stream.options = "rgb24", {"crf": "0", "preset": "ultrafast"}
@@ -246,7 +245,7 @@ class EpisodeRecorder:
         if self.raw["status"] != "pending":
             return True
         if not self.done.is_set():
-            self.save, self.reason = save, summary["termination_reason"]
+            self.save = save
             self.deadline = time.monotonic() + 60
             if self.end is None:
                 self.errors.append(("seal", RuntimeError("Raw streams not sealed")))
@@ -291,5 +290,5 @@ class EpisodeRecorder:
         if published:
             status = "published"
         self.raw = {"status": status, "path": published, "row_count": rows, "submission_failure_path": sidecar}
-        self.raw.update(staging_path=str(stage) if stage and stage.exists() else None, recording_truncated_reason=self.truncated)
+        self.raw.update(staging_path=str(stage) if stage and stage.exists() else None, recording_issue=self.first_issue)
         logger.info("Raw %s · %d 拍 · %s", status, rows, published or stage)

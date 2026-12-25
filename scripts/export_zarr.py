@@ -1,8 +1,6 @@
-from argparse import ArgumentTypeError
 from pathlib import Path
 from dexmani_real.datasets.training.export import FEATURE_FIELDS, SUPERVISION_SOURCES, export_zarr
 from dexmani_real.ui.cli import ConfigParser
-from dexmani_real.utils import require
 
 FIELD_PRESETS = {
     "dp": ("joint_state", "rgb", "action"), "dp3": ("joint_state", "point_cloud", "action"),
@@ -10,27 +8,19 @@ FIELD_PRESETS = {
     "cordvip": ("joint_state", "hand_pointcloud", "object_pointcloud", "action")
 }
 
-def preset(name):
-    if name not in FIELD_PRESETS:
-        raise ArgumentTypeError(f"unknown preset {name!r}, choose from {', '.join(FIELD_PRESETS)}")
-    return FIELD_PRESETS[name]
-
 if __name__ == "__main__":
-    parser = ConfigParser("将 Raw v2 导出为 Real Zarr v2")
+    parser = ConfigParser("按完整 Episode 从 Raw 导出训练 Zarr")
     add = parser.add_argument
     add("input_root", type=Path, nargs="?")
     add("--session", dest="sessions", action="append", nargs=2, default=[], metavar=("NAME", "DIR"))
     add("--output", dest="output_path", required=True, type=Path, help="新的 Zarr 目录")
     add("--holdout", type=Path, help="按已有 Zarr 的 episode_id 排除留出集")
-    add("--supervision", choices=SUPERVISION_SOURCES, default="human")
-    add("--reviewed-prefix", action="append", nargs=2, default=[], metavar=("ID", "STOP"))
-    add("--repaired-hoi", action="store_true")
+    add("--supervision", choices=SUPERVISION_SOURCES, help="含动作时默认 human，纯观测默认保留所有控制来源")
     field = parser.add_mutually_exclusive_group().add_argument
-    field("--preset", dest="fields", type=preset, default="dp3", metavar="{" + ",".join(FIELD_PRESETS) + "}", help="默认 dp3")
+    field("--preset", choices=FIELD_PRESETS, help="默认 dp3")
     field("--fields", choices=FEATURE_FIELDS, nargs="+", metavar="FIELD", help=", ".join(FEATURE_FIELDS))
     add("--include", action="append", metavar="ID", help="仅导出指定来源，可重复")
     with parser.options() as (cfg, opts):
-        prefixes = opts.pop("reviewed_prefix")
-        reviewed = {source: int(stop) for source, stop in prefixes}
-        require(len(reviewed) == len(prefixes), "每个来源只能指定一个审核前缀")
-        export_zarr(runtime=cfg, reviewed_prefixes=reviewed, **opts)
+        preset = opts.pop("preset") or "dp3"
+        opts["fields"] = opts["fields"] or FIELD_PRESETS[preset]
+        export_zarr(runtime=cfg, **opts)

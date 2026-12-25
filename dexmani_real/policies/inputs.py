@@ -53,20 +53,21 @@ def resolve_deployment_config(policy, runtime):
     budget_ns, period_ns = runtime.hand.submission_budget_ns, runtime.control_period_ns(execution.control_hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
     require(period_ns < COMMAND_LEASE_NS, "control_dt_s must fit the arm command lease")
-    require(max_age_ns > budget_ns, "max_prediction_age_s must cover hand submission")
+    first_step_ns = budget_ns + (0 if execution.mode == "sync" else period_ns)
+    require(max_age_ns > first_step_ns,
+            f"max_prediction_age_s must cover first handoff and hand submission (> {first_step_ns/1e9:g}s)")
+    logger.info("%s 首步预算 %.2f ms，控制周期 %.2f ms，手部提交预留 %.2f ms，预测最大年龄 %.2f ms", execution.mode, (max_age_ns - first_step_ns) / 1e6,
+                period_ns / 1e6, budget_ns / 1e6, max_age_ns / 1e6)
     if execution.prefetch_steps and max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
         logger.warning("按预取上限等待将耗尽首步提交预算，请核对 prefetch_steps。")
     return runtime.updated(execution=execution)
 
 def check_processing(inputs):
-    runtime = inputs.runtime
     for name, actual in inputs.processing.items():
         expected = inputs.info.data_processing.get(name)
         require(isinstance(expected, dict), f"{name}: 缺少训练预处理参数")
         if name in inputs.spec.tactile_fields:  # 校准状态在连接后单独核对。
             expected = {k: v for k, v in expected.items() if k not in ("calibrated", "bias_applied", "mixed")}
-        if name == "point_cloud" and not runtime.pointcloud.remove_table:
-            expected = dict(expected, config=dict(expected["config"], table_margin_m=runtime.pointcloud.table_margin_m))
         require(actual == expected, f"{name}: 训练与实际预处理不一致")
 
 class PolicyInputs:
@@ -81,7 +82,7 @@ class PolicyInputs:
             if task_dir is None:
                 raise ValueError("HOI policy requires --task-dir")
             self.hoi = HOITrackingTask(task_dir, runtime)
-            self.processing["object_pointcloud"].update(features.object_layout(self.hoi.template) | self.hoi.settings)
+            self.processing["object_pointcloud"].update(features.object_processing(self.hoi.template, self.hoi.tracking_config))
         check_processing(self)
         if self.hoi:
             self.hoi.check_resources()
@@ -100,7 +101,7 @@ class PolicyInputs:
         if self.spec.scene:
             self.scene_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scene")
         self._rgb: dict[int, np.ndarray] = {}
-        self.camera_parameters = camera_features(self.spec.fields, camera.color.matrix(), camera.T_xarm_base_from_color)
+        self.camera_parameters = camera_features(self.spec.fields, camera)
 
     def close(self):
         if self.scene_worker is not None:

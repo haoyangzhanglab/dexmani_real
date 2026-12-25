@@ -167,19 +167,20 @@ class XHand:
             raise XHandError(operation, int(error.error_code), error.error_message)
 
     def _report_overcurrent(self, operation, message, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
-        now, warn_only = time.monotonic_ns(), self.io.safety.warn_only.value
+        warn_only = self.io.safety.warn_only.value
         if not warn_only:
             self.io.safety.overcurrent.value = True
             self.io.stop.set()
+        now = time.monotonic_ns()
         stamp = now if reply_ns is None else reply_ns  # 按 SDK 回包时间归属告警。解析与发布的延迟由 available_ns 单独反映。
         self.io.warnings.write(operation=operation, request_id=self.request_id, sdk_code=code, timestamp_ns=stamp,
                                joint_mask=False if mask is None else mask)
-        key = operation, bool(warn_only)  # 告警逐条录制，每类操作的控制台消息每秒最多一次。
+        key = operation, bool(warn_only)
         if now >= self.next_warning_ns.get(key, 0):
             self.next_warning_ns[key] = now + 1_000_000_000
             joints = np.flatnonzero(mask).tolist() if mask is not None else []
-            action = "仅提示" if warn_only else "已请求停止"
-            logger.warning("XHand %s 过流告警 %s joints=%s %s，%s", operation, code, joints, message, action)
+            logger.warning("XHand %s 过流%s sdk=%s board=%s joints=%s timestamp_ns=%s %s", operation, "告警" if warn_only else "已请求停止",
+                           code, feedback.OVERCURRENT_BOARD_CODE if joints else "unknown", joints, stamp, message)
 
     def _make_command(self, sdk: Any) -> Any:
         command = sdk.HandCommand_t()

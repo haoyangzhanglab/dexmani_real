@@ -45,16 +45,12 @@ def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], d
 
 class HOITrackingTask:
     """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
-    def __init__(self, directory: str | Path, runtime: RealConfig, *, repair_gaps=False):
+    def __init__(self, directory: str | Path, runtime: RealConfig):
         from cordvip_geometry import TrackingConfig
         from cordvip_geometry.tracking import normalized_prompts
         self.template, self.mesh_paths, self.prompts = load_hoi_task(Path(directory).expanduser().resolve())
-        self.config, self.hold_max_age_s = runtime.hoi_tracking or TrackingConfig(), runtime.execution.hoi_max_age_s
-        self.repair_window_s = runtime.hoi_repair_window_s if repair_gaps else None
-        config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
-        if repair_gaps:
-            config["repair_window_s"] = self.repair_window_s
-        self.settings = {"tracking_config": config, "hold_max_age_s": self.hold_max_age_s, "repair_gaps": repair_gaps}
+        self.config = runtime.hoi_tracking or TrackingConfig()
+        self.tracking_config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
 
     def check_resources(self) -> None:
         from cordvip_geometry.tracking import check_tracking_resources

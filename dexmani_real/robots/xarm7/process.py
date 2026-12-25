@@ -10,16 +10,16 @@ PREPARE_TIMEOUT_NS = round((protocol.READY_TIMEOUT_S + protocol.EXECUTOR_TIMEOUT
 EXECUTOR_TIMEOUT_NS = round(protocol.EXECUTOR_TIMEOUT_S * 1e9)
 
 class XArm7Process(DeviceProcess):
-    def __init__(self, cfg, *, motion: MotionAuthority):
+    def __init__(self, cfg, eef_bounds_m, *, motion: MotionAuthority):
         super().__init__(cfg)
-        self.motion = motion
+        self.motion, self.eef_bounds_m = motion, eef_bounds_m
         self.io = protocol.ArmChannels(stop_signal=motion.stop_signal, emergency_signal=motion.emergency_signal)
 
     def connect(self, *, check_abort: Callable[[], None]):
         from dexmani_real.robots.xarm7.controller import run_arm
         deadline = time.monotonic_ns() + PREPARE_TIMEOUT_NS
         check_abort()
-        self.launch("xarm-owner", run_arm, self.io, deadline)
+        self.launch("xarm-owner", run_arm, self.io, self.eef_bounds_m, deadline)
         wait_owner(self.io.ready.wait, deadline, check_abort, "arm startup")
         check_abort()
         reject_if(time.monotonic_ns() >= deadline, "arm startup timed out", TimeoutError)

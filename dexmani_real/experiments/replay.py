@@ -4,7 +4,7 @@ from typing import NamedTuple
 import numpy as np
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
-from dexmani_real.datasets.raw.schema import interruption_reason
+from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF, ARM_HAND_JOINT_NAMES
 from dexmani_real.robots import commands
 from dexmani_real.robots.homing import home_robot
@@ -14,7 +14,6 @@ from dexmani_real.utils import SERVICE_POLL_S, logger, require
 class ReplayTrajectory(NamedTuple):
     period_ns: int
     targets: np.ndarray  # 每行一次完整提交，臂关节在前，手关节在后。
-    measured: np.ndarray
     raw_start_row: int
 
     def check_start(self, state: commands.RobotState, tolerance_deg: float) -> None:
@@ -28,10 +27,9 @@ def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=
     require(runtime.replay.endpoint_dwell_s + runtime.arm.feedback_max_age_s < commands.COMMAND_LEASE_NS * 1e-9,
             "short replay lease")
     with RawEpisodeReader(episode) as reader:
-        if issue := interruption_reason(reader.source_metadata()):
+        if issue := reader.replay_issue:
             raise ValueError(f"{reader.path}: {issue}")
         hz, period_ns = reader.control_hz, runtime.control_period_ns(reader.control_hz)
-        require(reader.hand_enabled, "replay requires recorded XHand targets")
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
         targets = reader.targets[start:end]
         measured = np.column_stack([reader.latest(name, slice(start, end))["qpos"] for name in ("arm", "hand")])
@@ -42,11 +40,15 @@ def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=
     if not valid.all():
         row, joint = divmod(valid.argmin(), valid.shape[1])
         raise ValueError(f"Raw row {start + row}: {ARM_HAND_JOINT_NAMES[joint]} outside limits")
+    fk, bounds = XArm7Kinematics(), runtime.environment.eef_bounds_m
+    for i, target in enumerate(targets):
+        require(fk.in_workspace(target[:ARM_DOF], bounds), f"Raw row {start+i}: arm target outside workspace")
+        require(fk.in_workspace(measured[i, :ARM_DOF], bounds), f"Raw row {start+i}: measured arm outside workspace")
     speeds = commands.target_speeds(runtime.arm, runtime.hand)
     commands.check_target_steps(np.diff(targets, axis=0), speeds, dt_s=period_ns * 1e-9, first_row=start + 1)
     targets.flags.writeable = False
     logger.info("回放预检 段 %d [%d, %d) %.2f Hz · %.3f s", segment, start, end, hz, (end - start - 1) / hz)
-    return ReplayTrajectory(period_ns, targets, measured, start)
+    return ReplayTrajectory(period_ns, targets, start)
 
 def _select_replay_range(segments, segment, rows):
     if rows is not None:

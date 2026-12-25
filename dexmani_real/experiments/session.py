@@ -58,7 +58,7 @@ class ExperimentSession(KeyboardSession):
         self.demo = source == "teleop"
         require(policy is None if self.demo else bool(policy), "示教无需模型，策略运行需要指定检查点")
         require(record in RECORD_MODES[source], f"invalid recording mode for {source}")
-        self.record, self.record_rgbd = record != "none", record == "rgbd"
+        self.record_mode = record
         duration = runtime.run.max_duration_s
         self.max_duration_s = None if duration == "none" or (self.demo and not self.record) else duration
         self.model = self.inputs = self.sensors = self.camera_snapshot = self.teleoperator = None
@@ -77,9 +77,16 @@ class ExperimentSession(KeyboardSession):
             require(self.max_duration_s is not None, "recording requires a finite run.max_duration_s")
             self.recording_dir = self.output_root / task_name
 
+    @property
+    def record(self) -> bool:
+        return self.record_mode != "none"
+
+    @property
+    def record_rgbd(self) -> bool:
+        return self.record_mode == "rgbd"
+
     def run(self, termination_requested=None):
         motion = self.setup(termination_requested, {k: partial(self.request_end, k) for k in STOP_KEYS - {"esc"}})
-        motion.hand_safety.warn_only.value = True
         starting = True
         try:
             self.start()
@@ -102,9 +109,8 @@ class ExperimentSession(KeyboardSession):
 
     def record_settings(self, policy, declared):
         runtime, camera, inputs = self.runtime, self.camera_snapshot, self.inputs
-        omit = {"jog", "replay", "calibration", "template_sampling", "hoi_repair_window_s"}
+        omit = {"jog", "replay", "calibration", "template_sampling"}
         params = runtime.model_dump(exclude=omit)
-        params["camera_config"] = params.pop("camera")
         if op := self.teleoperator:
             params["vr_to_robot_rotation"] = op.rotation.as_matrix().tolist()
         if camera and camera.T_xarm_base_from_color is not None:
@@ -186,11 +192,7 @@ class ExperimentSession(KeyboardSession):
                 if self.demo:
                     dagger.handle_intervention(trial, [*batch, *keys.snapshot()])
                 return trial
-            motion.hand_safety.warn_only.value = False  # HOME 和触觉校准始终启用过流保护。
-            try:
-                standby_operation(self.robot, epoch, self.poll_operator, self.audio, tactile=key == "t")
-            finally:
-                motion.hand_safety.warn_only.value = True
+            standby_operation(self.robot, epoch, self.poll_operator, self.audio, tactile=key == "t")
         return None
 
     def prepare(self, policy):
@@ -209,6 +211,8 @@ class ExperimentSession(KeyboardSession):
             print(f"{info.checkpoint_path} | {info.task_name} | {info.action_mode} | {info.weights} | {cfg.mode} "
                   f"{cfg.control_hz:g} Hz | action_steps={info.n_action_steps} | inference_steps={info.inference_steps}")
         runtime, inputs = self.runtime, self.inputs
+        logger.info("末端允许范围 %s m，Raw %s，触觉 %s", runtime.environment.eef_bounds_m.tolist(), self.record_mode,
+                    self.tactile_channels if runtime.hand.enabled else ())
         root, required = runtime.environment.calibration_root, bool(inputs and inputs.spec.needs_extrinsics)
         self.extrinsics = self.solver = None
         if required or self.record_rgbd:
@@ -275,7 +279,11 @@ class ExperimentSession(KeyboardSession):
     def run_episodes(self):
         remaining = self.runtime.run.num_episodes
         while trial := self.wait_for_start():
-            trial.run()
+            self.motion.hand_safety.warn_only.value = True
+            try:
+                trial.run()
+            finally:
+                self.motion.hand_safety.warn_only.value = False
             remaining -= int(self.model is not None and trial.started_utc is not None)
             if not remaining:
                 return self.motion.request_quit()
@@ -293,7 +301,7 @@ class ExperimentSession(KeyboardSession):
             raw = trial.recorder.raw
             if trial.save_recording is False:
                 self.audio.submit(play_wav, "放弃保存轨迹.wav")
-            elif raw["status"] == "published" and not raw["recording_truncated_reason"]:
+            elif raw["status"] == "published" and not raw["recording_issue"]:
                 self.audio.submit(play_wav, "成功保存轨迹.wav")
 
     def save_results(self, reason=None):

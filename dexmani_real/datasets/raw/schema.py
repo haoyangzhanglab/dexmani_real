@@ -14,9 +14,19 @@ from dexmani_real.utils import fields, reject_if, require
 from dexmani_real.utils.shared_memory import SAMPLE_HEADER
 
 class RawDataError(ValueError):
-    """输入 Raw 不满足完整示教的数据契约。"""
+    """一轮数据自身的错误。写盘、程序和系统故障单独上抛。"""
+    def __init__(self, reason, *, tick=None, device=None, timestamp_ns=None):
+        super().__init__(reason)
+        self.tick, self.device, self.timestamp_ns = tick, device, timestamp_ns
 
 require_raw = partial(require, error=RawDataError)
+
+def reject_first(mask, reason, device, *, stamps=None, ticks=None):
+    if mask.any():
+        i = int(mask.argmax())
+        stamp = None if stamps is None else int(stamps[i])
+        tick = i if ticks is None else int(ticks[i])
+        raise RawDataError(reason, tick=tick, device=device, timestamp_ns=stamp)
 
 @contextmanager
 def raw_input():  # 只转换读取、解析 Raw 时的输入错误。计算、写入和磁盘故障仍向外传播。
@@ -24,7 +34,12 @@ def raw_input():  # 只转换读取、解析 Raw 时的输入错误。计算、�
         yield
     except RawDataError:
         raise
-    except (KeyError, ValueError, FileNotFoundError) as exc:
+    except OSError as exc:
+        # h5py 文件损坏通常没有系统 errno。权限、磁盘和设备 I/O 错误要中止导出。
+        if exc.errno is not None and not isinstance(exc, FileNotFoundError):
+            raise
+        raise RawDataError(str(exc)) from exc
+    except (KeyError, ValueError, TypeError, IndexError) as exc:
         raise RawDataError(str(exc)) from exc
 
 STAGING_PREFIX = ".tmp_"
@@ -34,32 +49,25 @@ CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
 JOINT_NAMES = {"arm": robot_model.XARM7_JOINT_NAMES, "hand": robot_model.XHAND_SDK_JOINT_NAMES}
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
-CAMERA_TIMING_DTYPE = np.dtype([("camera_ns", "i8"), ("camera_sequence", "i8")])
 EVENT_DTYPE = np.dtype([("timestamp_ns", "i8"), ("tick", "i8"), ("name", "S48")])
-SDK_SLOTS = 2  # Raw v2 固定列宽，单次写入只使用第一列。
 COMMAND_DTYPE = np.dtype([
     *fields("command_id tick", "i8"), *fields("source kind", "S10"), *fields("request_slot action_index", "i8"),
     ("hand_mapping", "S8"), ("stage", "S32"), *fields("attempt_ns submit_by_ns arm_expires_ns arm_published_ns", "i8"),
-    *ARM_RECEIPT_FIELDS, *fields("arm_feedback_ns arm_feedback_sequence previous_command_id", "i8"),
-    *fields("previous_arm_error_rad arm_error_rad arm_target", "f8", robot_model.ARM_DOF),
+    *ARM_RECEIPT_FIELDS, *fields("arm_feedback_ns arm_feedback_sequence", "i8"), ("arm_target", "f8", robot_model.ARM_DOF),
     ("hand_target", "f8", robot_model.HAND_DOF), *fields("hand_request_id hand_feedback_ns hand_confirmed_ns", "i8"),
-    *fields("sdk_started_ns sdk_reply_ns", "i8", SDK_SLOTS), ("sdk_codes", "i4", SDK_SLOTS),
-    ("request", "f8", max(ACTION_DIMS.values())), ("request_size", "i1"), ("overcurrent", "?")
+    *fields("sdk_started_ns sdk_reply_ns", "i8"), ("sdk_code", "i4"), ("request", "f8", max(ACTION_DIMS.values())),
+    ("request_size", "i1"), ("overcurrent", "?")
 ])
 
 def interruption_reason(source: dict) -> str | None:
-    file_end, final = source["termination_reason"], source["final_termination_reason"]
-    truncated, failed = source["recording_truncated_reason"], source["failure_tick"] is not None
-    stages = source["error_stages"]
-    if file_end in NORMAL_ENDINGS and final in NORMAL_ENDINGS and not truncated and not failed and not stages:
-        return None
-    return (f"interrupted or unverified Raw (file={file_end}, final={final}, "
-            f"truncated={truncated}, submission_failure={failed}, errors={stages})")
-
-def termination_reason(reason: object, path) -> str:
-    if not isinstance(reason, str) or not reason or reason == "recording_incomplete":
-        raise RawDataError(f"Raw {path}: invalid termination_reason {reason!r}")
-    return reason
+    reason, detail = source["termination_reason"], source.get("termination_details")
+    if reason not in NORMAL_ENDINGS:
+        return f"{reason} ({detail})" if detail and detail != reason else str(reason or "unknown termination")
+    if source["failure_tick"] is not None:
+        return f"submission_failure at tick {source['failure_tick']}"
+    if source["error_stages"]:
+        return f"episode_error {source['error_stages']}"
+    return None
 
 def validate_task_label(task_label) -> None:
     require(isinstance(task_label, str) and task_label.strip() and "\0" not in task_label, "invalid task_label")
@@ -100,16 +108,17 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
         reject_if((rows["request_id"] < 0).any(), "invalid overcurrent event", RawDataError)  # 异步告警的零编号代表独立采样。
         return
     latest = ticks[name + "_sequence"]
-    require_raw((np.diff(latest) >= 0).all() and latest[0] >= sequence[0] and latest[-1] <= sequence[-1],
-                f"invalid {name} tick index")
-    require_raw((available[latest - sequence[0]] <= ticks["cutoff_ns"]).all(), f"{name} samples outside recorded tick cutoff")
+    invalid = (latest < sequence[0]) | (latest > sequence[-1]) | np.r_[False, np.diff(latest) < 0]
+    reject_first(invalid, f"invalid {name} tick index", name)
+    visible = available[latest - sequence[0]]
+    reject_first(visible > ticks["cutoff_ns"], f"{name} samples outside recorded tick cutoff", name, stamps=visible)
 
 def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, metadata) -> None:
     names = json_metadata(metadata, f"{name}_joint_names")
     require_raw(metadata["joint_units"] == "rad" and names == list(JOINT_NAMES[name]), f"invalid {name} joint metadata")
     control = ticks[f"control_{name}_sequence"]  # 求解用的实测可以晚于冻结时刻。没有进入求解的等待拍允许没有实测序号。
     outside = (control < ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
-    require_raw(not (outside & (control != 0)).any(), f"invalid {name} control sample")
+    reject_first(outside & (control != 0), f"invalid {name} control sample", name)
     for field in rows.dtype.names or ():  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
         if field.startswith("tactile_") and field.endswith("_timestamp_ns"):
             require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")

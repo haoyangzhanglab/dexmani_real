@@ -9,6 +9,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import quote
 import numpy as np
+from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF
 from dexmani_real.robots.commands import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
 from dexmani_real.robots.xarm7 import protocol
@@ -17,7 +18,8 @@ from dexmani_real.robots.xarm7.xarm7 import XArm7
 from dexmani_real.utils import configure_logging, logger, next_tick_ns, reject_if, require, require_value, sample_is_fresh
 
 class XArm7Controller:
-    def __init__(self, cfg, io, pipe, driver):
+    def __init__(self, cfg, io, pipe, driver, eef_bounds_m):
+        self.fk, self.eef_bounds_m = XArm7Kinematics(), eef_bounds_m
         self.cfg, self.io, self.pipe, self.driver = cfg, io, pipe, driver
         # 配置入口已检查两个时钟，流式控制、停稳和 HOME 使用相同的整数周期。
         self.servo_period_ns, self.feedback_period_ns = round(1e9 / cfg.servo_hz), round(1e9 / cfg.feedback_hz)
@@ -62,6 +64,9 @@ class XArm7Controller:
         require(sample_is_fresh(stamp, self.cfg.feedback_max_age_s, now_ns), reason, FeedbackUnavailable)
         return stamp
 
+    def check_measured_workspace(self):
+        require(self.fk.in_workspace(self.status["qpos"], self.eef_bounds_m), "arm_feedback_outside_workspace", FeedbackUnavailable)
+
     def wait_settled(self, check: Callable[[], int] | None, *, stage, deadline_ns, target=None):
         tracker = protocol.ArmStandstillTracker(self.cfg, target=target)
         wait = self.io.stop.wait if check is not None else time.sleep
@@ -71,6 +76,8 @@ class XArm7Controller:
             if (completed_ns := checked_now()) >= deadline_ns:
                 break
             sample_ns = self.require_feedback(completed_ns, f"{stage}: current arm feedback unavailable/stale")
+            if target is not None:
+                self.check_measured_workspace()
             if tracker.observe(self.status, observed_ns=completed_ns, require_continuous=True):
                 return
             # 按查询开始时刻限频，查询耗时既不拉长采样间隔，也不充作停稳时长。
@@ -96,6 +103,7 @@ class XArm7Controller:
         start_error = np.max(np.abs(self.status["qpos"] - samples[0]))
         if start_error > start_tolerance or not self.cfg.within_standstill_speed(self.status["qvel"]):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
+        self.check_measured_workspace()
         self._stream_home(samples, guarded)
         self.wait_settled(guarded, stage="arm HOME", deadline_ns=message.deadline_ns, target=np.asarray(self.cfg.home_qpos))
 
@@ -115,6 +123,7 @@ class XArm7Controller:
             self.io.stop.wait(max(0, due - time.monotonic_ns()) / 1e9)
             if guarded() >= feedback_due:
                 self.read_feedback()
+                self.check_measured_workspace()
                 feedback_due = int(self.status["timestamp_ns"]) + self.feedback_period_ns
             self.driver.servo(point, check_submission=check_point)
             reject_if(guarded() - due > lateness, "HOME servo call exceeded schedule budget", HomeTimeout)
@@ -159,6 +168,19 @@ class XArm7Controller:
         else:
             self.pipe.send(None)
 
+    def _propose_servo(self, reference: ArmTrajectory, goal) -> np.ndarray:
+        """首拍以最新实测为起点。工作空间约束只作用于运动目标，不能拦截制动。"""
+        if self.active is None:
+            q, v = self.status["qpos"], self.status["qvel"]
+            require(self.cfg.within_standstill_speed(v), "arm moved after standstill preparation", RuntimeError)
+            reference.set_start(q, v)
+        if goal["hold"]:
+            return reference.propose(None)
+        q = reference.propose(goal["q_goal"])
+        self.check_measured_workspace()
+        require(self.fk.in_workspace(q, self.eef_bounds_m), "servo_outside_workspace", FeedbackUnavailable)
+        return q
+
     def tick(self) -> int | None:
         if self.cancelled():
             return None
@@ -172,9 +194,10 @@ class XArm7Controller:
             self.require_feedback(now, "arm_feedback_expired")
             return now
 
-        def admit():
+        def admit() -> int | None:
             reject_if(self.cancelled(), "cancelled", OperationCancelled)
-            return check_goal(now) if (now := self.io.admit_servo(goal["command_id"])) is not None else None
+            now = self.io.admit_servo(goal["command_id"])
+            return check_goal(now) if now is not None else None
 
         # 只有首次消费目标时发布回执。其余伺服拍无需分配记录。
         receipt = None if pending is None else {
@@ -184,11 +207,7 @@ class XArm7Controller:
         try:
             check_goal(time.monotonic_ns())
             reference = require_value(self.reference, "arm streaming has not been prepared", RuntimeError)
-            if self.active is None:
-                q, v = self.status["qpos"], self.status["qvel"]  # prepare 后可能还要等待观测或推理；首个目标使用当前实测起点。
-                require(self.cfg.within_standstill_speed(v), "arm moved after standstill preparation", RuntimeError)
-                reference.set_start(q, v)
-            q = reference.propose(None if goal["hold"] else goal["q_goal"])
+            q = self._propose_servo(reference, goal)
             if (sent := self.driver.servo(q, check_submission=admit, receipt=receipt)) is not None:
                 reference.commit(q)
                 self.active = goal
@@ -267,9 +286,9 @@ class XArm7Controller:
                     self.io.disconnect_error.value = f"{type(exc).__name__}: {exc}".encode()[:1023]
             self.pipe.close()
 
-def run_arm(cfg, io, startup_deadline_ns, pipe):
+def run_arm(cfg, io, eef_bounds_m, startup_deadline_ns, pipe):
     configure_logging()
-    controller = XArm7Controller(cfg, io, pipe, XArm7(cfg))
+    controller = XArm7Controller(cfg, io, pipe, XArm7(cfg), eef_bounds_m)
     try:
         uid = os.getuid()
         lock_dir = Path(f"/tmp/dexmani_real-xarm7-{uid}")

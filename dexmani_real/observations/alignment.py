@@ -2,7 +2,7 @@
 
 from typing import NamedTuple
 import numpy as np
-from dexmani_real.configs.real import FEEDBACK_PERIOD_NS
+from dexmani_real.configs.real import FEEDBACK_HZ
 from dexmani_real.utils import reject_if, require
 
 HISTORY_SAMPLES = 16  # 25/30 Hz 下保留超过半秒，覆盖反馈、触觉和跟踪的有效期。
@@ -25,8 +25,8 @@ def interpolate_joint(rows, ref, name, runtime):
         return rows[j]["qpos"], ref
     reject_if(not j or j == len(rows), f"alignment_{name}_unbracketed", ObservationUnavailable)
     left, right = int(stamps[j - 1]), int(stamps[j])
-    period = round(1e9 / runtime.arm.feedback_hz) if name == "arm" else FEEDBACK_PERIOD_NS
-    reject_if(right - left > 2 * period, f"alignment_{name}_gap", ObservationUnavailable)
+    hz = runtime.arm.feedback_hz if name == "arm" else FEEDBACK_HZ
+    reject_if(right - left > round(2e9 / hz), f"alignment_{name}_gap", ObservationUnavailable)
     a, b = rows["qpos"][j - 1:j + 1]
     return a + (b - a) * ((ref - left) / (right - left)), left
 

@@ -1,4 +1,3 @@
-from collections.abc import Collection
 from fractions import Fraction
 from pathlib import Path
 import av
@@ -7,7 +6,6 @@ from av.error import EOFError as VideoEOFError
 from av.error import InvalidDataError
 from dexmani_real.datasets.raw.schema import RawDataError, numeric_metadata_scalar, raw_input, require_raw
 from dexmani_real.geometry import camera as geom
-from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.utils import reject_if
 
 RGB_TIME_BASE = Fraction(1, 1_000_000)  # 视频使用微秒时间基，HDF5 保留原始纳秒。
@@ -31,35 +29,20 @@ def camera_metadata(camera: geom.CameraSnapshot) -> dict[str, str | float | list
         values["camera_T_xarm_base_from_color"] = camera.T_xarm_base_from_color.reshape(-1).tolist()
     return values
 
-def image_shape(meta, stream: str) -> tuple[int, int]:  # 视频使用彩色分辨率，原生深度只在投影到彩色相机后才共享该分辨率。
-    height, width = (np.asarray(meta[f"camera_{stream}_{axis}"]).item() for axis in ("height", "width"))
-    require_raw(all(type(n) is int and n > 0 for n in (height, width)), f"invalid {stream} dimensions")
-    return height, width
-
-def color_extrinsic(meta) -> np.ndarray:
-    return np.asarray(meta["camera_T_xarm_base_from_color"]).reshape(4, 4)
-
-@raw_input()
-def camera_parameters(meta, fields: Collection[str], camera: geom.CameraSnapshot | None) -> dict[str, np.ndarray]:
-    """优先复用投影时已校验的标定。单独导出矩阵时可以没有视频或畸变信息。"""
-    intrinsic, transform = (camera.color.matrix(), camera.T_xarm_base_from_color) if camera else (None, None)
-    if "camera_intrinsic" in fields and intrinsic is None:
-        intrinsic = geom.parse_camera_matrix(meta["camera_color_intrinsics"])
-    if "camera_extrinsic" in fields and transform is None:
-        transform = validate_rigid_transform(color_extrinsic(meta), label="camera_T_xarm_base_from_color")
-    return geom.camera_features(fields, intrinsic, transform)
-
-def intrinsics(meta, stream: str) -> geom.CameraIntrinsics:
+def _intrinsics(meta, stream: str) -> geom.CameraIntrinsics:
     key = f"camera_{stream}_"
-    height, width = image_shape(meta, stream)
+    width, height = (np.asarray(meta[key + axis]).item() for axis in ("width", "height"))
     (fx, _, cx), (_, fy, cy), _ = geom.parse_camera_matrix(meta[key + "intrinsics"]).tolist()
     model, coeffs = meta[key + "distortion_model"], np.asarray(meta[key + "distortion_coeffs"]).tolist()
     return geom.CameraIntrinsics(width, height, fx, fy, cx, cy, model, coeffs)
 
-def depth_calibration(meta) -> geom.DepthCalibration:
+def recorded_camera(meta) -> geom.CameraSnapshot:
     require_raw(meta["camera_payload_mode"] == geom.NATIVE_RGBD, f"expected {geom.NATIVE_RGBD}")
     transform = np.asarray(meta["camera_T_color_from_depth"]).reshape(4, 4)
-    return geom.DepthCalibration(intrinsics(meta, "depth"), numeric_metadata_scalar(meta, "depth_scale"), transform)
+    depth = geom.DepthCalibration(_intrinsics(meta, "depth"), numeric_metadata_scalar(meta, "depth_scale"), transform)
+    extrinsic = meta.get("camera_T_xarm_base_from_color")
+    base_from_color = np.asarray(extrinsic).reshape(4, 4) if extrinsic is not None else None
+    return geom.CameraSnapshot(meta["camera_serial"], _intrinsics(meta, "color"), depth, base_from_color)
 
 def validate_camera_clocks(rows: np.ndarray) -> None:
     """允许复用同一张彩色图或深度图。帧号重复时必须沿用首次接收时间。"""
@@ -73,7 +56,7 @@ def validate_camera_clocks(rows: np.ndarray) -> None:
         require_raw(np.array_equal(np.diff(ids) == 0, np.diff(ts) == 0), f"inconsistent camera clock {clock}")
 
 def decode_frames(path: Path, camera: np.ndarray, color_shape: tuple[int, int], depth, needed):
-    """按原生帧组而非视频帧编号迭代，未选中时跳过颜色转换和深度解压。"""
+    """按相机帧组迭代，未选中时仍核对视频和深度载荷。"""
     try:
         with av.open(str(path), "r") as video:
             require_raw(video.streams.video, f"Raw {path}: missing video stream")
@@ -93,12 +76,15 @@ def _pair_frames(frames, camera, path, color_shape, depth, needed):
             pts = rgb_pts(int(capture["rgb_timestamp_ns"]) - first_ns)
             require_raw(frame and frame.pts == pts and (frame.height, frame.width) == color_shape, f"{path}: invalid RGB frame {i}")
             rgb = None
-        require_raw(i + 1 != len(camera) or next(frames, None) is None, f"{path}: extra RGB frames")
-        if needed is not None and not needed[i]:
+        with raw_input():
+            depth_frame = depth[i]
+        if not needed[i]:
             yield None
             continue
         if rgb is None:
             assert frame is not None
             rgb = frame.to_ndarray(format="rgb24")
-        row = {"sequence_id": int(capture["sequence"]), "timestamp_ns": int(capture["timestamp_ns"]), "rgb": rgb}
-        yield row if depth is None else dict(row, depth=depth[i])
+        yield {
+            "sequence_id": int(capture["sequence"]), "timestamp_ns": int(capture["timestamp_ns"]), "rgb": rgb, "depth": depth_frame
+        }
+    require_raw(next(frames, None) is None, f"{path}: extra RGB frames")
