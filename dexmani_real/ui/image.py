@@ -1,11 +1,9 @@
 import cv2
 import numpy as np
 
-
 class ImageViewer:
     def __init__(self, title: str):
-        self.title = title
-        self.closed = False
+        self.title, self.closed = title, False
         cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
 
     def show(self, image: np.ndarray) -> None:

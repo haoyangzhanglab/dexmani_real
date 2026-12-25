@@ -1,8 +1,6 @@
 from itertools import accumulate, pairwise
 from math import pi
-
 import numpy as np
-
 from dexmani_real.paths import ASSET_DIR
 from dexmani_real.utils import reject_if, require
 
@@ -11,19 +9,19 @@ XHAND_FINGER_DOFS = (3, 3, 2, 2, 2)  # SDK 顺序，拇指至小指
 XHAND_FINGERS = tuple(slice(a, b) for a, b in pairwise(accumulate(XHAND_FINGER_DOFS, initial=0)))
 XHAND_DISTAL_JOINT_IDS = tuple(finger.stop - 1 for finger in XHAND_FINGERS)
 HAND_DOF = sum(XHAND_FINGER_DOFS)
-ARM_JOINT_SHAPE = (ARM_DOF,)
-HAND_JOINT_SHAPE = (HAND_DOF,)
+ARM_JOINT_SHAPE = (ARM_DOF, )
+HAND_JOINT_SHAPE = (HAND_DOF, )
 
 XARM7_JOINT_NAMES = tuple(f"joint{i}" for i in range(1, ARM_DOF + 1))
-XHAND_SDK_JOINT_NAMES = tuple(
-    f"right_hand_{name}" for name in ("thumb_bend_joint", "thumb_rota_joint1", "thumb_rota_joint2", "index_bend_joint")
-) + tuple(f"right_hand_{f}_joint{i}" for f in ("index", "mid", "ring", "pinky") for i in (1, 2))
+XHAND_SDK_JOINT_NAMES = tuple(f"right_hand_{name}"
+                              for name in ("thumb_bend_joint", "thumb_rota_joint1", "thumb_rota_joint2",
+                                           "index_bend_joint")) + tuple(f"right_hand_{f}_joint{i}"
+                                                                        for f in ("index", "mid", "ring", "pinky") for i in (1, 2))
 XHAND_FINGERTIP_LINK_NAMES = tuple(f"right_hand_{f}_tip" for f in ("thumb_rota", "index_rota", "mid", "ring", "pinky"))
 
 XHAND_MODEL_DIR = ASSET_DIR / "robots" / "xhand"
 XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xhand_right.urdf"
 XARM7_XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xarm7_xhand_right.urdf"
-
 
 # 本项目 XS1305 的有效控制边界（rad），非所有 xArm7 的通用机械范围。
 # 来源：xArm-Python-SDK v1.18.4，xarm/x3/xarm.py 的型号选择及
@@ -37,26 +35,20 @@ XHAND_RATED_QPOS_MAX_RAD = (1.832, 1.745, 1.745, 0.174, 1.919, 1.919) + (1.919, 
 
 XHAND_RATED_LIMITS = XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD
 
-# 沿用 XHand 保持时允许的模型边界读数偏差。仅用于判断实测是否可信，不扩展下发范围。
-XHAND_FEEDBACK_TOLERANCE_RAD = 0.02
+XHAND_FEEDBACK_TOLERANCE_RAD = 0.02  # 沿用 XHand 保持时允许的模型边界读数偏差。仅用于判断实测是否可信，不扩展下发范围。
 
-# 当前关节范围内 float32 反馈的位置舍入容差（rad），不适用于外部目标。
-FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6
-
+FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6  # 当前关节范围内 float32 反馈的位置舍入容差（rad），不适用于外部目标。
 
 class HandTargetRejected(ValueError):
     """XHand 目标在发送前被拒绝。"""
 
-
 class PositionLimitError(ValueError):
     """机械臂目标或参考轨迹越过操作位置限位。"""
-
 
 def validate_joint_limits(name: str, bounds, rated) -> None:
     lower, upper = np.asarray(bounds)
     reject_if((lower >= upper).any(), f"{name} must have lower < upper")
     reject_if(((lower < rated[0]) | (upper > rated[1])).any(), f"{name} exceed the rated device envelope")
-
 
 def validate_arm_target(qpos, lower, upper) -> np.ndarray:
     target = np.asarray(qpos, dtype=np.float64)
@@ -65,13 +57,11 @@ def validate_arm_target(qpos, lower, upper) -> np.ndarray:
     reject_if(((target < lower) | (target > upper)).any(), "arm target violates joint limits", PositionLimitError)
     return target
 
-
 def validate_hand_qpos(qpos) -> np.ndarray:
     target = np.asarray(qpos, dtype=np.float64)
     reject_if(target.shape != HAND_JOINT_SHAPE, f"expected {HAND_JOINT_SHAPE} hand positions")
     require(np.isfinite(target).all(), "nonfinite XHand joint position")
     return target
-
 
 def validate_hand_feedback(qpos) -> np.ndarray:
     measured = validate_hand_qpos(qpos)
@@ -80,7 +70,6 @@ def validate_hand_feedback(qpos) -> np.ndarray:
         i = deviation.argmax()
         raise ValueError(f"{XHAND_SDK_JOINT_NAMES[i]} measured {measured[i]:.6g} rad outside rated limits")
     return measured
-
 
 def validate_hand_target(qpos, lower, upper) -> np.ndarray:
     try:
@@ -93,7 +82,6 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
         raise HandTargetRejected(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]} outside [{lower[i]}, {upper[i]}] rad")
     return target
 
-
 def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.ndarray:
     """取离实测最近的合法位置。任一关节够不到边界时，本拍没有可行目标。"""
     measured = validate_hand_feedback(qpos)
@@ -104,9 +92,7 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
         raise HandTargetRejected(f"{name} requires {delta.max():.5g} rad to enter limits, allowed {max_step_rad:g}")
     return target
 
-
 def arm_reference_from_feedback(qpos, lower, upper) -> np.ndarray:
     lower, upper = np.asarray(lower), np.asarray(upper)
     tolerance = FEEDBACK_POSITION_ROUNDOFF_RAD
-    feedback = validate_arm_target(qpos, lower - tolerance, upper + tolerance)
-    return np.clip(feedback, lower, upper)
+    return np.clip(validate_arm_target(qpos, lower - tolerance, upper + tolerance), lower, upper)

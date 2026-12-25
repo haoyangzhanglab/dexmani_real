@@ -1,12 +1,10 @@
 import math
 from pathlib import Path
-
 import numpy as np
 import zarr
-
 from dexmani_real import SCHEMA_VERSION
 from dexmani_real.actions import ACTION_FIELDS, TRAINING_ACTION_SEMANTICS
-from dexmani_real.datasets.raw.recorder import discover_episode_dirs
+from dexmani_real.datasets.raw.reader import discover_episode_dirs
 from dexmani_real.datasets.raw.schema import RawDataError, interruption_reason, require_raw
 from dexmani_real.kinematics import robot_model
 from dexmani_real.observations import spec as obs
@@ -15,11 +13,7 @@ from dexmani_real.utils import reject_if, require, same_control_period
 # 固定导出顺序，避免命令行参数顺序影响数据清单。模型输入顺序由检查点决定。
 FEATURE_FIELDS = ("joint_state", *ACTION_FIELDS, *(k for k in obs.OBSERVATION_FIELDS if k != "joint_state"))
 
-SUPERVISION_SOURCES = {
-    "human": {"teleop": b"teleop", "dagger_intervention": b"expert"},
-    "policy": {"policy_rollout": b"policy"},
-}
-
+SUPERVISION_SOURCES = {"human": {"teleop": b"teleop", "dagger_intervention": b"expert"}, "policy": {"policy_rollout": b"policy"}}
 
 def select_episodes(source, *, sessions, include):
     episodes = {} if source is None else {p.name: p for p in discover_episode_dirs(source)}
@@ -35,14 +29,12 @@ def select_episodes(source, *, sessions, include):
     if unknown := requested - episodes.keys():
         raise ValueError(f"unknown source ID(s): {sorted(unknown)}")
     selected = {key: path for key, path in episodes.items() if key in requested}
-    # 即便只选中了一个别名，也不能同时把同一轮视为已排除。
-    entries: dict[Path, str] = {}
+    entries: dict[Path, str] = {}  # 即便只选中了一个别名，也不能同时把同一轮视为已排除。
     for name, path in episodes.items():
         other = entries.setdefault(path.resolve(), name)
         if other != name and (name in selected or other in selected):
             raise ValueError(f"duplicate Raw directory: {other} and {name}")
     return selected, episodes.keys() - requested
-
 
 def resolve_fields(fields, *, repaired_hoi, reviewed_prefixes):
     selected = set(fields)
@@ -51,58 +43,43 @@ def resolve_fields(fields, *, repaired_hoi, reviewed_prefixes):
     require(not reviewed_prefixes or not repaired_hoi, "--repaired-hoi can use frames outside --reviewed-prefix")
     return tuple(name for name in FEATURE_FIELDS if name in selected)
 
-
 def select_training_rows(reader, source, *, supervision, reviewed_stop):
     """观测导出可省略动作回执。DAgger 始终限定专家实际控制的区间。"""
     collection = source["collection_source"]
     dagger = collection == "dagger_intervention"
-    stop = reviewed_row_limit(source, reviewed_stop)
+    issue = interruption_reason(source)
+    if reviewed_stop is None:
+        reject_if(issue, f"{issue}. Review the complete prefix before selecting it", RawDataError)
+    else:
+        require(issue and type(reviewed_stop) is int and 0 < reviewed_stop <= reader.num_ticks, "invalid reviewed prefix")
+        failure = source["failure_tick"]
+        require_raw(failure is None or reviewed_stop <= failure, "reviewed prefix crosses a failed submission")
     if supervision is None and not dagger:
         reasons = np.full(reader.num_ticks, "", "U48")
     else:
         owner = SUPERVISION_SOURCES[supervision or "human"].get(collection)
         require_raw(owner is not None, f"{collection} is outside --supervision {supervision}")
         reasons = reader.rejection.copy()
-        reasons[(reasons == "") & (reader.actions["kind"] == b"resend")] = "resend"
         reasons[(reasons == "") & (reader.actions["source"] != owner)] = "other_owner"
-    reasons[stop:] = "outside_prefix"
+    if reviewed_stop is not None:
+        reasons[reviewed_stop:] = "outside_prefix"
     if dagger:
-        # 统计控制权占比，分母包括未对齐成功的拍，避免更改相机模态影响专家占比。
-        source["expert_ratio"] = float(np.mean(reasons == ""))
+        source["expert_ratio"] = float(np.mean(reasons == ""))  # 分母含未对齐的拍，避免专家占比随相机模态变化。
     return reasons
-
-
-def reviewed_row_limit(source: dict, stop: int | None) -> int:
-    """筛选和复用数据时都不能跨过人工复核范围或已知的失败命令。"""
-    length = source["raw_ticks"]
-    issue = interruption_reason(source)
-    if stop is None:
-        reject_if(issue, f"{issue}. Review the complete prefix before selecting it", RawDataError)
-        return length
-    require(issue and type(stop) is int and 0 < stop <= length, "invalid reviewed prefix")
-    failure = source.get("failure_tick")
-    if source["has_submission_failure_report"] and (type(failure) is not int or stop > failure):
-        raise RawDataError("reviewed prefix crosses a failed submission")
-    return stop
-
 
 STORAGE_CHUNK_BYTES, STORAGE_CHUNK_MAX_ROWS = 1024 * 1024, 128
 
 CANONICAL_FORMAT = "dexmani.real.canonical"
 
-
 def check_episode_layout(root, arrays, camera, reader):
     attrs = root.attrs
-    if reader.task_label != attrs["task_name"] or not same_control_period(1 / reader.control_hz, attrs["dt"]):
-        raise RawDataError("task_label or dt mismatch")
-    if "depth" in arrays and not math.isclose(
-        camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6
-    ):
-        raise RawDataError("depth_scale_m_per_unit must be uniform")
+    require_raw(reader.task_label == attrs["task_name"] and same_control_period(1 / reader.control_hz, attrs["dt"]),
+                "task or dt mismatch")
+    if "depth" in arrays:
+        same = math.isclose(camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6)
+        require_raw(same, "depth_scale_m_per_unit must be uniform")
     for name in arrays.keys() & {"rgb", "depth"}:
-        if arrays[name].shape[1:3] != (camera.color.height, camera.color.width):
-            raise RawDataError(f"inconsistent {name} shape")
-
+        require_raw(arrays[name].shape[1:3] == (camera.color.height, camera.color.width), f"inconsistent {name} shape")
 
 def create_store(staging, block, camera, reader):
     root = zarr.group(store=zarr.DirectoryStore(str(staging)), overwrite=True)
@@ -117,38 +94,25 @@ def create_store(staging, block, camera, reader):
     if "depth" in block:
         attrs["depth_scale_m_per_unit"] = camera.require_depth().scale_m
     root.attrs.update(attrs)
-    data = root.create_group("data")
-    arrays = {}
+    data, arrays = root.create_group("data"), {}
     compressor = zarr.get_codec({"id": "zstd", "level": 3})
     for name, values in block.items():
-        shape = values.shape[1:]
-        row_bytes = values.nbytes // len(values)
+        shape, row_bytes = values.shape[1:], values.nbytes // len(values)
         chunk_rows = max(1, min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes))
-        arrays[name] = data.create_dataset(
-            name, shape=(0, *shape), chunks=(chunk_rows, *shape), dtype=values.dtype, compressor=compressor
-        )
+        arrays[name] = data.create_dataset(name, shape=(0, *shape), chunks=(chunk_rows, *shape), dtype=values.dtype,
+                                           compressor=compressor)
     return root, arrays
 
-
 def holdout_ids(path) -> set[str]:
-    """留出集按整条 Raw 的录制身份去重，路径与片段编号不参与。"""
     root = zarr.open_group(str(Path(path).expanduser()), mode="r")
     attrs = root.attrs
     if attrs.get("format") != CANONICAL_FORMAT or attrs.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"{path} 需要 Real v{SCHEMA_VERSION} Zarr")
-    sources, names, ranges = attrs["source_metadata"], attrs["source_episodes"], attrs["source_row_ranges"]
-    ends = root["meta/episode_ends"][:]
+    sources, names = attrs["source_metadata"], attrs["source_episodes"]
     require(sources and set(names) == sources.keys(), "invalid holdout sources")
-    require(
-        ends.ndim == 1 and ends.dtype.kind in "iu" and len(names) == len(ranges) == len(ends),
-        "invalid holdout segments",
-    )
-    offset = 0
-    for name, (start, stop), end in zip(names, ranges, ends):
-        limit = sources[name]["raw_ticks"]
-        require(type(start) is type(stop) is int and 0 <= start < stop <= limit, "invalid holdout range")
-        offset += stop - start
-        require(offset == end, "holdout segment length mismatch")
+    # 同一轮可有多段。两份来源清单同时截短时，仍需用实际段数交叉核对。
+    ends = root["meta/episode_ends"]
+    require(len(names) == len(attrs["source_row_ranges"]) and ends.shape == (len(names), ), "invalid holdout segments")
     ids = {source["episode_id"] for source in sources.values()}
     require(len(ids) == len(sources) and all(isinstance(i, str) and i for i in ids), "invalid Raw identities")
     return ids

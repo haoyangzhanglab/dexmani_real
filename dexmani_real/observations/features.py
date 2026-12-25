@@ -1,7 +1,5 @@
 from collections.abc import Mapping
-
 import numpy as np
-
 from dexmani_real import SCHEMA_VERSION
 from dexmani_real.configs.real import HOI_NUM_POINTS
 from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
@@ -11,7 +9,6 @@ from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
 from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand_template
 from dexmani_real.observations.spec import ObservationSpec, scene_metadata
 from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
-
 
 class ObservationFeatures:
     def __init__(self, spec: ObservationSpec, runtime):
@@ -32,8 +29,7 @@ class ObservationFeatures:
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
     def image(self, frame, *, keep_empty=False):
-        spec = self.spec
-        image = {}
+        spec, image = self.spec, {}
         if spec.need_rgb:
             rgb = pinhole_rgb(frame["rgb"], self.maps)
             if spec.rgb:
@@ -52,12 +48,12 @@ class ObservationFeatures:
     def processing_metadata(self, table_plane, *, rgb_shape) -> dict[str, dict]:
         spec, runtime = self.spec, self.runtime
         metadata: dict[str, dict] = {}
-        if rgb_shape is not None or spec.depth:
+        if spec.rgb or spec.depth:
             image = {
                 "source": "hoi_camera_sequence" if spec.hoi else "camera_sequence",
-                "max_age_s": float(runtime.camera.max_frame_age_s),
+                "max_age_s": float(runtime.camera.max_frame_age_s)
             }
-            if rgb_shape is not None:
+            if spec.rgb:
                 metadata["rgb"] = {"size": list(rgb_shape), "geometry": "pinhole", **image}
             if spec.depth:
                 metadata["depth"] = {**image, "geometry": "color_pinhole_z", "depth_geometry": NATIVE_RGBD}
@@ -77,8 +73,7 @@ class ObservationFeatures:
         return metadata
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        spec = self.spec
-        result = {}
+        spec, result = self.spec, {}
         if "joint_state" in spec.fields:
             result["joint_state"] = np.concatenate((joints["arm_qpos"], joints["hand_qpos"]), axis=1, dtype=np.float32)
         if self.arm_fk is not None:
@@ -94,11 +89,10 @@ class ObservationFeatures:
         spec = self.spec
         assert self.arm_fk is not None
         base_from_hand = poses @ self.arm_fk.eef_from_handbase
-        placements = self.hand_fk.forward_batch(hand_qpos, self.frame_ids)
-        links = base_from_hand[:, None] @ placements
+        links = base_from_hand[:, None] @ self.hand_fk.forward_batch(hand_qpos, self.frame_ids)
         result = {}
         if self.tip_count:
-            result["fingertip_xyz"] = links[:, : self.tip_count, :3, 3].astype(np.float32)
+            result["fingertip_xyz"] = links[:, :self.tip_count, :3, 3].astype(np.float32)
         if "hand_pointcloud" in spec.fields:
-            result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, links[:, self.tip_count :])
+            result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, links[:, self.tip_count:])
         return result

@@ -1,18 +1,16 @@
 from dataclasses import dataclass, replace
 from functools import lru_cache
-
+from typing import Annotated
 import cv2
 import numpy as np
 from numba import njit
-from pydantic import StrictFloat
+from pydantic import StrictFloat, StringConstraints
 from pydantic.dataclasses import dataclass as validated
-
-from dexmani_real.configs import RULES, Count, Name, Positive
+from dexmani_real.configs import RULES, Count, Positive
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.utils import reject_if, require
 
 NATIVE_RGBD = "native_depth_rgbd"
-
 
 def parse_camera_matrix(values) -> np.ndarray:
     values = np.asarray(values)
@@ -23,7 +21,6 @@ def parse_camera_matrix(values) -> np.ndarray:
     require(np.allclose(matrix, pinhole, rtol=0, atol=1e-9), "expected pinhole matrix")
     return pinhole
 
-
 @validated(config=RULES, frozen=True)
 class CameraIntrinsics:
     width: Count
@@ -32,20 +29,15 @@ class CameraIntrinsics:
     fy: Positive
     ppx: StrictFloat
     ppy: StrictFloat
-    distortion_model: Name
+    distortion_model: Annotated[str, StringConstraints(pattern=r"^distortion\.(none|brown_conrady)$")]
     distortion_coeffs: tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat, StrictFloat]
 
     @property
     def has_distortion(self) -> bool:
-        if self.distortion_model == "distortion.none":
-            return False
-        if self.distortion_model == "distortion.brown_conrady":
-            return any(self.distortion_coeffs)
-        raise ValueError(f"unsupported camera distortion model {self.distortion_model!r}")
+        return self.distortion_model != "distortion.none" and any(self.distortion_coeffs)
 
     def matrix(self) -> np.ndarray:
         return np.array([[self.fx, 0.0, self.ppx], [0.0, self.fy, self.ppy], [0.0, 0.0, 1.0]], dtype=np.float64)
-
 
 @dataclass(frozen=True)
 class DepthCalibration:
@@ -56,7 +48,6 @@ class DepthCalibration:
     def __post_init__(self) -> None:
         reject_if(not np.isfinite(self.scale_m) or self.scale_m <= 0, "depth scale must be finite and positive")
         transform = validate_rigid_transform(self.T_color_from_depth, label="T_color_from_depth")
-        transform.setflags(write=False)
         object.__setattr__(self, "T_color_from_depth", transform)
 
     def meters(self, raw: np.ndarray) -> np.ndarray:
@@ -64,11 +55,9 @@ class DepthCalibration:
         reject_if(raw.dtype != np.uint16 or raw.shape != (k.height, k.width), "invalid native uint16 depth")
         return np.multiply(raw, self.scale_m, dtype=np.float32)
 
-
 @dataclass(frozen=True)
 class CameraSnapshot:
     """相机固定参数。纯 RGB 模式没有深度标定，未标定手眼时仍可投影到彩色系。"""
-
     serial: str
     color: CameraIntrinsics
     depth: DepthCalibration | None
@@ -78,7 +67,6 @@ class CameraSnapshot:
         require(isinstance(self.serial, str) and self.serial.strip(), "camera serial must be nonempty")
         if self.T_xarm_base_from_color is not None:
             transform = validate_rigid_transform(self.T_xarm_base_from_color, label="T_xarm_base_from_color")
-            transform.setflags(write=False)
             object.__setattr__(self, "T_xarm_base_from_color", transform)
 
     def require_depth(self) -> DepthCalibration:
@@ -92,13 +80,11 @@ class CameraSnapshot:
             raise ValueError("depth in base requires camera extrinsics")
         return self.T_xarm_base_from_color @ self.require_depth().T_color_from_depth
 
-
 @lru_cache(maxsize=1)
 def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.ndarray] | None:
     """固定 K、分辨率和 optical 轴的针孔网格；None 表示恒等映射。"""
     if not intrinsics.has_distortion:
         return None
-
     matrix = intrinsics.matrix()
     coeffs, size = np.asarray(intrinsics.distortion_coeffs), (intrinsics.width, intrinsics.height)
     maps = cv2.initUndistortRectifyMap(matrix, coeffs, np.eye(3), matrix, size, cv2.CV_32FC1)
@@ -106,26 +92,22 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
         grid.setflags(write=False)
     return maps
 
-
 def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
     if maps is None:
         return rgb
     return cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
-
 
 def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None) -> dict[str, np.ndarray]:
     values = {}
     if intrinsic is not None:
         values["camera_intrinsic"] = np.asarray(intrinsic, dtype=np.float32).ravel()
     if base_from_color is not None:
-        # Raw 保存 color → base，策略使用其逆变换 base → color 的 [R | t]。
-        rotation = base_from_color[:3, :3].T
+        rotation = base_from_color[:3, :3].T  # Raw 保存 color → base，策略使用其逆变换 base → color 的 [R | t]。
         translation = -rotation @ base_from_color[:3, 3]
         values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
     for name, vector in values.items():
         require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
     return values
-
 
 @lru_cache(maxsize=2)
 def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
@@ -134,8 +116,7 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
     x = xd = (u - np.float32(intrinsics.ppx)) / np.float32(intrinsics.fx)
     y = yd = (v - np.float32(intrinsics.ppy)) / np.float32(intrinsics.fy)
     if intrinsics.has_distortion:
-        # 与 librealsense 一致，固定点迭代反解 Brown-Conrady 畸变。
-        k1, k2, p1, p2, k3 = map(np.float32, intrinsics.distortion_coeffs)
+        k1, k2, p1, p2, k3 = map(np.float32, intrinsics.distortion_coeffs)  # 同 librealsense，迭代反解 Brown-Conrady 畸变。
         for _ in range(10):
             r2 = x * x + y * y
             radial = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2
@@ -147,7 +128,6 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
     rays.setflags(write=False)
     return rays
 
-
 @dataclass(frozen=True)
 class DepthProjection:
     native_m: np.ndarray
@@ -156,8 +136,7 @@ class DepthProjection:
     depth_pixels: np.ndarray
     color_pixels: np.ndarray
 
-    def color_counts(self) -> np.ndarray:
-        """Zarr 保留 uint16 和原计数尺度，无效或不可表示的深度写零。"""
+    def color_counts(self) -> np.ndarray:  # Zarr 保留 uint16 和原计数尺度，无效或不可表示的深度写零。
         counts = np.rint(self.color_z_m / self.scale_m)
         counts[counts > np.iinfo(np.uint16).max] = 0
         return counts.astype(np.uint16)
@@ -169,44 +148,33 @@ class DepthProjection:
         colors = rectified_rgb.reshape(-1, 3).take(self.color_pixels[keep], axis=0)
         return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
 
-
-def transform_rays(rays: np.ndarray, matrix: np.ndarray) -> np.ndarray:
-    """对深度射线施加线性变换，按轴连续存储为 float32[3, H, W]。"""
+def transform_rays(rays: np.ndarray, matrix: np.ndarray) -> np.ndarray:  # 对深度射线施加线性变换，按轴连续存储为 float32[3, H, W]。
     return np.ascontiguousarray(np.moveaxis(rays @ matrix.T, -1, 0), dtype=np.float32)
-
 
 class DepthProjector:
     """预计算原生深度射线。三维坐标始终来自深度网格，仅配色和针孔深度图需要栅格化。"""
-
     def __init__(self, camera: CameraSnapshot):
         self.depth, self.color = camera.require_depth(), camera.color
         self.maps, self.outside_color = init_undistort_maps(camera.color), None
         if self.maps is not None:
             mx, my = self.maps
-            self.outside_color = (
-                (mx < 0) | (mx > self.color.width - 1) | (my < 0) | (my > self.color.height - 1)
-            ).ravel()
+            self.outside_color = ((mx < 0) | (mx > self.color.width - 1) | (my < 0) | (my > self.color.height - 1)).ravel()
         self.rays = depth_rays(self.depth.intrinsics)
-        # K_c (R_cd ray_d Z_d + t_cd)，第三行给出彩色光轴深度 Z_c。
-        self.proj = camera.color.matrix() @ self.depth.T_color_from_depth[:3]
-        self.uvw = transform_rays(self.rays, self.proj[:, :3])
-        self.offset = self.proj[:, 3].astype(np.float32)
+        self.proj = camera.color.matrix() @ self.depth.T_color_from_depth[:3]  # K_c (R_cd ray_d Z_d + t_cd)，第三行为 Z_c。
+        self.uvw, self.offset = transform_rays(self.rays, self.proj[:, :3]), self.proj[:, 3].astype(np.float32)
         k = self.depth.intrinsics
         grid = replace(k, width=k.width + 1, height=k.height + 1, ppx=k.ppx + 0.5, ppy=k.ppy + 0.5)
         self.corners = transform_rays(depth_rays(grid), self.proj[:, :3])
         self.shape = self.color.height, self.color.width
-        # 首次编译在准备阶段完成，控制线程不承担 JIT 延迟。
-        _rasterize(np.zeros((1, 1), np.float32), self.uvw, self.corners, self.offset, (1, 1))
+        _rasterize(np.zeros((1, 1), np.float32), self.uvw, self.corners, self.offset, (1, 1))  # 控制前完成首次 JIT 编译。
 
     def project(self, raw: np.ndarray) -> DepthProjection:
         depth = self.depth.meters(raw)
         image, centers, z = _rasterize(depth, self.uvw, self.corners, self.offset, self.shape)
         if self.outside_color is not None:
             image.ravel()[self.outside_color] = 0
-        # 等深时保留所有命中点。无效中心的 Z 是 NaN，不会命中。
-        pixels = np.flatnonzero(z == image.ravel()[centers])
+        pixels = np.flatnonzero(z == image.ravel()[centers])  # 等深时保留所有命中点。无效中心的 Z 是 NaN，不会命中。
         return DepthProjection(depth, image, self.depth.scale_m, pixels, centers[pixels])
-
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def _rasterize(depth, rays, corners, offset, shape):
@@ -221,8 +189,7 @@ def _rasterize(depth, rays, corners, offset, shape):
         distance = rays[2, i, j] * d + tz
         if not (d > 0 and 0 < distance < np.inf):
             continue
-        u = np.rint((rays[0, i, j] * d + tx) / distance)
-        v = np.rint((rays[1, i, j] * d + ty) / distance)
+        u, v = np.rint((rays[0, i, j] * d + tx) / distance), np.rint((rays[1, i, j] * d + ty) / distance)
         if not (0 <= u < width and 0 <= v < height):
             continue
         left = right = u

@@ -8,9 +8,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from urllib.parse import quote
-
 import numpy as np
-
 from dexmani_real.kinematics.robot_model import ARM_DOF
 from dexmani_real.robots.commands import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
 from dexmani_real.robots.xarm7 import protocol
@@ -19,13 +17,11 @@ from dexmani_real.robots.xarm7.trajectory import ArmTrajectory
 from dexmani_real.robots.xarm7.xarm7 import XArm7
 from dexmani_real.utils import configure_logging, logger, next_tick_ns, reject_if, require, sample_is_fresh
 
-
 class XArm7Controller:
     def __init__(self, cfg, io, pipe, driver):
         self.cfg, self.io, self.pipe, self.driver = cfg, io, pipe, driver
         # 配置入口已检查两个时钟，流式控制、停稳和 HOME 使用相同的整数周期。
-        self.servo_period_ns = round(1e9 / cfg.servo_hz)
-        self.feedback_period_ns = round(1e9 / cfg.feedback_hz)
+        self.servo_period_ns, self.feedback_period_ns = round(1e9 / cfg.servo_hz), round(1e9 / cfg.feedback_hz)
         self.status = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)[0]
         self.stopped = ArmStandstillTracker(cfg)
         self.active = None
@@ -55,14 +51,12 @@ class XArm7Controller:
         if not self.io.fault.value:
             self.io.stop_observed_ns.value = 0
             self.io.fault.value = f"{type(reason).__name__}: {reason}".encode()[:1023]
-        # traceback 不能经共享字符串/普通 pickle 传递，在 SDK 所有者处保留。
-        logger.error("arm controller failed", exc_info=reason)
+        logger.error("arm controller failed", exc_info=reason)  # traceback 不能经共享字符串/普通 pickle 传递，在 SDK 所有者处保留。
 
     def read_feedback(self):
         started = time.monotonic_ns()
         self.status["qpos"], self.status["qvel"] = self.driver.read()
-        # SDK 查询失败直接进入故障/停机流程，不发布虚构的样本。
-        self.status["timestamp_ns"] = started
+        self.status["timestamp_ns"] = started  # SDK 查询失败直接进入故障/停机流程，不发布虚构的样本。
         self.io.feedback.write(timestamp_ns=started, qpos=self.status["qpos"], qvel=self.status["qvel"])
 
     def require_feedback(self, now_ns: int, reason: str) -> int:
@@ -98,17 +92,14 @@ class XArm7Controller:
         guarded()
         self._check_home_samples(message.samples)
         self.driver.prepare_motion(check_abort=guarded, deadline_ns=message.deadline_ns)
-        # 规划前已确认停稳，伺服就绪后重新复核当前起点。
-        self.read_feedback()
+        self.read_feedback()  # 规划前已确认停稳，伺服就绪后重新复核当前起点。
         self.require_feedback(guarded(), "HOME start feedback stale")
         start_tolerance = min(self.cfg.standstill_position_tolerance_rad, protocol.HOME_POSITION_TOLERANCE_RAD)
         start_error = np.max(np.abs(self.status["qpos"] - message.samples[0]))
         if start_error > start_tolerance or not self.cfg.within_standstill_speed(self.status["qvel"]):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
         self._stream_home(message.samples, guarded)
-        self.wait_settled(
-            guarded, stage="arm HOME", deadline_ns=message.deadline_ns, target=np.asarray(self.cfg.home_qpos)
-        )
+        self.wait_settled(guarded, stage="arm HOME", deadline_ns=message.deadline_ns, target=np.asarray(self.cfg.home_qpos))
 
     def _check_home_samples(self, samples: np.ndarray) -> None:
         reject_if(samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2, "invalid HOME reference array")
@@ -155,11 +146,9 @@ class XArm7Controller:
         self.io.closing.set()
 
     def observe_stop(self):
-        # SDK 停止后持续看真实反馈。移动或断流立即使此前的停稳证据失效。
-        now = time.monotonic_ns()
+        now = time.monotonic_ns()  # SDK 停止后持续看真实反馈。移动或断流立即使此前的停稳证据失效。
         stamp = self.require_feedback(now, "stale stop feedback")
-        stable = self.stopped.observe(self.status, observed_ns=now)
-        self.io.stop_observed_ns.value = stamp if stable else 0
+        self.io.stop_observed_ns.value = stamp if self.stopped.observe(self.status, observed_ns=now) else 0
 
     def operation(self, message: protocol.ArmRequest):
         io, deadline = self.io, message.deadline_ns
@@ -187,8 +176,7 @@ class XArm7Controller:
     def tick(self) -> int | None:
         if self.cancelled():
             return None
-        # 先消费最新目标再判时效；旧 active 到期不能覆盖邮箱中的新目标。
-        pending = self.io.take_goal(self.active)
+        pending = self.io.take_goal(self.active)  # 先消费最新目标再判时效；旧 active 到期不能覆盖邮箱中的新目标。
         goal = pending if pending is not None else self.active
         if goal is None:
             return None
@@ -212,8 +200,7 @@ class XArm7Controller:
             if self.reference is None:
                 raise RuntimeError("arm streaming has not been prepared")
             if self.active is None:
-                # prepare 后可能还要等待观测或推理；首个目标使用当前实测起点。
-                q, v = self.status["qpos"], self.status["qvel"]
+                q, v = self.status["qpos"], self.status["qvel"]  # prepare 后可能还要等待观测或推理；首个目标使用当前实测起点。
                 require(self.cfg.within_standstill_speed(v), "arm moved after standstill preparation", RuntimeError)
                 self.reference.set_start(q, v)
             q = self.reference.propose(None if goal["hold"] else goal["q_goal"])
@@ -250,8 +237,7 @@ class XArm7Controller:
                 tick, feedback_due = time.monotonic_ns() + self.servo_period_ns, time.monotonic_ns()
                 continue
             now = time.monotonic_ns()
-            # 先刷新到期反馈，再判断伺服当前反馈，调度迟到不写永久 fault。
-            if now >= feedback_due:
+            if now >= feedback_due:  # 先刷新到期反馈，再判断伺服当前反馈，调度迟到不写永久 fault。
                 self.read_feedback()
                 if self.io.sdk_stop_handled.is_set() and self.io.stop.is_set():
                     self.observe_stop()
@@ -259,8 +245,7 @@ class XArm7Controller:
             if time.monotonic_ns() >= tick:
                 sent_ns = self.tick()
                 tick = (sent_ns if sent_ns is not None else time.monotonic_ns()) + self.servo_period_ns
-            # 停止可中断等待，目标仅在计划的伺服时刻生效。
-            delay = max(0, min(tick, feedback_due) - time.monotonic_ns()) / 1e9
+            delay = max(0, min(tick, feedback_due) - time.monotonic_ns()) / 1e9  # 停止可中断等待，目标仅在计划的伺服时刻生效。
             if self.io.sdk_stop_handled.is_set():
                 self.pipe.poll(delay)
             else:
@@ -303,10 +288,8 @@ class XArm7Controller:
                     self.io.disconnect_error.value = f"{type(exc).__name__}: {exc}".encode()[:1023]
             self.pipe.close()
 
-
-def run_arm(cfg, io, pipe, startup_deadline_ns):
+def run_arm(cfg, io, startup_deadline_ns, pipe):
     configure_logging()
-
     controller = XArm7Controller(cfg, io, pipe, XArm7(cfg))
     try:
         uid = os.getuid()
@@ -316,8 +299,7 @@ def run_arm(cfg, io, pipe, startup_deadline_ns):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
             raise RuntimeError(f"xArm lock directory must be a private directory owned by uid {uid}: {lock_dir}")
         address = quote(cfg.ip.strip(), safe="")
-        # 保留锁文件 inode，避免并发启动打开彼此不同的 inode。
-        with (lock_dir / f"{address}.lock").open("a") as lock:
+        with (lock_dir / f"{address}.lock").open("a") as lock:  # 保留锁文件 inode，避免并发启动打开彼此不同的 inode。
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

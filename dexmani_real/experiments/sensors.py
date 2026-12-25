@@ -2,12 +2,10 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from multiprocessing.process import BaseProcess
-
 from dexmani_real.cameras.realsense import run_camera
 from dexmani_real.robots.commands import RobotError
 from dexmani_real.utils import raise_cleanup_errors, reject_if
 from dexmani_real.utils.shared_memory import SPAWN, join_worker, start_worker
-
 
 class SensorWorkers:
     def __init__(self, channels, check_startup: Callable[[], None]):
@@ -24,9 +22,9 @@ class SensorWorkers:
             camera = reader.recv()
         return replace(camera, T_xarm_base_from_color=extrinsics(camera.serial) if extrinsics else None)
 
-    def start(self, name, target, ready, timeout, *args, **opts):
+    def start(self, name, target, ready, timeout, *args):
         self.check_startup()
-        process = SPAWN.Process(name=name, target=target, args=(self.channels, *args), kwargs=opts)
+        process = SPAWN.Process(name=name, target=target, args=(self.channels, *args))
         self.processes.append(process)
         start_worker(process)
         deadline = time.monotonic() + timeout

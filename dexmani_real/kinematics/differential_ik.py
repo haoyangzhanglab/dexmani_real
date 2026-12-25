@@ -1,6 +1,5 @@
 from dataclasses import dataclass
 from math import expm1, isfinite, sqrt
-
 import numpy as np
 import pink
 import pinocchio as pin
@@ -8,24 +7,20 @@ from pink.exceptions import NoSolutionFound, NotWithinConfigurationLimits
 from pink.limits import Limit
 from qpsolvers import available_solvers
 from qpsolvers.exceptions import QPError
-
-from dexmani_real.geometry.pose import XYZW_TO_WXYZ, Pose
+from dexmani_real.geometry.pose import Pose
 from dexmani_real.kinematics import IKReferenceError, IKTargetRejected, robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.utils import reject_if, require
 
-
 class IKLimits:
     """操作限位、模型限位和伺服预算在此相交，求解器只在交集内提议目标。"""
-
     def __init__(self, config, model):
         arm, environment = config.arm, config.environment
         self.ik = config.ik
         self.max_step = np.deg2rad(self.ik.max_joint_step_deg)
         self.max_tracking_error = np.deg2rad(self.ik.max_tracking_error_deg)
         self.joints = np.column_stack((arm.joint_limit_lower, arm.joint_limit_upper))
-        # 给伺服插值留余量。已在边缘的关节仍可保持或向内运动。
-        margin = np.minimum(self.ik.joint_margin_rad, 0.25 * (self.joints[:, 1] - self.joints[:, 0]))
+        margin = np.minimum(self.ik.joint_margin_rad, 0.25 * (self.joints[:, 1] - self.joints[:, 0]))  # 留插值余量，边缘允许回撤。
         self.approach_joints = self.joints + np.column_stack((margin, -margin))
         self.workspace = environment.eef_bounds
         tolerance = environment.eef_workspace_tolerance_m
@@ -39,41 +34,31 @@ class IKLimits:
         reject_if(not np.isfinite((lower, upper)).all() or (lower >= upper).any(), "invalid model joint limits")
         if ((self.joints[:, 0] < lower - 1e-5) | (self.joints[:, 1] > upper + 1e-5)).any():
             raise ValueError("operational limits exceed model limits")
-        self.speed = min(
-            np.deg2rad(self.ik.target_speed_deg_s), arm.max_joint_velocity_rad_per_s, float(model.velocityLimit.min())
-        )
+        self.speed = min(np.deg2rad(self.ik.target_speed_deg_s), arm.max_joint_velocity_rad_per_s, float(model.velocityLimit.min()))
         self.max_rate_change = self.ik.max_rate_change_ratio * self.speed
 
     def joint_bounds(self, step: "IKStep", xyz: np.ndarray, jacobian: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         q, dt = step.command, step.dt_s
         lo, hi = self.workspace.T
         left, right = np.maximum(xyz - lo, 0), np.maximum(hi - xyz, 0)
-        # 靠近任一面时整体减速，限制短力臂处的转角和线性化误差。
-        distance = min(left.min(), right.min())
-        ramp = min(1.0, distance / self.ik.edge_slowdown_m)
+        ramp = min(1.0, min(left.min(), right.min()) / self.ik.edge_slowdown_m)  # 靠近边界时减速，限制转角和线性化误差。
         speed = self.speed - (1 - ramp) * max(0.0, self.speed - self.ik.edge_speed_rad_s)
         delta = min(self.max_step, speed * dt)
 
-        # Ruckig 各轴独立制动。限制单个关节朝各面的位移贡献，不能依赖其他轴同步抵消。
-        linear = jacobian[:3]
+        linear = jacobian[:3]  # Ruckig 各轴独立制动。限制单个关节朝各面的位移贡献，不能依赖其他轴同步抵消。
         lever = np.abs(linear)
-        # 按剩余行程指数减速。一拍最多前进一个时间常数，低频时仍保留制动余量。
-        fraction = -expm1(-min(1.0, dt / self.ik.joint_normal_approach_s))
+        fraction = -expm1(-min(1.0, dt / self.ik.joint_normal_approach_s))  # 指数减速，每拍至多一个时间常数，保留制动余量。
 
         def travel(sign: int) -> np.ndarray:
             room = np.where(sign * linear > 0, right[:, None], left[:, None])
-            angles = np.divide(room, lever, out=np.full_like(lever, np.inf), where=lever != 0)
-            available = angles.min(axis=0)
-            # 同向尚未跟上的位移也占用制动空间，反向退回不扣减。
-            available -= np.maximum(0, sign * step.tracking_error)
+            available = np.divide(room, lever, out=np.full_like(lever, np.inf), where=lever != 0).min(axis=0)
+            available -= np.maximum(0, sign * step.tracking_error)  # 同向尚未跟上的位移也占用制动空间，反向退回不扣减。
             return np.clip(fraction * available, 0, delta)
 
         lo, hi = _approach_bounds(q, self.approach_joints, dt, self.ik.joint_approach_s)
-        # 参考和内缩边界均在操作限位内，所有约束都允许原地保持。
-        lower, upper = np.maximum(q - travel(-1), lo), np.minimum(q + travel(1), hi)
+        lower, upper = np.maximum(q - travel(-1), lo), np.minimum(q + travel(1), hi)  # 参考与内缩边界均允许原地保持。
         if step.previous is not None:
-            # 约束相对上一提交的净位移。缩步和延迟发布只会把速度拉向零。
-            lower = np.maximum(lower, q + dt * (step.previous.target_rate - self.max_rate_change))
+            lower = np.maximum(lower, q + dt * (step.previous.target_rate - self.max_rate_change))  # 限净位移，缩步或延迟会减速。
             upper = np.minimum(upper, q + dt * (step.previous.target_rate + self.max_rate_change))
         return lower, upper
 
@@ -86,7 +71,6 @@ class IKLimits:
         goal_max = np.minimum(xyz_max, np.maximum(target, self.inner_workspace[:, 1]))
         return xyz_min, xyz_max, goal_min, goal_max
 
-
 def tracking_scale(delta: np.ndarray, error: np.ndarray, limit: float) -> float:
     room, travel = np.maximum(0, limit - np.sign(delta) * error), np.abs(delta)
     outside = travel > room
@@ -94,12 +78,10 @@ def tracking_scale(delta: np.ndarray, error: np.ndarray, limit: float) -> float:
         return 1.0
     return float(np.min(room[outside] / travel[outside]))
 
-
 def _approach_bounds(position, limits, dt_s, approach_s):
     fraction = dt_s / (dt_s + approach_s)
     lo, hi = limits.T
     return position + fraction * np.minimum(lo - position, 0), position + fraction * np.maximum(hi - position, 0)
-
 
 @dataclass(frozen=True)
 class _StepLimit(Limit):
@@ -110,18 +92,15 @@ class _StepLimit(Limit):
     xyz_upper: np.ndarray
 
     def compute_qp_inequalities(self, configuration, dt):
-        # 增量边界已包含实际 dt、URDF 和操作限速。
-        matrix = np.concatenate((configuration.tangent.eye, self.jacobian[:3]))
+        matrix = np.concatenate((configuration.tangent.eye, self.jacobian[:3]))  # 增量边界已包含实际 dt、URDF 和操作限速。
         bounds = np.concatenate((self.upper, self.xyz_upper, -self.lower, -self.xyz_lower))
         return np.concatenate((matrix, -matrix)), bounds
-
 
 @dataclass(frozen=True, slots=True)
 class IKReference:
     command: np.ndarray
     submitted_ns: int
     target_rate: np.ndarray
-
 
 @dataclass(frozen=True, slots=True)
 class IKStep:
@@ -134,7 +113,7 @@ class IKStep:
     @property
     def eef_pose(self) -> Pose:
         quat = pin.Quaternion(self.transform[:3, :3]).coeffs()
-        return Pose(self.transform[:3, 3], quat[XYZW_TO_WXYZ])
+        return Pose(self.transform[:3, 3], quat[[3, 0, 1, 2]])
 
     def commit(self, submission) -> IKReference:
         command, published = submission.command.arm_qpos, submission.arm_published_ns
@@ -144,22 +123,18 @@ class IKStep:
         reject_if(elapsed <= 0, "IK arm publication interval must be positive", IKReferenceError)
         return IKReference(command, published, (command - self.command) / elapsed)
 
-
 class DifferentialIK:
     """从实测或最近一次完整提交出发，求一拍受约束的 xArm7 目标。"""
-
     def __init__(self, config):
         self.ik = config.ik
-        if "daqp" not in available_solvers:
-            raise RuntimeError("Pink IK needs daqp. Install dexmani_real[control].")
+        require("daqp" in available_solvers, "Pink IK needs daqp. Install dexmani_real[control].", RuntimeError)
         self.fk = XArm7Kinematics()
         model = self.fk.model
         self.limits = IKLimits(config, model)
         self.configuration = pink.Configuration(model, self.fk.data, np.asarray(config.arm.home_qpos, dtype=np.float64))
         frame = model.frames[self.fk.eef_frame_id].name
-        self.frame_task = pink.FrameTask(
-            frame, position_cost=1 / self.ik.position_scale_m, orientation_cost=1.0, lm_damping=self.ik.lm_damping
-        )
+        self.frame_task = pink.FrameTask(frame, position_cost=1 / self.ik.position_scale_m, orientation_cost=1.0,
+                                         lm_damping=self.ik.lm_damping)
         self.posture_task = pink.PostureTask(cost=self.ik.posture_cost)
 
     def prepare_step(self, previous, measured, *, control_ns, period_s):
@@ -174,8 +149,7 @@ class DifferentialIK:
         reject_if(elapsed < 0, "IK control time predates the previous submission", IKReferenceError)
         if not (np.abs(previous.target_rate) <= self.limits.max_rate_change).all():
             raise IKReferenceError("previous IK target rate does not permit a hold")
-        # 跟踪失配时不能从实测位置另起一步造成跳变。
-        error = previous.command - measured
+        error = previous.command - measured  # 跟踪失配时不能从实测位置另起一步造成跳变。
         gap = np.abs(error)
         if gap.max() > self.limits.max_tracking_error + 1e-9:
             raise IKReferenceError(f"J{gap.argmax() + 1} tracking error {np.rad2deg(gap.max()):.2f}°")
@@ -205,7 +179,7 @@ class DifferentialIK:
             self.frame_task.set_target(pin.SE3(rotation, target.p))
             self.posture_task.set_target(q)
             sigma = np.linalg.svd(np.vstack((jac[:3] / ik.position_scale_m, jac[3:])), compute_uv=False)
-            damping = max(1e-12, (ik.singularity_threshold * sigma[0]) ** 2 - sigma[-1] ** 2)
+            damping = max(1e-12, (ik.singularity_threshold * sigma[0])**2 - sigma[-1]**2)
             try:
                 tasks = [self.frame_task, self.posture_task]
                 options: dict = {"solver": "daqp", "damping": damping, "limits": [limit], "primal_tol": 1e-10}
@@ -218,13 +192,10 @@ class DifferentialIK:
             candidate = np.clip(q + scale * delta, lo, hi)
             pose = self.fk.forward(candidate)
             minimum = ik.min_relative_progress_per_rad * initial * np.linalg.norm(candidate - q)
-            if not (
-                initial - error(pose) > max(1e-10, minimum) and ((left <= pose[:3, 3]) & (pose[:3, 3] <= right)).all()
-            ):
+            if not (initial - error(pose) > max(1e-10, minimum) and ((left <= pose[:3, 3]) & (pose[:3, 3] <= right)).all()):
                 raise IKTargetRejected("ik_tracking_limit" if scale < 1 else "ik_no_progress")
         else:
             pose = step.transform
         lo, hi = self.limits.workspace_with_tolerance.T
-        if not ((lo <= pose[:3, 3]) & (pose[:3, 3] <= hi)).all():
-            raise IKTargetRejected("final_eef_workspace")
+        require(((lo <= pose[:3, 3]) & (pose[:3, 3] <= hi)).all(), "final_eef_workspace", IKTargetRejected)
         return robot_model.validate_arm_target(candidate, *self.limits.joints.T)

@@ -3,9 +3,7 @@ from collections.abc import Sequence
 from math import ceil
 from pathlib import Path
 from typing import Any
-
 import numpy as np
-
 from dexmani_real.configs.real import MAX_COMMAND_HZ, XHandConfig
 from dexmani_real.kinematics.robot_model import HAND_DOF, XHAND_RATED_LIMITS, validate_hand_target
 from dexmani_real.robots import commands
@@ -15,28 +13,23 @@ from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration
 from dexmani_real.utils import logger, reject_if, require
 
 SDK_PROTOCOL = {"ethercat": "EtherCAT", "serial": "RS485"}
-CONNECT_TIMEOUT_S = 2.0
-CONNECT_POLL_INTERVAL_S = 0.02
+CONNECT_TIMEOUT_S, CONNECT_POLL_INTERVAL_S = 2.0, 0.02
 # 本机原生 SDK 1.4.2 的串口状态和位置请求等满 100 ms 后，丢包也可能返回 0。
 # 读可能拿到全零或缓存帧，写不能据此确认。此期限独立于上层的反馈时效和动作截止时间。
 SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 POSITION_MODE = 3
-# XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
-MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)
-
+MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)  # XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
 
 class XHandError(commands.RobotError):
     def __str__(self) -> str:
         operation, code, message = self.args
         return f"XHand {operation} failed: code={code} msg={message}"
 
-
 class XHand:
     def __init__(self, config: XHandConfig, *, tactile_channels: tuple[str, ...], io: HandChannels):
         self.cfg, self.tactile_channels, self.io = config, tactile_channels, io
-        self.request_id = 0
-        self.operation = "send"
+        self.request_id, self.operation = 0, "send"
         self.last_write_ns = 0
         self.hold_tor_max: Sequence[int] = config.tor_max
         self.next_warning_ns: dict[tuple[str, bool], int] = {}
@@ -47,7 +40,6 @@ class XHand:
     def connect(self, *, cancel_requested) -> feedback.XHandState:
         reject_if(self.control is not None, "XHand already open", RuntimeError)
         from xhand_controller import xhand_control
-
         reject_if(cancel_requested(), "XHand connection cancelled", commands.OperationCancelled)
         cfg = self.cfg
         self.control = sdk = xhand_control.XHandControl()
@@ -66,8 +58,7 @@ class XHand:
             self._report_overcurrent("connect", error.error_message)
         elif error.error_code:
             raise XHandError("connect", error.error_code, error.error_message)
-        # 串口设备异步发现。首次有效实测之前不创建位置命令。
-        deadline = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
+        deadline = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)  # 串口设备异步发现。首次有效实测之前不创建位置命令。
         while time.monotonic_ns() < deadline:
             reject_if(cancel_requested(), "XHand connection cancelled", commands.OperationCancelled)
             if cfg.device_id in sdk.list_hands_id():
@@ -112,8 +103,7 @@ class XHand:
         if deadline_ns is not None and start >= deadline_ns:
             raise commands.FeedbackUnavailable("XHand feedback deadline expired")
         error, raw = self.control.read_state(self.cfg.device_id, True)
-        reply = time.monotonic_ns()
-        code = int(error.error_code)
+        reply, code = time.monotonic_ns(), int(error.error_code)
         timeout = self._serial_reply_timed_out(start, reply)
         warned = code == feedback.OVERCURRENT_WARNING_CODE
         if not warned and code not in (0, feedback.COMMUNICATION_CRC_ERROR_CODE, *feedback.TACTILE_ERRORS):
@@ -123,8 +113,7 @@ class XHand:
             if raw is not None and code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 parsed = feedback.parse_joints(raw, timed_out=timeout)
         finally:
-            # 即使帧不可用也要处理回包携带的过流告警。
-            if warned and parsed is None:
+            if warned and parsed is None:  # 即使帧不可用也要处理回包携带的过流告警。
                 self._report_overcurrent("read", error.error_message, reply_ns=reply)
         if parsed is None:
             raise XHandError("invalid feedback", code, f"serial_timeout={timeout}")
@@ -140,24 +129,21 @@ class XHand:
             raise XHandError("read", code, "serial timeout")
         reject_if(not valid, "XHand feedback expired during read", commands.FeedbackUnavailable)
         channels = self.tactile_channels if tactile_channels is None else tactile_channels
-        bias = self.calibration.active_bias
+        bias = self.calibration.bias if self.calibration.bias_applied else None
         tactile = dict(feedback.tactile_samples(raw, joints, code, channels, bias)) if channels else {}
         return feedback.XHandState(qpos, start, warned, mask, tactile)
 
-    def send_position(self, target, feedback_timestamp_ns, deadline_ns, check_abort, *, tor_max: Sequence[int]):
+    def send_position(self, target, feedback_timestamp_ns, deadline_ns, check_abort, *, tor_max: Sequence[int] | None = None):
         """位置目标只写一次，成功及过流回执均须按期到达。"""
         reject_if(self.command is None, "XHand uninitialized", RuntimeError)
-        # 普通目标已校验操作限位，实测位置保持使用额定限位。
-        target = validate_hand_target(target, *XHAND_RATED_LIMITS)
+        target = validate_hand_target(target, *XHAND_RATED_LIMITS)  # 普通目标已校验操作限位，实测位置保持使用额定限位。
+        if tor_max is None:
+            tor_max = self.cfg.tor_max
         for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
-            joint.tor_max, joint.mode = int(limit), POSITION_MODE
-            joint.position = float(value)
-
+            joint.position, joint.tor_max, joint.mode = float(value), int(limit), POSITION_MODE
         deadline_ns = min(deadline_ns, feedback_timestamp_ns + self.cfg.feedback_max_age_ns)
-        latest = deadline_ns - self.cfg.submission_budget_ns
-        earliest = self.io.next_send_ns.value
-        if earliest >= latest:
-            raise commands.CommandExpired("XHand insufficient time for submission")
+        latest, earliest = deadline_ns - self.cfg.submission_budget_ns, self.io.next_send_ns.value
+        reject_if(earliest >= latest, "XHand insufficient time for submission", commands.CommandExpired)
         if (delay := earliest - time.monotonic_ns()) > 0:
             check_abort()
             time.sleep(delay / 1e9)
@@ -171,11 +157,9 @@ class XHand:
         try:
             error = self.control.send_command(self.cfg.device_id, self.command)
         finally:
-            # 即使写入结果未知，保持也要使用 SDK 调用结束后的实测。
-            self.last_write_ns = time.monotonic_ns()
+            self.last_write_ns = time.monotonic_ns()  # 即使写入结果未知，保持也要使用 SDK 调用结束后的实测。
         code = int(error.error_code)
-        write.return_code = code
-        write.reply_ns = self.last_write_ns
+        write.return_code, write.reply_ns = code, self.last_write_ns
         if code not in (0, feedback.OVERCURRENT_WARNING_CODE, feedback.COMMUNICATION_CRC_ERROR_CODE):
             raise XHandError("send", code, error.error_message)
         reject_if(code == feedback.COMMUNICATION_CRC_ERROR_CODE, "XHand write CRC", commands.HandCommandUnconfirmed)
@@ -185,20 +169,16 @@ class XHand:
             raise commands.HandCommandUnconfirmed(f"late XHand reply (code={code})")
         return code
 
-    def _report_overcurrent(
-        self, operation, message, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None
-    ):
+    def _report_overcurrent(self, operation, message, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
         now = time.monotonic_ns()
         warn_only = self.io.safety.warn_only.value
         if not warn_only:
             self.io.safety.overcurrent.value = True
             self.io.stop.set()
-        # 按 SDK 回包时间归属告警。解析与发布的延迟由 available_ns 单独反映。
-        stamp = now if reply_ns is None else reply_ns
+        stamp = now if reply_ns is None else reply_ns  # 按 SDK 回包时间归属告警。解析与发布的延迟由 available_ns 单独反映。
         entry = {"operation": operation, "request_id": self.request_id, "sdk_code": code}
         self.io.warnings.write(**entry, timestamp_ns=stamp, joint_mask=False if mask is None else mask)
-        # 告警逐条录制，每类操作的控制台消息每秒最多一次。
-        key = operation, bool(warn_only)
+        key = operation, bool(warn_only)  # 告警逐条录制，每类操作的控制台消息每秒最多一次。
         if now >= self.next_warning_ns.get(key, 0):
             self.next_warning_ns[key] = now + 1_000_000_000
             joints = np.flatnonzero(mask).tolist() if mask is not None else []
@@ -206,12 +186,11 @@ class XHand:
             logger.warning("XHand %s 过流告警 %s joints=%s %s，%s", operation, code, joints, message, action)
 
     def _make_command(self, sdk: Any, qpos: np.ndarray) -> Any:
-        command = sdk.HandCommand_t()
-        joints = command.finger_command
-        reject_if(len(joints) != HAND_DOF, "wrong XHand joint count")
-        for index, joint in enumerate(joints):
-            joint.id, joint.position = index, float(qpos[index])
-            joint.kp, joint.ki, joint.kd = self.cfg.kp[index], self.cfg.ki, self.cfg.kd
-            joint.tor_max, joint.mode = self.cfg.tor_max[index], POSITION_MODE
+        command = sdk.HandCommand_t()  # 沿用 LeFranX 的命令复用方式。每次写入仍显式指定位置模式和本次的力矩上限。
+        joints, cfg = command.finger_command, self.cfg
+        require(len(joints) == HAND_DOF, "wrong XHand joint count")
+        for i, joint in enumerate(joints):
+            joint.id, joint.mode, joint.position = i, POSITION_MODE, float(qpos[i])
+            joint.kp, joint.ki, joint.kd, joint.tor_max = cfg.kp[i], cfg.ki, cfg.kd, cfg.tor_max[i]
             joint.res0 = joint.res1 = joint.res2 = joint.res3 = 0
         return command

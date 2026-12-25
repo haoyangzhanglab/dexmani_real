@@ -3,24 +3,17 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from typing import Any
-
 import numpy as np
-
 from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE
 from dexmani_real.utils import reject_if
 
-# 低频命令允许较慢回复；set_state 内还会查询状态，需给 3 s 停止等待留余量。
-SDK_TIMEOUT_S = 1.0
-SDK_STREAM_TIMEOUT_S = 0.020
-MOTION_READY_TIMEOUT_NS = 2_000_000_000
-MOTION_READY_POLL_S = 0.05
+SDK_TIMEOUT_S, SDK_STREAM_TIMEOUT_S = 1.0, 0.020  # 低频命令允许较慢回复；set_state 内还会查询状态，需给 3 s 停止等待留余量。
+MOTION_READY_TIMEOUT_NS, MOTION_READY_POLL_S = 2_000_000_000, 0.05
 STREAMING_STATES = (0, 1, 2)
-
 
 def check_sdk_return_code(code: Any, operation: str) -> None:
     reject_if(code != 0, f"{operation} failed with SDK code {code!r}", RuntimeError)
-
 
 class XArm7:
     def __init__(self, cfg: XArm7Config) -> None:
@@ -32,25 +25,20 @@ class XArm7:
         check_abort()
         from xarm.wrapper import XArmAPI
 
-        # SDK 的启停提示使用独立 logger；保留控制器告警和错误。
-        logging.getLogger("origin.print").setLevel(logging.WARNING)
+        logging.getLogger("origin.print").setLevel(logging.WARNING)  # SDK 的启停提示使用独立 logger；保留控制器告警和错误。
         self.api = XArmAPI(self.cfg.ip.strip(), is_radian=True, report_type="real")
         check_abort()
         self.api.set_timeout(SDK_TIMEOUT_S)
         reject_if(self.api.axis != ARM_JOINT_SHAPE[0], f"unexpected axis count {self.api.axis}", RuntimeError)
 
-    def stop(self) -> None:
-        """SDK 接受停止请求不代表物理停稳。"""
-        if self.api is None:
-            return  # 启动在 SDK 创建前取消，没有设备调用需要收尾。
-        # SDK emergency_stop 丢弃返回码，因此直接检查 set_state(4)。
-        check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")
+    def stop(self) -> None:  # SDK 接受停止请求不代表物理停稳。
+        if self.api is not None:
+            check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")  # SDK emergency_stop 丢弃返回码，直接检查状态 4。
 
     def close(self) -> None:
-        if self.api is None:
-            return
-        self.api.disconnect()
-        self.api = None
+        if self.api is not None:
+            self.api.disconnect()
+            self.api = None
 
     @contextmanager
     def _stream_timeout(self):
@@ -62,8 +50,7 @@ class XArm7:
 
     def read(self) -> tuple[np.ndarray, np.ndarray]:
         reject_if(self.api is None, "xArm offline", RuntimeError)
-        # real 上报没有错误码，且 SDK 的关节读取会将控制器错误标志归一化为成功。
-        with self._stream_timeout():
+        with self._stream_timeout():  # real 上报没有错误码，且 SDK 的关节读取会将控制器错误标志归一化为成功。
             self.check_controller_error()
             code, states = self.api.get_joint_states(is_radian=True, num=2)
         check_sdk_return_code(code, "get_joint_states")
@@ -77,8 +64,7 @@ class XArm7:
         with self._stream_timeout():
             state, mode = self.api.state, self.api.mode
             reject_if(state not in STREAMING_STATES or mode != 1, f"servo {state=} {mode=}", RuntimeError)
-            # SDK 状态读取可能阻塞。最后一次准入和回执使用同一时刻。
-            admitted_ns = check_submission()
+            admitted_ns = check_submission()  # SDK 状态读取可能阻塞。最后一次准入和回执使用同一时刻。
             if admitted_ns is None:
                 return None
             if receipt is not None:

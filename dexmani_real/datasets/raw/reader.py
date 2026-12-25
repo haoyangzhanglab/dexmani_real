@@ -4,15 +4,12 @@ from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
 from typing import get_args
-
 import h5py
 import numpy as np
-
 from dexmani_real import SCHEMA_VERSION
 from dexmani_real.actions import ACTION_SEMANTICS
 from dexmani_real.datasets.raw import actions, rgbd, schema
 from dexmani_real.datasets.raw.hoi_annotations import HOIAnnotations, load_hoi
-from dexmani_real.datasets.raw.recorder import published_raw_path
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw, termination_reason
 from dexmani_real.geometry import camera as camera_geometry
 from dexmani_real.geometry.calibration import normalize_table_plane
@@ -20,6 +17,22 @@ from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.xhand import feedback
 from dexmani_real.utils import reject_if, require, sampling_period_ns
 
+def published_raw_path(requested: Path) -> Path:
+    resolved = requested.resolve()
+    if requested.name.startswith(schema.STAGING_PREFIX) or resolved.name.startswith(schema.STAGING_PREFIX):
+        raise RawDataError(f"unpublished Raw: {requested}")
+    return resolved
+
+def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
+    requested = Path(input_root).expanduser()
+    if (requested / "data.h5").is_file():
+        episode = published_raw_path(requested)
+        return (requested.absolute() if requested.is_symlink() else episode, )
+    root = requested.resolve()
+    require(root.is_dir(), root, NotADirectoryError)
+    episodes = tuple(sorted(p for p in root.iterdir() if p.name.startswith("episode_") and p.is_dir()))
+    require(episodes, f"no episode directories found in {root}", FileNotFoundError)
+    return episodes
 
 def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5py.Dataset:
     data = group[name]
@@ -27,7 +40,6 @@ def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5p
         raise RawDataError(f"{data.name}: expected a one-dimensional record dataset")
     require_raw(dtype is None or data.dtype == dtype, f"{name}: invalid record layout")
     return data
-
 
 class RawEpisodeReader(ExitStack):
     def __init__(self, episode_path: str | Path, *, tactile: Iterable[str] = ()):
@@ -38,18 +50,15 @@ class RawEpisodeReader(ExitStack):
         require(set(channels) <= set(feedback.TACTILE_CHANNELS), f"unknown tactile channels: {channels}")
         self._tactile = feedback.tactile_columns(channels)
         with schema.raw_input(), ExitStack() as cleanup:
-            cleanup.callback(self.close)
-            data = self.enter_context(h5py.File(self.path / "data.h5", "r"))
+            data = cleanup.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = data["meta"].attrs
-            if self.meta.get("schema_version") != SCHEMA_VERSION:
-                raise RawDataError(f"{self.path}: expected Raw v{SCHEMA_VERSION}")
+            require_raw(self.meta.get("schema_version") == SCHEMA_VERSION, f"{self.path}: expected Raw v{SCHEMA_VERSION}")
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
             hand_enabled = self.meta["hand_enabled"]
             require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
-            self.hand_enabled, self.camera_enabled = bool(hand_enabled), "camera_color_width" in self.meta
+            self.hand_enabled = bool(hand_enabled)
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
-            self.events = _records(data, "control/events", schema.EVENT_DTYPE)
             self.num_ticks = len(self.ticks)
             require_raw(self.num_ticks, "empty control log")
             control, cutoff = self.ticks["control_ns"], self.ticks["cutoff_ns"]
@@ -60,24 +69,24 @@ class RawEpisodeReader(ExitStack):
             require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
             self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
             self.period_ns = sampling_period_ns(self.control_hz)
+            require_raw(all(self.meta.get(k) == v for k, v in ACTION_SEMANTICS.items()), "invalid action semantics")
+            self.actions, self.boundaries = actions.index_commands(self.ticks, self.commands, self.period_ns)
             self.parameters = schema.json_metadata(self.meta, "effective_parameters")
             self.datasets = data["streams"]
             if not isinstance(self.datasets, h5py.Group) or not isinstance(self.parameters, dict):
                 raise RawDataError("invalid streams or effective_parameters")
             self._streams: dict[str, np.ndarray] = {}
-            cleanup.pop_all()
+            self.callback(cleanup.pop_all().close)
 
     def parameter(self, section: str, key: str):
         values = self.parameters.get(section)
         require_raw(isinstance(values, dict) and key in values, f"missing effective_parameters.{section}.{key}")
         return values[key]
 
-    @cached_property
+    @property
     @schema.raw_input()
-    def arm_feedback_hz(self) -> float:
-        hz = self.parameter("arm", "feedback_hz")
-        sampling_period_ns(hz, name="arm.feedback_hz")
-        return hz
+    def arm_period_ns(self) -> int:
+        return sampling_period_ns(self.parameter("arm", "feedback_hz"), name="arm.feedback_hz")
 
     @cached_property
     @schema.raw_input()
@@ -99,13 +108,11 @@ class RawEpisodeReader(ExitStack):
             require_raw(isinstance(event, dict) and type(event.get("tick")) is int, "invalid submission failure tick")
         keys = ("episode_id", "error_stages", "termination_details", "hand_hold")
         source = {k: result.get(k) for k in keys}
-        source.update(
-            raw_ticks=self.num_ticks, collection_source=collection, termination_reason=self.termination_reason
-        )
+        source.update(raw_ticks=self.num_ticks, collection_source=collection, termination_reason=self.termination_reason)
         source["final_termination_reason"] = termination_reason(result["termination_reason"], self.path)
         source["recording_truncated_reason"] = self.meta.get("recording_truncated_reason")
-        source["has_submission_failure_report"] = bool(failures)
         source["failure_tick"] = min((max(0, event["tick"]) for event in failures), default=None)
+        source["has_submission_failure_report"] = source["failure_tick"] is not None
         return source
 
     @schema.raw_input()
@@ -128,38 +135,29 @@ class RawEpisodeReader(ExitStack):
         self._streams[name] = rows
         return rows
 
-    def latest(self, name, rows=slice(None), *, field=None):
-        """按控制拍冻结的序号取值。保留重复帧及调用方指定的行顺序。"""
+    def latest(self, name, rows):
+        """按控制拍冻结的序号取样。物体点云只从 HDF5 读取选中的行。"""
         stream = self.stream(name)
         indices = self.ticks[name + "_sequence"][rows] - stream["sequence"][0]
-        if name == "cloud" and field in (None, "object_pointcloud"):
-            clouds = schema.read_cloud_rows(self.datasets[name], indices)
-            return clouds if field is None else clouds[field]
-        return stream[indices] if field is None else stream[field][indices]
-
-    @cached_property
-    def actions(self) -> np.ndarray:
-        if any(self.meta.get(k) != v for k, v in ACTION_SEMANTICS.items()):
-            raise RawDataError("invalid action semantics")
-        return actions.actions_by_tick(self.commands, self.num_ticks)
+        if name != "cloud":
+            return stream[indices]
+        dataset = self.datasets[name]
+        if np.ndim(indices) == 0:
+            return dataset[int(indices)]
+        unique, inverse = np.unique(indices, return_inverse=True)  # h5py 要求索引递增，反向索引恢复重复帧和行顺序。
+        return dataset[unique][inverse.reshape(indices.shape)]
 
     @cached_property
     def targets(self):
         return np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
 
     @cached_property
-    def _hold_boundaries(self):
-        return actions.hold_boundaries(self.ticks, self.commands, self.actions)
-
-    @cached_property
     def rejection(self) -> np.ndarray:
         self.stream("arm")
         overcurrent = None
         if self.hand_enabled:
-            hand, events = self.stream("hand"), self.stream("overcurrent")
-            overcurrent = actions.overcurrent_mask(
-                self.ticks, self.actions, hand, events, self.segment_breaks, self._hold_boundaries
-            )
+            overcurrent = actions.overcurrent_mask(self.ticks, self.actions, self.stream("hand"), self.stream("overcurrent"),
+                                                   self.boundaries)
         reasons = actions.rejection_reasons(self.ticks, self.commands, self.actions, overcurrent=overcurrent)
         require_raw(np.isfinite(self.targets[reasons == ""]).all(), "nonfinite confirmed targets")
         return reasons
@@ -169,16 +167,8 @@ class RawEpisodeReader(ExitStack):
         return self.rejection == ""
 
     @cached_property
-    def segment_breaks(self) -> np.ndarray:
-        _, hold_count = self._hold_boundaries
-        return actions.segment_breaks(self.ticks, self.actions, hold_count, self.period_ns)
-
-    def selected_ranges(self, keep: np.ndarray) -> list[list[int]]:
-        return actions.row_ranges(keep, breaks=self.segment_breaks)
-
-    @cached_property
     def replay_ranges(self):
-        return self.selected_ranges(self.replayable)
+        return actions.row_ranges(self.replayable, breaks=self.boundaries.breaks)
 
     @cached_property
     def camera_segment_starts(self):
@@ -198,9 +188,7 @@ class RawEpisodeReader(ExitStack):
     def read_camera(self, *, include_depth=True, include_extrinsics=True):
         meta = self.meta
         color = rgbd.intrinsics(meta, "color")
-        transform = (
-            rgbd.color_extrinsic(meta) if include_extrinsics and "camera_T_xarm_base_from_color" in meta else None
-        )
+        transform = (rgbd.color_extrinsic(meta) if include_extrinsics and "camera_T_xarm_base_from_color" in meta else None)
         depth = rgbd.depth_calibration(meta) if include_depth else None
         return camera_geometry.CameraSnapshot(meta["camera_serial"], color, depth, transform)
 
@@ -212,10 +200,12 @@ class RawEpisodeReader(ExitStack):
 
     def hoi_camera_sequences(self, annotations: HOIAnnotations | None) -> np.ndarray:
         """按控制拍还原实时点云或离线标注引用的相机序号。0 表示没有完整场景。"""
+        name = "cloud" if annotations is None else "camera"
+        stream = self.stream(name)
+        first = int(stream["sequence"][0])
+        latest = self.ticks[name + "_sequence"] - first
         if annotations is None:
-            return self.latest("cloud", field="sequence_id")
-        first = int(self.stream("camera")["sequence"][0])
-        latest = self.ticks["camera_sequence"] - first
+            return stream["sequence_id"][latest]
         return np.where(annotations.complete[latest], first + annotations.source_rows[latest], 0)
 
     def read_hoi(self, *, expected_template: dict[str, np.ndarray] | None = None) -> HOIAnnotations:
@@ -245,8 +235,7 @@ class RawEpisodeReader(ExitStack):
         return depth
 
     def iter_camera_frames(self, *, include_depth: bool = True, needed: np.ndarray | None = None):
-        camera = self.stream("camera")
-        depth = self.depth_frames if include_depth else None
+        camera, depth = self.stream("camera"), self.depth_frames if include_depth else None
         shape = rgbd.image_shape(self.meta, "color")
         frames = rgbd.decode_frames(self.rgb_path, camera, color_shape=shape, depth=depth, needed=needed)
         self.callback(frames.close)

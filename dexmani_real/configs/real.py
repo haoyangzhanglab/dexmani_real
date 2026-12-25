@@ -1,26 +1,22 @@
 from math import degrees, radians
 from pathlib import Path
 from typing import Annotated, Any, Literal
-
 import numpy as np
 import yaml
+from mergedeep import merge
 from pydantic import AfterValidator, Field, StrictBool, StrictFloat, StrictInt
 from pydantic.dataclasses import dataclass
-
 from dexmani_real.configs import RULES, Count, Index, Name, Nonnegative, Positive
 from dexmani_real.kinematics import robot_model
 from dexmani_real.paths import PRESET_DIR, PROJECT_DIR
 from dexmani_real.utils import reject_if, require, sampling_period_ns
 
-
 class _ConfigLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
-        # 同一参数写两次通常是合并实验配置时的笔误，不能静默改变控制行为。
-        values = super().construct_mapping(node, deep=deep)
+        values = super().construct_mapping(node, deep=deep)  # 同一参数写两次通常是合并实验配置时的笔误，不能静默改变控制行为。
         if len(values) != len(node.value) or not all(isinstance(k, str) for k in values):
             raise ValueError(f"expected unique string keys near line {node.start_mark.line + 1}")
         return values
-
 
 def read_yaml(path: Path) -> dict:
     try:
@@ -30,16 +26,13 @@ def read_yaml(path: Path) -> dict:
     require(isinstance(data, dict), f"{path}: expected a YAML mapping", TypeError)
     return data
 
-
 ArmPose = Annotated[tuple[StrictFloat, ...], Field(min_length=7, max_length=7)]
 HandPose = Annotated[tuple[StrictFloat, ...], Field(min_length=12, max_length=12)]
-MAX_COMMAND_HZ = 83
-FEEDBACK_HZ = 30
+MAX_COMMAND_HZ, FEEDBACK_HZ = 83, 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
 XYZRGB_DIM = 6
 HOI_NUM_POINTS = 1024
 HOI_POINT_SHAPE = (HOI_NUM_POINTS, 3)
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class XArm7Config:
@@ -83,7 +76,6 @@ class XArm7Config:
             raise ValueError("arm velocity/acceleration outside limits")
         sampling_period_ns(self.servo_hz)
         reject_if(sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9), "arm feedback too slow")
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class XHandConfig:
@@ -137,7 +129,6 @@ class XHandConfig:
     def home_qpos_rad(self) -> np.ndarray:
         return np.deg2rad(self.home_qpos_deg)
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class CameraConfig:
     serial: Name | None
@@ -153,22 +144,18 @@ class CameraConfig:
     def image_shape(self):
         return self.height, self.width
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class VRConfig:
     transport: Literal["tcp_server", "tcp_client", "udp"]
     host: Annotated[Name, Field(pattern=r"^[^\s\x00]+$")]
     port: Annotated[Count, Field(le=65535)]
 
-
 def _ordered_workspace(bounds):
     lower, upper = np.reshape(bounds, (2, 3))
     reject_if(np.any(lower >= upper), "workspace bounds must be ordered")
     return bounds
 
-
 Workspace = Annotated[tuple[StrictFloat, ...], Field(min_length=6, max_length=6), AfterValidator(_ordered_workspace)]
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class IKConfig:
@@ -192,7 +179,6 @@ class IKConfig:
     edge_speed_rad_s: Positive
     edge_slowdown_m: Positive
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class LandmarkConfig:
     min_bone_m: Positive
@@ -202,7 +188,6 @@ class LandmarkConfig:
 
     def __post_init__(self):
         reject_if(self.min_bone_m >= self.max_bone_m, "invalid bone length interval")
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class HandRetargetingConfig:
@@ -220,7 +205,6 @@ class HandRetargetingConfig:
     def __post_init__(self):
         reject_if(self.project_dist >= self.escape_dist, "DexPilot requires project_dist < escape_dist")
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class AnchorConfig:
     wrist_stability_m: Positive
@@ -230,7 +214,6 @@ class AnchorConfig:
     min_duration_s: Positive
     arm_samples: Annotated[Count, Field(ge=2)]
     hand_intervals: Count
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class TeleopConfig:
@@ -252,14 +235,12 @@ class TeleopConfig:
     def vr_lifetime_ns(self):
         return int(min(self.target_max_age_s, self.vr_stale_threshold_s) * 1e9)
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class JogConfig:
     control_hz: Positive
     target_max_age_s: Positive
     delta_pos_m: Positive
     delta_rpy_rad: Positive
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class RunConfig:
@@ -269,12 +250,10 @@ class RunConfig:
     inference_steps: Count | None
     device: Name
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class ReplayConfig:
     max_start_error_deg: Annotated[Positive, Field(le=10)]
     endpoint_dwell_s: Positive
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class ExecutionConfig:
@@ -289,24 +268,20 @@ class ExecutionConfig:
     hoi_start_timeout_s: Positive
 
     def __post_init__(self):
-        if self.mode != "rtc":
-            require((self.mode == "async") == (self.prefetch_steps is not None), "incompatible prefetch_steps")
-            require(self.rtc_guidance_cap is None, "rtc_guidance_cap requires rtc")
-        if self.policy_stall_timeout_s <= self.max_prediction_age_s:
-            raise ValueError("policy_stall_timeout_s must exceed max_prediction_age_s")
+        require((self.mode != "sync") == (self.prefetch_steps is not None), "prefetch_steps is required only for async and rtc")
+        require((self.mode == "rtc") == (self.rtc_guidance_cap is not None), "only rtc requires rtc_guidance_cap")
+        require(self.policy_stall_timeout_s > self.max_prediction_age_s, "stall timeout must exceed prediction age")
 
     @property
     def control_hz(self):
         assert self.control_dt_s is not None
         return 1 / self.control_dt_s
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class TemplateSamplingConfig:
     seed: Index
     candidates_per_point: Annotated[Count, Field(ge=2)]
     hand_min_area_m2: Nonnegative
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class PointCloudFilter:
@@ -322,7 +297,6 @@ class PointCloudFilter:
     def __post_init__(self):
         reject_if(self.depth_range_m[0] >= self.depth_range_m[1], "invalid depth range")
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class PointCloudConfig:
     remove_table: StrictBool
@@ -334,7 +308,6 @@ class PointCloudConfig:
 
     def __post_init__(self):
         require(not self.remove_table or self.table_margin_m is not None, "missing table margin")
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class HandEyeConfig:
@@ -355,7 +328,6 @@ class HandEyeConfig:
     def __post_init__(self):
         reject_if(self.min_detected_frames > self.capture_frames, "too few frames for marker detection")
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class TablePlaneConfig:
     capture_frames: Count
@@ -373,7 +345,6 @@ class TablePlaneConfig:
         if self.min_inlier_points > min(self.max_evaluated_points, self.capture_frames * self.max_points_per_frame):
             raise ValueError("not enough points for plane")
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class VRHeadingConfig:
     prepare_s: Positive
@@ -383,13 +354,11 @@ class VRHeadingConfig:
     outlier_sigma: Positive
     max_std_deg: Positive
 
-
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class CalibrationConfig:
     hand_eye: HandEyeConfig
     table_plane: TablePlaneConfig
     vr_heading: VRHeadingConfig
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class EnvironmentConfig:
@@ -405,7 +374,6 @@ class EnvironmentConfig:
     @property
     def eef_bounds(self):
         return np.reshape(self.workspace, (2, 3)).T
-
 
 @dataclass(config=RULES, frozen=True, kw_only=True)
 class RealConfig:
@@ -440,30 +408,17 @@ class RealConfig:
         if not self.pointcloud.remove_table:
             return None
         from dexmani_real.geometry.calibration import load_table_plane
-
         return load_table_plane(self.environment.calibration_root / "table_plane.json")
-
-
-def _merge(base, updates):
-    for key, value in updates.items():
-        if isinstance(base.get(key), dict) and isinstance(value, dict):
-            _merge(base[key], value)
-        else:
-            base[key] = value
-
 
 def load_config(path: str | Path | None = None) -> RealConfig:
     settings = read_yaml(PRESET_DIR / "defaults.yaml") | read_yaml(PRESET_DIR / "devices.yaml")
     if path is not None:
-        _merge(settings, read_yaml(Path(path).expanduser()))
-    execution = settings["execution"]
-    if isinstance(execution, dict) and execution.get("mode") == "rtc":
-        rtc = read_yaml(PRESET_DIR / "rtc.yaml")["execution"]
-        for key in ("prefetch_steps", "rtc_guidance_cap"):
-            if execution.get(key) is None:
-                execution[key] = rtc[key]
+        overrides = read_yaml(Path(path).expanduser())
+        execution = overrides.get("execution")
+        if isinstance(execution, dict) and execution.get("mode") == "rtc":
+            merge(settings, read_yaml(PRESET_DIR / "rtc.yaml"))
+        merge(settings, overrides)
     if settings.get("hoi_tracking") is not None:
         from cordvip_geometry import TrackingConfig
-
         settings["hoi_tracking"] = TrackingConfig(**settings["hoi_tracking"])
     return RealConfig(**settings)

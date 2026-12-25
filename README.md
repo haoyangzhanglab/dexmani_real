@@ -1,39 +1,25 @@
 # DexMani Real
 
-用 VR 示教驱动 xArm7 和右手 XHand，采集关节、触觉与 RGB-D 数据，构建训练集，再把训练好的策略带回同一工位。策略执行时可以用 VR 接管，把人工纠正片段加入下一轮训练。
+## 项目定位
 
-一个实验以一次操作记录（episode）为单位。原始记录保留设备各自的采样频率，训练集按控制拍对齐。要判断某一拍发生了什么，可以从训练行一路查回当时可见的观测、发出的目标和设备回执。
+DexMani Real 面向真机灵巧操作研究，使用 xArm7 机械臂和 XHand 灵巧手（右手），支持 VR 遥操作示教、训练数据构建、策略部署和轨迹回放。
 
-| 手头有什么 | 可以做什么 | 得到什么 |
-| --- | --- | --- |
-| 一套新工位 | [配置环境](docs/setup.md) → [标定](docs/lab/calibrate.md) → [录一轮示教](docs/lab/teleop.md) | Raw v2 目录，含 HDF5 和可选的无损 MP4 |
-| 已录好的 episode | [查看与回放](docs/lab/replay.md) · [按训练字段导出](docs/data/export.md) | 可回放区间、Real Zarr v2 训练集 |
-| 一份训练集 | [追溯任意一行](docs/data/trace.md) · [理解时间对齐](docs/runtime.md) | 每行的原始出处、监督来源和动作含义 |
-| 已训练的检查点 | [部署策略与人工接管](docs/lab/deploy.md) | 会话结果、可选的轨迹和纠正数据 |
+模型训练由独立项目 `dexmani_policy` 完成。训练好的策略可以在同一工位部署。策略执行期间，操作者可以通过 VR 接管机器人，将录制的纠正片段用于下一轮训练。
 
-模型训练在独立项目 `dexmani_policy` 中进行。本仓库负责导出训练数据以及加载检查点做真机推理。只需处理已有数据时，可以完全离线工作。
+## 整体架构
 
-## 先在离线环境试一次
+[实验脚本](scripts/readme.md)提供操作入口。[实验模块](dexmani_real/experiments/)组织示教、策略执行和回放，负责在操作者与策略之间切换控制权。
 
-在仓库根目录、独立的 Python 3.10 环境中运行。以下命令只安装基础依赖并打印导出配置，无需设备或数据。
+| 核心职责 | 工作方式 |
+| --- | --- |
+| 动作生成 | [遥操作模块](dexmani_real/teleoperators/)将操作者的手腕和手指运动映射为臂手目标。[策略模块](dexmani_real/policies/)根据观测预测动作序列，按控制周期选取动作。 |
+| 机器人控制 | 示教、策略执行和回放共用[臂手控制接口](dexmani_real/robots/)，统一检查运动约束、提交目标并读取设备反馈。 |
+| 观测处理 | [观测模块](dexmani_real/observations/)按采样时间对齐关节、触觉和视觉数据。在线推理与离线导出共用对齐和特征计算逻辑。 |
+| 数据构建 | [录制模块](dexmani_real/datasets/raw/)保留各设备的原始采样频率和时间戳。[导出模块](dexmani_real/datasets/training/)将动作前的观测与通过设备回执检查的目标配对，写入 Zarr 训练集。 |
 
-```bash
-python -m pip install -e .
-python scripts/export_zarr.py episodes/lift_cube --output datasets/lift_cube_dp3.zarr --preset dp3 --print-config
-```
+## 代码风格
 
-已有示教数据时，将 `EP` 和任务目录换成本机路径。先查看一轮概况，再从同任务目录导出关节状态和动作。输出路径需尚未存在。
-
-```bash
-EP=episodes/lift_cube/episode_20260115_103000_000001
-python scripts/visualize_episode.py "$EP" --info
-python scripts/export_zarr.py episodes/lift_cube --output datasets/lift_cube_joints.zarr --fields joint_state action
-```
-
-## 上机前分清命令的作用
-
-- `--print-config` 用于检查配置合并结果。策略脚本的 `--check` 可以进一步离线核对模型所需的动作、观测和预处理。
-- `replay_episode.py` 默认做离线预检。加上 `--execute` 后会直接执行选中的轨迹。
-- `--record none` 只关闭录制。遥操作和策略仍能驱动真机。启动前请完成[工位检查](docs/lab/calibrate.md)，确认硬件急停可用。
-
-[实验手册](docs/README.md) · [16 个脚本的用法](scripts/readme.md) · [配置预设](dexmani_real/configs/presets/)
+- **按职责组织模块。** 实验流程调用算法和设备接口，底层模块独立于具体实验。
+- **直接表达算法。** 优先用函数和 NumPy 数组描述计算，用类管理跨步状态和设备资源。
+- **写清物理含义。** 在名称或接口中注明坐标系、单位和时间来源，明确区分动作请求、已提交目标、设备回执与实测状态。
+- **在边界校验。** 重点检查外部数据、设备反馈和运动指令，避免在内部重复验证同一条件。

@@ -2,14 +2,12 @@ import sys
 import termios
 import threading
 from typing import Any
-
 from dexmani_real.robots import commands
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.homing import home_robot
 from dexmani_real.robots.xarm7_xhand import XArm7XHand
-from dexmani_real.ui.cli import close_runtime
+from dexmani_real.ui.audio import play_wav
 from dexmani_real.utils import logger, raise_cleanup_errors, require
-
 
 class Keyboard:
     def __init__(self, motion: MotionAuthority, *, operation_keys: frozenset[str], bindings):
@@ -18,15 +16,12 @@ class Keyboard:
         self.held_keys: set[str] = set()
         self.condition = threading.Condition(threading.Lock())
         self.listener: Any = None
-        self.motion = motion
-        self.bindings = bindings
-        # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
-        self.operation_keys = operation_keys
+        self.motion, self.bindings = motion, bindings
+        self.operation_keys = operation_keys  # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
         self.active = False
 
     def _key(self, key, pressed):
-        raw = getattr(key, "char", None) or getattr(key, "name", "")
-        name = (raw or "").lower()
+        name = (getattr(key, "char", None) or getattr(key, "name", None) or "").lower()
         with self.condition:
             if not self.active or not name or pressed == (name in self.held_keys):
                 return
@@ -116,20 +111,39 @@ class Keyboard:
         with self.condition:
             return frozenset(self.held_keys)
 
-
 class KeyboardSession:
     runtime: Any
     operation_keys: frozenset[str]
     stop_key = False
 
-    def run(self, termination_requested=None) -> int:
+    def setup(self, termination_requested, bindings=None):
+        require(not hasattr(self, "motion"), "session instances are single-use")
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
-        bindings = {"q": motion.request_quit}
-        if self.stop_key:
-            bindings["s"] = motion.request_stop
+        if bindings is None:
+            bindings = {"q": motion.request_quit}
+            if self.stop_key:
+                bindings["s"] = motion.request_stop
         self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
         self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, motion=motion, check_services=self.check_services)
+        return motion
+
+    def close_devices(self, sensors=None) -> list[tuple[str, BaseException]]:
+        errors: list[tuple[str, BaseException]] = []
+        motion = self.motion
+        with motion.cleanup_stage(errors, "shutdown_stop"):
+            motion.stop_signal.set()
+        with motion.cleanup_stage(errors, "robot_close"):
+            self.robot.close()
+        with motion.cleanup_stage(errors, "keyboard_stop"):
+            self.keys.stop()
+        if sensors:
+            with motion.cleanup_stage(errors, "sensor_shutdown"):
+                sensors.shutdown(motion)
+        return errors
+
+    def run(self, termination_requested=None) -> int:
+        motion = self.setup(termination_requested)
         try:
             self.keys.start()
             self.execute()
@@ -142,7 +156,7 @@ class KeyboardSession:
             motion.request_emergency_stop()
             raise
         finally:
-            raise_cleanup_errors("keyboard session", close_runtime(motion, self.robot, keyboard=self.keys))
+            raise_cleanup_errors("keyboard session", self.close_devices())
         return int(motion.estop_request)
 
     def check_services(self):
@@ -152,8 +166,7 @@ class KeyboardSession:
     def execute(self):
         raise NotImplementedError
 
-
-def standby_operation(robot, epoch, *, poll_operator=None, audio=None, tactile=False) -> None:
+def standby_operation(robot, epoch, poll_operator=None, audio=None, *, tactile=False) -> None:
     """待命时的回位与校准。过流故障交给会话退出处理。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
@@ -168,10 +181,10 @@ def standby_operation(robot, epoch, *, poll_operator=None, audio=None, tactile=F
                 robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
             return
         if audio:
-            audio.play("即将回到初始姿态.wav")
+            audio.submit(play_wav, "即将回到初始姿态.wav")
         home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)
         if audio:
-            audio.play("已经回到初始姿态.wav")
+            audio.submit(play_wav, "已经回到初始姿态.wav")
     except (commands.HomePathRejected, commands.FeedbackUnavailable, commands.HomeTimeout) as exc:
         robot.check_health()
         robot.motion.hand_safety.require_ready()

@@ -3,31 +3,24 @@ import time
 from contextlib import contextmanager
 from multiprocessing import get_context, resource_tracker
 from multiprocessing.process import BaseProcess
-
 import numpy as np
 from numpy.typing import DTypeLike
-
 from dexmani_real.utils import reject_if, require
 
 SPAWN = get_context("spawn")
 SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
 
-
-def start_worker(process: BaseProcess) -> None:
-    """终端中断和退出信号由父进程处理，子进程继续服务停机与断开请求。"""
+def start_worker(process: BaseProcess) -> None:  # 终端中断和退出信号由父进程处理，子进程继续服务停机与断开请求。
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        # Python 3.10 首次启动资源跟踪器会解除这两个信号的屏蔽。
-        resource_tracker.ensure_running()
+        resource_tracker.ensure_running()  # Python 3.10 首次启动资源跟踪器会解除这两个信号的屏蔽。
         signal.pthread_sigmask(signal.SIG_SETMASK, previous | {signal.SIGINT, signal.SIGTERM})
         process.start()
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
-
 @contextmanager
-def try_lock(lock, timeout_s: float = 0):
-    """有界持锁，默认立即返回是否成功。由调用点区分丢帧、沿用旧值和超时。"""
+def try_lock(lock, timeout_s: float = 0):  # 有界持锁，默认立即返回是否成功。由调用点区分丢帧、沿用旧值和超时。
     acquired = lock.acquire(timeout=timeout_s) if timeout_s else lock.acquire(False)
     try:
         yield acquired
@@ -35,9 +28,7 @@ def try_lock(lock, timeout_s: float = 0):
         if acquired:
             lock.release()
 
-
-def join_worker(process, timeout, *, kill_after=None):
-    """先等待 SDK 自行退出。只有允许强制退出的非臂进程才设置 kill_after。"""
+def join_worker(process, timeout, *, kill_after=None):  # 先等待 SDK 自行退出。只有允许强制退出的非臂进程才设置 kill_after。
     if process and process.pid is not None:
         process.join(timeout)
         if process.is_alive() and kill_after is not None:
@@ -47,28 +38,35 @@ def join_worker(process, timeout, *, kill_after=None):
         return process.exitcode
     return None
 
+class DeviceProcess:
+    """单次连接的 SDK 子进程。臂和手各自决定何时停机、是否允许强制退出。"""
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.pipe, self.child_pipe = SPAWN.Pipe()
+        self.process: BaseProcess | None = None
 
-def close_worker(owner):
-    if owner.process is not None:
-        owner.process.close()
-        owner.process = None
-    owner.child_pipe.close()
-    owner.pipe.close()
+    def launch(self, name, target, *args):
+        reject_if(self.process is not None or self.pipe.closed, f"{name} is single-use", RuntimeError)
+        with self.child_pipe:
+            self.process = SPAWN.Process(name=name, target=target, args=(self.cfg, *args, self.child_pipe))
+            start_worker(self.process)
 
+    def close_handles(self):
+        if self.process is not None:
+            self.process.close()
+            self.process = None
+        self.child_pipe.close()
+        self.pipe.close()
 
-def wait_owner(poll, deadline, check, stage):
-    """阻塞期间每 5 ms 服务一次设备。返回时由调用者验证回复和最终时限。"""
+def wait_owner(poll, deadline, check, stage):  # 阻塞期间每 5 ms 服务一次设备。返回时由调用者验证回复和最终时限。
     while not poll(min(0.005, max(0, deadline - time.monotonic_ns()) / 1e9)):
         check()
         reject_if(time.monotonic_ns() >= deadline, f"{stage}: device reply timeout", TimeoutError)
 
-
 class SharedMemoryRingBuffer:
     """Linux x86_64 单写多读环形缓冲。序号从 1 开始，区间左闭右开。
-
     改自 ManiUniCon SharedMemoryRingBuffer。写端不等待，读端复制后复核覆盖。
     """
-
     def __init__(self, dtype: DTypeLike, capacity: int = 64):
         payload: np.dtype = np.dtype(dtype)
         reject_if(capacity < 2, "capacity must allow a published sample and a writing slot")
@@ -108,13 +106,10 @@ class SharedMemoryRingBuffer:
         """读取 [start, stop) 的独立快照。可只取时钟，避免在控制线程复制整段图像。"""
         latest = self.latest_sequence
         reject_if(start < 1 or stop > latest + 1 or stop < start, (start, stop), IndexError)
-        # 先排除已丢失的区间，避免按积压量分配内存。复制期间写端仍会推进。
-        self._check_retained(start, latest)
-        rows = self._rows
-        indices = np.arange(start, stop) % self.capacity
+        self._check_retained(start, latest)  # 先排除已丢失的区间，避免按积压量分配内存。复制期间写端仍会推进。
+        rows, indices = self._rows, np.arange(start, stop) % self.capacity
         if fields is None:
-            # 按整块字节取行，避免逐字段拷贝密集触觉。
-            result = rows.view((np.void, self.dtype.itemsize))[indices].view(self.dtype)
+            result = rows.view((np.void, self.dtype.itemsize))[indices].view(self.dtype)  # 按整块字节取行，避免逐字段拷贝密集触觉。
         else:
             names = ("sequence", "available_ns", *fields)
             result = np.empty(stop - start, [(key, self.dtype[key]) for key in names])
@@ -123,21 +118,13 @@ class SharedMemoryRingBuffer:
         self._check_retained(start, self.latest_sequence)
         return result
 
-    def latest_row(self):
-        # 设备 connect 在发布首帧后才返回。
-        seq = self.latest_sequence
+    def latest_row(self) -> np.void:
+        seq = self.latest_sequence  # 设备 connect 在发布首帧后才返回。
         frame = self.read_range(seq, seq + 1)
         frame.flags.writeable = False
-        return frame
+        return frame[0]
 
     def read_sequence(self, sequence: int, *, fields=None) -> dict:
         sample = self.read_range(sequence, sequence + 1, fields=fields)[0]
-        result = {}
-        for key in self.field_names if fields is None else fields:
-            value = sample[key]
-            result[key] = value if isinstance(value, np.ndarray) else value.item()
-        return result
-
-    def latest(self, *, minimum_sequence: int = 1) -> tuple[dict, int] | None:
-        seq = self.latest_sequence
-        return None if seq < minimum_sequence else (self.read_sequence(seq), seq)
+        names = self.field_names if fields is None else fields
+        return dict(zip(names, sample.item()[len(SAMPLE_HEADER):], strict=True))

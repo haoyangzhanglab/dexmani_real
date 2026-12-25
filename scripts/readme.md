@@ -1,6 +1,6 @@
 # 实验脚本速查
 
-在**仓库根目录**运行以下命令。首次使用请按[环境与配置](../docs/setup.md)安装依赖并准备 `workcell.yaml`。示例中的 `lift_cube`、录制目录和检查点路径请换成自己的实验数据。
+在**仓库根目录**运行以下命令。首次使用请按需安装[项目依赖](../pyproject.toml)，参照[配置预设](../dexmani_real/configs/presets/)编写本机的 `workcell.yaml`。示例中的 `lift_cube`、录制目录和检查点路径请换成自己的实验数据。
 
 所有脚本支持 `--help`。除 [hoi/prepare_task.py](hoi/prepare_task.py) 直接读取任务目录外，其余脚本都支持 `--config` 和 `--print-config`。预览配置时也要提供必填参数。以下命令不连接设备，也不读取录制目录。
 
@@ -20,7 +20,7 @@ python scripts/replay_episode.py "$EP" --config workcell.yaml --segment 0
 ```
 
 - [visualize_episode.py](visualize_episode.py) 用 `--info` 查看结束原因、动作回执和候选段。包含 RGB-D 和手部数据时，去掉 `--info` 可用 Rerun 查看。用 `--max-frames 120` 限制在前 120 个控制拍，时间轴保留各通道的来源时间。
-- [replay_episode.py](replay_episode.py) 默认只做离线预检。按摘要选择从 0 开始的段号，或用 `--rows 12 28` 选择同一段内的第 12 至 27 拍。两种选法互斥。**加 `--execute` 会直接启动真机回放**，执行前请阅读[回放流程](../docs/lab/replay.md)。
+- [replay_episode.py](replay_episode.py) 默认只做离线预检。按摘要选择从 0 开始的段号，或用 `--rows 12 28` 选择同一段内的第 12 至 27 拍。两种选法互斥。**加 `--execute` 会直接启动真机回放**，执行前请核对起始姿态和所选轨迹段。
 
 ## 导出训练集
 
@@ -33,7 +33,7 @@ python scripts/export_zarr.py episodes/lift_cube --config workcell.yaml \
 
 `joint_state` 是动作前的实测关节角，`action` 是通过回执检查的关节目标。导出默认使用人工监督，DAgger 只取接管期间已确认的专家新动作。导出纯策略动作时用 `--supervision policy`。
 
-也可以将 `--fields joint_state action` 换成下列任意一个预设。多会话合并、留出集划分和中断录制的处理见[导出指南](../docs/data/export.md)。
+也可以将 `--fields joint_state action` 换成下列任意一个预设。运行 `python scripts/export_zarr.py --help` 查看多会话合并、留出集划分和中断录制的选项。
 
 | 预设 | 在关节状态和动作之外还包含 |
 | --- | --- |
@@ -44,11 +44,11 @@ python scripts/export_zarr.py episodes/lift_cube --config workcell.yaml \
 
 ## 检查设备与标定工位
 
-**以下入口会访问设备或接收实时数据。** 操作前核对[工位配置、负载与硬件急停](../docs/lab/calibrate.md)。每次只启动所需的脚本。标定文件统一读写到 `environment.calibration_dir`。
+**以下入口会访问设备或接收实时数据。** 操作前核对工位配置、负载与硬件急停。每次只启动所需的脚本。标定文件统一读写到 `environment.calibration_dir`。
 
 | 脚本 | 默认行为与常用操作 |
 | --- | --- |
-| [tools/check_xhand.py](tools/check_xhand.py) | 连接 XHand，打印关节角与指尖触觉。加 `--move` 会执行整套测试手势 |
+| [tools/check_xhand.py](tools/check_xhand.py) | 连接 XHand，读取关节角与指尖触觉后断开，不下发动作 |
 | [tools/view_realsense.py](tools/view_realsense.py) | 预览 RGB-D。`P` 开关点云，`S` 切换原始和处理后点云 |
 | [keyboard_jog.py](keyboard_jog.py) | 控制机械臂点动，`R` 请求回位。只点动机械臂时在 YAML 中设置 `hand.enabled: false` |
 | [calibrate_camera.py](calibrate_camera.py) | 控制机械臂点动，空格采样，`Enter` 求解。合格后按序列号更新 `cameras.json` |
@@ -65,7 +65,7 @@ python scripts/export_zarr.py episodes/lift_cube --config workcell.yaml \
 | [run_policy.py](run_policy.py) | `none` | `rollouts/session_<时间戳>/` |
 | [run_policy_with_dagger.py](run_policy_with_dagger.py) | `rgbd`，也可选 `state` | `rollouts/session_<时间戳>/` |
 
-**示教会连接真机。** 完成[VR 示教准备](../docs/lab/teleop.md)并启动 HTS 后运行。
+**示教会连接真机。** 核对 VR 标定并启动 HTS 后运行。
 
 ```bash
 python scripts/collect_teleop.py lift_cube --config workcell.yaml
@@ -79,13 +79,13 @@ python scripts/run_policy.py "$POLICY" --config workcell.yaml --check
 python scripts/run_policy_with_dagger.py "$POLICY" --config workcell.yaml --check
 ```
 
-按[部署指南](../docs/lab/deploy.md)核对推理模式和设备后，选择其中一个入口，去掉 `--check` 即连接真机。会话目录中的 `run_config.yaml` 保存实际参数，`session_result.json` 保存逐轮结果。启用录制后，每轮 Raw 位于该目录下的 `episode_001/` 等子目录。
+核对推理模式和设备后，选择其中一个入口，去掉 `--check` 即连接真机。会话目录中的 `run_config.yaml` 保存实际参数，`session_result.json` 保存逐轮结果。启用录制后，每轮 Raw 位于该目录下的 `episode_001/` 等子目录。
 
 示教与策略会话中，`B` 开始，`S` 请求保存，`D` 放弃本轮，`Q` 退出。人工跟随时按空格请求保持，停稳后按 `V` 恢复。DAgger 中，策略运行时按 `V` 请求接管，人工跟随时按 `V` 请求交还。**`Esc` 只请求软件急停。**
 
 ## 使用手部与物体点云
 
-先按[物体跟踪指南](../docs/data/objects.md)准备 `task.json`、网格或参考图及跟踪依赖。以下步骤离线运行，会写入任务目录或录制目录。
+先准备 `task.json`、网格或参考图及跟踪依赖。以下步骤离线运行，会写入任务目录或录制目录。
 
 ```bash
 TASK=tasks/lift_cube

@@ -3,14 +3,11 @@ import gc
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-
 import numpy as np
-
 from dexmani_real.object_tracking import task as task_files
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.utils import require
 from dexmani_real.utils.io import atomic_file
-
 
 @dataclass(frozen=True)
 class ImageReconstruction:
@@ -22,11 +19,9 @@ class ImageReconstruction:
     scaling: dict
     parameters: dict
 
-
 def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     target, axis = mesh_path.with_name(task_files.TRACKING_MESH_NAME), scaling.get("size_axis")
     from cordvip_geometry.mesh import MAX_MESH_FACES, load_mesh, simplify_mesh
-
     mesh = load_mesh(mesh_path)
     if axis is not None:
         size = scaling["size_meters"]
@@ -34,23 +29,19 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
             raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size} m 不一致")
     with atomic_file(target, "wb", overwrite=True) as stream:
         if len(mesh.faces) <= MAX_MESH_FACES:
-            # 原样复制，保留 OBJ 的顶点顺序和同目录材质引用。
-            with mesh_path.open("rb") as source:
+            with mesh_path.open("rb") as source:  # 原样复制，保留 OBJ 的顶点顺序和同目录材质引用。
                 shutil.copyfileobj(source, stream)
         else:
             reduced = simplify_mesh(mesh)
-            # OBJ 的 17 位有效数字可往返 float64，同时保留简化后的顶点颜色与面序。
-            rgb = reduced.visual.vertex_colors[:, :3] / 255.0
+            rgb = reduced.visual.vertex_colors[:, :3] / 255.0  # OBJ 用 17 位有效数字保留 float64 精度、顶点颜色与面序。
             vertices_rgb = np.column_stack((reduced.vertices, rgb))
             np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
             np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
     print(f"已准备跟踪网格：{target}")
 
-
 def prepare_task(task: Path):
     from cordvip_geometry.mesh import validate_scale
     from cordvip_geometry.reconstruction import validate_reconstruction_parameters
-
     jobs = []
     for obj in task_files.task_objects(task):
         directory = task / obj["name"]
@@ -75,12 +66,10 @@ def prepare_task(task: Path):
         return
     reconstruct(jobs)
 
-
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry.segmentation import SAM2Segmenter
     from cordvip_geometry.visualization import choose, load_rgb_image, save_selection
     from cordvip_geometry.weights import resolve_sam_model
-
     checkpoint, config = resolve_sam_model(models_dir)
     segmenter = SAM2Segmenter(PROJECT_DIR, checkpoint, config, models_dir)
     for job in jobs:
@@ -90,18 +79,15 @@ def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
         job.output.mkdir(parents=True, exist_ok=True)
         save_selection(job.output, rgb, candidates, index)
 
-
 def reconstruct(jobs: list[ImageReconstruction]):
     import torch
     from cordvip_geometry.mesh import scale_mesh
     from cordvip_geometry.reconstruction import load_shape_model, reconstruct_mesh
     from cordvip_geometry.weights import DEFAULT_MODELS_DIR
     from PIL import Image
-
     models_dir = PROJECT_DIR / DEFAULT_MODELS_DIR
     _segment_images(jobs, models_dir)
-    # 分割模型已离开作用域，加载重建模型前释放显存。
-    gc.collect()
+    gc.collect()  # 分割模型已离开作用域，加载重建模型前释放显存。
     torch.cuda.empty_cache()
     model = load_shape_model(PROJECT_DIR, models_dir)
     for job in jobs:
@@ -114,7 +100,6 @@ def reconstruct(jobs: list[ImageReconstruction]):
             metric_mesh.export(stream, file_type="obj")
         prepare_tracking_mesh(job.metric_mesh, job.scaling)
         print(f"已保存米制 Mesh：{job.metric_mesh}")
-
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="从 task.json 准备物体跟踪网格", allow_abbrev=False)

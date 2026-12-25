@@ -1,5 +1,4 @@
 from typing import Annotated
-
 from pydantic import ConfigDict, Field, StrictFloat, StrictInt, StrictStr, StringConstraints
 
 RULES = ConfigDict(extra="forbid", allow_inf_nan=False)

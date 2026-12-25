@@ -1,47 +1,36 @@
 import time
 from collections.abc import Callable
-
 import numpy as np
-
 from dexmani_real.kinematics.robot_model import arm_reference_from_feedback
 from dexmani_real.robots import commands
-from dexmani_real.robots.xarm7.protocol import ARM_HOME_TIMEOUT_S, HOME_POSITION_TOLERANCE_RAD
+from dexmani_real.robots.xarm7.protocol import ARM_HOME_TIMEOUT_S, HOME_POSITION_TOLERANCE_RAD, ArmRequest
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.robots.xhand.protocol import HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES, HandStandstillTracker
 from dexmani_real.utils import reject_if, require, sample_is_fresh
 
 HAND_HOME_TIMEOUT_S = 10.0
-HAND_HOME_OUTPUT_LIMIT = 150
-
 
 def _hand_sample(robot):
     robot.motion.hand_safety.require_ready()
     frame = robot.read_hand()
-    if frame is None or not sample_is_fresh(
-        frame["timestamp_ns"][0], robot.hand_config.feedback_max_age_s, time.monotonic_ns()
-    ):
-        raise commands.FeedbackUnavailable("HOME hand feedback unavailable/stale")
-    reject_if(frame["overcurrent"][0], "hand_home_overcurrent", commands.HandOvercurrent)
-    return frame[0]
-
+    if frame is None:
+        raise commands.FeedbackUnavailable("HOME hand feedback unavailable")
+    robot.hand_feedback_deadline_ns(int(frame["timestamp_ns"]))
+    reject_if(frame["overcurrent"], "hand_home_overcurrent", commands.HandOvercurrent)
+    return frame
 
 def _stopped_arm(robot):
-    cfg = robot.arm_config
-    row = robot.arm.snapshot()[0]
+    cfg, row = robot.arm_config, robot.arm.snapshot()
     q = arm_reference_from_feedback(row["qpos"], cfg.joint_limit_lower, cfg.joint_limit_upper)
     if not sample_is_fresh(row["timestamp_ns"], cfg.feedback_max_age_s, time.monotonic_ns()):
         raise commands.FeedbackUnavailable("HOME arm feedback stale")
     require(cfg.within_standstill_speed(row["qvel"]), "arm moved after standstill", commands.OperationCancelled)
     return q, row["qvel"]
 
-
 def home_hand(robot, check) -> np.ndarray:
-    cfg = robot.hand_config
-    deadline = time.monotonic_ns() + int(HAND_HOME_TIMEOUT_S * 1e9)
+    cfg, deadline = robot.hand_config, time.monotonic_ns() + int(HAND_HOME_TIMEOUT_S * 1e9)
     target, tolerance = cfg.home_qpos_rad, np.deg2rad(cfg.home_tolerance_deg)
-    tor_max = tuple(min(value, HAND_HOME_OUTPUT_LIMIT) for value in cfg.tor_max)
-    tracker = None
-    last = 0
+    tracker, last = None, 0
     while True:
         check()
         reject_if(time.monotonic_ns() >= deadline, "hand HOME timeout", commands.HomeTimeout)
@@ -58,13 +47,12 @@ def home_hand(robot, check) -> np.ndarray:
                     return tracker.anchor
             if tracker is None or tracker.samples < HAND_STABLE_SAMPLES:
                 _stopped_arm(robot)
-                code = robot.hand.submit(target, stamp, deadline, check, tor_max=tor_max)
+                code = robot.hand.send_home(stamp, deadline, check)
                 reject_if(code == OVERCURRENT_WARNING_CODE, "hand_home_overcurrent", commands.HandOvercurrent)
                 if tracker is None:
                     tracker = HandStandstillTracker(cfg, time.monotonic_ns())
             last = stamp
         time.sleep(0.005)
-
 
 def _home_arm(robot, hand_anchor, cancel_epoch, check):
     cfg, hand_cfg = robot.arm_config, robot.hand_config
@@ -86,30 +74,23 @@ def _home_arm(robot, hand_anchor, cancel_epoch, check):
     home = np.asarray(cfg.home_qpos)
     if np.max(np.abs(q - home)) > HOME_POSITION_TOLERANCE_RAD:
         from dexmani_real.robots.xarm7.trajectory import plan_home
-
         samples = plan_home(cfg, q, v, check_motion)
 
         def execution_service():
-            # 取消收尾时只服务反馈和设备故障。
-            if robot.motion.stop_signal.is_set():
-                robot.service_feedback()
-            else:
-                check_motion()
+            if robot.motion.stop_signal.is_set():  # 取消收尾时只服务反馈和设备故障。
+                return robot.service_feedback()
+            check_motion()
 
         max_age = hand_cfg.feedback_max_age_s if hand_anchor is not None else None
-        robot.arm.home(
-            cancel_epoch, samples=samples, hand_max_age_s=max_age, service=execution_service, deadline_ns=deadline
-        )
+        robot.arm.prepare(cancel_epoch, service=execution_service, home=ArmRequest(deadline, samples, max_age))
     check_motion()
     q, _ = _stopped_arm(robot)
     check_motion()
     if np.max(np.abs(q - home)) > HOME_POSITION_TOLERANCE_RAD:
         raise commands.FeedbackUnavailable("arm HOME target not confirmed")
 
-
 def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
     """先确认初始停稳，回位期间轮询运动授权，退出时确认最终停止。"""
-
     def check():
         reject_if(robot.operation_cancelled(cancel_epoch, poll_operator), "HOME cancelled", commands.OperationCancelled)
 

@@ -1,12 +1,9 @@
 from dataclasses import dataclass
-
 import numpy as np
-
 from dexmani_real.configs.real import TablePlaneConfig
 from dexmani_real.geometry.camera import depth_rays
 from dexmani_real.observations.point_cloud import filter_depth
 from dexmani_real.utils import reject_if, require
-
 
 @dataclass(frozen=True)
 class TablePlaneFit:
@@ -15,17 +12,14 @@ class TablePlaneFit:
     rms_residual_m: float
     tilt_deg: float
 
-
 def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TablePlaneFit:
     points = np.asarray(points_base, dtype=np.float64)
     require(points.ndim == 2 and points.shape[1] == 3, "points_base must have shape [N,3]")
     points = points[np.all(np.isfinite(points), axis=1)]
     reject_if(len(points) < config.min_inlier_points, "not enough finite points for table calibration")
-
     rng = np.random.default_rng(config.seed)
     if len(points) > config.max_evaluated_points:
         points = points[rng.choice(len(points), size=config.max_evaluated_points, replace=False)]
-
     inlier = _ransac_inliers(points, rng, config)
     for _ in range(config.refinement_steps):
         normal, offset = _least_squares_plane(points[inlier])
@@ -37,9 +31,8 @@ def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TableP
     reject_if(inlier_ratio < config.min_inlier_ratio, "final table plane has insufficient support")
     tilt_deg = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
     reject_if(tilt_deg > config.max_tilt_deg, "refined table plane exceeds maximum tilt")
-    rms = float(np.sqrt(np.mean(residual[inlier] ** 2)))
+    rms = float(np.sqrt(np.mean(residual[inlier]**2)))
     return TablePlaneFit((*normal.tolist(), offset), inlier_ratio, rms, tilt_deg)
-
 
 def _least_squares_plane(points):
     center = points.mean(axis=0)
@@ -47,7 +40,6 @@ def _least_squares_plane(points):
     if normal[2] < 0:
         normal = -normal
     return normal, -float(normal @ center)
-
 
 def _ransac_inliers(points: np.ndarray, rng: np.random.Generator, config: TablePlaneConfig) -> np.ndarray:
     # 每组独立无放回抽样，保留固定种子的候选顺序。批量求法向，逐平面打分以限制内存。
@@ -64,17 +56,14 @@ def _ransac_inliers(points: np.ndarray, rng: np.random.Generator, config: TableP
         residual = np.abs(points @ normal - normal @ origin)
         inlier = residual <= config.inlier_distance_m
         count = int(np.count_nonzero(inlier))
-        # 优先内点数，平局时选择平均误差较小的模型。
-        if count >= max(config.min_inlier_points, best_score[0]):
+        if count >= max(config.min_inlier_points, best_score[0]):  # 优先内点数，平局时选择平均误差较小的模型。
             score = count, -float(np.mean(residual[inlier]))
             if score > best_score:
                 best_score, best_mask = score, inlier
-
     if best_mask is None:
         raise ValueError("no table plane met the minimum inlier count")
     reject_if(best_score[0] / len(points) < config.min_inlier_ratio, "weak table plane support")
     return best_mask
-
 
 def fit_table_from_depth(depth_frames, camera, xy_bounds, filters, config):
     depth, transform = camera.require_depth(), camera.T_xarm_base_from_depth
@@ -85,11 +74,9 @@ def fit_table_from_depth(depth_frames, camera, xy_bounds, filters, config):
         depth_m = depth.meters(depth_raw)
         valid = filter_depth(depth_m, filters)
         points = (rays[valid] * depth_m[valid, None]) @ transform[:3, :3].T + transform[:3, 3]
-        # Z 边界会单侧截断桌面噪声并偏移拟合高度。
-        xy = points[:, :2]
+        xy = points[:, :2]  # Z 边界会单侧截断桌面噪声并偏移拟合高度。
         points = points[np.all((xy >= lower_xy) & (xy <= upper_xy), axis=1)]
         if len(points) > config.max_points_per_frame:
-            indices = np.linspace(0, len(points) - 1, config.max_points_per_frame, dtype=np.intp)
-            points = points[indices]
+            points = points[np.linspace(0, len(points) - 1, config.max_points_per_frame, dtype=np.intp)]
         point_batches.append(points)
     return fit_table_plane(np.concatenate(point_batches), config)

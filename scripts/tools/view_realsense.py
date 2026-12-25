@@ -1,16 +1,13 @@
 from contextlib import ExitStack
 from importlib import import_module
-
 import cv2
 import numpy as np
-
 from dexmani_real.cameras.realsense import RealSenseCamera
 from dexmani_real.geometry.calibration import load_camera_transforms
 from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
 from dexmani_real.observations.point_cloud import PointCloudProcessor
 from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.ui.image import ImageViewer
-
 
 def rgbd_panel(rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[float, float]) -> np.ndarray:
     lower, upper = depth_range_m
@@ -20,7 +17,6 @@ def rgbd_panel(rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[flo
     image = cv2.applyColorMap(gray, cv2.COLORMAP_JET)
     image[~valid] = 0
     return np.hstack((cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), image))
-
 
 def preview(runtime):
     mode, enabled = "processed", False
@@ -69,7 +65,6 @@ def preview(runtime):
                 xyz = projector.rays.reshape(-1, 3)[pixels] * proj.native_m.ravel()[pixels, None]
                 points = np.column_stack((xyz @ base[:3, :3].T + base[:3, 3], colors))
             rr.log("scene/cloud", rr.Points3D(points[:, :3], colors=points[:, 3:6]))
-
 
 if __name__ == "__main__":
     with ConfigParser("连接 RealSense 预览图像和点云").options() as (cfg, _):

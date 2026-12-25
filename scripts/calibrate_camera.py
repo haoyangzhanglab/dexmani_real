@@ -2,20 +2,17 @@ import time
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from functools import partial
-
 import cv2
 import numpy as np
-
 from dexmani_real.calibration.hand_eye import ARUCO_DICT_NAME, ArucoSampler, SampleRejected, solve_hand_eye
 from dexmani_real.cameras.realsense import RealSenseCamera
 from dexmani_real.geometry.calibration import read_camera_calibrations
-from dexmani_real.robots.commands import FeedbackUnavailable, OperationCancelled
+from dexmani_real.robots.commands import OperationCancelled
 from dexmani_real.teleoperators.keyboard import JOG_MOTION_KEYS, KeyboardTeleoperator
 from dexmani_real.ui.cli import ConfigParser, run_session_cli
 from dexmani_real.ui.image import ImageViewer
 from dexmani_real.utils import require, sample_is_fresh, utc_now
 from dexmani_real.utils.io import write_json
-
 
 class CameraCalibrator(KeyboardTeleoperator):
     operation_keys = KeyboardTeleoperator.operation_keys | {"space", "enter", "backspace", "x"}
@@ -61,8 +58,7 @@ class CameraCalibrator(KeyboardTeleoperator):
                 self.motion.request_quit()
 
     def show_preview(self):
-        # 点动期间只轮询，不为预览等待相机。
-        frame = self.camera.read(timeout_s=0)
+        frame = self.camera.read(timeout_s=0)  # 点动期间只轮询，不为预览等待相机。
         if not frame:
             return
         image = cv2.cvtColor(frame["rgb"], cv2.COLOR_RGB2BGR)
@@ -80,8 +76,7 @@ class CameraCalibrator(KeyboardTeleoperator):
         require(self.motion.operation_current(epoch), "camera calibration cancelled", OperationCancelled)
 
     def prepare_jog(self, cancel_epoch: int) -> None:
-        # 等待上一次操作期间按住的点动键释放，再恢复发送新目标。
-        while self.keys.snapshot() & JOG_MOTION_KEYS:
+        while self.keys.snapshot() & JOG_MOTION_KEYS:  # 等待上一次操作期间按住的点动键释放，再恢复发送新目标。
             self.check_operation(cancel_epoch)
             self.show_preview()
             time.sleep(0.01)
@@ -94,8 +89,8 @@ class CameraCalibrator(KeyboardTeleoperator):
         def stationary_qpos(reference=None):
             check()
             state = self.robot.read_state()
-            require(state.arm_fresh(arm_cfg, time.monotonic_ns()), "stale arm feedback", FeedbackUnavailable)
-            q, v = state.arm["qpos"][0], state.arm["qvel"][0]
+            state.require_feedback(arm_cfg, self.runtime.hand, stage="camera calibration")
+            q, v = state.arm["qpos"], state.arm["qvel"]
             require(arm_cfg.within_standstill_speed(v), "arm moving", SampleRejected)
             if reference is not None and np.max(np.abs(q - reference)) > arm_cfg.standstill_position_tolerance_rad:
                 raise SampleRejected("arm drifted")
@@ -109,12 +104,8 @@ class CameraCalibrator(KeyboardTeleoperator):
             while time.monotonic() < deadline:
                 stationary_qpos(arm_before)
                 frame = camera.read(timeout_s=0)
-                if (
-                    frame
-                    and frame["timestamp_ns"] > last_stamp
-                    and frame["color_frame_number"] > last_color_frame
-                    and sample_is_fresh(frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns())
-                ):
+                if (frame and frame["timestamp_ns"] > last_stamp and frame["color_frame_number"] > last_color_frame
+                        and sample_is_fresh(frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns())):
                     break
                 time.sleep(0.01)
             else:
@@ -123,8 +114,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             _, pose = self.sampler.detect(frame["rgb"])
             if pose is not None:
                 poses.append(pose)
-        arm_after = stationary_qpos(arm_before)
-        return arm_after, self.sampler.average_marker_pose(poses)
+        return stationary_qpos(arm_before), self.sampler.average_marker_pose(poses)
 
     def handle_operation(self, events):
         self.show_preview()
@@ -173,9 +163,8 @@ class CameraCalibrator(KeyboardTeleoperator):
             return
         check()
         self.worst_sample = result.worst_sample
-        print(
-            f"{result.method} RMS {result.position_rms_mm:.2f} mm / {result.rotation_rms_deg:.2f} deg，最差 #{result.worst_sample + 1}"
-        )
+        print(f"{result.method} RMS {result.position_rms_mm:.2f} mm / "
+              f"{result.rotation_rms_deg:.2f} deg，最差 #{result.worst_sample + 1}")
         if not result.quality_ok:
             print("残差超标。按 X 删除最差样本，补采后重算。")
             return
@@ -189,7 +178,6 @@ class CameraCalibrator(KeyboardTeleoperator):
         write_json(cameras, self.output_path, check_abort=check)
         self.calibration_saved = True
         print(f"外参已保存到 {self.output_path}")
-
 
 if __name__ == "__main__":
     with ConfigParser("通过真机点动标定相机外参").options() as (cfg, _):
