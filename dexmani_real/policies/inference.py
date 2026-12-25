@@ -1,7 +1,7 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dexmani_real.robots.commands import OperationCancelled
-from dexmani_real.utils import SERVICE_POLL_S, require
+from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
 POLICY_STARTUP_TIMEOUT_S, MODEL_SHUTDOWN_TIMEOUT_S = 120.0, 5.0
 
@@ -16,8 +16,7 @@ def wait_for_task(task, service, deadline_ns):  # 观察到完成后仍服务一
         done = task.done()
         if service is not None and service() is False:
             return "interrupted"
-        remaining_ns = deadline_ns - time.monotonic_ns()
-        if remaining_ns <= 0:
+        if (remaining_ns := deadline_ns - time.monotonic_ns()) <= 0:
             return "timeout"
         if done:
             return "done"
@@ -29,6 +28,7 @@ class PolicyInference:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._task: Future | None = None
         self.close_future: Future | None = None
+        self.discarded = False  # 设备交接只能废弃在途结果，不能取消 SDK / GPU 任务。
         self.request = self.prediction_started_ns = self.prediction_finished_ns = None
 
     def _submit(self, work, *, request=None, service=None, stage="prediction"):
@@ -47,30 +47,24 @@ class PolicyInference:
         if request is not None:
             self.prediction_started_ns = time.monotonic_ns()
         self._task, self.request = self.executor.submit(run), request
-        self._stage = stage
+        self.discarded, self._stage = False, stage
         if service:
-            self.collect(service, timeout_s=POLICY_STARTUP_TIMEOUT_S)
+            result = self.collect(service, timeout_s=POLICY_STARTUP_TIMEOUT_S)
             require(self._task is None, f"{stage} cancelled", OperationCancelled)
+            return result
 
     def collect(self, service=None, *, timeout_s=MODEL_SHUTDOWN_TIMEOUT_S):
-        task = self._task
-        if task is None or (not service and not task.done()):
+        if (task := self._task) is None or (not service and not task.done()):
             return None
         if service:
-            status = wait_for_task(task, service, time.monotonic_ns() + round(timeout_s * 1e9))
-            if status == "interrupted":
+            if (status := wait_for_task(task, service, time.monotonic_ns() + round(timeout_s * 1e9))) == "interrupted":
                 return None
-            if status == "timeout":
-                raise TimeoutError(f"{self._stage} timed out")
+            reject_if(status == "timeout", f"{self._stage} timed out", TimeoutError)
         self._task = self.request = self.prediction_started_ns = self.prediction_finished_ns = None
         return task.result()
 
     def load(self, policy, runtime, *, service):
-        def load_model():
-            self.model = load_checkpoint(policy, runtime)
-
-        self._submit(load_model, service=service, stage="policy model load")
-        assert self.model is not None
+        self.model = self._submit(lambda: load_checkpoint(policy, runtime), service=service, stage="policy model load")
         return self.model
 
     def prepare_episode(self, inputs, row, *, service):
@@ -88,12 +82,10 @@ class PolicyInference:
     def predict(self, inputs, rows: tuple, request):
         def predict_window():
             assert self.model is not None
-            options = {}
+            options: dict[str, object] = {}
             if request.prefix is not None:
-                options = {
-                    "rtc_prefix": request.prefix, "delay_steps": request.delay_steps,
-                    "rtc_guidance_cap": inputs.runtime.execution.rtc_guidance_cap
-                }
+                options.update(rtc_prefix=request.prefix, delay_steps=request.handoff_slot - request.slot,
+                               rtc_guidance_cap=inputs.runtime.execution.rtc_guidance_cap)
             return self.model.predict(inputs.stack_history(rows), **options).copy()  # 复制供控制与 RTC 使用，防模型复用缓冲。
 
         self._submit(predict_window, request=request)

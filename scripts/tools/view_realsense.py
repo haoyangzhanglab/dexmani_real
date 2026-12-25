@@ -1,5 +1,4 @@
 from contextlib import ExitStack
-from importlib import import_module
 import cv2
 import numpy as np
 from dexmani_real.cameras.realsense import RealSenseCamera
@@ -18,8 +17,24 @@ def rgbd_panel(rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[flo
     image[~valid] = 0
     return np.hstack((cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), image))
 
+def _open_cloud_view(camera, runtime, stack):
+    """首次打开点云时才加载外参和 Rerun，基础 RGB-D 预览无需标定。"""
+    import rerun as rr
+    path = runtime.environment.calibration_root / "cameras.json"
+    transform = load_camera_transforms(path)(camera.active_serial)
+    snapshot = camera.snapshot(transform)
+    rr.init("RealSense", spawn=True)
+    stack.callback(rr.disconnect)
+    low, high = np.reshape(runtime.pointcloud.workspace, (2, 3))
+    box = rr.Boxes3D(centers=[(low + high) / 2], half_sizes=[(high - low) / 2])
+    rr.log("scene/workspace", box, static=True)
+    for name, pose in (("base", np.eye(4)), ("camera", transform)):
+        axes = rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3], axis_length=0.15)
+        rr.log("scene/" + name, axes, static=True)
+    return rr, snapshot
+
 def preview(runtime):
-    mode, enabled = "processed", False
+    enabled, processed = False, True
     rr = processor = None
     with ExitStack() as stack:
         camera = stack.enter_context(RealSenseCamera(runtime.camera, prioritize_fps=False).stream())
@@ -31,8 +46,8 @@ def preview(runtime):
                 enabled = not enabled
                 if not enabled and rr:
                     rr.log("scene/cloud", rr.Clear(recursive=False))
-            if key == "s":
-                mode = "raw" if mode == "processed" else "processed"
+            elif key == "s":
+                processed = not processed
             frame = camera.read()
             if frame is None:
                 continue
@@ -42,20 +57,8 @@ def preview(runtime):
             if not enabled:
                 continue
             if rr is None:
-                rr = import_module("rerun")
-                path = runtime.environment.calibration_root / "cameras.json"
-                transform = load_camera_transforms(path)(camera.active_serial)
-                assert transform is not None
-                snapshot = camera.snapshot(transform)
-                rr.init("RealSense", spawn=True)
-                stack.callback(rr.disconnect)
-                low, high = np.reshape(runtime.pointcloud.workspace, (2, 3))
-                box = rr.Boxes3D(centers=[(low + high) / 2], half_sizes=[(high - low) / 2])
-                rr.log("scene/workspace", box, static=True)
-                for name, pose in (("base", np.eye(4)), ("camera", transform)):
-                    axes = rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3], axis_length=0.15)
-                    rr.log("scene/" + name, axes, static=True)
-            if mode == "processed":
+                rr, snapshot = _open_cloud_view(camera, runtime, stack)
+            if processed:
                 if processor is None:
                     processor = PointCloudProcessor(snapshot, runtime.pointcloud, runtime.load_pointcloud_plane())
                 points = processor.process_projected(proj, rgb)

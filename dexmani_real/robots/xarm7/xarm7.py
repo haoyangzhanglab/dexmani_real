@@ -17,9 +17,8 @@ def check_sdk_return_code(code: Any, operation: str) -> None:
 
 class XArm7:
     def __init__(self, cfg: XArm7Config) -> None:
-        self.cfg = cfg
+        self.cfg, self._motion_configured = cfg, False
         self.api: Any = None
-        self._motion_configured = False
 
     def connect(self, *, check_abort) -> None:
         check_abort()
@@ -55,8 +54,7 @@ class XArm7:
             code, states = self.api.get_joint_states(is_radian=True, num=2)
         check_sdk_return_code(code, "get_joint_states")
         qpos, qvel = (np.array(value, dtype=np.float64, copy=True) for value in states)
-        if any(v.shape != ARM_JOINT_SHAPE or not np.all(np.isfinite(v)) for v in (qpos, qvel)):
-            raise RuntimeError("get_joint_states returned invalid qpos/qvel shape or non-finite values")
+        reject_if(any(v.shape != ARM_JOINT_SHAPE or not np.isfinite(v).all() for v in (qpos, qvel)), "invalid joints", RuntimeError)
         return qpos, qvel
 
     def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
@@ -64,15 +62,13 @@ class XArm7:
         with self._stream_timeout():
             state, mode = self.api.state, self.api.mode
             reject_if(state not in STREAMING_STATES or mode != 1, f"servo {state=} {mode=}", RuntimeError)
-            admitted_ns = check_submission()  # SDK 状态读取可能阻塞。最后一次准入和回执使用同一时刻。
-            if admitted_ns is None:
+            if (admitted_ns := check_submission()) is None:  # 最后一次准入和回执使用同一时刻。
                 return None
             if receipt is not None:
                 receipt["servo_started_ns"] = admitted_ns
             code = self.api.set_servo_angle_j(angles=angles, is_radian=True)
             if receipt is not None:
-                receipt["servo_returned_ns"] = time.monotonic_ns()
-                receipt["servo_ok"] = code == 0
+                receipt["servo_returned_ns"], receipt["servo_ok"] = time.monotonic_ns(), code == 0
         check_sdk_return_code(code, "set_servo_angle_j")
         return admitted_ns
 
@@ -83,15 +79,13 @@ class XArm7:
 
         check_abort()
         self.check_controller_error()
-        configure(self.api.motion_enable, True)
-        configure(self.api.set_mode, 1)
-        configure(self.api.set_state, 0)
-        if not self._motion_configured:
-            cog = list(self.cfg.tcp_load_cog_mm)
-            configure(self.api.set_tcp_load, weight=self.cfg.tcp_load_mass_kg, center_of_gravity=cog)
-        configure(self.api.set_joint_maxacc, self.cfg.max_joint_acceleration_rad_per_s2, is_radian=True)
-        deadline_ns = min(deadline_ns, time.monotonic_ns() + MOTION_READY_TIMEOUT_NS)
         api = self.api
+        for command, value in ((api.motion_enable, True), (api.set_mode, 1), (api.set_state, 0)):
+            configure(command, value)
+        if not self._motion_configured:
+            configure(self.api.set_tcp_load, weight=self.cfg.tcp_load_mass_kg, center_of_gravity=list(self.cfg.tcp_load_cog_mm))
+        configure(api.set_joint_maxacc, np.deg2rad(self.cfg.max_joint_acceleration_deg_per_s2), is_radian=True)
+        deadline_ns = min(deadline_ns, time.monotonic_ns() + MOTION_READY_TIMEOUT_NS)
         with self._stream_timeout():
             while time.monotonic_ns() < deadline_ns:
                 check_abort()

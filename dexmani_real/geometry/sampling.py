@@ -28,10 +28,8 @@ def sample_mesh_surfaces(meshes, num_points, seeds, sampling, *, minimum=0):
     return np.concatenate(clouds), np.r_[0, np.cumsum(counts)]
 
 def validate_point_segments(points, names, offsets, *, num_points, label):
-    if names.ndim != 1 or names.dtype.kind != "U" or not len(names) or len(set(names)) != len(names):
-        raise ValueError(f"{label}: names must be a nonempty 1-D array of unique Unicode strings")
-    if points.shape != (num_points, 3) or points.dtype != np.float32 or not np.isfinite(points).all():
-        raise ValueError(f"{label}: points must be finite float32 values of shape ({num_points}, 3)")
+    require(names.ndim == 1 and names.dtype.kind == "U" and len(set(names)) == len(names) > 0, f"{label}: invalid names")
+    require(points.shape == (num_points, 3) and points.dtype == np.float32 and np.isfinite(points).all(), f"{label}: invalid XYZ")
     require(offsets.dtype.kind in "iu" and offsets.shape == (len(names) + 1, ), f"{label}: invalid offsets")  # 相邻比较防差分溢出。
     ordered = offsets[0] == 0 and offsets[-1] == num_points and (offsets[1:] > offsets[:-1]).all()
     require(ordered, f"{label}: offsets must increase strictly from 0 to {num_points}")
@@ -49,8 +47,7 @@ def transform_point_segments(points: np.ndarray, offsets: np.ndarray, transforms
 def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
     """从有限的 [N, 3] XYZ 中选出 count 个不同源索引，调用方保证 0 < count < N。"""
     size = len(xyz)
-    depth = min(5, size.bit_length() - 1)
-    indices = bucket_fps_kdline_sampling(xyz, count, h=depth, start_idx=0).astype(np.intp, copy=False)
+    indices = bucket_fps_kdline_sampling(xyz, count, h=min(5, size.bit_length() - 1), start_idx=0).astype(np.intp, copy=False)
     used = np.zeros(size, dtype=bool)
     used[indices] = True
     if np.count_nonzero(used) == count:

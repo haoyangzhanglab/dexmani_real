@@ -1,5 +1,5 @@
-from dataclasses import dataclass
 from math import acos, degrees, expm1, pi, radians
+from typing import NamedTuple
 import numpy as np
 from scipy.spatial.transform import Rotation
 from dexmani_real.geometry.pose import Pose
@@ -13,11 +13,9 @@ class WristTrackingLost(RuntimeError):
 
 def wrist_delta(previous, vr):
     displacement = np.linalg.norm(vr["wrist_pos"] - previous["wrist_pos"])
-    dot = abs(vr["wrist_quat_wxyz"] @ previous["wrist_quat_wxyz"])
-    return displacement, degrees(2 * acos(min(dot, 1.0)))
+    return displacement, degrees(2 * acos(min(abs(vr["wrist_quat_wxyz"] @ previous["wrist_quat_wxyz"]), 1.0)))
 
-@dataclass(frozen=True, slots=True)
-class WristMapping:
+class WristMapping(NamedTuple):
     source_ns: int
     wrist_origin: np.ndarray
     robot_origin: np.ndarray
@@ -30,8 +28,7 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
     current = Rotation.from_quat(command.q, scalar_first=True)
     lo, hi = workspace.T
     if previous is None:
-        outside = (command.p < lo - 1e-9) | (command.p > hi + 1e-9)
-        reject_if(outside.any(), "实测末端超出允许的起点范围", StartPoseRejected)
+        reject_if(((command.p < lo - 1e-9) | (command.p > hi + 1e-9)).any(), "实测末端超出允许的起点范围", StartPoseRejected)
         # R_target = C R_wrist R_start⁻¹ C⁻¹ R_robot。右侧常量在建锚时固定。
         return WristMapping(stamp, pos.copy(), command.p.copy(), rot.inv() * current, command)
     dt = (stamp - previous.source_ns) * 1e-9
@@ -50,7 +47,6 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
     p = last.p + smooth(desired - last.p, config.wrist_position_beta_hz_per_m)
     r = last_rot * Rotation.from_rotvec(smooth(dr, config.wrist_rotation_beta_hz_per_rad))
     reject_if(np.linalg.norm(p - command.p) > config.max_position_lead_m, "末端位置跟随偏差过大", WristTrackingLost)
-    angle = (current.inv() * r).magnitude()
-    reject_if(angle > radians(config.max_rotation_lead_deg), "末端旋转跟随偏差过大", WristTrackingLost)
+    reject_if((current.inv() * r).magnitude() > radians(config.max_rotation_lead_deg), "末端旋转跟随偏差过大", WristTrackingLost)
     filtered = Pose(np.clip(p, lo, hi), r.as_quat(scalar_first=True))
     return WristMapping(stamp, pos.copy(), desired, previous.rotation_offset, filtered)  # 消除边界积压，让回撤立即生效。

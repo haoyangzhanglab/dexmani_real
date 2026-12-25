@@ -1,38 +1,36 @@
 import time
-from dataclasses import dataclass
+from pathlib import Path
+from typing import NamedTuple
 import numpy as np
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
 from dexmani_real.datasets.raw.schema import interruption_reason
-from dexmani_real.kinematics.robot_model import ARM_DOF, XARM7_JOINT_NAMES, XHAND_SDK_JOINT_NAMES
+from dexmani_real.kinematics.robot_model import ARM_DOF, ARM_HAND_JOINT_NAMES
 from dexmani_real.robots import commands
-from dexmani_real.robots.commands import RobotState
 from dexmani_real.robots.homing import home_robot
 from dexmani_real.ui.keyboard import KeyboardSession
 from dexmani_real.utils import SERVICE_POLL_S, logger, require
 
-@dataclass
-class ReplayTrajectory:
+class ReplayTrajectory(NamedTuple):
     period_ns: int
     targets: np.ndarray  # 每行一次完整提交，臂关节在前，手关节在后。
     measured: np.ndarray
     raw_start_row: int
 
-    def check_start(self, state: RobotState, tolerance_deg: float) -> None:
+    def check_start(self, state: commands.RobotState, tolerance_deg: float) -> None:
         assert state.hand is not None
         initial = np.concatenate((state.arm["qpos"], state.hand["qpos"]))
         require(np.all(np.abs(initial - self.targets[0]) <= np.deg2rad(tolerance_deg)), f"start error exceeds {tolerance_deg}°")
 
-def load_replay_trajectory(episode_path, runtime, *, segment=None, rows=None):
+def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=None, rows=None) -> ReplayTrajectory:
     require(runtime.hand.enabled, "replay requires XHand")
     # 驻留从联合提交返回算起。末行的设备租期还必须覆盖本次提交的反馈预算。
-    if runtime.replay.endpoint_dwell_s + runtime.arm.feedback_max_age_s >= commands.COMMAND_LEASE_NS * 1e-9:
-        raise ValueError("replay.endpoint_dwell_s plus arm.feedback_max_age_s must fit the command lease")
-    with RawEpisodeReader(episode_path) as reader:
+    require(runtime.replay.endpoint_dwell_s + runtime.arm.feedback_max_age_s < commands.COMMAND_LEASE_NS * 1e-9,
+            "short replay lease")
+    with RawEpisodeReader(episode) as reader:
         if issue := interruption_reason(reader.source_metadata()):
             raise ValueError(f"{reader.path}: {issue}")
-        hz = reader.control_hz
-        period_ns = runtime.control_period_ns(hz)
+        hz, period_ns = reader.control_hz, runtime.control_period_ns(reader.control_hz)
         require(reader.hand_enabled, "replay requires recorded XHand targets")
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
         targets = reader.targets[start:end]
@@ -42,11 +40,11 @@ def load_replay_trajectory(episode_path, runtime, *, segment=None, rows=None):
     upper = np.r_[runtime.arm.joint_limit_upper, runtime.hand.qpos_max_rad]
     valid = (lower <= targets) & (targets <= upper)
     if not valid.all():
-        row, joint = np.argwhere(~valid)[0]
-        name = (*XARM7_JOINT_NAMES, *XHAND_SDK_JOINT_NAMES)[joint]
-        raise ValueError(f"Raw row {start + row}: {name} outside limits")
+        row, joint = divmod(valid.argmin(), valid.shape[1])
+        raise ValueError(f"Raw row {start + row}: {ARM_HAND_JOINT_NAMES[joint]} outside limits")
     speeds = commands.target_speeds(runtime.arm, runtime.hand)
     commands.check_target_steps(np.diff(targets, axis=0), speeds, dt_s=period_ns * 1e-9, first_row=start + 1)
+    targets.flags.writeable = False
     logger.info("回放预检 段 %d [%d, %d) %.2f Hz · %.3f s", segment, start, end, hz, (end - start - 1) / hz)
     return ReplayTrajectory(period_ns, targets, measured, start)
 
@@ -58,16 +56,14 @@ def _select_replay_range(segments, segment, rows):
             if a <= start < end <= b:
                 return index, start, end
         raise ValueError(f"replay cannot cross gaps: {segments}")
-    if segment is None and len(segments) == 1:
-        segment = 0
+    segment = 0 if segment is None and len(segments) == 1 else segment
     require(segment is not None and 0 <= segment < len(segments), f"select one interval: {segments}")
     return segment, *segments[segment]
 
 class ReplaySession(KeyboardSession):
-    operation_keys = frozenset("h")
-    stop_key = True
+    operation_keys, stop_key = frozenset("h"), True
 
-    def __init__(self, runtime: RealConfig, episode, *, segment=None, rows=None):
+    def __init__(self, runtime: RealConfig, episode: str | Path, *, segment=None, rows=None):
         self.runtime = runtime
         self.trajectory = load_replay_trajectory(episode, runtime, segment=segment, rows=rows)
 
@@ -88,18 +84,17 @@ class ReplaySession(KeyboardSession):
                 return home_robot(self.robot, cancel_epoch=epoch)
 
     def check_input(self):
-        self.keys.poll(timeout=0)
+        self.keys.poll()
         self.motion.poll_termination()
         require(self.motion.operation_current(self.epoch), "replay cancelled", commands.OperationCancelled)
         self.robot.check_motion_allowed()
 
-    def wait_for_feedback(self, deadline_ns: int) -> RobotState:
+    def wait_for_feedback(self, deadline_ns: int) -> commands.RobotState:
         while True:
             state = self.robot.read_state()
             self.check_input()
-            state.require_feedback(self.runtime.arm, self.runtime.hand, stage="replay")
-            remaining_ns = deadline_ns - time.monotonic_ns()
-            if remaining_ns <= 0:
+            self.robot.require_feedback(state, stage="replay")
+            if (remaining_ns := deadline_ns - time.monotonic_ns()) <= 0:
                 return state
             time.sleep(min(SERVICE_POLL_S, remaining_ns / 1e9))
 
@@ -117,8 +112,7 @@ class ReplaySession(KeyboardSession):
             if i == 0:
                 trajectory.check_start(current, self.runtime.replay.max_start_error_deg)
             last_row = i == len(trajectory.targets) - 1
-            row_deadline_ns = time.monotonic_ns() + (0 if last_row else period_ns)
-            expires = row_deadline_ns + commands.COMMAND_LEASE_NS  # 提交受反馈期限约束，租期覆盖下一拍或末行驻留。
+            expires = (time.monotonic_ns() + (0 if last_row else period_ns)) + commands.COMMAND_LEASE_NS  # 提交受反馈期限约束，租期覆盖下一拍或末行驻留。
             submit_by = int(current.arm["timestamp_ns"]) + arm_max_age_ns
             submission = self.robot.send_action(command, expires, submit_by, state=current, failed=log_failure)
             assert submission is not None and submission.arm_published_ns is not None

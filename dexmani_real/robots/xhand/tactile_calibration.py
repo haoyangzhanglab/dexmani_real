@@ -39,16 +39,13 @@ def calibrate_tactile(hand, *, cancel_requested) -> None:  # 操作者确认无�
     state.issue = "calibration incomplete"
     reject_if(hand.command is None, "XHand is not connected", commands.RobotError)
     timeout_ns = int(cfg.tactile_calibration_timeout_s * 1e9)
-    baseline = _read_sample(hand, time.monotonic_ns() + timeout_ns, cancel_requested)
-    if baseline is None:
+    if (baseline := _read_sample(hand, time.monotonic_ns() + timeout_ns, cancel_requested)) is None:
         return state.fail("missing fresh pre-reset tactile feedback")
     if not _within_limits(baseline, cfg.tactile_contact_limits):
         return state.fail("pre-reset contact limit exceeded")
-    results = hand.reset_tactile_sensors(cancel_requested)
-    if any(results.values()):
+    if any(hand.reset_tactile_sensors(cancel_requested).values()):
         return state.fail("one or more sensor resets unconfirmed")
-    deadline_ns = time.monotonic_ns() + timeout_ns
-    samples = []
+    deadline_ns, samples = time.monotonic_ns() + timeout_ns, []
     for _ in range(cfg.tactile_calibration_samples + 1):  # 最后一次主动查询只参与残差检验，不能让验证帧影响估计值。
         time.sleep(cfg.tactile_calibration_interval_s)
         sample = _read_sample(hand, deadline_ns, cancel_requested)

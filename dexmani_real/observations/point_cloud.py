@@ -15,8 +15,7 @@ HAND_TEMPLATE_DIR = ASSET_DIR / "pointcloud_template" / "hand"
 
 def hand_template_path(runtime: RealConfig) -> Path:
     directory = runtime.environment.hand_template_dir
-    root = HAND_TEMPLATE_DIR if directory is None else Path(directory).expanduser()
-    return root / f"hand_{runtime.hand_num_points}.npz"
+    return (HAND_TEMPLATE_DIR if directory is None else Path(directory).expanduser()) / f"hand_{runtime.hand_num_points}.npz"
 
 def load_hand_template(fk: XHandKinematics, runtime: RealConfig):  # 模板中的 link 顺序决定 FK 帧顺序，点序在所有观测中固定。
     path = hand_template_path(runtime)
@@ -36,23 +35,27 @@ def filter_depth(depth_m: np.ndarray, config: PointCloudFilter) -> np.ndarray:
     valid = (depth_m >= near) & (depth_m <= far)
     local_min: np.ndarray = cv2.erode(np.where(valid, depth_m, np.float32(far)), NEIGHBORHOOD_KERNEL)
     local_max: np.ndarray = cv2.dilate(np.where(valid, depth_m, np.float32(near)), NEIGHBORHOOD_KERNEL)
-    edge, band = (local_max - local_min) > config.edge_jump_m, config.edge_surface_band_m  # 断层间的飞点与稀疏邻域分别过滤。
-    trusted = valid & (~edge | (np.minimum(depth_m - local_min, local_max - depth_m) <= band))
-    depth = np.where(trusted, depth_m, np.nan)
-    cardinal, diagonal = np.zeros((2, *depth.shape), np.uint8)  # 每对相邻像素仅比较一次，两端同时计数。
-    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        first = np.s_[:-dy or None, max(0, -dx):min(0, -dx) or None]
-        second = np.s_[dy:, max(0, dx):min(0, dx) or None]
-        counts = diagonal if dx and dy else cardinal
-        same = np.abs(depth[first] - depth[second]) <= band
-        counts[first] += same
-        counts[second] += same
+    band = config.edge_surface_band_m
+    edge = local_max - local_min > config.edge_jump_m
+    on_surface = np.minimum(depth_m - local_min, local_max - depth_m) <= band
+    depth = np.where(valid & (~edge | on_surface), depth_m, np.nan)
+
+    def count_pairs(counts, a, b):  # 每对相邻像素只比较一次，两端同时计数。
+        same = np.abs(depth[a] - depth[b]) <= band
+        counts[a] += same
+        counts[b] += same
+
+    cardinal, diagonal = np.zeros((2, *depth.shape), np.uint8)
+    count_pairs(cardinal, np.s_[:, :-1], np.s_[:, 1:])
+    count_pairs(cardinal, np.s_[:-1, :], np.s_[1:, :])
+    count_pairs(diagonal, np.s_[:-1, :-1], np.s_[1:, 1:])
+    count_pairs(diagonal, np.s_[:-1, 1:], np.s_[1:, :-1])
     hits = cardinal + diagonal
     return np.where(edge, (cardinal == 4) & (hits >= config.edge_min_support), hits >= config.depth_min_support)
 
 def voxel_downsample(points, colors, voxel_size_m):  # 按 XYZ 字典序分组，FPS 的起点和点序不随分箱实现改变。
     keys = np.floor(points.T / np.float32(voxel_size_m)).astype(np.int64, order="C")
-    keys -= keys.min(axis=1)[:, None]
+    keys -= keys.min(axis=1, keepdims=True)
     packed = np.ravel_multi_index(keys, keys.max(axis=1) + 1)
     _, inverse, counts = np.unique(packed, return_inverse=True, return_counts=True)
 
@@ -63,11 +66,10 @@ def voxel_downsample(points, colors, voxel_size_m):  # 按 XYZ 字典序分组�
 
 def radius_inliers(points: np.ndarray, config: PointCloudConfig) -> np.ndarray:
     """先看每点邻居数，可选地去掉稠密点中仍然孤立的小连通分量。"""
-    pairs = cKDTree(points, compact_nodes=False, balanced_tree=False).query_pairs(config.filter.outlier_radius_m,
-                                                                                  output_type="ndarray")
+    tree = cKDTree(points, compact_nodes=False, balanced_tree=False)
+    pairs = tree.query_pairs(config.filter.outlier_radius_m, output_type="ndarray")
     density_keep = np.bincount(pairs.ravel(), minlength=len(points)) >= config.filter.outlier_min_neighbors
-    min_component_points = config.min_component_points
-    if min_component_points is None:
+    if (min_component_points := config.min_component_points) is None:
         return density_keep
 
     source, target = pairs.T  # 移除低密度点的所有边后，这些点是大小为 1 的孤立分量。
@@ -79,8 +81,8 @@ def radius_inliers(points: np.ndarray, config: PointCloudConfig) -> np.ndarray:
 
 class PointCloudProcessor:
     def __init__(self, camera, config, table_plane_abcd):
-        transform = camera.T_xarm_base_from_depth
         self.config = config
+        transform = camera.T_xarm_base_from_depth
         self.lower, self.upper = np.asarray(config.workspace, dtype=np.float32).reshape(2, 3)
         rays = depth_rays(camera.require_depth().intrinsics)
         self.rays_base = transform_rays(rays, transform[:3, :3])
@@ -99,8 +101,7 @@ class PointCloudProcessor:
 
         num_points = self.config.num_points  # 点序由 XYZ 决定，颜色只需按最终索引取一次。
         if len(indices) > num_points:
-            selected = mesh_sampling.farthest_point_indices(points.take(indices, axis=0), num_points)
-            indices = indices[selected]
+            indices = indices[mesh_sampling.farthest_point_indices(points.take(indices, axis=0), num_points)]
         elif 0 < len(indices) < num_points:
             indices = np.resize(indices, num_points)
         return np.column_stack((points[indices], colors[indices]))

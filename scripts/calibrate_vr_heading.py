@@ -1,7 +1,6 @@
 import signal
 import time
 from contextlib import closing
-from dataclasses import asdict
 import numpy as np
 from scipy.spatial.transform import Rotation
 from dexmani_real.calibration.vr_heading import estimate_heading
@@ -50,7 +49,7 @@ def calibrate_heading(runtime, ref):
     quats = np.stack([p["wrist_quat_wxyz"] for p in frames])
     forwards = Rotation.from_quat(quats, scalar_first=True).apply([1, 0, 0])
     theta, std, used = estimate_heading(forwards, stamps, config)
-    stats = {"settings": asdict(config), "theta_deg": theta, "std_deg": std, "frames": len(used), "source": ref}
+    stats = {"settings": config.model_dump(), "theta_deg": theta, "std_deg": std, "frames": len(used), "source": ref}
     stats.update(received_frames=len(stamps), inlier_receive_span_s=int(np.ptp(used)) / 1e9)
     stats["calibrated_at_utc"] = utc_now()
     path = write_json(stats, runtime.environment.calibration_root / "vr_transform.json")

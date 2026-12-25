@@ -3,7 +3,7 @@ from collections.abc import Callable
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import OperationCancelled, RobotError
 from dexmani_real.robots.xarm7 import protocol
-from dexmani_real.utils import reject_if, require
+from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 from dexmani_real.utils.shared_memory import DeviceProcess, join_worker, wait_owner
 
 PREPARE_TIMEOUT_NS = round((protocol.READY_TIMEOUT_S + protocol.EXECUTOR_TIMEOUT_S) * 1e9)
@@ -15,20 +15,13 @@ class XArm7Process(DeviceProcess):
         self.motion = motion
         self.io = protocol.ArmChannels(stop_signal=motion.stop_signal, emergency_signal=motion.emergency_signal)
 
-    def connect(self, *, check_services: Callable[[], None]):
+    def connect(self, *, check_abort: Callable[[], None]):
         from dexmani_real.robots.xarm7.controller import run_arm
-        epoch, deadline = self.motion.cancel_epoch, time.monotonic_ns() + PREPARE_TIMEOUT_NS
-
-        def check():
-            self.check_error()
-            check_services()
-            if self.io.stop.is_set() or self.io.closing.is_set() or not self.motion.operation_current(epoch):
-                raise OperationCancelled("arm startup cancelled")
-
-        check()
+        deadline = time.monotonic_ns() + PREPARE_TIMEOUT_NS
+        check_abort()
         self.launch("xarm-owner", run_arm, self.io, deadline)
-        wait_owner(self.io.ready.wait, deadline, check, "arm startup")
-        check()
+        wait_owner(self.io.ready.wait, deadline, check_abort, "arm startup")
+        check_abort()
         reject_if(time.monotonic_ns() >= deadline, "arm startup timed out", TimeoutError)
 
     def check_error(self):
@@ -38,8 +31,7 @@ class XArm7Process(DeviceProcess):
                 raise RobotError(error.decode(errors="replace"))
         if self.process and self.process.exitcode is not None:
             reject_if(self.process.exitcode or not io.closing.is_set(), f"arm exit {self.process.exitcode}", RobotError)
-            if io.device_claimed.is_set() and not io.sdk_stop_handled.is_set():
-                raise RobotError("owner exited without handling SDK stop")
+            reject_if(io.device_claimed.is_set() and not io.sdk_stop_handled.is_set(), "owner exited without SDK stop", RobotError)
 
     def _require_connected(self):
         self.check_error()
@@ -56,8 +48,7 @@ class XArm7Process(DeviceProcess):
 
     def prepare(self, cancel_epoch, *, service, home: protocol.ArmRequest | None = None):
         request = home or protocol.ArmRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS)
-        io, motion = self.io, self.motion
-        deadline = request.deadline_ns
+        io, motion, deadline = self.io, self.motion, request.deadline_ns
         allowed = motion.operation_current if request.samples is not None else motion.streaming_allowed
 
         def check():
@@ -104,13 +95,12 @@ class XArm7Process(DeviceProcess):
                 service()
 
         require(io.stop.is_set(), "stop not requested", OperationCancelled)
-        limit = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
-        wait_owner(io.sdk_stop_handled.wait, limit, check, "SDK stop")
+        wait_owner(io.sdk_stop_handled.wait, (time.monotonic_ns() + EXECUTOR_TIMEOUT_NS), check, "SDK stop")
         deadline = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
         while not io.standstill_confirmed(self.cfg):
             check()
             reject_if(time.monotonic_ns() >= deadline, "arm standstill unconfirmed", RobotError)
-            time.sleep(0.005)
+            time.sleep(SERVICE_POLL_S)
 
     def close(self):
         self.io.stop.set()
@@ -118,7 +108,6 @@ class XArm7Process(DeviceProcess):
         join_worker(self.process, protocol.EXECUTOR_TIMEOUT_S)
         try:
             self.check_error()
-            if self.io.device_claimed.is_set() and not self.io.stop_observed_ns.value:
-                raise RobotError("arm owner exited without physical stop confirmation")
+            reject_if(self.io.device_claimed.is_set() and not self.io.stop_observed_ns.value, "arm stop unconfirmed", RobotError)
         finally:
             self.close_handles()

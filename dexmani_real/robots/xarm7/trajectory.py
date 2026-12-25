@@ -1,4 +1,4 @@
-from math import sqrt
+from math import radians, sqrt
 import numpy as np
 import ruckig
 from dexmani_real.configs.real import XArm7Config
@@ -16,8 +16,8 @@ class ArmTrajectory:
         self.otg = ruckig.Ruckig(ARM_DOF, 1 / cfg.servo_hz)
         self.input, self.output = ruckig.InputParameter(ARM_DOF), ruckig.OutputParameter(ARM_DOF)
         self.input.max_velocity = [cfg.max_joint_velocity_rad_per_s] * ARM_DOF
-        self.input.max_acceleration = [cfg.max_joint_acceleration_rad_per_s2] * ARM_DOF
-        self.input.max_jerk = [np.deg2rad(cfg.max_joint_jerk_deg_per_s3)] * ARM_DOF
+        self.input.max_acceleration = [radians(cfg.max_joint_acceleration_deg_per_s2)] * ARM_DOF
+        self.input.max_jerk = [radians(cfg.max_joint_jerk_deg_per_s3)] * ARM_DOF
         self.input.target_velocity = [0.0] * ARM_DOF
         self.set_start(q, v)
 
@@ -30,14 +30,12 @@ class ArmTrajectory:
     def propose(self, goal: np.ndarray | None) -> np.ndarray:  # 从上一次成功发送的参考计算候选，制动可以在 SDK 准入前撤销它。
         # 保持请求只制动；各关节独立停稳，不继续追赶此前积累的位置目标。
         if goal is None:
-            self.input.control_interface = ruckig.ControlInterface.Velocity
-            self.input.synchronization = ruckig.Synchronization.No
+            self.input.control_interface, self.input.synchronization = ruckig.ControlInterface.Velocity, ruckig.Synchronization.No
         else:
-            self.input.control_interface = ruckig.ControlInterface.Position
-            self.input.synchronization = ruckig.Synchronization.Time
+            self.input.control_interface, self.input.synchronization = ruckig.ControlInterface.Position, ruckig.Synchronization.Time
             self.input.target_position = goal.tolist()
-        if self.otg.update(self.input, self.output) not in (ruckig.Result.Working, ruckig.Result.Finished):
-            raise ValueError("Ruckig calculation failed")
+        result = self.otg.update(self.input, self.output)
+        require(result in (ruckig.Result.Working, ruckig.Result.Finished), f"Ruckig: {result}")
         if self.output.new_calculation:
             validate_extrema(self.output.trajectory, self.input.current_position, self.lower, self.upper)
         q = robot_model.validate_arm_target(self.output.new_position, self.lower - _POSITION_ROUNDOFF_RAD,
@@ -51,8 +49,7 @@ class ArmTrajectory:
 def _stationary_times(v, a, j) -> tuple[float, ...]:  # 求恒 jerk 段内 v(t) = v + at + jt²/2 的零点，包含恒加速度情形。
     if j == 0:
         return (-v / a, ) if a != 0 else ()
-    d = a * a - 2 * j * v
-    if d < 0:
+    if (d := a * a - 2 * j * v) < 0:
         return ()
     delta = sqrt(d)
     return ((-a - delta) / j, (-a + delta) / j)
@@ -66,20 +63,18 @@ def validate_extrema(trajectory, start, lower, upper):
                 if t == 0:
                     continue
                 extrema.append(p)
-                for tau in _stationary_times(v, a, j):
-                    if 0 < tau < t:
-                        extrema.append(p + tau * (v + tau * (a / 2 + tau * j / 6)))
+                extrema.extend(p + u * (v + u * (a / 2 + u * j / 6)) for u in _stationary_times(v, a, j) if 0 < u < t)
         require(np.isfinite(extrema).all(), "non-finite Ruckig profile", RuntimeError)
         if min(extrema) < lower[i] - _POSITION_ROUNDOFF_RAD or max(extrema) > upper[i] + _POSITION_ROUNDOFF_RAD:
             raise robot_model.PositionLimitError(f"reference braking/position extremum outside joint {i + 1} limits")
 
 def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarray:  # 按伺服周期离散化，先检查连续轨迹再取样。
     check()
-    reject_if(np.any(np.abs(v) > cfg.home_speed_rad_per_s), "HOME initial overspeed", HomePathRejected)
+    home_speed = min(radians(cfg.home_speed_deg_s), cfg.max_joint_velocity_rad_per_s)
+    reject_if(np.any(np.abs(v) > home_speed), "HOME initial overspeed", HomePathRejected)
     planner = ArmTrajectory(cfg, q, v)
     inp = planner.input
-    inp.target_position = list(cfg.home_qpos)
-    inp.max_velocity = [cfg.home_speed_rad_per_s] * ARM_DOF
+    inp.target_position, inp.max_velocity = list(cfg.home_qpos), [home_speed] * ARM_DOF
     inp.max_jerk = [np.deg2rad(min(cfg.max_joint_jerk_deg_per_s3, 3000))] * ARM_DOF
     inp.duration_discretization = ruckig.DurationDiscretization.Discrete
     trajectory = ruckig.Trajectory(ARM_DOF)

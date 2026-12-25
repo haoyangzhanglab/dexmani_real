@@ -62,9 +62,8 @@ class RealSenseCamera:
         cfg, config = self.config, rs.config()
         serials = [d.get_info(rs.camera_info.serial_number) for d in context.query_devices()]
         require(cfg.serial is not None or len(serials) == 1, "configure a RealSense serial", RuntimeError)
-        serial = cfg.serial if cfg.serial is not None else serials[0]
+        self.active_serial = serial = cfg.serial if cfg.serial is not None else serials[0]
         require(isinstance(serial, str) and serial.strip() and serial in serials, f"missing RealSense {serial}")
-        self.active_serial = serial
         config.enable_device(serial)
         config.enable_stream(rs.stream.color, cfg.width, cfg.height, rs.format.bgr8, cfg.fps)
         if self.depth_enabled:
@@ -87,8 +86,7 @@ class RealSenseCamera:
                 if depth_sensor.supports(option):
                     depth_sensor.set_option(option, value)
         stream = profile.get_stream(rs.stream.depth)
-        intr = _intrinsics(stream, self.config.image_shape)
-        extr = stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
+        intr, extr = _intrinsics(stream, self.config.image_shape), stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
         transform = np.eye(4)
         # librealsense 按列存储旋转矩阵，平移单位为米。
         transform[:3, :3], transform[:3, 3] = np.asarray(extr.rotation).reshape(3, 3, order="F"), extr.translation
@@ -99,17 +97,15 @@ class RealSenseCamera:
             received, frames = time.monotonic_ns(), queued.as_frameset()
             color = frames.get_color_frame()
             channels = (color, frames.get_depth_frame()) if self.depth_enabled else (color, )
-            for i, frame in enumerate(channels):
-                require(frame, f"missing RealSense {CHANNEL_NAMES[i]}", RuntimeError)
+            require(all(channels), "missing RealSense channel", RuntimeError)
             identity = tuple(frame.get_frame_number() for frame in channels)
             with self.condition:
                 if self.callback_error is not None or identity == self.last_identity:
                     return
                 last = self.last_identity or (-1, ) * len(identity)
-                for i, (current, previous) in enumerate(zip(identity, last, strict=True)):
-                    reject_if(current < max(0, previous), "RealSense frame counter decreased", RuntimeError)
-                    if current != previous:
-                        self.received_ns[i] = received
+                require(all(a >= max(0, b) for a, b in zip(identity, last, strict=True)), "RealSense counter decreased",
+                        RuntimeError)
+                self.received_ns = [received if n != last[i] else self.received_ns[i] for i, n in enumerate(identity)]
                 frames.keep()
                 self.last_identity = identity
                 self.pending.append((frames, identity, tuple(self.received_ns)))
@@ -158,6 +154,5 @@ def run_camera(shared, config, metadata):
         with metadata:
             metadata.send(camera.snapshot())
         while shared.is_running.value:
-            frame = camera.read()
-            if frame is not None:
+            if (frame := camera.read()) is not None:
                 frames.write(**frame)

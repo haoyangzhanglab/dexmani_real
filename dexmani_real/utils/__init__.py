@@ -4,11 +4,19 @@ import sys
 from datetime import datetime, timezone
 from math import inf
 from numbers import Real
+from typing import TypeVar
 
 logger = logging.getLogger("dexmani_real")
 
 def fields(names, dtype, *shape):  # 一组相同类型的 NumPy 记录字段，顺序与文件及共享内存一致。
     return [(name, dtype, *shape) for name in names.split()]
+
+T = TypeVar("T")
+
+def require_value(value: T | None, message: str, error=ValueError) -> T:
+    if value is None:
+        raise error(message)
+    return value
 
 def require(valid, message, error=ValueError):
     if not valid:

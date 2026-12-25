@@ -15,12 +15,11 @@ from dexmani_real.geometry import camera as camera_geometry
 from dexmani_real.geometry.calibration import normalize_table_plane
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.xhand import feedback
-from dexmani_real.utils import reject_if, require, sampling_period_ns
+from dexmani_real.utils import positive_number, reject_if, require, sampling_period_ns
 
 def published_raw_path(requested: Path) -> Path:
     resolved = requested.resolve()
-    if requested.name.startswith(schema.STAGING_PREFIX) or resolved.name.startswith(schema.STAGING_PREFIX):
-        raise RawDataError(f"unpublished Raw: {requested}")
+    require_raw(not any(p.name.startswith(schema.STAGING_PREFIX) for p in (requested, resolved)), f"unpublished Raw: {requested}")
     return resolved
 
 def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
@@ -36,8 +35,7 @@ def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
 
 def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5py.Dataset:
     data = group[name]
-    if not isinstance(data, h5py.Dataset) or data.ndim != 1 or not data.dtype.names:
-        raise RawDataError(f"{data.name}: expected a one-dimensional record dataset")
+    require_raw(isinstance(data, h5py.Dataset) and data.ndim == 1 and data.dtype.names, f"{name}: expected 1D records")
     require_raw(dtype is None or data.dtype == dtype, f"{name}: invalid record layout")
     return data
 
@@ -54,9 +52,8 @@ class RawEpisodeReader(ExitStack):
             self.meta = data["meta"].attrs
             require_raw(self.meta.get("schema_version") == SCHEMA_VERSION, f"{self.path}: expected Raw v{SCHEMA_VERSION}")
             self.termination_reason = termination_reason(self.meta.get("termination_reason"), self.path)
-            hand_enabled = self.meta["hand_enabled"]
-            require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
-            self.hand_enabled = bool(hand_enabled)
+            require_raw(isinstance(self.meta["hand_enabled"], (bool, np.bool_)), "hand_enabled must be a boolean")
+            self.hand_enabled = bool(self.meta["hand_enabled"])
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
             self.num_ticks = len(self.ticks)
@@ -68,13 +65,12 @@ class RawEpisodeReader(ExitStack):
             schema.validate_task_label(self.task_label)
             require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
             self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
-            self.period_ns = sampling_period_ns(self.control_hz)
             require_raw(all(self.meta.get(k) == v for k, v in ACTION_SEMANTICS.items()), "invalid action semantics")
-            self.actions, self.boundaries = actions.index_commands(self.ticks, self.commands, self.period_ns)
-            self.parameters = schema.json_metadata(self.meta, "effective_parameters")
-            self.datasets = data["streams"]
-            if not isinstance(self.datasets, h5py.Group) or not isinstance(self.parameters, dict):
-                raise RawDataError("invalid streams or effective_parameters")
+            self.actions, self.boundaries = actions.index_commands(self.ticks, self.commands, sampling_period_ns(self.control_hz))
+            self.targets = np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
+            self.parameters, self.datasets = schema.json_metadata(self.meta, "effective_parameters"), data["streams"]
+            require_raw(
+                isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict), "invalid streams or parameters")
             self._streams: dict[str, np.ndarray] = {}
             self.callback(cleanup.pop_all().close)
 
@@ -83,10 +79,10 @@ class RawEpisodeReader(ExitStack):
         require_raw(isinstance(values, dict) and key in values, f"missing effective_parameters.{section}.{key}")
         return values[key]
 
-    @property
     @schema.raw_input()
-    def arm_period_ns(self) -> int:
-        return sampling_period_ns(self.parameter("arm", "feedback_hz"), name="arm.feedback_hz")
+    def check_arm_rate(self, hz: float) -> None:
+        recorded = positive_number("arm.feedback_hz", self.parameter("arm", "feedback_hz"))
+        require_raw(recorded == hz, f"arm feedback_hz mismatch: Raw {recorded}, export {hz}")
 
     @cached_property
     @schema.raw_input()
@@ -106,13 +102,11 @@ class RawEpisodeReader(ExitStack):
         require_raw(isinstance(result["error_stages"], list) and isinstance(failures, list), "invalid report")
         for event in failures:
             require_raw(isinstance(event, dict) and type(event.get("tick")) is int, "invalid submission failure tick")
-        keys = ("episode_id", "error_stages", "termination_details", "hand_hold")
-        source = {k: result.get(k) for k in keys}
+        source = {k: v for k, v in result.items() if k in ("episode_id", "error_stages", "termination_details", "hand_hold")}
         source.update(raw_ticks=self.num_ticks, collection_source=collection, termination_reason=self.termination_reason)
         source["final_termination_reason"] = termination_reason(result["termination_reason"], self.path)
         source["recording_truncated_reason"] = self.meta.get("recording_truncated_reason")
-        source["failure_tick"] = min((max(0, event["tick"]) for event in failures), default=None)
-        source["has_submission_failure_report"] = source["failure_tick"] is not None
+        source["failure_tick"] = min((max(0, e["tick"]) for e in failures), default=None)
         return source
 
     @schema.raw_input()
@@ -148,10 +142,6 @@ class RawEpisodeReader(ExitStack):
         return dataset[unique][inverse.reshape(indices.shape)]
 
     @cached_property
-    def targets(self):
-        return np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
-
-    @cached_property
     def rejection(self) -> np.ndarray:
         self.stream("arm")
         overcurrent = None
@@ -163,12 +153,8 @@ class RawEpisodeReader(ExitStack):
         return reasons
 
     @cached_property
-    def replayable(self):
-        return self.rejection == ""
-
-    @cached_property
     def replay_ranges(self):
-        return actions.row_ranges(self.replayable, breaks=self.boundaries.breaks)
+        return actions.row_ranges(self.rejection == "", breaks=self.boundaries.breaks)
 
     @cached_property
     def camera_segment_starts(self):
@@ -186,8 +172,7 @@ class RawEpisodeReader(ExitStack):
 
     @schema.raw_input()
     def read_camera(self, *, include_depth=True, include_extrinsics=True):
-        meta = self.meta
-        color = rgbd.intrinsics(meta, "color")
+        meta, color = self.meta, rgbd.intrinsics(self.meta, "color")
         transform = (rgbd.color_extrinsic(meta) if include_extrinsics and "camera_T_xarm_base_from_color" in meta else None)
         depth = rgbd.depth_calibration(meta) if include_depth else None
         return camera_geometry.CameraSnapshot(meta["camera_serial"], color, depth, transform)
@@ -230,13 +215,11 @@ class RawEpisodeReader(ExitStack):
     def depth_frames(self) -> h5py.Dataset:
         depth = self.datasets["depth"]
         expected = (len(self.stream("camera")), *rgbd.image_shape(self.meta, "depth"))
-        if not isinstance(depth, h5py.Dataset) or depth.shape != expected or depth.dtype != np.uint16:
-            raise RawDataError("inconsistent native depth stream")
+        require_raw(isinstance(depth, h5py.Dataset) and depth.shape == expected and depth.dtype == np.uint16, "invalid depth")
         return depth
 
     def iter_camera_frames(self, *, include_depth: bool = True, needed: np.ndarray | None = None):
         camera, depth = self.stream("camera"), self.depth_frames if include_depth else None
-        shape = rgbd.image_shape(self.meta, "color")
-        frames = rgbd.decode_frames(self.rgb_path, camera, color_shape=shape, depth=depth, needed=needed)
+        frames = rgbd.decode_frames(self.rgb_path, camera, rgbd.image_shape(self.meta, "color"), depth, needed)
         self.callback(frames.close)
         return frames

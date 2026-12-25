@@ -16,8 +16,7 @@ def estimate_heading(forwards: np.ndarray, stamps: np.ndarray, config: VRHeading
     norms = np.linalg.norm(directions, axis=1)
     valid = np.isfinite(norms) & (norms >= MIN_FORWARD_NORM)
     directions = directions[valid] / norms[valid, None]
-    center = _mean_heading(directions, config)
-    angles = np.arctan2(directions[:, 1], directions[:, 0])
+    center, angles = _mean_heading(directions, config), np.arctan2(directions[:, 1], directions[:, 0])
     delta = np.angle(np.exp(1j * (angles - center)))  # 用最短角差筛除离群帧，避免把跨越 ±π 的样本分到两侧。
     inliers = np.abs(delta) <= max(1e-12, config.outlier_sigma * np.sqrt(np.mean(delta**2)))
     theta = _mean_heading(directions[inliers], config)

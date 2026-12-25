@@ -8,9 +8,8 @@ from dexmani_real.utils.shared_memory import SPAWN
 
 class HandSafety:
     def __init__(self):
-        self.warn_only = SPAWN.RawValue("b", False)
-        self.overcurrent = SPAWN.RawValue("b", False)  # 仅手部进程写入。
-        self.hold_failed = SPAWN.RawValue("b", False)  # 父进程核实保持回执。
+        # 过流由手部进程锁存，保持失败由父进程确认。
+        self.warn_only, self.overcurrent, self.hold_failed = (SPAWN.RawValue("b", False) for _ in range(3))
 
     @property
     def fault(self) -> str | None:
@@ -26,8 +25,7 @@ class HandSafety:
 class MotionAuthority:
     def __init__(self, *, termination_requested: Callable[[], bool] | None = None):
         self.termination_requested, self.quit_requested = termination_requested, False
-        self.lock = threading.RLock()  # 取消计数和流程锁仅供父进程线程使用。
-        self.cancel_epoch = 1
+        self.lock, self.cancel_epoch = threading.RLock(), 1  # 取消计数和流程锁仅供父进程线程使用。
         self.stop_signal, self.emergency_signal = SPAWN.Event(), SPAWN.Event()
         self.hand_safety = HandSafety()
 
@@ -81,9 +79,12 @@ class MotionAuthority:
             self.stop_signal.set()
             raise
 
-    @contextmanager
-    def cleanup_stage(self, errors: list[tuple[str, BaseException]], stage: str) -> Iterator[None]:
-        try:
-            yield
-        except BaseException as exc:  # noqa: BLE001 — 调用方完成资源释放后报告这些错误。
-            self.record_error(errors, stage, exc)
+    def cleanup(self, errors, stage, action, *args, retry_interrupt=False, **kwargs):
+        """独立执行清理步骤。仅幂等的收尾任务可在 Ctrl+C 后恢复等待。"""
+        while True:
+            try:
+                return action(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001
+                self.record_error(errors, stage, exc)
+                if not retry_interrupt or not isinstance(exc, KeyboardInterrupt):
+                    return None

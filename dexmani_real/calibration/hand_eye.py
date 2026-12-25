@@ -36,14 +36,12 @@ class ArucoSampler:
         ok, rvec, tvec = cv2.solvePnP(self.corners, corners, self.intrinsics, self.distortion, flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
             return None
-        rotation = cv2.Rodrigues(rvec)[0]
-        if np.any((self.corners @ rotation.T + tvec.ravel())[:, 2] <= 0):
+        corners_camera = self.corners @ cv2.Rodrigues(rvec)[0].T + tvec.ravel()
+        if np.any(corners_camera[:, 2] <= 0):
             return None
         projected = cv2.projectPoints(self.corners, rvec, tvec, self.intrinsics, self.distortion)[0]
         rms = np.sqrt(np.mean(np.sum((projected.reshape(4, 2) - corners)**2, axis=1)))
-        if not np.isfinite(rms) or rms > self.config.max_reprojection_rms_px:
-            return None
-        return rvec.ravel(), tvec.ravel()
+        return (rvec.ravel(), tvec.ravel()) if rms <= self.config.max_reprojection_rms_px else None
 
     def average_marker_pose(self, poses: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
         reject_if(len(poses) < self.config.min_detected_frames, "too few valid marker frames", SampleRejected)
@@ -73,12 +71,13 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
     reject_if(len(eef_poses) < config.min_samples, f"need at least {config.min_samples} samples, have {len(eef_poses)}")
     check_excitation(eef_poses[:, :3, :3], config)
     eef_from_base = np.linalg.inv(eef_poses)  # Eye-to-hand 的输入方向是 T_eef_from_base。
-    inputs = [list(poses[:, :3, part]) for poses in (eef_from_base, marker_poses) for part in (slice(3), 3)]
+    gripper = list(eef_from_base[:, :3, :3]), list(eef_from_base[:, :3, 3])
+    marker = list(marker_poses[:, :3, :3]), list(marker_poses[:, :3, 3])
     candidates = []
     for name in ("TSAI", "PARK", "HORAUD", "ANDREFF", "DANIILIDIS"):
         method = getattr(cv2, f"CALIB_HAND_EYE_{name}")
         try:
-            rotation, translation = cv2.calibrateHandEye(inputs[0], inputs[1], inputs[2], inputs[3], method=method)
+            rotation, translation = cv2.calibrateHandEye(*gripper, *marker, method=method)
             transform = np.eye(4)
             transform[:3, :3], transform[:3, 3] = rotation, translation.ravel()
             transform = validate_rigid_transform(transform, label=f"{name} hand-eye result")
@@ -96,14 +95,14 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
 
 def check_excitation(rotations: np.ndarray, config: HandEyeConfig) -> None:
     first, second = np.triu_indices(len(rotations), k=1)
-    relative = rotations[second] @ rotations[first].transpose(0, 2, 1)
-    vectors = Rotation.from_matrix(relative).as_rotvec()
+    vectors = Rotation.from_matrix(rotations[second] @ rotations[first].transpose(0, 2, 1)).as_rotvec()
     angles = np.linalg.norm(vectors, axis=1)
     valid = np.rad2deg(angles) >= config.min_rotation_deg
     axes = vectors[valid] / angles[valid, None]
+    cosines = np.abs(axes @ axes.T)  # 旋转轴正反等价。
+    np.fill_diagonal(cosines, np.inf)  # 只比较不同轴。
     threshold = np.cos(np.deg2rad(config.min_axis_separation_deg))
-    # 旋转轴正反等价；任意两条相隔足够角度的轴即可。
-    require((np.abs(axes @ axes.T)[np.triu_indices(len(axes), 1)] <= threshold).any(), "insufficient rotation axes")
+    require((cosines <= threshold).any(), "insufficient rotation axes")
 
 def closed_loop_errors(transform, eef_from_base, marker_poses):
     marker_in_eef = eef_from_base @ transform @ marker_poses

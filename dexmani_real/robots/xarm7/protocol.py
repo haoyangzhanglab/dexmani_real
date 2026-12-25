@@ -27,12 +27,11 @@ class ArmRequest(NamedTuple):
 class ArmChannels:
     def __init__(self, *, stop_signal, emergency_signal):
         self.stop, self.emergency = stop_signal, emergency_signal
-        self.closing, self.sdk_stop_handled, self.ready = (SPAWN.Event() for _ in range(3))
-        self.device_claimed = SPAWN.Event()  # Owner 已取得排他锁并进入 SDK 启动。
+        # device_claimed 表示已取得排他锁并进入 SDK 启动。
+        self.closing, self.sdk_stop_handled, self.ready, self.device_claimed = (SPAWN.Event() for _ in range(4))
         self.fault, self.stop_error, self.disconnect_error = (SPAWN.RawArray("c", 1024) for _ in range(3))
-        self.stop_observed_ns = SPAWN.RawValue("q", 0)
+        self.stop_observed_ns, self.home_hand_stamp = SPAWN.RawValue("q", 0), SPAWN.RawValue("q", 0)
         self.stop_reason = SPAWN.RawArray("c", 64)  # 仅 Owner 写；先写原因再置 stop，接纳新操作时清除。
-        self.home_hand_stamp = SPAWN.RawValue("q", 0)  # 同反馈环，x86_64 单写对齐时间戳。
         self.goal_lock, self.goal = SPAWN.Lock(), SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
         self.feedback = SharedMemoryRingBuffer(ARM_STATE_DTYPE)
         self.results = SharedMemoryRingBuffer([("command_id", "i8"), *commands.ARM_RECEIPT_FIELDS])
@@ -107,17 +106,14 @@ class ArmStandstillTracker:
         return self._stable is not None and self._stable[1] <= timestamp_ns
 
     def observe(self, sample: np.void, *, observed_ns: int, require_continuous: bool = False) -> bool:
-        sample_ns = int(sample["timestamp_ns"])
+        sample_ns, previous = int(sample["timestamp_ns"]), self._previous_ns
         q, v = sample["qpos"], sample["qvel"]
-        previous = self._previous_ns
         if previous is not None and not sample_is_fresh(previous, self.config.feedback_max_age_s, observed_ns):
             self._stable = None  # 阻塞等待时断流即失败。持续监听时重置停稳窗口。
             reject_if(require_continuous, "arm feedback gap exceeded freshness budget", commands.FeedbackUnavailable)
         self._previous_ns = sample_ns
-        valid = self.config.within_standstill_speed(v)
-        if self.target is not None:
-            valid = valid and np.max(np.abs(q - self.target)) <= HOME_POSITION_TOLERANCE_RAD
-        if not valid:
+        at_target = self.target is None or np.max(np.abs(q - self.target)) <= HOME_POSITION_TOLERANCE_RAD
+        if not at_target or not self.config.within_standstill_speed(v):
             self._stable = None
             return False
         if self._stable is None or np.max(np.abs(q - self._stable[0])) > self.config.standstill_position_tolerance_rad:

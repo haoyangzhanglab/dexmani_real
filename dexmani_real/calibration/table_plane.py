@@ -3,7 +3,7 @@ import numpy as np
 from dexmani_real.configs.real import TablePlaneConfig
 from dexmani_real.geometry.camera import depth_rays
 from dexmani_real.observations.point_cloud import filter_depth
-from dexmani_real.utils import reject_if, require
+from dexmani_real.utils import reject_if, require, require_value
 
 @dataclass(frozen=True)
 class TablePlaneFit:
@@ -31,15 +31,12 @@ def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TableP
     reject_if(inlier_ratio < config.min_inlier_ratio, "final table plane has insufficient support")
     tilt_deg = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
     reject_if(tilt_deg > config.max_tilt_deg, "refined table plane exceeds maximum tilt")
-    rms = float(np.sqrt(np.mean(residual[inlier]**2)))
-    return TablePlaneFit((*normal.tolist(), offset), inlier_ratio, rms, tilt_deg)
+    return TablePlaneFit((*normal.tolist(), offset), inlier_ratio, float(np.sqrt(np.mean(residual[inlier]**2))), tilt_deg)
 
 def _least_squares_plane(points):
-    center = points.mean(axis=0)
     normal = np.linalg.eigh(np.cov(points.T))[1][:, 0]
-    if normal[2] < 0:
-        normal = -normal
-    return normal, -float(normal @ center)
+    normal = -normal if normal[2] < 0 else normal
+    return normal, -float(normal @ points.mean(axis=0))
 
 def _ransac_inliers(points: np.ndarray, rng: np.random.Generator, config: TablePlaneConfig) -> np.ndarray:
     # 每组独立无放回抽样，保留固定种子的候选顺序。批量求法向，逐平面打分以限制内存。
@@ -49,19 +46,16 @@ def _ransac_inliers(points: np.ndarray, rng: np.random.Generator, config: TableP
     best_mask: np.ndarray | None = None
     best_score = (0, -np.inf)
     for origin, normal in zip(a, np.cross(b - a, c - a), strict=True):
-        norm = np.linalg.norm(normal)
-        if norm <= 1e-12 or abs(normal[2]) / norm < min_normal_z:
+        if (norm := np.linalg.norm(normal)) <= 1e-12 or abs(normal[2]) / norm < min_normal_z:
             continue
         normal /= norm
         residual = np.abs(points @ normal - normal @ origin)
         inlier = residual <= config.inlier_distance_m
-        count = int(np.count_nonzero(inlier))
-        if count >= max(config.min_inlier_points, best_score[0]):  # 优先内点数，平局时选择平均误差较小的模型。
+        if (count := int(np.count_nonzero(inlier))) >= max(config.min_inlier_points, best_score[0]):  # 优先内点数，平局时选择平均误差较小的模型。
             score = count, -float(np.mean(residual[inlier]))
             if score > best_score:
                 best_score, best_mask = score, inlier
-    if best_mask is None:
-        raise ValueError("no table plane met the minimum inlier count")
+    best_mask = require_value(best_mask, "no table plane met the minimum inlier count")
     reject_if(best_score[0] / len(points) < config.min_inlier_ratio, "weak table plane support")
     return best_mask
 

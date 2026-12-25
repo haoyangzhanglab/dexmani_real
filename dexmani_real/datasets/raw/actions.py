@@ -17,8 +17,7 @@ class HoldBoundaries(NamedTuple):
 def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, HoldBoundaries]:
     """每拍至多一个新目标。拍间保持同时决定断段和告警归属。"""
     # 无法辨认的拍间命令可能是一次制动，忽略它会把两段轨迹拼在一起。
-    kinds = commands["kind"]
-    positions = kinds == b"new"
+    positions = commands["kind"] == b"new"
     holds = commands[~positions]
     require_raw(np.isin(holds["kind"], _HOLD_KINDS).all(), "unknown command kind")
     # Raw v2 的第二列是保留位。写入结果不明确时，不能把后续一次写入当作原请求的回执。
@@ -31,8 +30,7 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, HoldBoundari
     ids = commands["command_id"][commands["kind"] != b"hand_hold"]
     reject_if((ids <= 0).any() or (np.diff(ids) <= 0).any(), "invalid command identity", RawDataError)
     idx = commands["tick"][positions]
-    if len(idx) and (idx[0] < 0 or idx[-1] >= len(ticks) or (np.diff(idx) <= 0).any()):
-        raise RawDataError("invalid position command tick")
+    require_raw(not len(idx) or (0 <= idx[0] and idx[-1] < len(ticks) and (np.diff(idx) > 0).all()), "invalid command tick")
     rows = np.zeros(len(ticks), schema.COMMAND_DTYPE)
     rows[idx] = commands[positions]
     holds.sort(order="attempt_ns")
@@ -48,7 +46,10 @@ def rejection_reasons(ticks, commands, actions, *, overcurrent):  # 缺拍和部
         reasons = np.full(len(actions), "hand_disabled", dtype="U32")
     else:
         reasons = np.where(_hand_confirmed(actions), "", "hand_unconfirmed").astype("U32")
-        reasons[_hand_out_of_order(actions)] = "hand_receipt_order"
+        positions = np.flatnonzero(actions["attempt_ns"] > 0)
+        prev, curr = positions[:-1], positions[1:]
+        overlap = actions["hand_confirmed_ns"][prev] > actions["attempt_ns"][curr]
+        reasons[prev[overlap]] = reasons[curr[overlap]] = "hand_receipt_order"
         reasons[overcurrent] = "overcurrent"
     published, taken = actions["arm_published_ns"], actions["arm_taken_ns"]
     start, end = actions["servo_started_ns"], actions["arm_expires_ns"]
@@ -57,10 +58,9 @@ def rejection_reasons(ticks, commands, actions, *, overcurrent):  # 缺拍和部
     valid &= (taken <= start) & (start < end) & (start <= actions["servo_returned_ns"]) & actions["servo_ok"]
     reasons[_arm_out_of_order(commands, actions)] = "arm_receipt_order"
     reasons[~valid] = "arm_unconfirmed"
-    stage, skip = actions["stage"], ticks["skip_reason"]
-    incomplete = np.where(stage == b"", b"incomplete", stage)
-    reasons = np.where(stage == b"complete", reasons, incomplete)
-    return np.where(actions["kind"] == b"", np.where(skip == b"", b"no_action", skip), reasons)
+    skip = np.where(ticks["skip_reason"] == b"", b"no_action", ticks["skip_reason"])
+    stage = np.where(actions["stage"] == b"", b"incomplete", actions["stage"])
+    return np.select([actions["kind"] == b"", stage != b"complete"], [skip, stage], default=reasons)
 
 def _hand_confirmed(actions):
     start, reply = actions["sdk_started_ns"][:, 0], actions["sdk_reply_ns"][:, 0]
@@ -73,17 +73,9 @@ def _arm_out_of_order(commands, actions):  # 臂制动可覆盖旧邮箱，只�
     published = np.flatnonzero((commands["arm_published_ns"] > 0) & (commands["kind"] != b"hand_hold"))
     prev, curr = published[:-1], published[1:]
     returned = commands["servo_returned_ns"][prev]
-    bad = (commands["kind"][curr] != b"arm_hold") & (~commands["servo_ok"][prev] | (returned <= 0) |
-                                                     (returned > commands["arm_published_ns"][curr]))
+    confirmed = commands["servo_ok"][prev] & (returned > 0) & (returned <= commands["arm_published_ns"][curr])
+    bad = (commands["kind"][curr] != b"arm_hold") & ~confirmed
     return np.isin(actions["command_id"], commands["command_id"][np.r_[prev[bad], curr[bad]]])
-
-def _hand_out_of_order(actions):
-    positions = np.flatnonzero(actions["attempt_ns"] > 0)
-    prev, curr = positions[:-1], positions[1:]
-    overlap = actions["hand_confirmed_ns"][prev] > actions["attempt_ns"][curr]
-    rejected = np.zeros(len(actions), dtype=bool)
-    rejected[prev[overlap]] = rejected[curr[overlap]] = True
-    return rejected
 
 def overcurrent_mask(ticks, actions, hand, events, boundaries):  # 命令告警直接按请求号归属，独立采样告警排除所有与之重叠的动作。
     warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
@@ -103,7 +95,7 @@ def overcurrent_mask(ticks, actions, hand, events, boundaries):  # 命令告警�
     valid = (actions["hand_confirmed_ns"] > 0) & (actions["servo_returned_ns"] > 0)
     end = np.maximum.reduce([ticks["cutoff_ns"], actions["hand_confirmed_ns"], actions["servo_returned_ns"]])
     start, adjacent = control - 1, valid[1:] & valid[:-1] & ~segment_breaks
-    start[1:] = np.where(adjacent, np.minimum(start[1:], end[:-1]), start[1:])
+    np.minimum(start[1:], end[:-1], out=start[1:], where=adjacent)
     if len(holds):
         last = np.maximum.reduce([holds["attempt_ns"], holds["hand_confirmed_ns"], holds["servo_returned_ns"]])
         start = np.maximum(start, np.r_[0, np.maximum.accumulate(last)][next_hold])

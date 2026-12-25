@@ -13,10 +13,10 @@ ARM_JOINT_SHAPE = (ARM_DOF, )
 HAND_JOINT_SHAPE = (HAND_DOF, )
 
 XARM7_JOINT_NAMES = tuple(f"joint{i}" for i in range(1, ARM_DOF + 1))
-XHAND_SDK_JOINT_NAMES = tuple(f"right_hand_{name}"
-                              for name in ("thumb_bend_joint", "thumb_rota_joint1", "thumb_rota_joint2",
-                                           "index_bend_joint")) + tuple(f"right_hand_{f}_joint{i}"
-                                                                        for f in ("index", "mid", "ring", "pinky") for i in (1, 2))
+_THUMB_AND_INDEX = ("thumb_bend_joint", "thumb_rota_joint1", "thumb_rota_joint2", "index_bend_joint")
+_FINGER_JOINTS = tuple(f"{finger}_joint{i}" for finger in ("index", "mid", "ring", "pinky") for i in (1, 2))
+XHAND_SDK_JOINT_NAMES = tuple(f"right_hand_{name}" for name in _THUMB_AND_INDEX + _FINGER_JOINTS)
+ARM_HAND_JOINT_NAMES = XARM7_JOINT_NAMES + XHAND_SDK_JOINT_NAMES
 XHAND_FINGERTIP_LINK_NAMES = tuple(f"right_hand_{f}_tip" for f in ("thumb_rota", "index_rota", "mid", "ring", "pinky"))
 
 XHAND_MODEL_DIR = ASSET_DIR / "robots" / "xhand"
@@ -30,8 +30,8 @@ XARM7_HARD_LOWER = (-2 * pi, -2.042035, -2 * pi, -0.10472, -2 * pi, -1.692969, -
 XARM7_HARD_UPPER = (2 * pi, 2.024581, 2 * pi, 3.92699, 2 * pi, pi, 2 * pi)
 
 # 本仓右手 XHand URDF 的 revolute limits，按 SDK ID 排列，单位 rad。
-XHAND_RATED_QPOS_MIN_RAD = (0.0, -0.698, 0.0, -0.174, 0.0, 0.0) + (0.0, 0.0) * 3
-XHAND_RATED_QPOS_MAX_RAD = (1.832, 1.745, 1.745, 0.174, 1.919, 1.919) + (1.919, 1.919) * 3
+XHAND_RATED_QPOS_MIN_RAD = (0.0, -0.698, 0.0, -0.174) + (0.0, ) * 8
+XHAND_RATED_QPOS_MAX_RAD = (1.832, 1.745, 1.745, 0.174) + (1.919, ) * 8
 
 XHAND_RATED_LIMITS = XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD
 
@@ -76,8 +76,7 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
         target = validate_hand_qpos(qpos)
     except (TypeError, ValueError) as exc:
         raise HandTargetRejected(str(exc)) from exc
-    outside = (target < lower) | (target > upper)
-    if outside.any():
+    if (outside := (target < lower) | (target > upper)).any():
         i = outside.argmax()
         raise HandTargetRejected(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]} outside [{lower[i]}, {upper[i]}] rad")
     return target
@@ -86,8 +85,7 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
     """取离实测最近的合法位置。任一关节够不到边界时，本拍没有可行目标。"""
     measured = validate_hand_feedback(qpos)
     target = np.clip(measured, lower, upper)
-    delta = np.abs(target - measured)
-    if delta.max() > max_step_rad:
+    if (delta := np.abs(target - measured)).max() > max_step_rad:
         name = XHAND_SDK_JOINT_NAMES[delta.argmax()]
         raise HandTargetRejected(f"{name} requires {delta.max():.5g} rad to enter limits, allowed {max_step_rad:g}")
     return target

@@ -54,12 +54,10 @@ def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     require(values.shape == (6, ) and np.isfinite(values).all(), "expected six finite rot6d values")
     basis = values.reshape(2, 3)
     norms = np.linalg.norm(basis, axis=1)
-    if not np.isfinite(norms).all() or norms.min() < ROT6D_MIN_BASIS_NORM:
-        raise DegenerateRotationError("rot6d contains a zero or unrepresentable basis")
+    require(np.isfinite(norms).all() and norms.min() >= ROT6D_MIN_BASIS_NORM, "invalid rot6d basis", DegenerateRotationError)
     x, y = basis[0] / norms[0], basis[1]
     y = y - np.sum(y * x) * x
     norm = np.linalg.norm(y, axis=0)
-    if not np.isfinite(norm) or norm / norms[1] < ROT6D_MIN_ORTHOGONAL_RATIO:
-        raise DegenerateRotationError("rot6d contains a near-collinear basis")
+    require(np.isfinite(norm) and norm / norms[1] >= ROT6D_MIN_ORTHOGONAL_RATIO, "collinear rot6d basis", DegenerateRotationError)
     y /= norm
     return Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y)))).as_quat(scalar_first=True)

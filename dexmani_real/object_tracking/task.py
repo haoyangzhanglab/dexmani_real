@@ -24,16 +24,12 @@ def tracking_mesh_path(task: Path, name: str) -> Path:
     return path
 
 def task_objects(task):
-    task = Path(task)
-    objects = json.loads((task / "task.json").read_text())["objects"]
-    require(objects, "任务必须包含非空且不重复的对象")
-    names = set()
+    objects = json.loads((Path(task) / "task.json").read_text())["objects"]
+    require(objects and len({obj["name"] for obj in objects}) == len(objects), "任务必须包含非空且不重复的对象")
     for obj in objects:
         name = obj["name"]
         if not isinstance(name, str) or name in ("", ".", "..") or "\0" in name or Path(name).name != name:
             raise ValueError(f"非法对象名：{name!r}")
-        require(name not in names, f"重复对象名：{name!r}")
-        names.add(name)
         obj.setdefault("prompt", name)
     return objects
 
@@ -53,8 +49,7 @@ class HOITrackingTask:
         from cordvip_geometry import TrackingConfig
         from cordvip_geometry.tracking import normalized_prompts
         self.template, self.mesh_paths, self.prompts = load_hoi_task(Path(directory).expanduser().resolve())
-        self.config = runtime.hoi_tracking or TrackingConfig()
-        self.hold_max_age_s = runtime.execution.hoi_max_age_s
+        self.config, self.hold_max_age_s = runtime.hoi_tracking or TrackingConfig(), runtime.execution.hoi_max_age_s
         self.repair_window_s = runtime.hoi_repair_window_s if repair_gaps else None
         config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
         if repair_gaps:

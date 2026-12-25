@@ -1,6 +1,6 @@
 import time
 from contextlib import ExitStack
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from functools import partial
 import cv2
 import numpy as np
@@ -18,7 +18,7 @@ class CameraCalibrator(KeyboardTeleoperator):
     operation_keys = KeyboardTeleoperator.operation_keys | {"space", "enter", "backspace", "x"}
 
     def __init__(self, runtime):
-        super().__init__(replace(runtime, hand=replace(runtime.hand, enabled=False)))
+        super().__init__(runtime.updated(hand=runtime.hand.updated(enabled=False)))
         self.hand_eye = runtime.calibration.hand_eye
         self.output_path = runtime.environment.calibration_root / "cameras.json"
         self.camera = RealSenseCamera(self.runtime.camera, depth_enabled=False, prioritize_fps=False)
@@ -88,8 +88,7 @@ class CameraCalibrator(KeyboardTeleoperator):
 
         def stationary_qpos(reference=None):
             check()
-            state = self.robot.read_state()
-            state.require_feedback(arm_cfg, self.runtime.hand, stage="camera calibration")
+            state = self.robot.require_feedback(stage="camera calibration")
             q, v = state.arm["qpos"], state.arm["qvel"]
             require(arm_cfg.within_standstill_speed(v), "arm moving", SampleRejected)
             if reference is not None and np.max(np.abs(q - reference)) > arm_cfg.standstill_position_tolerance_rad:
@@ -170,7 +169,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             return
         metadata = asdict(result)
         transform = metadata.pop("T_base_from_camera")
-        metadata.update(settings=asdict(self.hand_eye), marker_dictionary=ARUCO_DICT_NAME, sample_count=len(eef))
+        metadata.update(settings=self.hand_eye.model_dump(), marker_dictionary=ARUCO_DICT_NAME, sample_count=len(eef))
         metadata.update(T_base_from_eef=eef.tolist(), T_camera_from_marker=markers.tolist())
         metadata.update(camera=asdict(self.camera.color_intrinsics), calibrated_at_utc=utc_now())
         cameras = read_camera_calibrations(self.output_path, missing_ok=True)

@@ -4,32 +4,30 @@ from dexmani_real.configs.real import LandmarkConfig
 from dexmani_real.kinematics.robot_model import HandTargetRejected
 from dexmani_real.utils import reject_if
 
-FINGERS = np.arange(1, 21).reshape(5, 4)
-PARENTS = FINGERS - 1
-PARENTS[:, 0] = 0
+# 每指从手腕 0 开始，按指根到指尖排列四个关键点。
+FINGER_CHAINS = np.column_stack((np.zeros(5, dtype=int), np.arange(1, 21).reshape(5, 4)))
 
 class HandShape:
     """每帧校验掌系几何。仅接管窗口需要比较关节角和末节朝向。"""
     def __init__(self, landmarks: np.ndarray, config: LandmarkConfig):
         points = np.asarray(landmarks, dtype=np.float64)
         reject_if(points.shape != (21, 3), "right-hand landmarks must have shape (21, 3)", HandTargetRejected)
-        bones = points[FINGERS] - points[PARENTS]
+        bones = np.diff(points[FINGER_CHAINS], axis=1)
         lengths = np.linalg.norm(bones, axis=2)
         if not ((lengths >= config.min_bone_m) & (lengths <= config.max_bone_m)).all():
             raise HandTargetRejected(f"hand bone lengths must be finite and in [{config.min_bone_m}, {config.max_bone_m}] m")
 
-        forward, side = bones[2, 0] / lengths[2, 0], points[5] - points[17]  # 中指根方向对应掌系 +Z，小指根指向食指根对应 +Y。
+        forward = bones[2, 0] / lengths[2, 0]  # 掌系 +Z 指向中指根。
+        side = points[5] - points[17]  # 掌系 +Y 从小指根指向食指根。
         side -= np.dot(side, forward) * forward
         span = np.linalg.norm(side)
         reject_if(span < config.min_palm_span_m, "degenerate palm", HandTargetRejected)
         side /= span
         bones = bones @ np.column_stack((np.cross(side, forward), side, forward))
-        self.vectors = bones.sum(axis=1)
-        self.bones, self.lengths = bones, lengths
+        self.vectors, self.bones, self.lengths = bones.sum(axis=1), bones, lengths
         self.proximal, self.distal = bones[1:, 1], bones[1:, 2] + bones[1:, 3]
-        for segment in (self.proximal, self.distal):
-            if np.any(np.hypot(segment[:, 0], segment[:, 2]) < config.min_flexion_projection_m):
-                raise HandTargetRejected("degenerate finger in the flexion plane")
+        x, _, z = np.vstack((self.proximal, self.distal)).T
+        reject_if(np.hypot(x, z).min() < config.min_flexion_projection_m, "degenerate flexion plane", HandTargetRejected)
 
     @cached_property
     def posture(self):

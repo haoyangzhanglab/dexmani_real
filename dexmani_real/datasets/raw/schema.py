@@ -2,12 +2,12 @@ import json
 from collections.abc import Collection
 from contextlib import contextmanager
 from functools import partial
-from typing import Literal, NamedTuple
+from typing import Literal
 import numpy as np
-from dexmani_real.actions import ACTION_DIMS, ActionRequest
+from dexmani_real.actions import ACTION_DIMS
 from dexmani_real.kinematics import robot_model
 from dexmani_real.observations.snapshot import CLOUD_DTYPE, RGBD_FRAME_FIELDS, VR_DTYPE
-from dexmani_real.robots.commands import ARM_RECEIPT_FIELDS, CommandSubmission, HandHold
+from dexmani_real.robots.commands import ARM_RECEIPT_FIELDS
 from dexmani_real.robots.xarm7.protocol import ARM_STATE_DTYPE
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, WARNING_DTYPE
 from dexmani_real.utils import fields, reject_if, require
@@ -37,20 +37,15 @@ NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
 CAMERA_TIMING_DTYPE = np.dtype([("camera_ns", "i8"), ("camera_sequence", "i8")])
 EVENT_DTYPE = np.dtype([("timestamp_ns", "i8"), ("tick", "i8"), ("name", "S48")])
 SDK_SLOTS = 2  # Raw v2 固定列宽，单次写入只使用第一列。
-COMMAND_DTYPE = np.dtype(
-    fields("command_id tick", "i8") + fields("source kind", "S10") + fields("request_slot action_index", "i8") +
-    [("hand_mapping", "S8"), ("stage", "S32")] + fields("attempt_ns submit_by_ns arm_expires_ns arm_published_ns", "i8") +
-    ARM_RECEIPT_FIELDS + fields("arm_feedback_ns arm_feedback_sequence previous_command_id", "i8") +
-    fields("previous_arm_error_rad arm_error_rad arm_target", "f8", robot_model.ARM_DOF) +
-    [("hand_target", "f8", robot_model.HAND_DOF)] + fields("hand_request_id hand_feedback_ns hand_confirmed_ns", "i8") +
-    fields("sdk_started_ns sdk_reply_ns", "i8", SDK_SLOTS) +
-    [("sdk_codes", "i4", SDK_SLOTS), ("request", "f8", max(ACTION_DIMS.values()))] + [("request_size", "i1"), ("overcurrent", "?")])
-
-class RecordedCommand(NamedTuple):
-    """保持没有动作请求，仍需保留真实提交时刻以截断训练窗口。"""
-    tick: int
-    attempt: CommandSubmission | HandHold
-    request: ActionRequest | None = None
+COMMAND_DTYPE = np.dtype([
+    *fields("command_id tick", "i8"), *fields("source kind", "S10"), *fields("request_slot action_index", "i8"),
+    ("hand_mapping", "S8"), ("stage", "S32"), *fields("attempt_ns submit_by_ns arm_expires_ns arm_published_ns", "i8"),
+    *ARM_RECEIPT_FIELDS, *fields("arm_feedback_ns arm_feedback_sequence previous_command_id", "i8"),
+    *fields("previous_arm_error_rad arm_error_rad arm_target", "f8", robot_model.ARM_DOF),
+    ("hand_target", "f8", robot_model.HAND_DOF), *fields("hand_request_id hand_feedback_ns hand_confirmed_ns", "i8"),
+    *fields("sdk_started_ns sdk_reply_ns", "i8", SDK_SLOTS), ("sdk_codes", "i4", SDK_SLOTS),
+    ("request", "f8", max(ACTION_DIMS.values())), ("request_size", "i1"), ("overcurrent", "?")
+])
 
 def interruption_reason(source: dict) -> str | None:
     file_end, final = source["termination_reason"], source["final_termination_reason"]
@@ -67,8 +62,7 @@ def termination_reason(reason: object, path) -> str:
     return reason
 
 def validate_task_label(task_label) -> None:
-    if not isinstance(task_label, str) or not task_label.strip() or "\0" in task_label:
-        raise ValueError("task_label must be a non-empty string without NUL")
+    require(isinstance(task_label, str) and task_label.strip() and "\0" not in task_label, "invalid task_label")
 
 def numeric_metadata_scalar(meta, key):
     value = np.asarray(meta[key])
@@ -86,23 +80,18 @@ STREAM_DTYPES.update(camera=RGBD_FRAME_FIELDS, vr=VR_DTYPE, cloud=CLOUD_DTYPE)
 
 def stream_columns(name: str, dtype: np.dtype, tactile: Collection[str]) -> list[str]:
     expected = np.dtype([*SAMPLE_HEADER, *STREAM_DTYPES[name].descr])
-    columns = []
-    for key in expected.names or ():
-        if key.startswith("tactile_") and key not in tactile:
-            continue
+    keys = [k for k in expected.names or () if not k.startswith("tactile_") or k in tactile]
+    for key in keys:
         require_raw(key in (dtype.names or ()) and dtype[key] == expected[key], f"invalid {name}.{key} layout")
-        if key != "object_pointcloud":
-            columns.append(key)
-    return columns
+    return [k for k in keys if k != "object_pointcloud"]
 
 def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
     """来源时间可重复。序号从 1 开始，0 只表示本拍尚未收到任何样本。"""
     if not len(rows):
-        if name == "overcurrent":
-            return
-        raise RawDataError(f"empty {name} stream")
-    sequence, stamps = rows["sequence"], rows["recv_ts_ns" if name == "vr" else "timestamp_ns"].astype(np.int64)
-    available = rows["available_ns"]
+        require_raw(name == "overcurrent", f"empty {name} stream")
+        return
+    sequence, available = rows["sequence"], rows["available_ns"]
+    stamps = rows["recv_ts_ns" if name == "vr" else "timestamp_ns"].astype(np.int64)
     require_raw(sequence[0] > 0 and (np.diff(sequence) == 1).all(), f"invalid {name} sequence")
     for values in (stamps, available):
         require_raw(values[0] > 0 and (values[1:] >= values[:-1]).all(), f"invalid {name} timestamps")
@@ -117,15 +106,12 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
 
 def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, metadata) -> None:
     names = json_metadata(metadata, f"{name}_joint_names")
-    if metadata["joint_units"] != "rad" or names != list(JOINT_NAMES[name]):
-        raise RawDataError(f"invalid {name} joint order or units")
+    require_raw(metadata["joint_units"] == "rad" and names == list(JOINT_NAMES[name]), f"invalid {name} joint metadata")
     control = ticks[f"control_{name}_sequence"]  # 求解用的实测可以晚于冻结时刻。没有进入求解的等待拍允许没有实测序号。
     outside = (control < ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
     require_raw(not (outside & (control != 0)).any(), f"invalid {name} control sample")
-    if name == "hand":
-        for field in rows.dtype.names or ():  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
-            if not (field.startswith("tactile_") and field.endswith("_timestamp_ns")):
-                continue
+    for field in rows.dtype.names or ():  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
+        if field.startswith("tactile_") and field.endswith("_timestamp_ns"):
             require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")
 
 def validate_cloud_source(rows: np.ndarray, camera: np.ndarray) -> None:

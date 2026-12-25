@@ -44,8 +44,11 @@ class SensorWorkers:
         errors: list[tuple[str, BaseException]] = []
         self.channels.is_running.value = False
         deadline = time.monotonic() + 5  # L515 RGB-only 的 SDK stop 实测可达 3.2 秒。
+
+        def close(worker):
+            code = join_worker(worker, max(0, deadline - time.monotonic()), kill_after=1)
+            reject_if(code, f"{worker.name} exit={code}", RobotError)
+
         for process in self.processes:
-            with motion.cleanup_stage(errors, process.name):
-                code = join_worker(process, max(0, deadline - time.monotonic()), kill_after=1)
-                reject_if(code, f"{process.name} exit={code}", RobotError)
+            motion.cleanup(errors, process.name, close, process)
         raise_cleanup_errors("worker", errors)

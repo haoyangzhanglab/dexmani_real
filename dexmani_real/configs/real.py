@@ -4,8 +4,7 @@ from typing import Annotated, Any, Literal
 import numpy as np
 import yaml
 from mergedeep import merge
-from pydantic import AfterValidator, Field, StrictBool, StrictFloat, StrictInt
-from pydantic.dataclasses import dataclass
+from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictFloat, StrictInt
 from dexmani_real.configs import RULES, Count, Index, Name, Nonnegative, Positive
 from dexmani_real.kinematics import robot_model
 from dexmani_real.paths import PRESET_DIR, PROJECT_DIR
@@ -34,8 +33,14 @@ XYZRGB_DIM = 6
 HOI_NUM_POINTS = 1024
 HOI_POINT_SHAPE = (HOI_NUM_POINTS, 3)
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class XArm7Config:
+class Config(BaseModel):
+    model_config = {**RULES, "frozen": True}
+
+    def updated(self, **changes):
+        """更新运行参数时重新执行所有设备约束。"""
+        return type(self)(**(vars(self) | changes))
+
+class XArm7Config(Config):
     ip: Name
     tcp_load_mass_kg: Nonnegative
     tcp_load_cog_mm: tuple[StrictFloat, StrictFloat, StrictFloat]
@@ -43,8 +48,8 @@ class XArm7Config:
     joint_limit_lower: ArmPose = robot_model.XARM7_HARD_LOWER
     joint_limit_upper: ArmPose = robot_model.XARM7_HARD_UPPER
     max_tracking_error_deg: Positive | None
-    max_joint_velocity_deg_per_s: Annotated[Positive, Field(le=180)]
-    max_joint_acceleration_deg_per_s2: Positive
+    max_joint_velocity_deg_per_s: Annotated[Positive, Field(ge=degrees(0.0001), le=180)]
+    max_joint_acceleration_deg_per_s2: Annotated[Positive, Field(ge=degrees(0.01), le=degrees(20))]
     max_joint_jerk_deg_per_s3: Positive
     servo_hz: Positive
     feedback_hz: Positive
@@ -57,28 +62,17 @@ class XArm7Config:
     def max_joint_velocity_rad_per_s(self) -> float:
         return radians(self.max_joint_velocity_deg_per_s)
 
-    @property
-    def max_joint_acceleration_rad_per_s2(self) -> float:
-        return radians(self.max_joint_acceleration_deg_per_s2)
-
-    @property
-    def home_speed_rad_per_s(self) -> float:
-        return min(radians(self.home_speed_deg_s), self.max_joint_velocity_rad_per_s)
-
     def within_standstill_speed(self, qvel: np.ndarray) -> bool:
         return bool(np.max(np.abs(qvel)) <= self.standstill_velocity_tolerance_rad_s)
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         limits = self.joint_limit_lower, self.joint_limit_upper
         robot_model.validate_joint_limits("arm", limits, (robot_model.XARM7_HARD_LOWER, robot_model.XARM7_HARD_UPPER))
         robot_model.validate_arm_target(self.home_qpos, *limits)
-        if self.max_joint_velocity_rad_per_s < 0.0001 or not 0.01 <= self.max_joint_acceleration_rad_per_s2 <= 20:
-            raise ValueError("arm velocity/acceleration outside limits")
         sampling_period_ns(self.servo_hz)
         reject_if(sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9), "arm feedback too slow")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class XHandConfig:
+class XHandConfig(Config):
     enabled: StrictBool
     comm_type: Literal["ethercat", "serial"]
     device_name: Name | None
@@ -92,26 +86,25 @@ class XHandConfig:
     kd: Index
     tor_max: Annotated[tuple[Annotated[Index, Field(le=400)], ...], Field(min_length=12, max_length=12)]
     feedback_max_age_s: Positive
-    submission_budget_s: Positive
+    submission_budget_s: Annotated[Positive, Field(ge=1e-9)]
     max_joint_speed_rad_s: Positive
     tactile_max_age_s: Positive
     tactile_calibration_samples: Annotated[Count, Field(ge=2)]
-    tactile_calibration_interval_s: Positive
+    tactile_calibration_interval_s: Annotated[Positive, Field(ge=1e-9)]
     tactile_calibration_timeout_s: Positive
     tactile_contact_limits: tuple[Positive, Positive]
     tactile_residual_limits: tuple[Positive, Positive]
     home_tolerance_deg: Positive
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         require(self.comm_type != "ethercat" or "/" not in (self.device_name or ""), "invalid EtherCAT interface")
         limits = self.qpos_min_rad, self.qpos_max_rad
         robot_model.validate_joint_limits("hand", limits, robot_model.XHAND_RATED_LIMITS)
         robot_model.validate_hand_target(self.home_qpos_rad, *limits)
         require(self.feedback_max_age_ns > FEEDBACK_PERIOD_NS, "invalid hand feedback age")
-        require(1e-9 <= self.submission_budget_s < self.feedback_max_age_s, "invalid hand write budget")
+        require(self.submission_budget_s < self.feedback_max_age_s, "invalid hand write budget")
         required = (self.tactile_calibration_samples + 1) * round(self.tactile_calibration_interval_s * 1e9)
-        if self.tactile_calibration_interval_s < 1e-9 or int(self.tactile_calibration_timeout_s * 1e9) <= required:
-            raise ValueError("insufficient tactile calibration time")
+        require(int(self.tactile_calibration_timeout_s * 1e9) > required, "insufficient tactile calibration time")
 
     @property
     def submission_budget_ns(self) -> int:
@@ -129,8 +122,7 @@ class XHandConfig:
     def home_qpos_rad(self) -> np.ndarray:
         return np.deg2rad(self.home_qpos_deg)
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class CameraConfig:
+class CameraConfig(Config):
     serial: Name | None
     width: Count
     height: Count
@@ -144,8 +136,7 @@ class CameraConfig:
     def image_shape(self):
         return self.height, self.width
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class VRConfig:
+class VRConfig(Config):
     transport: Literal["tcp_server", "tcp_client", "udp"]
     host: Annotated[Name, Field(pattern=r"^[^\s\x00]+$")]
     port: Annotated[Count, Field(le=65535)]
@@ -157,8 +148,7 @@ def _ordered_workspace(bounds):
 
 Workspace = Annotated[tuple[StrictFloat, ...], Field(min_length=6, max_length=6), AfterValidator(_ordered_workspace)]
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class IKConfig:
+class IKConfig(Config):
     target_speed_deg_s: Positive
     singularity_threshold: Annotated[Positive, Field(lt=1)]
     max_joint_step_deg: Positive
@@ -179,18 +169,16 @@ class IKConfig:
     edge_speed_rad_s: Positive
     edge_slowdown_m: Positive
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class LandmarkConfig:
+class LandmarkConfig(Config):
     min_bone_m: Positive
     max_bone_m: Positive
     min_palm_span_m: Positive
     min_flexion_projection_m: Positive
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         reject_if(self.min_bone_m >= self.max_bone_m, "invalid bone length interval")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class HandRetargetingConfig:
+class HandRetargetingConfig(Config):
     low_pass_cutoff_hz: Positive
     joint_margin_rad: Nonnegative
     max_evaluations: Annotated[Count, Field(ge=2)]
@@ -202,11 +190,10 @@ class HandRetargetingConfig:
     escape_dist: Positive
     eta1: Positive
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         reject_if(self.project_dist >= self.escape_dist, "DexPilot requires project_dist < escape_dist")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class AnchorConfig:
+class AnchorConfig(Config):
     wrist_stability_m: Positive
     wrist_stability_deg: Annotated[Positive, Field(lt=180)]
     tip_stability_m: Positive
@@ -215,8 +202,7 @@ class AnchorConfig:
     arm_samples: Annotated[Count, Field(ge=2)]
     hand_intervals: Count
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class TeleopConfig:
+class TeleopConfig(Config):
     control_hz: Positive
     vr_pos_scale: Positive
     wrist_min_cutoff_hz: Positive
@@ -231,32 +217,24 @@ class TeleopConfig:
     vr_max_wrist_angular_speed_deg_s: Positive
     anchor: AnchorConfig
 
-    @property
-    def vr_lifetime_ns(self):
-        return int(min(self.target_max_age_s, self.vr_stale_threshold_s) * 1e9)
-
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class JogConfig:
+class JogConfig(Config):
     control_hz: Positive
     target_max_age_s: Positive
     delta_pos_m: Positive
     delta_rpy_rad: Positive
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class RunConfig:
+class RunConfig(Config):
     num_episodes: Count
     max_duration_s: Positive | Literal["none"]
     seed: StrictInt
     inference_steps: Count | None
     device: Name
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class ReplayConfig:
+class ReplayConfig(Config):
     max_start_error_deg: Annotated[Positive, Field(le=10)]
     endpoint_dwell_s: Positive
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class ExecutionConfig:
+class ExecutionConfig(Config):
     control_dt_s: Annotated[Positive, Field(ge=1e-9)] | None
     action_steps: Count | None
     mode: Literal["sync", "async", "rtc"]
@@ -267,7 +245,7 @@ class ExecutionConfig:
     hoi_max_age_s: Positive
     hoi_start_timeout_s: Positive
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         require((self.mode != "sync") == (self.prefetch_steps is not None), "prefetch_steps is required only for async and rtc")
         require((self.mode == "rtc") == (self.rtc_guidance_cap is not None), "only rtc requires rtc_guidance_cap")
         require(self.policy_stall_timeout_s > self.max_prediction_age_s, "stall timeout must exceed prediction age")
@@ -277,14 +255,12 @@ class ExecutionConfig:
         assert self.control_dt_s is not None
         return 1 / self.control_dt_s
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class TemplateSamplingConfig:
+class TemplateSamplingConfig(Config):
     seed: Index
     candidates_per_point: Annotated[Count, Field(ge=2)]
     hand_min_area_m2: Nonnegative
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class PointCloudFilter:
+class PointCloudFilter(Config):
     depth_range_m: tuple[Positive, Positive]
     edge_jump_m: Positive
     edge_surface_band_m: Positive
@@ -294,11 +270,10 @@ class PointCloudFilter:
     outlier_radius_m: Positive
     outlier_min_neighbors: Count
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         reject_if(self.depth_range_m[0] >= self.depth_range_m[1], "invalid depth range")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class PointCloudConfig:
+class PointCloudConfig(Config):
     remove_table: StrictBool
     num_points: Count
     table_margin_m: Nonnegative | None
@@ -306,11 +281,10 @@ class PointCloudConfig:
     min_component_points: Annotated[Count, Field(ge=2)] | None
     filter: PointCloudFilter
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         require(not self.remove_table or self.table_margin_m is not None, "missing table margin")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class HandEyeConfig:
+class HandEyeConfig(Config):
     marker_id: Annotated[Index, Field(lt=50)]
     marker_size_m: Positive
     capture_frames: Count
@@ -325,11 +299,10 @@ class HandEyeConfig:
     max_position_rms_mm: Positive
     max_rotation_rms_deg: Positive
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         reject_if(self.min_detected_frames > self.capture_frames, "too few frames for marker detection")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class TablePlaneConfig:
+class TablePlaneConfig(Config):
     capture_frames: Count
     inlier_distance_m: Positive
     max_tilt_deg: Annotated[Positive, Field(lt=90)]
@@ -341,12 +314,11 @@ class TablePlaneConfig:
     refinement_steps: Count
     seed: Index
 
-    def __post_init__(self):
+    def model_post_init(self, context):
         if self.min_inlier_points > min(self.max_evaluated_points, self.capture_frames * self.max_points_per_frame):
             raise ValueError("not enough points for plane")
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class VRHeadingConfig:
+class VRHeadingConfig(Config):
     prepare_s: Positive
     tracking_timeout_s: Positive
     duration_s: Positive
@@ -354,14 +326,12 @@ class VRHeadingConfig:
     outlier_sigma: Positive
     max_std_deg: Positive
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class CalibrationConfig:
+class CalibrationConfig(Config):
     hand_eye: HandEyeConfig
     table_plane: TablePlaneConfig
     vr_heading: VRHeadingConfig
 
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class EnvironmentConfig:
+class EnvironmentConfig(Config):
     workspace: Workspace
     eef_workspace_tolerance_m: Nonnegative
     calibration_dir: Name
@@ -371,12 +341,7 @@ class EnvironmentConfig:
     def calibration_root(self) -> Path:
         return (PROJECT_DIR / Path(self.calibration_dir).expanduser()).resolve()
 
-    @property
-    def eef_bounds(self):
-        return np.reshape(self.workspace, (2, 3)).T
-
-@dataclass(config=RULES, frozen=True, kw_only=True)
-class RealConfig:
+class RealConfig(Config):
     execution: ExecutionConfig
     arm: XArm7Config
     hand: XHandConfig
@@ -414,8 +379,7 @@ def load_config(path: str | Path | None = None) -> RealConfig:
     settings = read_yaml(PRESET_DIR / "defaults.yaml") | read_yaml(PRESET_DIR / "devices.yaml")
     if path is not None:
         overrides = read_yaml(Path(path).expanduser())
-        execution = overrides.get("execution")
-        if isinstance(execution, dict) and execution.get("mode") == "rtc":
+        if isinstance((execution := overrides.get("execution")), dict) and execution.get("mode") == "rtc":
             merge(settings, read_yaml(PRESET_DIR / "rtc.yaml"))
         merge(settings, overrides)
     if settings.get("hoi_tracking") is not None:

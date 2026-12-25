@@ -5,7 +5,7 @@ from multiprocessing import get_context, resource_tracker
 from multiprocessing.process import BaseProcess
 import numpy as np
 from numpy.typing import DTypeLike
-from dexmani_real.utils import reject_if, require
+from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
 SPAWN = get_context("spawn")
 SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
@@ -59,7 +59,7 @@ class DeviceProcess:
         self.pipe.close()
 
 def wait_owner(poll, deadline, check, stage):  # 阻塞期间每 5 ms 服务一次设备。返回时由调用者验证回复和最终时限。
-    while not poll(min(0.005, max(0, deadline - time.monotonic_ns()) / 1e9)):
+    while not poll(min(SERVICE_POLL_S, max(0, deadline - time.monotonic_ns()) / 1e9)):
         check()
         reject_if(time.monotonic_ns() >= deadline, f"{stage}: device reply timeout", TimeoutError)
 
@@ -70,33 +70,24 @@ class SharedMemoryRingBuffer:
     def __init__(self, dtype: DTypeLike, capacity: int = 64):
         payload: np.dtype = np.dtype(dtype)
         reject_if(capacity < 2, "capacity must allow a published sample and a writing slot")
-        if not payload.names or payload.hasobject:
-            raise ValueError("shared samples require named fields without Python objects")
-        self.field_names = payload.names
+        reject_if(not payload.names or payload.hasobject, "shared samples require named fields without Python objects")
+        self.field_names, self.capacity = payload.names or (), capacity
         self._keys = frozenset(self.field_names)
         self.dtype = np.dtype([*SAMPLE_HEADER, *((key, payload[key]) for key in self.field_names)])
-        self.capacity = capacity
-        self.buffer = SPAWN.RawArray("b", capacity * self.dtype.itemsize)
-        self._sequence = SPAWN.RawValue("Q", 0)
+        self.buffer, self._sequence = SPAWN.RawArray("b", capacity * self.dtype.itemsize), SPAWN.RawValue("Q", 0)
 
     @property
     def latest_sequence(self) -> int:
         return self._sequence.value
 
-    @property
-    def _rows(self):
-        return np.frombuffer(self.buffer, dtype=self.dtype)
-
-    def write(self, **fields) -> int:
+    def write(self, **fields) -> None:
         require(fields.keys() == self._keys, "incomplete shared sample")
         seq = self.latest_sequence + 1
-        row = self._rows[seq % self.capacity]
+        row = np.frombuffer(self.buffer, dtype=self.dtype)[seq % self.capacity]
         for name, value in fields.items():
             row[name] = value
-        row["sequence"] = seq
-        row["available_ns"] = time.monotonic_ns()
+        row["sequence"], row["available_ns"] = seq, time.monotonic_ns()
         self._sequence.value = seq
-        return seq
 
     def _check_retained(self, start: int, latest: int) -> None:
         # 下一个槽可能正在写入，发布序号尚未推进，不能把它当成可读的最老样本。
@@ -107,7 +98,7 @@ class SharedMemoryRingBuffer:
         latest = self.latest_sequence
         reject_if(start < 1 or stop > latest + 1 or stop < start, (start, stop), IndexError)
         self._check_retained(start, latest)  # 先排除已丢失的区间，避免按积压量分配内存。复制期间写端仍会推进。
-        rows, indices = self._rows, np.arange(start, stop) % self.capacity
+        rows, indices = np.frombuffer(self.buffer, dtype=self.dtype), np.arange(start, stop) % self.capacity
         if fields is None:
             result = rows.view((np.void, self.dtype.itemsize))[indices].view(self.dtype)  # 按整块字节取行，避免逐字段拷贝密集触觉。
         else:
@@ -126,5 +117,4 @@ class SharedMemoryRingBuffer:
 
     def read_sequence(self, sequence: int, *, fields=None) -> dict:
         sample = self.read_range(sequence, sequence + 1, fields=fields)[0]
-        names = self.field_names if fields is None else fields
-        return dict(zip(names, sample.item()[len(SAMPLE_HEADER):], strict=True))
+        return dict(zip((self.field_names if fields is None else fields), sample.item()[len(SAMPLE_HEADER):], strict=True))

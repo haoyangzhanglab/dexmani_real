@@ -4,12 +4,10 @@ from dexmani_real.object_tracking.task import HOITrackingTask, tracking_frame, t
 from dexmani_real.observations.alignment import rgbd_in_sync
 
 def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: int) -> None:
-    projector = DepthProjector(camera)
-    period = round(1e9 / fps)
+    projector, period = DepthProjector(camera), round(1e9 / fps)
     names = task.template["object_names"].tolist()
     request_sequence = last_sequence = 0
-    command = None
-    tracker = task.create_tracker()
+    command, tracker = None, task.create_tracker()
     shared.hoi_ready.value = True
     while shared.is_running.value:
         if (seq := shared.hoi_request.latest_sequence) != request_sequence:
@@ -18,12 +16,10 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: i
         if command is None or not command["active"]:
             time.sleep(0.005)
             continue
-        sequence = shared.camera.latest_sequence
-        if sequence <= last_sequence:
+        if (sequence := shared.camera.latest_sequence) <= last_sequence:
             time.sleep(0.001)
             continue
-        last_sequence = sequence
-        data = shared.camera.read_sequence(sequence)
+        last_sequence, data = sequence, shared.camera.read_sequence(sequence)
         if data["timestamp_ns"] <= command["after_ns"] or not rgbd_in_sync(data, period):
             continue
         frame = tracking_frame(projector, data, source_sequence=last_sequence)

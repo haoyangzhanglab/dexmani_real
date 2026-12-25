@@ -8,7 +8,7 @@ from pydantic import StrictFloat, StringConstraints
 from pydantic.dataclasses import dataclass as validated
 from dexmani_real.configs import RULES, Count, Positive
 from dexmani_real.geometry.pose import validate_rigid_transform
-from dexmani_real.utils import reject_if, require
+from dexmani_real.utils import reject_if, require, require_value
 
 NATIVE_RGBD = "native_depth_rgbd"
 
@@ -70,15 +70,12 @@ class CameraSnapshot:
             object.__setattr__(self, "T_xarm_base_from_color", transform)
 
     def require_depth(self) -> DepthCalibration:
-        if self.depth is None:
-            raise ValueError("native depth calibration required")
-        return self.depth
+        return require_value(self.depth, "native depth calibration required")
 
     @property
     def T_xarm_base_from_depth(self) -> np.ndarray:
-        if self.T_xarm_base_from_color is None:
-            raise ValueError("depth in base requires camera extrinsics")
-        return self.T_xarm_base_from_color @ self.require_depth().T_color_from_depth
+        base = require_value(self.T_xarm_base_from_color, "depth in base requires camera extrinsics")
+        return base @ self.require_depth().T_color_from_depth
 
 @lru_cache(maxsize=1)
 def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.ndarray] | None:
@@ -93,28 +90,25 @@ def init_undistort_maps(intrinsics: CameraIntrinsics) -> tuple[np.ndarray, np.nd
     return maps
 
 def pinhole_rgb(rgb: np.ndarray, maps: tuple[np.ndarray, np.ndarray] | None) -> np.ndarray:
-    if maps is None:
-        return rgb
-    return cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
+    return rgb if maps is None else cv2.remap(rgb, *maps, interpolation=cv2.INTER_LINEAR)
 
-def camera_features(*, intrinsic: np.ndarray | None, base_from_color: np.ndarray | None) -> dict[str, np.ndarray]:
+def camera_features(fields, intrinsic, base_from_color) -> dict[str, np.ndarray]:
     values = {}
-    if intrinsic is not None:
+    if "camera_intrinsic" in fields:
         values["camera_intrinsic"] = np.asarray(intrinsic, dtype=np.float32).ravel()
-    if base_from_color is not None:
+    if "camera_extrinsic" in fields:
+        require(base_from_color is not None, "missing camera extrinsics")
         rotation = base_from_color[:3, :3].T  # Raw 保存 color → base，策略使用其逆变换 base → color 的 [R | t]。
-        translation = -rotation @ base_from_color[:3, 3]
-        values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
+        values["camera_extrinsic"] = np.column_stack((rotation, -rotation @ base_from_color[:3, 3])).astype(np.float32).ravel()
     for name, vector in values.items():
         require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
     return values
 
 @lru_cache(maxsize=2)
 def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
-    width, height = intrinsics.width, intrinsics.height
-    u, v = np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32)[:, None]
-    x = xd = (u - np.float32(intrinsics.ppx)) / np.float32(intrinsics.fx)
-    y = yd = (v - np.float32(intrinsics.ppy)) / np.float32(intrinsics.fy)
+    # 保持 float32 运算顺序，角点处的舍入会改变覆盖到的彩色像素。
+    x = xd = (np.arange(intrinsics.width, dtype=np.float32) - np.float32(intrinsics.ppx)) / np.float32(intrinsics.fx)
+    y = yd = (np.arange(intrinsics.height, dtype=np.float32)[:, None] - np.float32(intrinsics.ppy)) / np.float32(intrinsics.fy)
     if intrinsics.has_distortion:
         k1, k2, p1, p2, k3 = map(np.float32, intrinsics.distortion_coeffs)  # 同 librealsense，迭代反解 Brown-Conrady 畸变。
         for _ in range(10):
@@ -123,8 +117,7 @@ def depth_rays(intrinsics: CameraIntrinsics) -> np.ndarray:
             delta_x = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x)
             delta_y = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y
             x, y = (xd - delta_x) / radial, (yd - delta_y) / radial
-    rays = np.empty((height, width, 3), dtype=np.float32)
-    rays[..., 0], rays[..., 1], rays[..., 2] = x, y, 1
+    rays = np.stack(np.broadcast_arrays(x, y, np.float32(1)), axis=-1)
     rays.setflags(write=False)
     return rays
 
@@ -142,8 +135,7 @@ class DepthProjection:
         return counts.astype(np.uint16)
 
     def color_samples(self, rectified_rgb: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if rectified_rgb.shape != (*self.color_z_m.shape, 3) or rectified_rgb.dtype != np.uint8:
-            raise ValueError("expected uint8 RGB matching color intrinsics")
+        require(rectified_rgb.shape == (*self.color_z_m.shape, 3) and rectified_rgb.dtype == np.uint8, "invalid RGB layout")
         keep = valid.ravel()[self.depth_pixels]
         colors = rectified_rgb.reshape(-1, 3).take(self.color_pixels[keep], axis=0)
         return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
@@ -160,11 +152,11 @@ class DepthProjector:
             mx, my = self.maps
             self.outside_color = ((mx < 0) | (mx > self.color.width - 1) | (my < 0) | (my > self.color.height - 1)).ravel()
         self.rays = depth_rays(self.depth.intrinsics)
-        self.proj = camera.color.matrix() @ self.depth.T_color_from_depth[:3]  # K_c (R_cd ray_d Z_d + t_cd)，第三行为 Z_c。
-        self.uvw, self.offset = transform_rays(self.rays, self.proj[:, :3]), self.proj[:, 3].astype(np.float32)
+        projection = camera.color.matrix() @ self.depth.T_color_from_depth[:3]  # K_c (R_cd ray_d Z_d + t_cd)，第三行为 Z_c。
+        self.uvw, self.offset = transform_rays(self.rays, projection[:, :3]), projection[:, 3].astype(np.float32)
         k = self.depth.intrinsics
         grid = replace(k, width=k.width + 1, height=k.height + 1, ppx=k.ppx + 0.5, ppy=k.ppy + 0.5)
-        self.corners = transform_rays(depth_rays(grid), self.proj[:, :3])
+        self.corners = transform_rays(depth_rays(grid), projection[:, :3])
         self.shape = self.color.height, self.color.width
         _rasterize(np.zeros((1, 1), np.float32), self.uvw, self.corners, self.offset, (1, 1))  # 控制前完成首次 JIT 编译。
 
@@ -181,8 +173,7 @@ def _rasterize(depth, rays, corners, offset, shape):
     """每个深度像素按四角射线投影到彩色网格。覆盖区包含取整后的中心，重叠时保留最小光轴深度。"""
     height, width = shape
     image = np.zeros(shape, np.float32)
-    centers = np.zeros(depth.size, np.intp)
-    z = np.full(depth.size, np.nan, np.float32)
+    centers, z = np.zeros(depth.size, np.intp), np.full(depth.size, np.nan, np.float32)
     tx, ty, tz = offset
     for i, j in np.ndindex(depth.shape):
         d = depth[i, j]

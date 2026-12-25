@@ -8,11 +8,11 @@ from dexmani_real.utils import fields, reject_if, sample_is_fresh
 from dexmani_real.utils.shared_memory import SPAWN, SharedMemoryRingBuffer
 
 # 组合观测的 recv_ts_ns 取腕部与关键点中较早的接收时刻。
-VR_DTYPE = np.dtype([("wrist_pos", "f8", 3), ("wrist_quat_wxyz", "f8", 4),
-                     ("landmarks", "f8", (21, 3))] + fields("recv_ts_ns wrist_recv_ts_ns landmarks_recv_ts_ns", "u8") +
-                    fields("wrist_sequence_id landmarks_sequence_id", "u8"), align=True)
-CLOUD_DTYPE = np.dtype([("request_sequence", "u8"), ("object_pointcloud", "f4", HOI_POINT_SHAPE)] +
-                       fields("sequence_id timestamp_ns", "i8"))
+VR_DTYPE = np.dtype([("wrist_pos", "f8", 3), ("wrist_quat_wxyz", "f8", 4), ("landmarks", "f8", (21, 3)),
+                     *fields("recv_ts_ns wrist_recv_ts_ns landmarks_recv_ts_ns wrist_sequence_id landmarks_sequence_id", "u8")],
+                    align=True)
+CLOUD_DTYPE = np.dtype([("request_sequence", "u8"), ("object_pointcloud", "f4", HOI_POINT_SHAPE),
+                        *fields("sequence_id timestamp_ns", "i8")])
 
 CAMERA_TIMESTAMPS = ("timestamp_ns", "rgb_timestamp_ns", "depth_timestamp_ns")
 RGBD_FRAME_FIELDS = np.dtype([(key, "<u8") for key in CAMERA_TIMESTAMPS] + fields("color_frame_number depth_frame_number", "<i8"))
@@ -34,7 +34,7 @@ class SensorChannels:
 
         request = [("active", "?"), ("after_ns", "u8"), ("after_sequence", "u8")]  # 保留原帧的序号和时钟，另记点云发布序号。
         self.hoi_request = SharedMemoryRingBuffer(request) if hoi else None
-        self.hoi_ready = SPAWN.RawValue("b", False) if hoi else None
+        self.hoi_ready = SPAWN.RawValue("b", False)
         self.cloud = SharedMemoryRingBuffer(CLOUD_DTYPE) if hoi else None
 
     def request_hoi(self, *, active: bool) -> None:
@@ -43,8 +43,7 @@ class SensorChannels:
 
     def read_cloud(self, sequence=None, *, payload=False):
         assert self.cloud is not None and self.hoi_request is not None
-        if sequence is None:
-            sequence = self.cloud.latest_sequence
+        sequence = self.cloud.latest_sequence if sequence is None else sequence
         if not sequence:
             return None
         fields = None if payload else ("request_sequence", "timestamp_ns", "sequence_id")
@@ -52,19 +51,18 @@ class SensorChannels:
         return data if data["request_sequence"] == self.hoi_request.latest_sequence else None
 
 def sample_streams(robot, channels):
-    streams = {"arm": robot.arm.io.feedback}
-    if robot.hand:
-        streams["hand"] = robot.hand.io.feedback
+    streams = {k: device.io.feedback for k in ("arm", "hand") if (device := getattr(robot, k))}
     if channels:
         streams.update({k: v for k in ("camera", "vr", "cloud") if (v := getattr(channels, k)) is not None})
     return streams
 
 STREAMS = ("arm", "hand", "camera", "vr", "cloud")
 # camera_floor 为本段物体跟踪允许引用的最早相机序号。
-TICK_DTYPE = np.dtype(
-    fields("slot planned_ns control_ns cutoff_ns", "i8") + [("phase", "S20"), ("skip_reason", "S48"), ("generation", "i8")] +
-    [(name + "_sequence", "i8") for name in STREAMS] +
-    fields("control_arm_sequence control_hand_sequence camera_floor reference_ns source_ns image_sequence", "i8"))
+TICK_DTYPE = np.dtype([
+    *fields("slot planned_ns control_ns cutoff_ns", "i8"), ("phase", "S20"), ("skip_reason", "S48"), ("generation", "i8"),
+    *((name + "_sequence", "i8") for name in STREAMS),
+    *fields("control_arm_sequence control_hand_sequence camera_floor reference_ns source_ns image_sequence", "i8")
+])
 
 def capture_tick(streams, planned_ns=0, phase=""):
     tick = np.zeros((), TICK_DTYPE)
@@ -92,19 +90,15 @@ def read_control_state(robot, tick) -> RobotState:
     """记录求解用的实测序号。冻结观测后设备仍可发布更新。"""
     state = robot.read_state()
     tick["control_arm_sequence"] = state.arm["sequence"]
-    if state.hand is not None:
-        tick["control_hand_sequence"] = state.hand["sequence"]
+    tick["control_hand_sequence"] = state.hand["sequence"] if state.hand is not None else 0
     return state
 
-def read_vr_observation(channels, robot, *, tick) -> Observation:
-    state = read_control_state(robot, tick)
-    seq = int(tick["vr_sequence"])
-    vr = channels.vr.read_sequence(seq) if seq else None
+def read_vr_observation(streams, robot, *, tick) -> Observation:
+    state, seq = read_control_state(robot, tick), int(tick["vr_sequence"])
+    vr = streams["vr"].read_sequence(seq) if seq else None
     return Observation(state.arm, state.hand, int(tick["control_ns"]), vr=vr)
 
 def source_issue(name, packet, max_age_s, *, clock="timestamp_ns") -> str | None:
     if packet is None:
         return f"{name}_unavailable"
-    if not sample_is_fresh(packet[clock], max_age_s, time.monotonic_ns()):
-        return f"{name}_stale"
-    return None
+    return None if sample_is_fresh(packet[clock], max_age_s, time.monotonic_ns()) else f"{name}_stale"

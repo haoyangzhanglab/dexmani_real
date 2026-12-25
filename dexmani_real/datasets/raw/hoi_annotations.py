@@ -23,11 +23,9 @@ def _read_tracking(raw, timing, starts, poses, complete):
     config = json.loads(raw)
     require(isinstance(config, dict), "HOI tracking_config must be a JSON object", TypeError)
     hold = config.pop("short_hold")
-    if not isinstance(hold, dict) or not isinstance(hold.get("held_rows"), dict):
-        raise TypeError("invalid HOI short_hold")
+    require(isinstance(hold, dict) and isinstance(hold.get("held_rows"), dict), "invalid HOI short_hold", TypeError)
     age = positive_number("HOI short_hold.max_age_s", hold["max_age_s"])
-    repair_gaps = "offline_backtrack" in config
-    repaired = config.pop("offline_backtrack", {})
+    repair_gaps, repaired = "offline_backtrack" in config, config.pop("offline_backtrack", {})
     if repair_gaps:
         if not isinstance(repaired, dict) or not all(isinstance(seqs, list) for seqs in repaired.values()):
             raise ValueError("invalid HOI offline_backtrack")
@@ -37,8 +35,7 @@ def _read_tracking(raw, timing, starts, poses, complete):
     rows = np.arange(len(sequence))
     if not held:
         return settings, rows
-    repaired = {seq for seqs in repaired.values() for seq in seqs}
-    ttl = int(age * 1e9)
+    repaired, ttl = {seq for seqs in repaired.values() for seq in seqs}, int(age * 1e9)
     for key, seq in held.items():
         row = int(key)
         reject_if(str(row) != key or not 0 <= row < len(sequence) or type(seq) is not int, "invalid HOI hold mapping")
@@ -75,8 +72,7 @@ def _tracking_timing(rows: np.ndarray, segment_starts: np.ndarray) -> dict[str, 
 def write_hoi(reader, task, result, *, overwrite):
     path, timing = reader.path / "hoi.h5", reader.stream("camera")
     poses, object_valid, provenance = result
-    template = task.template
-    tracking_config = task.settings["tracking_config"] | provenance
+    template, tracking_config = task.template, task.settings["tracking_config"] | provenance
     _pose_arrays(poses, object_valid, len(timing), len(template["object_names"]))
     poses[~object_valid] = np.nan
     with atomic_file(path, "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
@@ -100,8 +96,7 @@ def load_hoi(path: Path, raw_timing: np.ndarray, segment_starts: np.ndarray, cam
                 require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
             for key, values in _tracking_timing(raw_timing, segment_starts).items():
                 saved = data[key]
-                if saved.dtype != values.dtype or not np.array_equal(saved[()], values):
-                    raise ValueError(f"HOI {key} differs from Raw")
+                reject_if(saved.dtype != values.dtype or not np.array_equal(saved[()], values), f"HOI {key} differs from Raw")
             group = data["template"]
             template = {
                 "object_names": np.asarray(group["object_names"].asstr()[()], dtype=str), "offsets": group["offsets"][()],

@@ -17,8 +17,7 @@ class KeyboardTeleoperator(KeyboardSession):
     def __init__(self, runtime):
         from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
         self.runtime, config = runtime, runtime.jog
-        self.target_max_age_ns = int(config.target_max_age_s * 1e9)
-        self.period_ns = sampling_period_ns(config.control_hz)
+        self.target_max_age_ns, self.period_ns = int(config.target_max_age_s * 1e9), sampling_period_ns(config.control_hz)
         require(self.period_ns < self.target_max_age_ns, "short jog target lifetime")
         self.solver = DifferentialIK(runtime)
         self.ik_reference: IKReference | None = None
@@ -49,7 +48,7 @@ class KeyboardTeleoperator(KeyboardSession):
                 continue
             self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, now_ns)
             self.keys.allow_start()
-            events = self.keys.poll(timeout=0)
+            events = self.keys.poll()
             if not self.motion.accepts_operations:
                 return
             if self.handle_operation(events) or self.motion.stop_signal.is_set():
@@ -75,16 +74,14 @@ class KeyboardTeleoperator(KeyboardSession):
         with robot.motion.lock:
             if not robot.motion.accepts_operations or robot.motion.stop_signal.is_set():
                 raise OperationCancelled("jog authority revoked")
-        row = robot.read_state()
-        row.require_feedback(runtime.arm, runtime.hand, stage="jog feedback rejected")
+        row = robot.require_feedback(stage="jog feedback rejected")
         if robot.arm_hold_pending:  # 纯臂目标可覆盖邮箱。先让伺服取走制动，未取走时也不刷新它的期限。
             return
         directions = np.array([(a in pressed_keys) - (b in pressed_keys) for a, b in JOG_KEY_PAIRS])
         if directions.any() and not pressed_keys & JOG_OVERRIDE_KEYS:
             step = self.solver.prepare_step(self.ik_reference, row.arm["qpos"], control_ns=time.monotonic_ns(),
                                             period_s=self.period_ns * 1e-9)
-            pose = jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace)
-            qpos = self.solver.solve(pose, step)
+            qpos = self.solver.solve(jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace), step)
             if keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
                 self.ik_reference = step.commit(self.send_target(qpos, row))
                 return

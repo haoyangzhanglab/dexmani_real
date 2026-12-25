@@ -93,7 +93,7 @@ class Keyboard:
         if sys.stdin.isatty():
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
 
-    def poll(self, *, timeout: float) -> list[str]:
+    def poll(self, *, timeout: float = 0) -> list[str]:
         if self.active:
             self.check_health()
         with self.condition:
@@ -121,9 +121,7 @@ class KeyboardSession:
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
         if bindings is None:
-            bindings = {"q": motion.request_quit}
-            if self.stop_key:
-                bindings["s"] = motion.request_stop
+            bindings = {"q": motion.request_quit, "s": motion.request_stop} if self.stop_key else {"q": motion.request_quit}
         self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
         self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, motion=motion, check_services=self.check_services)
         return motion
@@ -131,15 +129,11 @@ class KeyboardSession:
     def close_devices(self, sensors=None) -> list[tuple[str, BaseException]]:
         errors: list[tuple[str, BaseException]] = []
         motion = self.motion
-        with motion.cleanup_stage(errors, "shutdown_stop"):
-            motion.stop_signal.set()
-        with motion.cleanup_stage(errors, "robot_close"):
-            self.robot.close()
-        with motion.cleanup_stage(errors, "keyboard_stop"):
-            self.keys.stop()
+        motion.cleanup(errors, "shutdown_stop", motion.stop_signal.set)
+        motion.cleanup(errors, "robot_close", self.robot.close)
+        motion.cleanup(errors, "keyboard_stop", self.keys.stop)
         if sensors:
-            with motion.cleanup_stage(errors, "sensor_shutdown"):
-                sensors.shutdown(motion)
+            motion.cleanup(errors, "sensor_shutdown", sensors.shutdown, motion)
         return errors
 
     def run(self, termination_requested=None) -> int:
@@ -172,14 +166,12 @@ def standby_operation(robot, epoch, poll_operator=None, audio=None, *, tactile=F
         if not robot.motion.operation_current(epoch):
             return
         robot.motion.stop_signal.set()
-    if robot.operation_cancelled(epoch, poll_operator):
+    if robot.operation_cancelled(epoch, poll_operator) or (tactile and not robot.hand_config.enabled):
         return
     try:
         if tactile:
-            if robot.hand_config.enabled:
-                logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
-                robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
-            return
+            logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
+            return robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
         if audio:
             audio.submit(play_wav, "即将回到初始姿态.wav")
         home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)

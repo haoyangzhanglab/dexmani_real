@@ -1,3 +1,4 @@
+import math
 import os
 from collections import Counter
 from pathlib import Path
@@ -5,31 +6,129 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import zarr
 from more_itertools import all_equal
-from dexmani_real.actions import ACTION_FIELDS, action_metadata
+from dexmani_real import SCHEMA_VERSION
+from dexmani_real.actions import ACTION_FIELDS, TRAINING_ACTION_SEMANTICS, action_metadata
 from dexmani_real.datasets.raw import schema
 from dexmani_real.datasets.raw.actions import row_ranges
-from dexmani_real.datasets.raw.reader import RawEpisodeReader
-from dexmani_real.datasets.raw.schema import RawDataError, require_raw
-from dexmani_real.datasets.training import samples, zarr_dataset
+from dexmani_real.datasets.raw.reader import RawEpisodeReader, discover_episode_dirs
+from dexmani_real.datasets.raw.schema import RawDataError, interruption_reason, require_raw
+from dexmani_real.datasets.training.samples import AlignedRows
 from dexmani_real.geometry.sampling import geometry_id
+from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics
-from dexmani_real.observations.features import ObservationFeatures
-from dexmani_real.observations.spec import ObservationSpec, object_layout, parse_object_processing
-from dexmani_real.utils import logger, reject_if, require
+from dexmani_real.observations import features as obs
+from dexmani_real.utils import logger, reject_if, require, same_control_period
 from dexmani_real.utils.io import publish
+
+# 固定导出顺序，避免命令行参数顺序影响数据清单。模型输入顺序由检查点决定。
+FEATURE_FIELDS = ("joint_state", *ACTION_FIELDS, *(k for k in obs.OBSERVATION_FIELDS if k != "joint_state"))
+
+SUPERVISION_SOURCES = {"human": {"teleop": b"teleop", "dagger_intervention": b"expert"}, "policy": {"policy_rollout": b"policy"}}
+
+def select_episodes(source, *, sessions, include):
+    episodes = {} if source is None else {p.name: p for p in discover_episode_dirs(source)}
+    names = {".", ".."}
+    for name, root in sessions:
+        require(name.strip() and name not in names and "/" not in name and "\0" not in name, f"invalid session {name!r}")
+        names.add(name)
+        episodes.update({f"{name}/{p.name}": p for p in discover_episode_dirs(root)})
+    requested = set(include) if include is not None else episodes.keys()
+    require(requested, "export has no selected episodes")
+    if unknown := requested - episodes.keys():
+        raise ValueError(f"unknown source ID(s): {sorted(unknown)}")
+    paths = {key: path.resolve() for key, path in episodes.items()}
+    counts = Counter(paths.values())  # 未选中的别名也不能指向已选中的轮次。
+    require(all(counts[paths[key]] == 1 for key in requested), "duplicate Raw directory")
+    return {k: p for k, p in episodes.items() if k in requested}, episodes.keys() - requested
+
+def resolve_fields(fields, *, repaired_hoi, reviewed_prefixes):
+    selected = set(fields)
+    require(selected and selected.issubset(FEATURE_FIELDS), "invalid export fields")
+    require(not repaired_hoi or "object_pointcloud" in selected, "--repaired-hoi requires object_pointcloud")
+    require(not reviewed_prefixes or not repaired_hoi, "--repaired-hoi can use frames outside --reviewed-prefix")
+    return tuple(name for name in FEATURE_FIELDS if name in selected)
+
+def select_training_rows(reader, source, *, supervision, reviewed_stop):
+    """观测导出可省略动作回执。DAgger 始终限定专家实际控制的区间。"""
+    collection = source["collection_source"]
+    issue = interruption_reason(source)
+    if reviewed_stop is None:
+        reject_if(issue, f"{issue}. Review the complete prefix before selecting it", RawDataError)
+    else:
+        require(issue and type(reviewed_stop) is int and 0 < reviewed_stop <= reader.num_ticks, "invalid reviewed prefix")
+        failure = source["failure_tick"]
+        require_raw(failure is None or reviewed_stop <= failure, "reviewed prefix crosses a failed submission")
+    if supervision is not None or collection == "dagger_intervention":
+        owner = SUPERVISION_SOURCES[supervision or "human"].get(collection)
+        require_raw(owner is not None, f"{collection} is outside --supervision {supervision}")
+        reasons = reader.rejection.copy()
+        reasons[(reasons == "") & (reader.actions["source"] != owner)] = "other_owner"
+    else:
+        reasons = np.full(reader.num_ticks, "", "U48")
+    if reviewed_stop is not None:
+        reasons[reviewed_stop:] = "outside_prefix"
+    return reasons
+
+STORAGE_CHUNK_BYTES, STORAGE_CHUNK_MAX_ROWS = 1024 * 1024, 128
+
+CANONICAL_FORMAT = "dexmani.real.canonical"
+
+def check_episode_layout(root, arrays, camera, reader):
+    attrs = root.attrs
+    require_raw(reader.task_label == attrs["task_name"] and same_control_period(1 / reader.control_hz, attrs["dt"]),
+                "task/dt mismatch")
+    if "depth" in arrays:
+        same = math.isclose(camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6)
+        require_raw(same, "depth_scale_m_per_unit must be uniform")
+    for name in arrays.keys() & {"rgb", "depth"}:
+        require_raw(arrays[name].shape[1:3] == (camera.color.height, camera.color.width), f"inconsistent {name} shape")
+
+def create_store(staging, block, camera, reader):
+    root = zarr.open_group(str(staging), mode="w")
+    attrs = {"format": CANONICAL_FORMAT, "schema_version": SCHEMA_VERSION, "dt": 1 / reader.control_hz}
+    attrs.update(task_name=reader.task_label, action_space="joint")
+    if block.keys() & ACTION_FIELDS:
+        attrs.update(TRAINING_ACTION_SEMANTICS)
+    if "fingertip_xyz" in block:
+        attrs["fingertip_link_names"] = list(robot_model.XHAND_FINGERTIP_LINK_NAMES)
+    if block.keys() & {"rgb", "depth"}:
+        attrs["image_geometry"] = "pinhole"
+    if "depth" in block:
+        attrs["depth_scale_m_per_unit"] = camera.require_depth().scale_m
+    root.attrs.update(attrs)
+    data, arrays = root.create_group("data"), {}
+    compressor = zarr.get_codec({"id": "zstd", "level": 3})
+    for name, values in block.items():
+        shape, row_bytes = values.shape[1:], values.nbytes // len(values)
+        chunk_rows = max(1, min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes))
+        arrays[name] = data.create_dataset(name, shape=(0, *shape), chunks=(chunk_rows, *shape), dtype=values.dtype,
+                                           compressor=compressor)
+    return root, arrays
+
+def holdout_ids(path) -> set[str]:
+    root = zarr.open_group(str(Path(path).expanduser()), mode="r")
+    attrs = root.attrs
+    require(attrs.get("format") == CANONICAL_FORMAT and attrs.get("schema_version") == SCHEMA_VERSION, f"{path}: incompatible Zarr")
+    sources, names = attrs["source_metadata"], attrs["source_episodes"]
+    require(sources and set(names) == sources.keys(), "invalid holdout sources")
+    # 同一轮可有多段。两份来源清单同时截短时，仍需用实际段数交叉核对。
+    ends = root["meta/episode_ends"]
+    require(len(names) == len(attrs["source_row_ranges"]) and ends.shape == (len(names), ), "invalid holdout segments")
+    ids = {source["episode_id"] for source in sources.values()}
+    require(len(ids) == len(sources) and all(isinstance(i, str) and i for i in ids), "invalid Raw identities")
+    return ids
 
 def export_zarr(input_root, output_path, runtime, *, fields, supervision="human", holdout=None, sessions=(), include=None,
                 reviewed_prefixes=None, repaired_hoi=False):
-    reviewed = reviewed_prefixes or {}
-    target = Path(output_path).expanduser().absolute()
+    reviewed, target = reviewed_prefixes or {}, Path(output_path).expanduser().absolute()
     reject_if(os.path.lexists(target), target, FileExistsError)
-    selected, excluded = zarr_dataset.select_episodes(input_root, sessions=sessions, include=include)
+    selected, excluded = select_episodes(input_root, sessions=sessions, include=include)
     require(not reviewed.keys() - selected.keys(), "reviewed prefix refers to an unselected source")
-    require(supervision in zarr_dataset.SUPERVISION_SOURCES, f"unknown supervision mode: {supervision!r}")
-    fields = zarr_dataset.resolve_fields(fields, repaired_hoi=repaired_hoi, reviewed_prefixes=reviewed)
-    held = zarr_dataset.holdout_ids(holdout) if holdout is not None else set()
+    require(supervision in SUPERVISION_SOURCES, f"unknown supervision mode: {supervision!r}")
+    fields = resolve_fields(fields, repaired_hoi=repaired_hoi, reviewed_prefixes=reviewed)
+    held = holdout_ids(holdout) if holdout is not None else set()
     actions = tuple(k for k in ACTION_FIELDS if k in fields)
-    spec = ObservationSpec(tuple(k for k in fields if k not in ACTION_FIELDS))
+    spec = obs.ObservationSpec(tuple(k for k in fields if k not in ACTION_FIELDS))
     manifest: dict = {"fields": list(fields), "reviewed_prefixes": reviewed}
     if actions:
         manifest["supervision"] = supervision
@@ -38,22 +137,13 @@ def export_zarr(input_root, output_path, runtime, *, fields, supervision="human"
     rejected = []
     target.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True) as staging:
-        writer = TrainingZarrWriter(staging, ObservationFeatures(spec, runtime), actions, repaired_hoi)
-        ids = set()
+        writer = TrainingZarrWriter(staging, obs.ObservationFeatures(spec, runtime), actions, supervision, repaired_hoi)
         for name, path in selected.items():
             required = include is not None or name in reviewed
             try:
-                with RawEpisodeReader(path, tactile=spec.tactile_fields.values()) as reader:
-                    if reader.episode_id in held:
-                        require(not required, f"requested source {name} is in the holdout")
-                        excluded.add(name)
-                        continue
-                    reject_if(reader.episode_id in ids, f"duplicate Raw episode identity: {path}")
-                    source, ranges = writer.append(reader, reviewed.get(name), manifest.get("supervision"))
-                ids.add(reader.episode_id)
-                writer.sources[name] = source
-                writer.segments.extend((name, start, end) for start, end in ranges)
-                logger.info("%s 保留 %s 段，剔除 %s", name, len(ranges), source["rejections"])
+                if not writer.append(name, path, held=held, stop=reviewed.get(name)):
+                    require(not required, f"requested source {name} is in the holdout")
+                    excluded.add(name)
             except RawDataError as exc:
                 if required:
                     raise RawDataError(f"required Raw {name}: {exc}") from exc
@@ -69,16 +159,14 @@ def export_zarr(input_root, output_path, runtime, *, fields, supervision="human"
 
 class TrainingZarrWriter:
     """ManiUniCon ReplayBuffer 的追加与回退。Raw 关闭后提交段边界，中途失败回到上个完整段。"""
-    def __init__(self, staging, features, actions, repair):
-        self.staging, self.features = staging, features
-        self.actions, self.repair = actions, repair
-        self.fk = features.arm_fk
-        if "action_ee" in self.actions and self.fk is None:
-            self.fk = XArm7Kinematics()
+    def __init__(self, staging, features, actions, supervision, repair):
+        self.staging, self.features, self.actions, self.repair = staging, features, actions, repair
+        self.supervision = supervision if actions else None
+        self.fk = features.arm_fk or (XArm7Kinematics() if "action_ee" in actions else None)
+        self.episode_ids: set[str] = set()
         self.sources: dict[str, dict] = {}
         self.segments: list[tuple[str, int, int]] = []
-        self.objects = self.plane = None
-        self.root = None
+        self.root = self.objects = self.plane = None
         self.arrays: dict[str, zarr.Array] = {}
 
     def rollback(self):
@@ -89,33 +177,44 @@ class TrainingZarrWriter:
             if len(column) != count:
                 column.resize((count, *column.shape[1:]))
 
-    def append(self, reader, stop, supervision):
+    def append(self, name, path, *, held, stop) -> bool:
+        """留出集跳过。只有读完并关闭 Raw 后，才能把本轮纳入完整片段。"""
+        with RawEpisodeReader(path, tactile=self.features.spec.tactile_fields.values()) as reader:
+            if reader.episode_id in held:
+                return False
+            reject_if(reader.episode_id in self.episode_ids, f"duplicate Raw episode identity: {path}")
+            source, ranges = self._write_source(reader, stop)
+        self.episode_ids.add(reader.episode_id)
+        self.sources[name] = source
+        self.segments.extend((name, start, end) for start, end in ranges)
+        logger.info("%s 保留 %s 段，剔除 %s", name, len(ranges), source["rejections"])
+        return True
+
+    def _write_source(self, reader, stop):
         spec, source = self.features.spec, reader.source_metadata()
-        reasons = zarr_dataset.select_training_rows(reader, source, supervision=supervision, reviewed_stop=stop)
+        reasons = select_training_rows(reader, source, supervision=self.supervision, reviewed_stop=stop)
         if spec.tactile_fields:
             source["tactile_calibration"] = reader.read_tactile_calibration()
         plane = reader.table_plane if spec.scene and self.features.runtime.pointcloud.remove_table else None
         require_raw(not self.sources or plane == self.plane, "inconsistent recorded table calibration")
         hoi, objects = self._hoi_source(reader, source)
-        inputs = samples.align_episode(reader, self.features, reasons, hoi)
+        inputs = AlignedRows(reader, self.features, reasons, hoi)
         if self.sources:
-            zarr_dataset.check_episode_layout(self.root, self.arrays, inputs.camera, reader)
+            check_episode_layout(self.root, self.arrays, inputs.camera, reader)
         if inputs.camera:
             self.features.configure_camera(inputs.camera, plane)
-        for rows, images in samples.frame_batches(inputs):
-            block = samples.feature_batch(inputs, rows, images, actions=self.actions, arm_fk=self.fk)
+        for rows, images in inputs.frame_batches():
+            block = inputs.feature_batch(rows, images, actions=self.actions, arm_fk=self.fk)
             if self.root is None:
-                self.root, self.arrays = zarr_dataset.create_store(self.staging, block, inputs.camera, reader)
+                self.root, self.arrays = create_store(self.staging, block, inputs.camera, reader)
             for key, values in block.items():
                 self.arrays[key].append(values)
-        keep = inputs.reasons == ""
-        source["rejections"] = dict(Counter(inputs.reasons[~keep].tolist()))
-        if not keep.any():
-            raise RawDataError(f"no usable rows after feature conversion {source['rejections']}")
+        keep = reasons == ""
+        source["rejections"] = dict(Counter(reasons[~keep].tolist()))
+        require_raw(keep.any(), f"no usable rows after feature conversion {source['rejections']}")
         ranges = row_ranges(keep, breaks=reader.boundaries.breaks)
         if hoi is not None:
-            indices = inputs.image_rows[keep]
-            aligned = set(spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
+            indices, aligned = inputs.image_rows[keep], set(spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
             source["annotations"] = dict.fromkeys(sorted(aligned), geometry_id(indices, hoi.poses[indices]))
         self.plane, self.objects = plane, objects
         return source, ranges
@@ -128,11 +227,10 @@ class TrainingZarrWriter:
             settings = reader.parameter("actual_processing", "object_pointcloud")
             require_raw(isinstance(settings, dict), "invalid recorded object_pointcloud settings")
             with schema.raw_input():
-                layout, source["hoi"] = parse_object_processing(settings)
+                layout, source["hoi"] = obs.parse_object_processing(settings)
         else:
             hoi = reader.read_hoi()
-            layout = object_layout(hoi.template)
-            source["hoi"] = hoi.tracking
+            layout, source["hoi"] = obs.object_layout(hoi.template), hoi.tracking
         require_raw(self.objects is None or layout == self.objects, "inconsistent HOI object layout")
         reject_if(source["hoi"]["repair_gaps"] != self.repair, "HOI repair mode mismatch", RawDataError)
         return hoi, layout
@@ -162,8 +260,7 @@ class TrainingZarrWriter:
         require(self.arrays.keys() == set(manifest["fields"]), "incomplete Zarr columns", RuntimeError)
         require(all(len(c) == count for c in self.arrays.values()), "inconsistent Zarr column lengths", RuntimeError)
         root.create_dataset("meta/episode_ends", data=np.cumsum(lengths, dtype=np.int64), chunks=(256, ))
-        manifest.update(source_metadata=self.sources, data_processing=meta)
-        manifest["source_episodes"] = [key for key, _, _ in self.segments]
-        manifest["source_row_ranges"] = [[start, end] for _, start, end in self.segments]
+        manifest.update(source_metadata=self.sources, data_processing=meta, source_episodes=[s[0] for s in self.segments],
+                        source_row_ranges=[[a, b] for _, a, b in self.segments])
         root.attrs.update(manifest)
         return lengths

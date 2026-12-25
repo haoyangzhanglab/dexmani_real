@@ -8,8 +8,7 @@ from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
 from dexmani_real.datasets.raw.schema import JOINT_NAMES, TACTILE_FINGER_ORDER, RawDataError, interruption_reason
 from dexmani_real.object_tracking.task import transform_task_points
-from dexmani_real.observations.features import ObservationFeatures
-from dexmani_real.observations.spec import ObservationSpec
+from dexmani_real.observations.features import ObservationFeatures, ObservationSpec
 from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.utils import logger, require
 
@@ -19,9 +18,8 @@ def print_episode_info(reader, annotations):
     source = reader.source_metadata()
     print(reader.path, reader.task_label, reader.num_ticks, "ticks @", reader.control_hz, "Hz")
     print(source["collection_source"], interruption_reason(source) or source["final_termination_reason"])
-    print("原生样本", {name: len(ds) for name, ds in reader.datasets.items()})
-    print("RGB", reader.rgb_path.is_file(), "臂首次伺服成功", reader.commands["servo_ok"].sum())
-    print("未通过回放检查", dict(Counter(reader.rejection[~reader.replayable])))
+    if failures := Counter(filter(None, reader.rejection)):
+        print("未通过回放检查", dict(failures))
     for index, (start, stop) in enumerate(reader.replay_ranges):
         owner = reader.actions["source"][start].decode()
         print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
@@ -111,7 +109,7 @@ def _log_points(rr, path: str, points: np.ndarray | None, *, colors=None, radii=
 def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
     """按设备对照观测和目标。目标曲线分别使用臂发布时间与手部 SDK 回执时间。"""
     origin, steps = int(ticks["control_ns"][0]), np.arange(len(ticks))
-    submitted = np.flatnonzero(reader.replayable[:len(ticks)])
+    submitted = np.flatnonzero(reader.rejection[:len(ticks)] == "")
 
     def chart(path, values, labels, stamps, idx=steps):
         step = rr.TimeSequenceColumn("step", idx)

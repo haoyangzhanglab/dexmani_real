@@ -32,7 +32,7 @@ def calibrate_table(runtime):
         return
     stats = asdict(fit)
     params = dict(zip("abcd", stats.pop("plane_abcd"), strict=True))
-    params.update(fit=stats, settings=asdict(config), depth_filter=asdict(runtime.pointcloud.filter))
+    params.update(fit=stats, settings=config.model_dump(), depth_filter=runtime.pointcloud.filter.model_dump())
     params.update(camera_metadata(snapshot), depth_geometry=NATIVE_RGBD, xy_bounds_m=xy_bounds.tolist())
     params["calibrated_at_utc"] = utc_now()
     write_json(params, path)

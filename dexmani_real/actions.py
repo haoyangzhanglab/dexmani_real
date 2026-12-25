@@ -52,8 +52,7 @@ def encode_actions(targets, fields: Collection[str], *, arm_fk):
     return labels
 
 def _correct_roundoff(values, lower, upper, tolerance):
-    near = (values >= lower - tolerance) & (values <= upper + tolerance)
-    return np.where(near, np.clip(values, lower, upper), values)
+    return np.where(((values >= lower - tolerance) & (values <= upper + tolerance)), np.clip(values, lower, upper), values)
 
 def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
     limits = robot.target_speeds * (robot.targets.period_ns * 1e-9)
@@ -76,7 +75,6 @@ def decode_action(action, robot, solver, measured, reference):
         step = solver.prepare_step(reference, measured, control_ns=time.monotonic_ns(), period_s=robot.targets.period_ns * 1e-9)
         arm = solver.solve(target, step)
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
-    last = robot.targets.last_joint_submission
-    if last is not None:
+    if (last := robot.targets.last_joint_submission) is not None:
         return correct_model_step(arm, hand, robot, last.command.arm_qpos, last.command.hand_qpos, joint=solver is None), step
     return RobotCommand(arm, hand), step
