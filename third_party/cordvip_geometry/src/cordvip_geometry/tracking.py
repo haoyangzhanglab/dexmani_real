@@ -1,13 +1,10 @@
 """结合可见轮廓与实测深度的多物体位姿跟踪。"""
 
-import logging
 from dataclasses import dataclass, field
 from numbers import Real
 from pathlib import Path
 from typing import Any
-
 import numpy as np
-
 from .camera import RGBDFrame, RGBDRectifier, camera_rays
 from .cutie import CutieAdapter
 from .foundationpose import FoundationPoseTracker, TrackingFailure, track_objects
@@ -16,7 +13,6 @@ from .mesh import MeshRaycaster
 from .segmentation import SAM2Segmenter, normalize_prompt
 from .weights import DEFAULT_MODELS_DIR, FOUNDATIONPOSE_VERSIONS, GROUNDING_WEIGHTS_DIR, resolve_sam_model
 
-logger = logging.getLogger(__name__)
 PIXEL_STRIDE = 4
 PIXEL_GRID = np.s_[::PIXEL_STRIDE, ::PIXEL_STRIDE]
 # 容纳 float32 迭代误差，拒绝明显非刚体候选。
@@ -78,7 +74,6 @@ class SceneResult:
     """poses 仅包含当前帧接受的位姿；其余对象在 failures 中说明原因。"""
 
     poses: dict[str, np.ndarray]
-    quality: dict[str, dict[str, float | int | None]]
     failures: dict[str, str] = field(default_factory=dict)
 
 
@@ -86,7 +81,6 @@ def pose_quality(mask, observed, rendered, config):
     """前景遮挡只能由 mask 外的有效传感器深度支持。"""
     valid = np.isfinite(observed) & (observed >= 0.001)
     projected = np.isfinite(rendered) & (rendered > 0)
-    projected_count = int(projected.sum())
     depth_error = np.abs(observed - rendered)
     hidden = (
         projected & ~mask & valid & (observed < rendered - config.depth_tolerance_m)
@@ -96,123 +90,41 @@ def pose_quality(mask, observed, rendered, config):
     depth_target = mask & valid
     matched = depth_target & projected & (depth_error <= config.depth_tolerance_m)
     matched_count = int(matched.sum())
-    residual = depth_error[depth_target & projected]
     mask_pixels = int(mask.sum())
     visible_pixels = int(visible.sum())
     intersection_pixels = int(intersection.sum())
     depth_support_pixels = int(depth_target.sum())
     visible_depth_pixels = int((visible & valid).sum())
     supported_intersection = int((intersection & valid).sum())
-    metrics = {
-        "mask_pixels": mask_pixels,
-        "visible_pixels": visible_pixels,
-        "precision": intersection_pixels / max(1, visible_pixels),
-        "recall": intersection_pixels / max(1, mask_pixels),
-        "iou": float(intersection_pixels / max(1, (mask | visible).sum())),
-        "depth_pixels": matched_count,
-        "depth_fraction": matched_count / max(1, depth_support_pixels),
-        "depth_coverage": int((projected & valid).sum()) / max(1, projected_count),
-        "depth_support_pixels": depth_support_pixels,
-        "visible_depth_pixels": visible_depth_pixels,
-        "mask_depth_coverage": depth_support_pixels / max(1, mask_pixels),
-        "visible_depth_coverage": visible_depth_pixels / max(1, visible_pixels),
-        "supported_precision": supported_intersection / max(1, visible_depth_pixels),
-        "supported_recall": supported_intersection / max(1, depth_support_pixels),
-        "median_depth_error_m": float(np.median(residual)) if len(residual) else None,
-        "occluded_fraction": float(hidden.sum() / max(1, projected_count)),
-    }
-    # 有效深度充分时，才将与 Mask 或可见轮廓的分歧判为 LOST。
+    # 有效深度充分时，才将与掩码或可见轮廓的分歧判为 LOST。
     mask_supported = (
         depth_support_pixels >= config.min_depth_pixels
-        and metrics["mask_depth_coverage"] >= config.min_depth_coverage
+        and depth_support_pixels / mask_pixels >= config.min_depth_coverage
     )
     visible_supported = (
         visible_depth_pixels >= config.min_depth_pixels
-        and metrics["visible_depth_coverage"] >= config.min_depth_coverage
+        and visible_depth_pixels / visible_pixels >= config.min_depth_coverage
     )
     if (
-        mask_supported
-        and metrics["depth_fraction"] < config.min_depth_fraction
-    ) or (visible_supported and metrics["supported_precision"] < config.min_precision):
-        return metrics, "LOST"
+        mask_supported and matched_count / depth_support_pixels < config.min_depth_fraction
+    ) or (
+        visible_supported and supported_intersection / visible_depth_pixels < config.min_precision
+    ):
+        return "LOST"
     if (
         mask_supported
         and visible_supported
         and matched_count >= config.min_depth_pixels
-        and metrics["precision"] >= config.min_precision
-        and metrics["recall"] >= config.min_recall
+        and intersection_pixels / visible_pixels >= config.min_precision
+        and intersection_pixels / mask_pixels >= config.min_recall
     ):
-        return metrics, "VALID"
-    return metrics, "OCCLUDED"
-
-
-def pose_depth_quality(observed, rendered, config):
-    """纯深度验证允许前景遮挡，仍要求 CAD 有足够的直接深度匹配。"""
-    projected = np.isfinite(rendered) & (rendered > 0)
-    support = projected & np.isfinite(observed) & (observed >= 0.001)
-    residual = observed[support] - rendered[support]
-    depth_error = np.abs(residual)
-    matched_count = int(np.count_nonzero(depth_error <= config.depth_tolerance_m))
-    hidden_count = int(np.count_nonzero(residual < -config.depth_tolerance_m))
-    support_count = len(residual)
-    projected_count = int(projected.sum())
-    visible_count = projected_count - hidden_count
-    visible_depth_count = support_count - hidden_count
-    coverage = support_count / max(1, projected_count)
-    visible_coverage = visible_depth_count / max(1, visible_count)
-    fraction = matched_count / max(1, visible_depth_count)
-    metrics: dict[str, float | int | None] = {
-        "mask_pixels": -1,
-        "visible_pixels": visible_count,
-        "precision": -1,
-        "recall": -1,
-        "iou": -1,
-        "occluded_fraction": hidden_count / max(1, projected_count),
-        "depth_pixels": matched_count,
-        "depth_fraction": fraction,
-        "depth_coverage": coverage,
-        "depth_support_pixels": support_count,
-        "visible_depth_pixels": visible_depth_count,
-        "mask_depth_coverage": -1,
-        "visible_depth_coverage": visible_coverage,
-        "supported_precision": -1,
-        "supported_recall": -1,
-        "median_depth_error_m": float(np.median(depth_error)) if support_count else None,
-    }
-    # 实测前景遮挡至少一半投影时，可用深度充分的可见区域作为面积基准。
-    match_area = (
-        visible_count
-        if hidden_count >= visible_count and visible_coverage >= config.min_depth_coverage
-        else projected_count
-    )
-    min_matches = match_area * config.min_depth_coverage * config.min_depth_fraction
-    accepted = (
-        visible_depth_count >= config.min_depth_pixels
-        and coverage >= config.min_depth_coverage
-        and fraction >= config.min_depth_fraction
-        and matched_count >= max(config.min_depth_pixels, min_matches)
-    )
-    return metrics, accepted
-
-
-def pose_motion(previous, current, tracker, dt):
-    """在居中网格坐标中比较位姿，避免物体原点偏移引入额外平移。"""
-    previous = previous @ tracker.object_from_center
-    current = current @ tracker.object_from_center
-    displacement = current[:3, 3] - previous[:3, 3]
-    translation = np.sqrt(np.sum(displacement * displacement))
-    trace = np.einsum("ij,ij->", previous[:3, :3], current[:3, :3])
-    rotation = np.arccos(np.clip((trace - 1) / 2, -1, 1), dtype=trace.dtype)
-    return {
-        "translation_delta_m": float(translation),
-        "rotation_delta_rad": float(rotation),
-        "pose_dt_s": dt,
-    }
+        return "VALID"
+    return "OCCLUDED"
 
 
 @dataclass
 class ObjectState:
-    last_pose: tuple[np.ndarray, int]
+    last_pose: np.ndarray
     prior: KalmanPose | None = None
     recovering: bool = False
 
@@ -350,34 +262,15 @@ class SceneTracker:
         self.frame_index += 1
         return self._estimate(rgb, depth_m, frame.K)
 
-    def refine_from_pose(self, name, frame, seed, seed_ns):
-        """用同段已验证的位姿对一帧做离线 refinement 和深度校验。"""
-        rgb, depth_m = self.rectifier.apply(frame.rgb, frame.depth_m)
-        pose = track_objects(
-            {name: self.trackers[name]}, rgb, depth_m, frame.K, self.frame_cache,
-            seed_poses={name: seed}, iteration=self.config.track_refine_iter,
-        )[name]
-        elapsed = abs(int(frame.timestamp_ns) - int(seed_ns)) / 1e9
-        try:
-            rendered, motion = self._pose_geometry(name, pose, frame.K, seed, elapsed)
-        except TrackingFailure:
-            return None
-        metrics, accepted = pose_depth_quality(depth_m[PIXEL_GRID], rendered, self.config)
-        if not accepted:
-            return None
-        return pose, metrics | motion | {"mask_source": 0}
-
     def _set_frame_time(self, frame: RGBDFrame, *, first: bool) -> None:
         stamp = int(frame.timestamp_ns)
         sequence = int(frame.source_sequence)
         if stamp <= 0 or sequence <= 0:
             raise ValueError("Camera timestamp and source sequence must be positive")
-        self.frame_dt_s = 0.0 if first else (stamp - self.timestamp_ns) / 1e9
-        self.source_frame_gap = 0 if first else sequence - self.source_sequence
         if not first:
-            if self.frame_dt_s < 0:
+            if stamp < self.timestamp_ns:
                 raise ValueError("Camera timestamp moved backwards")
-            if self.source_frame_gap <= 0:
+            if sequence <= self.source_sequence:
                 raise ValueError("SceneTracker requires a new camera source sequence")
         self.timestamp_ns = stamp
         self.source_sequence = sequence
@@ -401,8 +294,8 @@ class SceneTracker:
                 failures[name] = f"expected one detection for {prompt!r}, got {len(matches)}"
         return boxes, failures
 
-    def _pose_geometry(self, name, pose, K, reference, dt):
-        """检查候选刚体位姿，生成与当前 Mask 无关的几何证据。"""
+    def _pose_geometry(self, name, pose, K):
+        """通过刚体与正深度检查后，渲染候选位姿的深度。"""
         if np.shape(pose) != (4, 4) or not np.isfinite(pose).all():
             raise TrackingFailure("FoundationPose returned nonfinite/invalid pose")
         if not np.allclose(pose[3], (0, 0, 0, 1), atol=POSE_HOMOGENEOUS_ATOL, rtol=0):
@@ -421,51 +314,25 @@ class SceneTracker:
             raise TrackingFailure(
                 "FoundationPose centered pose must be in front of the camera"
             )
-        rendered = self.renderers[name].render_roi(
+        return self.renderers[name].render_roi(
             self.directions, pose, K, PIXEL_STRIDE, 2 * PIXEL_STRIDE
         )
-        if reference is None:
-            motion = {
-                "translation_delta_m": 0.0,
-                "rotation_delta_rad": 0.0,
-                "pose_dt_s": 0.0,
-            }
-        else:
-            motion = pose_motion(reference, pose, self.trackers[name], dt)
-        return rendered, motion
 
     def _estimate(self, rgb, depth_m, K):
-        result = SceneResult(
-            poses={},
-            quality={name: {} for name in self.trackers},
-        )
+        result = SceneResult(poses={})
         sampled = depth_m[PIXEL_GRID]
         depth_valid = np.isfinite(depth_m) & (depth_m >= 0.001)
         sampled_valid = depth_valid[PIXEL_GRID]
         centers: dict[str, np.ndarray] = {}
 
-        def pose_geometry(name, pose, reference=None):
-            previous, dt = None, 0.0
-            if reference is not None:
-                previous, reference_ns = reference
-                dt = (self.timestamp_ns - reference_ns) / 1e9
+        def pose_geometry(name, pose):
             try:
-                return self._pose_geometry(name, pose, K, previous, dt)
+                return self._pose_geometry(name, pose, K)
             except TrackingFailure as error:
                 result.failures[name] = str(error)
 
-        def evaluate(name, mask, geometry):
-            rendered, motion = geometry
-            metrics, verdict = pose_quality(
-                mask[PIXEL_GRID], sampled, rendered, self.config,
-            )
-            metrics.update(
-                mask_source=1,
-                dt_s=self.frame_dt_s,
-                source_frame_gap=self.source_frame_gap,
-                **motion,
-            )
-            result.quality[name].update(metrics)
+        def evaluate(name, mask, rendered):
+            verdict = pose_quality(mask[PIXEL_GRID], sampled, rendered, self.config)
             if verdict != "VALID":
                 result.failures[name] = (
                     "insufficient geometric evidence" if verdict == "OCCLUDED"
@@ -476,7 +343,6 @@ class SceneTracker:
         def center_matches(name, pose):
             centered = pose @ self.trackers[name].object_from_center
             error = float(np.abs(centered[:3, 3] - centers[name]).sum())
-            result.quality[name]["center_l1_error_m"] = error
             if not np.isfinite(error) or error > self.config.max_center_l1_error_m:
                 result.failures[name] = "pose center disagrees with masked depth"
                 return False
@@ -499,13 +365,8 @@ class SceneTracker:
             except TrackingFailure as error:
                 result.failures[name] = str(error)
                 return
-            reference = self.states[name].last_pose if recovering else None
             for pose in poses:
-                result.quality[name] = {
-                    key: value for key, value in result.quality[name].items()
-                    if key == "mask_area_pixels"
-                }
-                geometry = pose_geometry(name, pose, reference)
+                geometry = pose_geometry(name, pose)
                 if geometry is None or (recovering and not center_matches(name, pose)):
                     continue
                 if evaluate(name, mask, geometry) != "VALID":
@@ -513,17 +374,17 @@ class SceneTracker:
                 result.failures.pop(name, None)
                 if not recovering:
                     self.cutie.initialize(name, mask)
-                else:
-                    logger.info("%s: REACQUIRE -> TRACKING", name)
                 prior = KalmanPose(
                     self.backend_root, pose @ tracker.object_from_center, self.timestamp_ns,
                     self.config.kf_measurement_noise_scale,
                 ) if self.config.kalman_enabled else None
-                self.states[name] = ObjectState((pose, self.timestamp_ns), prior)
+                self.states[name] = ObjectState(pose, prior)
                 result.poses[name] = pose
                 return
 
         with self.cutie.frame(rgb, self.frame_index):
+            # 只传播进入本帧前已注册的物体，首帧掩码已在 register 中写入。
+            active = [name for name in self.trackers if name in self.states]
             pending = [name for name in self.trackers if name not in self.states]
             if pending:
                 boxes, failures = self._detect_boxes(rgb, pending)
@@ -535,12 +396,9 @@ class SceneTracker:
             # RGBTrack RGB-D：失效期间持续传播掩码，重现后以少量旋转候选注册。
             masks, recovery_masks, seeds, predictions = {}, {}, {}, {}
 
-            active = [name for name in self.trackers if name not in pending]
             for name, (mask, box) in self.cutie.track(active).items():
                 tracker = self.trackers[name]
-                area = int(np.count_nonzero(mask))
-                result.quality[name]["mask_area_pixels"] = area
-                if area <= self.config.mask_area_threshold_px:
+                if np.count_nonzero(mask) <= self.config.mask_area_threshold_px:
                     result.failures[name] = "insufficient Cutie foreground"
                     continue
                 if np.count_nonzero(mask[PIXEL_GRID] & sampled_valid) < self.config.min_depth_pixels:
@@ -558,7 +416,7 @@ class SceneTracker:
                     recovery_masks[name] = mask
                     continue
                 masks[name] = mask
-                centered = self.states[name].last_pose[0] @ tracker.object_from_center
+                centered = self.states[name].last_pose @ tracker.object_from_center
                 xy = ray[:2] * centered[2, 3]
                 prior = self.states[name].prior
                 if prior is not None:
@@ -569,28 +427,27 @@ class SceneTracker:
                 seeds[name] = centered @ np.linalg.inv(tracker.object_from_center)
 
         candidates = track_objects(
-            {name: self.trackers[name] for name in seeds}, rgb, depth_m, K, self.frame_cache,
+            self.trackers, rgb, depth_m, K, self.frame_cache,
             seed_poses=seeds, iteration=self.config.track_refine_iter,
         ) if seeds else {}
         for name, pose in candidates.items():
             state = self.states[name]
-            geometry = pose_geometry(name, pose, state.last_pose)
+            geometry = pose_geometry(name, pose)
             verdict = None
             if geometry is not None and center_matches(name, pose):
                 verdict = evaluate(name, masks[name], geometry)
             if verdict == "OCCLUDED":
                 continue
-            # 对照组沿用原行为，连续跟踪中的深度冲突仅作诊断。
+            # 连续跟踪的默认策略允许 LOST，严格模式仅接受 VALID。
             if verdict == "VALID" or (verdict == "LOST" and not self.config.require_valid_tracking):
                 result.failures.pop(name, None)
                 if state.prior is not None:
                     centered = pose @ self.trackers[name].object_from_center
                     state.prior.accept(centered, self.timestamp_ns, predictions[name])
-                state.last_pose = pose, self.timestamp_ns
+                state.last_pose = pose
                 result.poses[name] = pose
             elif self.config.recovery_enabled:
                 state.recovering = True
-                logger.info("%s: TRACKING -> REACQUIRE", name)
         # 本帧新失效的对象从下一帧开始尝试恢复。
         for name, mask in recovery_masks.items():
             register(name, mask, recovering=True)

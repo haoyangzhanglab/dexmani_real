@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 from typing import NamedTuple
+from uuid import uuid4
 import h5py
 import numpy as np
 from dexmani_real.datasets.raw.rgbd import camera_metadata
@@ -16,6 +17,10 @@ class HOIAnnotations(NamedTuple):
     poses: np.ndarray
     complete: np.ndarray
     tracking_config: dict
+    annotation_id: str
+
+    def matches_template(self, template) -> bool:
+        return all(np.array_equal(value, template[key]) for key, value in self.template.items())
 
 def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, np.ndarray]:
     reject_if(poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32, "invalid HOI pose layout")
@@ -37,6 +42,7 @@ def write_hoi(reader, task, poses, object_valid, *, overwrite):
     template = task.template
     _pose_arrays(poses, object_valid, len(timing), len(template["object_names"]))
     with atomic_file(path, "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
+        data.attrs["annotation_id"] = uuid4().hex  # 标注重算时更新，重复导出同一份标注时保持不变。
         data.attrs["tracking_config"] = json.dumps(task.tracking_config)
         data["camera_timing"] = timing
         data["object_pose_camera"], data["object_valid"] = poses, object_valid
@@ -51,6 +57,8 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
     """标定或相机帧发生变化后不能复用旧位姿。"""
     with h5py.File(path, "r") as data:
         try:
+            annotation_id = data.attrs["annotation_id"]
+            require(isinstance(annotation_id, str) and annotation_id, "invalid HOI annotation_id")
             saved_camera = data["camera"].attrs
             for key, value in camera_metadata(camera).items():
                 require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
@@ -68,4 +76,4 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
                                         len(template["object_names"]))
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc
-    return HOIAnnotations(template, poses, valid.all(axis=1), config)
+    return HOIAnnotations(template, poses, valid.all(axis=1), config, annotation_id)

@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from math import inf
 from numbers import Real
 from typing import TypeVar
+import numpy as np
 
 logger = logging.getLogger("dexmani_real")
 
@@ -52,9 +53,6 @@ def positive_number(name: str, value: float | None) -> float:
 
 SERVICE_POLL_S, INITIAL_STATE_TIMEOUT_S = 0.005, 1.0  # 等待键盘、推理或写盘时，控制线程仍需定期检查反馈与取消。
 
-def same_control_period(first_s: float, second_s: float) -> bool:
-    return math.isclose(first_s, second_s, rel_tol=1e-6)
-
 CONTINUITY_FACTOR = 1.5
 
 def tick_gap(planned_delta, control_delta, period_ns):
@@ -70,5 +68,6 @@ def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
     return rounded
 
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):
-    stamp = int(timestamp_ns)
-    return 0 < stamp <= now_ns and now_ns - stamp < int(max_age_s * 1e9)
+    """采集和导出共用同一时效边界。设备时钟可为 uint64，比较前转成有符号整数。"""
+    stamp = timestamp_ns.astype(np.int64, copy=False) if isinstance(timestamp_ns, np.ndarray) else int(timestamp_ns)
+    return (stamp > 0) & (stamp <= now_ns) & (stamp > now_ns - int(max_age_s * 1e9))

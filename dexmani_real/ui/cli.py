@@ -2,7 +2,6 @@ import argparse
 import os
 import signal
 from collections.abc import Callable
-from contextlib import contextmanager
 from pathlib import Path
 import yaml
 from pydantic_core import to_jsonable_python
@@ -16,20 +15,19 @@ class ConfigParser(argparse.ArgumentParser):
         self.mode = self.add_mutually_exclusive_group()
         self.mode.add_argument("--print-config", action="store_true", help="仅输出配置，不访问设备")
 
-    @contextmanager
     def options(self):
         opts = vars(self.parse_args())
         preview = opts.pop("print_config")
         try:
             cfg = load_config(opts.pop("config"))
-            if preview:
-                payload = to_jsonable_python({"session": opts, **vars(cfg)})
-                print(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), end="")
-                self.exit()
-            configure_logging()
-            yield cfg, opts
-        except (ImportError, OSError, KeyError, TypeError, ValueError, NotImplementedError) as exc:
+        except (OSError, TypeError, ValueError) as exc:
             self.error(str(exc))
+        if preview:
+            payload = to_jsonable_python({"session": opts, **vars(cfg)})
+            print(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), end="")
+            self.exit()
+        configure_logging()
+        return cfg, opts
 
 class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""

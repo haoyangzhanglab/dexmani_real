@@ -1,6 +1,7 @@
 import signal
 import time
 from contextlib import closing
+from itertools import islice
 import numpy as np
 from scipy.spatial.transform import Rotation
 from dexmani_real.calibration.vr_heading import estimate_heading
@@ -13,7 +14,7 @@ from dexmani_real.utils.io import write_json
 class _ReadDeadline(Exception):
     """终止一直收到 TCP 半包、无法触发 SDK 空闲超时的读取。"""
 
-def _read_poses(events, timeout_s, *, first_only=False):
+def _read_poses(events, timeout_s):
     def expire(*_):
         raise _ReadDeadline
 
@@ -21,11 +22,7 @@ def _read_poses(events, timeout_s, *, first_only=False):
     previous = signal.signal(signal.SIGALRM, expire)
     try:
         signal.setitimer(signal.ITIMER_REAL, timeout_s)
-        for event in events:
-            if event["recv_ts_ns"] <= time.monotonic_ns():
-                poses.append(event)
-                if first_only:
-                    break
+        poses.extend(events)
     except _ReadDeadline:
         pass
     finally:
@@ -38,7 +35,7 @@ def calibrate_heading(runtime, ref):
     target = "面朝" if ref == "head" else "伸直右臂指向"
     print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{target}机器人 +X 方向，启动追踪。")
     with closing(iter_vr_events(vr, source=ref, running=lambda: True)) as events:
-        require(_read_poses(events, config.tracking_timeout_s, first_only=True), f"等待 {ref} 姿态超时", TimeoutError)
+        require(_read_poses(islice(events, 1), config.tracking_timeout_s), f"等待 {ref} 姿态超时", TimeoutError)
         print(f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。", flush=True)
         start = time.monotonic_ns() + int(config.prepare_s * 1e9)
         stop = start + int(config.duration_s * 1e9)
@@ -49,15 +46,16 @@ def calibrate_heading(runtime, ref):
     quats = np.stack([p["wrist_quat_wxyz"] for p in frames])
     forwards = Rotation.from_quat(quats, scalar_first=True).apply([1, 0, 0])
     theta, std, used = estimate_heading(forwards, stamps, config)
-    stats = {"settings": config.model_dump(), "theta_deg": theta, "std_deg": std, "frames": len(used), "source": ref}
-    stats.update(received_frames=len(stamps), inlier_receive_span_s=int(np.ptp(used)) / 1e9)
-    stats["calibrated_at_utc"] = utc_now()
+    stats = {
+        "settings": config.model_dump(), "theta_deg": theta, "std_deg": std, "frames": used, "source": ref,
+        "calibrated_at_utc": utc_now()
+    }
     path = write_json(stats, runtime.environment.calibration_root / "vr_transform.json")
-    print(f"VR 朝向 {theta:.2f}°，σ={std:.2f}°，采用 {len(used)}/{len(stamps)} 帧，已保存到 {path}")
+    print(f"VR 朝向 {theta:.2f}°，σ={std:.2f}°，采用 {used}/{len(stamps)} 帧，已保存到 {path}")
     play_wav("轴向已标定.wav")
 
 if __name__ == "__main__":
     parser = ConfigParser("通过头显或手腕标定 VR 朝向")
     parser.add_argument("--ref", choices=("wrist", "head"), default="head")
-    with parser.options() as (cfg, opts):
-        calibrate_heading(cfg, opts["ref"])
+    cfg, opts = parser.options()
+    calibrate_heading(cfg, opts["ref"])

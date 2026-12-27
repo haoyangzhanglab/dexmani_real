@@ -1,13 +1,10 @@
 """网格读取、米制尺度调整与射线深度。"""
 
-import logging
 from itertools import product
 from numbers import Real
-
 import numpy as np
 
 MAX_MESH_FACES = 20_000
-logger = logging.getLogger(__name__)
 
 
 def simplify_mesh(mesh):
@@ -53,10 +50,15 @@ def load_mesh(path):
         raise ValueError("Mesh has invalid vertex indices")
     if not 0 < mesh.area < np.inf:
         raise ValueError(f"Mesh has no finite, nonzero surface area: {path}")
-    degenerate = int(np.count_nonzero(~mesh.nondegenerate_faces()))
-    if degenerate:
-        logger.warning("%s: %d/%d degenerate faces", path, degenerate, len(mesh.faces))
     return mesh
+
+
+def scale_parameters(options, *, required):
+    """在任务准备和独立命令中使用同一组米制尺度参数。"""
+    params = {k: options[k] for k in ("scale_to_meters", "size_axis", "size_meters") if options.get(k) is not None}
+    if required or params:
+        validate_scale(**params)
+    return params
 
 
 def validate_scale(*, scale_to_meters=None, size_axis=None, size_meters=None):

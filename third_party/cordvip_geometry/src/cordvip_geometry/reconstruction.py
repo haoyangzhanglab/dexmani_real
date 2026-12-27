@@ -3,21 +3,24 @@
 import sys
 from numbers import Integral
 from pathlib import Path
-
 import numpy as np
-
 from .mesh import simplify_mesh
 from .weights import SHAPE_CHECKPOINT_PATH, SHAPE_CONFIG_PATH, SHAPE_WEIGHTS_DIR
 
+RECONSTRUCTION_MINIMUMS = {"seed": 0, "steps": 1, "octree_resolution": 16, "num_chunks": 1}
 
-def validate_reconstruction_parameters(*, seed=0, steps=50, octree_resolution=384, num_chunks=8000):
-    """校验命令行与任务配置共用的重建参数。"""
-    for name, value, minimum in (
-        ("seed", seed, 0), ("steps", steps, 1),
-        ("octree_resolution", octree_resolution, 16), ("num_chunks", num_chunks, 1),
-    ):
+
+def reconstruction_parameters(options):
+    """在加载模型前校验命令行或 task.json 中指定的参数，默认值由 reconstruct_mesh 提供。"""
+    params = {}
+    for name, minimum in RECONSTRUCTION_MINIMUMS.items():
+        if name not in options:
+            continue
+        value = options[name]
         if isinstance(value, bool) or not isinstance(value, Integral) or value < minimum:
             raise ValueError(f"{name} 必须是大于等于 {minimum} 的整数")
+        params[name] = value
+    return params
 
 
 def load_shape_model(workspace, models_dir):

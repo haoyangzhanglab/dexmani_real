@@ -32,5 +32,5 @@ if __name__ == "__main__":
     parser = ConfigParser("从物体网格采样模板")
     parser.add_argument("task_dir", type=Path, help="含 task.json 的任务目录")
     parser.add_argument("--overwrite", action="store_true", help="替换已有结果")
-    with parser.options() as (cfg, opts):
-        print(sample_object_template(cfg.template_sampling, **opts))
+    cfg, opts = parser.options()
+    print(sample_object_template(cfg.template_sampling, **opts))

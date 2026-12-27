@@ -1,4 +1,3 @@
-import time
 from collections.abc import Sequence
 from typing import Literal
 import numpy as np
@@ -59,16 +58,6 @@ def submit_expert_action(trial, row, target, initial):
         return
     op.commit(submission, target)
     trial.activate("EXPERT")
-    if trial.demo and not trial.expert_submissions:
+    if trial.play_start_sound:
         trial.session.audio.submit(play_wav, "遥操作启动.wav")
-    trial.expert_submissions += 1
-
-def observe_return(trial, row=None):
-    """停稳后才能预测。求解期间若移动，丢弃窗口，保留原来的超时起点。"""
-    state = trial.recovery.observe(row)
-    if state is None and trial.clock.history:
-        trial.clock.invalidate()
-        trial.ik_reference = None
-    elif state is not None and row is not None and trial.waiting_since_ns is None:
-        trial.waiting_since_ns = time.monotonic_ns()
-    return state
+        trial.play_start_sound = False

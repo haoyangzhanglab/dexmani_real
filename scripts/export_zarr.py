@@ -13,14 +13,14 @@ if __name__ == "__main__":
     add = parser.add_argument
     add("input_root", type=Path, nargs="?")
     add("--session", dest="sessions", action="append", nargs=2, default=[], metavar=("NAME", "DIR"))
-    add("--output", dest="output_path", required=True, type=Path, help="新的 Zarr 目录")
+    add("--output", dest="output_path", required=True, type=Path, help="新的 Zarr 目录，验收报告在完整目录名后追加 .export_report.json")
     add("--holdout", type=Path, help="按已有 Zarr 的 episode_id 排除留出集")
     add("--supervision", choices=SUPERVISION_SOURCES, help="含动作时默认 human，纯观测默认保留所有控制来源")
     field = parser.add_mutually_exclusive_group().add_argument
     field("--preset", choices=FIELD_PRESETS, help="默认 dp3")
     field("--fields", choices=FEATURE_FIELDS, nargs="+", metavar="FIELD", help=", ".join(FEATURE_FIELDS))
     add("--include", action="append", metavar="ID", help="仅导出指定来源，可重复")
-    with parser.options() as (cfg, opts):
-        preset = opts.pop("preset") or "dp3"
-        opts["fields"] = opts["fields"] or FIELD_PRESETS[preset]
-        export_zarr(runtime=cfg, **opts)
+    cfg, opts = parser.options()
+    preset = opts.pop("preset") or "dp3"
+    opts["fields"] = opts["fields"] or FIELD_PRESETS[preset]
+    export_zarr(runtime=cfg, **opts)

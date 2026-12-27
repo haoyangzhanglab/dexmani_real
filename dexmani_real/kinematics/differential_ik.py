@@ -34,8 +34,8 @@ class IKLimits:
         self.speed = min(np.deg2rad(self.ik.target_speed_deg_s), arm.max_joint_velocity_rad_per_s, float(model.velocityLimit.min()))
         self.max_rate_change = self.ik.max_rate_change_ratio * self.speed
 
-    def joint_bounds(self, step: "IKStep", xyz: np.ndarray, jacobian: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        q, dt = step.command, step.dt_s
+    def joint_bounds(self, step: "IKStep", jacobian: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        q, dt, xyz = step.command, step.dt_s, step.transform[:3, 3]
         lo, hi = self.workspace.T
         left, right = np.maximum(xyz - lo, 0), np.maximum(hi - xyz, 0)
         ramp = min(1.0, min(left.min(), right.min()) / self.ik.edge_slowdown_m)  # 靠近边界时减速，限制转角和线性化误差。
@@ -148,7 +148,7 @@ class DifferentialIK:
         q, dt, xyz = step.command, step.dt_s, step.transform[:3, 3]
         config.update(q)
         jac = pin.getFrameJacobian(config.model, config.data, self.fk.eef_frame_id, pin.LOCAL_WORLD_ALIGNED)
-        lo, hi = limits.joint_bounds(step, xyz, jac)
+        lo, hi = limits.joint_bounds(step, jac)
         xyz_min, xyz_max, goal_min, goal_max = limits.workspace_bounds(xyz, position, dt)
         dx_min = ik.workspace_step_fraction * np.minimum(goal_min - xyz, 0)
         dx_max = ik.workspace_step_fraction * np.maximum(goal_max - xyz, 0)

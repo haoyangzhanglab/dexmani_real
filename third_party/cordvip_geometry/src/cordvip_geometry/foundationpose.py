@@ -3,11 +3,8 @@
 import importlib
 import sys
 from pathlib import Path
-
 import numpy as np
-
 from .mesh import load_mesh
-
 
 class TrackingFailure(RuntimeError):
     """当前观测的匹配、深度或位姿证据不足，允许后续帧重试；后端异常直接传播。"""
@@ -82,7 +79,7 @@ class FoundationPoseTracker:
             self.estimator.tf_to_centered_mesh.detach().cpu().numpy()
         )
 
-    def register(self, rgb, depth_m, intrinsics, mask, *, hypothesis_count=None, iteration=10):
+    def register(self, rgb, depth_m, intrinsics, mask, *, hypothesis_count, iteration):
         """返回按 scorer 降序排列的物体系到相机系候选，交由场景验证。"""
         import torch
 
@@ -120,19 +117,16 @@ class FoundationPoseTracker:
 
 def track_objects(
     trackers, rgb, depth_m, intrinsics, frame_cache, *,
-    seed_poses, iteration=3,
+    seed_poses, iteration,
 ):
     """从显式初值合批生成候选，不改变已接受的跟踪状态。"""
     import torch
-    from learning.training.predict_pose_refine import (
-        render_crops,
-        sample_observed_crops,
-    )
+    from learning.training.predict_pose_refine import render_crops, sample_observed_crops
 
-    names = list(trackers)
-    estimators = [tracker.estimator for tracker in trackers.values()]
+    names = list(seed_poses)
+    estimators = [trackers[name].estimator for name in names]
     refiner = estimators[0].refiner
-    centered = [seed_poses[name] @ tracker.object_from_center for name, tracker in trackers.items()]
+    centered = [seed_poses[name] @ trackers[name].object_from_center for name in names]
     poses = torch.as_tensor(np.stack(centered), device="cuda", dtype=torch.float32)
     with torch.inference_mode():
         rgb_tensor, xyz_map = prepare_tracking_frame(

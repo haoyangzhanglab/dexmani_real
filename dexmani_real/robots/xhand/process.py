@@ -83,23 +83,27 @@ class XHandProcess(DeviceProcess):
         if not (hold := self.last_hold):
             return {"outcome": "not_attempted"}
         code, confirmed = hold.hand_write.return_code if hold.hand_write else None, hold.hand_confirmed_ns
-        outcome = "submission_unknown" if hold.hand_write or self.io.closing.value else "rejected_before_write"
         if confirmed:
             outcome = "confirmed_warning" if code else "confirmed"
-        status = {"outcome": outcome, "reused": reused and bool(confirmed), "code": code, "confirmed_ns": confirmed}
-        status.update(request_id=hold.hand_request_id, attempt_ns=hold.attempt_ns, recovery_reason=self.io.safety.fault)
-        return status
+        else:
+            outcome = "submission_unknown" if hold.hand_submission_unknown else "rejected_before_write"
+        return {
+            "outcome": outcome, "reused": reused and bool(confirmed), "code": code, "confirmed_ns": confirmed,
+            "request_id": hold.hand_request_id, "attempt_ns": hold.attempt_ns, "recovery_reason": self.io.safety.fault
+        }
 
     def calibrate_tactile(self, *, check_abort) -> None:
         deadline = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)  # 复位前后检查和复位各留一段。
         self._request("calibrate", deadline, check_abort)
 
-    def _receive(self, expected):
+    def _receive(self, expected, attempt=None):
         reply_id, result, error, metadata = self.pipe.recv()
         require(reply_id == expected or (reply_id is None and error), "unexpected XHand reply id", commands.HandCommandUnconfirmed)
         if metadata is not None:
             self.tactile_metadata = metadata
         if error is not None:
+            if attempt is not None:
+                attempt.hand_error_reply = reply_id == expected
             raise error
         return result
 
@@ -128,7 +132,7 @@ class XHandProcess(DeviceProcess):
                     self.io.cancel.value = True
 
         wait_owner(self.pipe.poll, deadline, service, op)
-        result = self._receive(self._request_id)
+        result = self._receive(self._request_id, attempt)
         if op not in POSITION_COMMANDS:
             reject_if(time.monotonic_ns() >= deadline, f"late XHand {op} reply", TimeoutError)
             self.io.safety.require_ready()

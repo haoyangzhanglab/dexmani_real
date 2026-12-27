@@ -2,7 +2,7 @@
 
 import ctypes
 import numpy as np
-from dexmani_real.configs.real import XHandConfig
+from dexmani_real.configs.real import FEEDBACK_CAPACITY, XHandConfig
 from dexmani_real.kinematics.robot_model import HAND_DOF
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import HandWrite
@@ -21,7 +21,7 @@ class HandChannels:
     """SDK 进程发布采样和写入结果，控制进程在同一请求结束前完成快照。"""
     def __init__(self, motion: MotionAuthority):
         self.stop, self.emergency, self.safety = motion.stop_signal, motion.emergency_signal, motion.hand_safety
-        self.feedback = SharedMemoryRingBuffer(HAND_STATE_DTYPE)
+        self.feedback = SharedMemoryRingBuffer(HAND_STATE_DTYPE, capacity=FEEDBACK_CAPACITY)
         self.warnings = SharedMemoryRingBuffer(WARNING_DTYPE, capacity=256)
         self.hold_target, self.hold_feedback_ns = SPAWN.RawArray("d", HAND_DOF), SPAWN.RawValue("q", 0)
         # 读的预计完成时间和 SDK 允许的下次发送时间。0 表示没有在读或尚未发送。

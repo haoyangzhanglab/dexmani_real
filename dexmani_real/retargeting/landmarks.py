@@ -9,9 +9,7 @@ FINGER_CHAINS = np.column_stack((np.zeros(5, dtype=int), np.arange(1, 21).reshap
 
 class HandShape:
     """每帧校验掌系几何。仅接管窗口需要比较关节角和末节朝向。"""
-    def __init__(self, landmarks: np.ndarray, config: LandmarkConfig):
-        points = np.asarray(landmarks, dtype=np.float64)
-        reject_if(points.shape != (21, 3), "right-hand landmarks must have shape (21, 3)", HandTargetRejected)
+    def __init__(self, points: np.ndarray, config: LandmarkConfig):
         bones = np.diff(points[FINGER_CHAINS], axis=1)
         lengths = np.linalg.norm(bones, axis=2)
         if not ((lengths >= config.min_bone_m) & (lengths <= config.max_bone_m)).all():

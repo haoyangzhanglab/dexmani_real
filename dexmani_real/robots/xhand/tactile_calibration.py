@@ -25,8 +25,10 @@ class TactileCalibration:
     @property
     def metadata(self) -> dict[str, dict]:
         bias = {name: values.tolist() for name, values in self.bias.items()} if self.bias else None
-        status: dict = {"calibrated": self.issue is None, "issue": self.issue, "bias_applied": self.bias_applied}
-        status.update(bias_time_ns=self.bias_time_ns, bias_sdk=bias)
+        status = {
+            "calibrated": self.issue is None, "issue": self.issue, "bias_applied": self.bias_applied,
+            "bias_time_ns": self.bias_time_ns, "bias_sdk": bias
+        }
         return {"tactile_reset": self.reset, "tactile_calibration": status}
 
 def unconfirmed_calibration(previous):  # 父进程未收到回执，无法推断设备进程是否已经复位。

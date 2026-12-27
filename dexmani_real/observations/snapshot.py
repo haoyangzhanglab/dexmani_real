@@ -98,7 +98,9 @@ def read_vr_observation(streams, robot, *, tick) -> Observation:
     vr = streams["vr"].read_sequence(seq) if seq else None
     return Observation(state.arm, state.hand, int(tick["control_ns"]), vr=vr)
 
-def source_issue(name, packet, max_age_s, *, clock="timestamp_ns") -> str | None:
+def source_issue(name, packet, max_age_s, *, clock="timestamp_ns", now_ns=None) -> str | None:
     if packet is None:
         return f"{name}_unavailable"
-    return None if sample_is_fresh(packet[clock], max_age_s, time.monotonic_ns()) else f"{name}_stale"
+    if now_ns is None:
+        now_ns = time.monotonic_ns()
+    return None if sample_is_fresh(packet[clock], max_age_s, now_ns) else f"{name}_stale"

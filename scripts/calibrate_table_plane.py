@@ -39,5 +39,5 @@ def calibrate_table(runtime):
     print("桌面标定已保存。")
 
 if __name__ == "__main__":
-    with ConfigParser("通过相机深度标定桌面").options() as (cfg, _):
-        calibrate_table(cfg)
+    cfg, _ = ConfigParser("通过相机深度标定桌面").options()
+    calibrate_table(cfg)

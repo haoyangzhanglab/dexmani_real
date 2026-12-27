@@ -3,7 +3,7 @@
 import time
 from typing import NamedTuple
 import numpy as np
-from dexmani_real.configs.real import XArm7Config
+from dexmani_real.configs.real import FEEDBACK_CAPACITY, XArm7Config
 from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE
 from dexmani_real.robots import commands
 from dexmani_real.utils import fields, reject_if, require, sample_is_fresh
@@ -33,7 +33,7 @@ class ArmChannels:
         self.stop_observed_ns, self.home_hand_stamp = SPAWN.RawValue("q", 0), SPAWN.RawValue("q", 0)
         self.stop_reason = SPAWN.RawArray("c", 64)  # 仅 Owner 写；先写原因再置 stop，接纳新操作时清除。
         self.goal_lock, self.goal = SPAWN.Lock(), SPAWN.RawArray("b", GOAL_DTYPE.itemsize)
-        self.feedback = SharedMemoryRingBuffer(ARM_STATE_DTYPE)
+        self.feedback = SharedMemoryRingBuffer(ARM_STATE_DTYPE, capacity=FEEDBACK_CAPACITY)
         self.results = SharedMemoryRingBuffer([("command_id", "i8"), *commands.ARM_RECEIPT_FIELDS])
 
     def standstill_confirmed(self, cfg):

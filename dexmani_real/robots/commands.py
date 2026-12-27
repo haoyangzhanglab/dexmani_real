@@ -76,7 +76,14 @@ class Submission:
     hand_feedback_ns: int | None = None
     hand_write: HandWrite | None = None
     hand_request_id: int = 0
+    hand_error_reply: bool = False  # 子进程对本次请求返回了错误，是否进入 SDK 另看 hand_write。
     hand_confirmed_ns: int | None = None
+
+    @property
+    def hand_submission_unknown(self) -> bool:
+        if self.hand_confirmed_ns is not None:
+            return False
+        return self.hand_write is not None or (self.hand_request_id > 0 and not self.hand_error_reply)
 
 @dataclass
 class HandHold(Submission):
@@ -115,16 +122,15 @@ class CommandSubmission(Submission):
         arm: str | None = "published_to_mailbox" if published else "not_submitted"
         if interrupted and self.stage == "arm_publication" and not published:
             arm = None
+        unknown = self.hand_submission_unknown
         hand: str | None = "rejected_before_write" if self.stage.startswith("hand_") else "not_attempted"
         if self.hand_target is None:
             hand = "not_requested"
         elif self.hand_confirmed_ns is not None:
             hand = "sdk_reply_received"
-        elif self.hand_write:
-            hand = "write_attempted_unconfirmed"
-        elif self.stage == "hand_submission" and (interrupted or isinstance(error, HandCommandUnconfirmed)):
-            hand = None
-        if arm is None or hand in (None, "write_attempted_unconfirmed"):
+        elif unknown:
+            hand = "write_attempted_unconfirmed" if self.hand_write else None
+        if arm is None or unknown:
             outcome = "submission_unknown"
         elif published and hand in ("sdk_reply_received", "not_requested"):
             outcome = "rejected_after_submission"

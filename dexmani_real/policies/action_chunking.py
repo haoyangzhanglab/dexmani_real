@@ -4,7 +4,10 @@ from collections import deque
 from dataclasses import dataclass
 from typing import NamedTuple
 import numpy as np
-from dexmani_real.utils import reject_if, require, sampling_period_ns
+from dexmani_real.utils import positive_number, reject_if, require, sampling_period_ns
+
+def policy_control_hz(info) -> float:
+    return 1 / positive_number("checkpoint control_dt_s", info.control_dt_s)
 
 class WindowEnded(RuntimeError):
     """预测失效或错过交接，控制线程必须结束本轮。"""
@@ -56,7 +59,7 @@ class ActionChunkScheduler(ControlClock):
     def __init__(self, runtime, info, targets):
         execution = runtime.execution
         self.stall_ns = round(execution.policy_stall_timeout_s * 1e9)
-        super().__init__(sampling_period_ns(execution.control_hz))
+        super().__init__(sampling_period_ns(policy_control_hz(info)))
         self.mode, self.prefetch_steps = execution.mode, execution.prefetch_steps or 0
         self.action_steps, self.future_steps = info.n_action_steps, info.future_steps
         self.handoff_delay_steps = 0 if self.mode == "sync" else 1  # 同步可当拍交接，异步最早在下一拍。

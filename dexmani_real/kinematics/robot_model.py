@@ -28,6 +28,7 @@ XARM7_XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xarm7_xhand_right.urdf"
 # xarm/core/config/x_config.py 的 JOINT_LIMITS[7][71305]；不含 SDK 判断容差。
 XARM7_HARD_LOWER = (-2 * pi, -2.042035, -2 * pi, -0.10472, -2 * pi, -1.692969, -2 * pi)
 XARM7_HARD_UPPER = (2 * pi, 2.024581, 2 * pi, 3.92699, 2 * pi, pi, 2 * pi)
+XARM7_RATED_LIMITS = XARM7_HARD_LOWER, XARM7_HARD_UPPER
 
 # 本仓右手 XHand URDF 的 revolute limits，按 SDK ID 排列，单位 rad。
 XHAND_RATED_QPOS_MIN_RAD = (0.0, -0.698, 0.0, -0.174) + (0.0, ) * 8
@@ -46,34 +47,56 @@ class PositionLimitError(ValueError):
     """机械臂目标或参考轨迹越过操作位置限位。"""
 
 def validate_joint_limits(name: str, bounds, rated) -> None:
-    lower, upper = np.asarray(bounds)
-    reject_if((lower >= upper).any(), f"{name} must have lower < upper")
+    lower, upper = map(np.asarray, bounds)
+    for limit in (lower, upper):
+        require(limit.shape == (len(rated[0]), ) and limit.dtype.kind in "fiu", f"invalid {name} joint limits")
+    require((lower < upper).all(), f"{name} must have lower < upper")
     reject_if(((lower < rated[0]) | (upper > rated[1])).any(), f"{name} exceed the rated device envelope")
 
+def _positions(qpos, shape, device) -> np.ndarray:
+    values = np.asarray(qpos, dtype=np.float64)
+    require(values.shape == shape, f"expected {shape} {device} positions")
+    return values
+
 def validate_arm_target(qpos, lower, upper) -> np.ndarray:
-    target = np.asarray(qpos, dtype=np.float64)
-    require(target.shape == ARM_JOINT_SHAPE, "arm target must have shape (7,)")
-    require(np.isfinite(target).all(), "arm target must be finite")
+    target = _positions(qpos, ARM_JOINT_SHAPE, "xArm")
+    require(np.isfinite(target).all(), "nonfinite xArm joint position")
     reject_if(((target < lower) | (target > upper)).any(), "arm target violates joint limits", PositionLimitError)
     return target
 
-def validate_hand_qpos(qpos) -> np.ndarray:
-    target = np.asarray(qpos, dtype=np.float64)
-    reject_if(target.shape != HAND_JOINT_SHAPE, f"expected {HAND_JOINT_SHAPE} hand positions")
-    require(np.isfinite(target).all(), "nonfinite XHand joint position")
-    return target
+def _feedback_limits(limits, tolerance):
+    lower, upper = np.asarray(limits)
+    return lower - tolerance, upper + tolerance
+
+_FEEDBACK_LIMITS = {
+    "arm": _feedback_limits(XARM7_RATED_LIMITS, FEEDBACK_POSITION_ROUNDOFF_RAD),
+    "hand": _feedback_limits(XHAND_RATED_LIMITS, XHAND_FEEDBACK_TOLERANCE_RAD)
+}
+
+def valid_feedback_positions(name: str, qpos: np.ndarray) -> np.ndarray:
+    """按末轴逐关节判断单帧或批量实测。有限闭区间同时排除 NaN 和无穷值。"""
+    lower, upper = _FEEDBACK_LIMITS[name]
+    return (lower <= qpos) & (qpos <= upper)
+
+def _check_feedback(name, measured, names):
+    valid = valid_feedback_positions(name, measured)
+    if not valid.all():
+        i = valid.argmin()
+        raise ValueError(f"{names[i]} measured {measured[i]:.6g} rad outside rated limits")
+    return measured
+
+def validate_arm_feedback(qpos) -> np.ndarray:
+    measured = _positions(qpos, ARM_JOINT_SHAPE, "xArm")
+    return _check_feedback("arm", measured, XARM7_JOINT_NAMES)
 
 def validate_hand_feedback(qpos) -> np.ndarray:
-    measured = validate_hand_qpos(qpos)
-    deviation = np.maximum(XHAND_RATED_QPOS_MIN_RAD - measured, measured - XHAND_RATED_QPOS_MAX_RAD)
-    if deviation.max() > XHAND_FEEDBACK_TOLERANCE_RAD:
-        i = deviation.argmax()
-        raise ValueError(f"{XHAND_SDK_JOINT_NAMES[i]} measured {measured[i]:.6g} rad outside rated limits")
-    return measured
+    measured = _positions(qpos, HAND_JOINT_SHAPE, "XHand")
+    return _check_feedback("hand", measured, XHAND_SDK_JOINT_NAMES)
 
 def validate_hand_target(qpos, lower, upper) -> np.ndarray:
     try:
-        target = validate_hand_qpos(qpos)
+        target = _positions(qpos, HAND_JOINT_SHAPE, "XHand")
+        require(np.isfinite(target).all(), "nonfinite XHand joint position")
     except (TypeError, ValueError) as exc:
         raise HandTargetRejected(str(exc)) from exc
     if (outside := (target < lower) | (target > upper)).any():

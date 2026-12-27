@@ -15,6 +15,13 @@ class CommandBoundaries(NamedTuple):
     gaps: np.ndarray
     breaks: np.ndarray
 
+    def row_ranges(self, mask: np.ndarray) -> list[list[int]]:
+        """保留满足条件的连续 Raw 行，不能跨过控制断点。"""
+        joined = mask[:-1] & mask[1:] & ~self.breaks
+        starts = np.flatnonzero(mask & ~np.r_[False, joined])
+        stops = np.flatnonzero(mask & ~np.r_[joined, False]) + 1
+        return np.column_stack((starts, stops)).tolist()
+
 def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBoundaries]:
     """每拍至多一个新目标。拍间保持同时决定断段和告警归属。"""
     # 无法辨认的拍间命令可能是一次制动，忽略它会把两段轨迹拼在一起。
@@ -40,27 +47,31 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBound
     breaks |= gaps | (np.diff(counts) != 0)
     return rows, CommandBoundaries(holds, counts, gaps, breaks)
 
-def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):  # 缺拍和部分提交优先报告原始原因。
-    reasons = np.full(len(actions), "", dtype="U32")
+def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):
+    """同拍动作和跳拍互斥。缺拍、部分提交和回执失败优先保留原始原因。"""
+    skipped = ticks["skip_reason"] != b""
+    reasons = np.where(skipped, b"conflicting_action_and_skip", b"")
     if hand_enabled:
-        reasons[~hand_confirmed(actions)] = "hand_unconfirmed"
+        reasons[~hand_confirmed(actions)] = b"hand_unconfirmed"
         positions = np.flatnonzero(actions["attempt_ns"] > 0)
         prev, curr = positions[:-1], positions[1:]
         overlap = actions["hand_confirmed_ns"][prev] > actions["attempt_ns"][curr]
-        reasons[prev[overlap]] = reasons[curr[overlap]] = "hand_receipt_order"
+        reasons[prev[overlap]] = reasons[curr[overlap]] = b"hand_receipt_order"
     published, taken = actions["arm_published_ns"], actions["arm_taken_ns"]
     start, end = actions["servo_started_ns"], actions["arm_expires_ns"]
     valid = (ticks["cutoff_ns"] <= actions["attempt_ns"]) & (actions["attempt_ns"] <= published)
     valid &= (published < actions["submit_by_ns"]) & (actions["submit_by_ns"] <= end) & (published <= taken)
     valid &= (taken <= start) & (start < end) & (start <= actions["servo_returned_ns"]) & actions["servo_ok"]
-    reasons[_arm_out_of_order(commands, actions)] = "arm_receipt_order"
-    reasons[~valid] = "arm_unconfirmed"
+    reasons[_arm_out_of_order(commands, actions)] = b"arm_receipt_order"
+    reasons[~valid] = b"arm_unconfirmed"
     # 联合提交须在本拍内完成，异步首次伺服另受目标租期约束。
     outside = (ticks["control_ns"] < ticks["planned_ns"]) | (actions["submit_by_ns"] > ticks["planned_ns"] + period_ns)
-    reasons[outside] = "control_window"
-    skip = np.where(ticks["skip_reason"] == b"", b"no_action", ticks["skip_reason"])
+    reasons[outside] = b"control_window"
+    skip = np.where(skipped, ticks["skip_reason"], b"no_action")
     stage = np.where(actions["stage"] == b"", b"incomplete", actions["stage"])
-    return np.select([actions["kind"] == b"", stage != b"complete"], [skip, stage], default=reasons)
+    reasons = np.select([actions["kind"] == b"", stage != b"complete"], [skip, stage], default=reasons)
+    with schema.raw_input():
+        return reasons.astype(str)
 
 def hand_confirmed(actions):
     start, reply = actions["sdk_started_ns"], actions["sdk_reply_ns"]
@@ -77,7 +88,8 @@ def _arm_out_of_order(commands, actions):  # 臂制动可覆盖旧邮箱，只�
     bad = (commands["kind"][curr] != b"arm_hold") & ~confirmed
     return np.isin(actions["command_id"], commands["command_id"][np.r_[prev[bad], curr[bad]]])
 
-def overcurrent_mask(ticks, actions, hand, events, boundaries):  # 命令告警直接按请求号归属，独立采样告警排除所有与之重叠的动作。
+def overcurrent_mask(ticks, actions, hand, events, boundaries):
+    """检查动作及其引用的反馈。另录的告警按请求号或提交时间窗匹配，未覆盖整个目标保持期。"""
     warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
     affected = actions["overcurrent"] | (actions["sdk_code"] == feedback.OVERCURRENT_WARNING_CODE)
     for field in ("hand_sequence", "control_hand_sequence"):
@@ -103,12 +115,3 @@ def overcurrent_mask(ticks, actions, hand, events, boundaries):  # 命令告警�
         end = np.minimum(end, np.r_[holds["attempt_ns"], np.iinfo(np.int64).max][next_hold] - 1)
     lo, hi = stamps.searchsorted((start, end), "right")
     return affected | (valid & (hi > lo))
-
-def row_ranges(mask: np.ndarray, *, breaks: np.ndarray | None = None) -> list[list[int]]:
-    """还原 Raw 左闭右开区间。breaks[i] 表示第 i 行与下一行必须断开。"""
-    joined = mask[:-1] & mask[1:]
-    if breaks is not None:
-        joined &= ~breaks
-    starts = np.flatnonzero(mask & ~np.r_[False, joined])  # 段首没有前驱，段尾没有后继。
-    stops = np.flatnonzero(mask & ~np.r_[joined, False]) + 1
-    return np.column_stack((starts, stops)).tolist()

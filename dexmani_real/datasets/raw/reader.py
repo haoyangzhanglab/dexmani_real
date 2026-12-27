@@ -12,6 +12,7 @@ from dexmani_real.datasets.raw.hoi_annotations import HOIAnnotations, load_hoi
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
 from dexmani_real.geometry.calibration import normalize_table_plane
 from dexmani_real.geometry.camera import CameraSnapshot
+from dexmani_real.kinematics import robot_model
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.xhand import feedback
 from dexmani_real.utils import positive_number, require, sampling_period_ns
@@ -32,10 +33,9 @@ def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
     require(episodes, f"no episode directories found in {root}", FileNotFoundError)
     return episodes
 
-def _records(group: h5py.Group, name: str, dtype: np.dtype | None = None) -> h5py.Dataset:
+def _records(group: h5py.Group, name: str, dtype: np.dtype) -> h5py.Dataset:
     data = group[name]
-    require_raw(isinstance(data, h5py.Dataset) and data.ndim == 1 and data.dtype.names, f"{name}: expected 1D records")
-    require_raw(dtype is None or data.dtype == dtype, f"{name}: invalid record layout")
+    require_raw(isinstance(data, h5py.Dataset) and data.ndim == 1 and data.dtype == dtype, f"{name}: invalid record layout")
     return data
 
 class RawEpisodeReader(ExitStack):
@@ -50,10 +50,11 @@ class RawEpisodeReader(ExitStack):
             self.meta = data["meta"].attrs
             self.recorded_streams = schema.json_metadata(self.meta, "recorded_streams")
             self.tactile_channels = schema.json_metadata(self.meta, "tactile_channels")
-            require_raw(
-                isinstance(self.recorded_streams, list) and isinstance(self.tactile_channels, list), "invalid recording manifest")
-            require_raw(isinstance(self.meta["hand_enabled"], (bool, np.bool_)), "hand_enabled must be a boolean")
-            self.hand_enabled = bool(self.meta["hand_enabled"])
+            for names in (self.recorded_streams, self.tactile_channels):
+                require_raw(isinstance(names, list) and all(isinstance(s, str) for s in names), "invalid recording manifest")
+            hand_enabled = self.meta["hand_enabled"]
+            require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
+            self.hand_enabled = bool(hand_enabled)
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
             self.events = _records(data, "control/events", schema.EVENT_DTYPE)[:]
@@ -87,8 +88,28 @@ class RawEpisodeReader(ExitStack):
         recorded = positive_number("arm.feedback_hz", self.parameter("arm", "feedback_hz"))
         require_raw(recorded == hz, f"arm feedback_hz mismatch: Raw {recorded}, export {hz}")
 
-    @cached_property
+    def checked_targets(self, rows, arm_limits, hand_limits) -> np.ndarray:
+        """按传入的工位限位校验所选目标。监督行可以不连续，错误始终指向 Raw 拍号。"""
+        lower, upper = np.column_stack((arm_limits, hand_limits))
+        targets = self.targets[rows]
+        valid = (lower <= targets) & (targets <= upper)
+        if not valid.all():
+            i, joint = divmod(valid.argmin(), valid.shape[1])
+            tick, name = int(rows[i]), robot_model.ARM_HAND_JOINT_NAMES[joint]
+            device = "arm" if joint < robot_model.ARM_DOF else "hand"
+            raise RawDataError(f"Raw row {tick}: {name} outside limits", tick=tick, device=device)
+        return targets
+
     @schema.raw_input()
+    def check_label_targets(self, rows) -> None:
+        """训练标签遵循采集时的限位，不能替换成导出机器的当前配置。"""
+        arm = self.parameter("arm", "joint_limit_lower"), self.parameter("arm", "joint_limit_upper")
+        hand = self.parameter("hand", "qpos_min_rad"), self.parameter("hand", "qpos_max_rad")
+        robot_model.validate_joint_limits("arm", arm, robot_model.XARM7_RATED_LIMITS)
+        robot_model.validate_joint_limits("hand", hand, robot_model.XHAND_RATED_LIMITS)
+        self.checked_targets(rows, arm, hand)
+
+    @cached_property
     def camera_fps(self) -> int:
         fps = self.parameter("camera", "fps")
         require_raw(type(fps) is int and fps > 0, "camera.fps must be a positive integer")
@@ -98,7 +119,7 @@ class RawEpisodeReader(ExitStack):
     @schema.raw_input()
     def source_metadata(self) -> dict:
         collection = self.meta["collection_source"]
-        require_raw(collection in get_args(schema.CollectionSource), "invalid collection_source")
+        require_raw(isinstance(collection, str) and collection in get_args(schema.CollectionSource), "invalid collection_source")
         result = json.loads((self.path / "episode.json").read_text(encoding="utf-8"))
         require_raw(isinstance(result, dict) and result["episode_id"] == self.episode_id, "episode.json mismatch")
         failures = result["submission_failures"]
@@ -118,11 +139,12 @@ class RawEpisodeReader(ExitStack):
     def stream(self, name: str) -> np.ndarray:
         if name in self._streams:
             return self._streams[name]
-        ds = _records(self.datasets, name)
-        columns = schema.stream_columns(name, ds.dtype, self._tactile)
+        ds = _records(self.datasets, name, schema.STREAM_DTYPES[name])
         if name == "hand" and self._tactile:
             require_raw(self.meta["hand_tactile_scale_divisor"] == feedback.TACTILE_SCALE_DIVISOR, "tactile scale")
             require_raw(self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER, "finger order")
+        # 触觉只加载请求的通道。点云载荷由验收和取样分别读取，不随帧表缓存。
+        columns = [k for k in ds.dtype.names if k != "object_pointcloud" and (not k.startswith("tactile_") or k in self._tactile)]
         rows = ds.fields(columns)[:]
         schema.validate_timing(name, rows, self.ticks)
         if name in schema.JOINT_NAMES:
@@ -165,7 +187,7 @@ class RawEpisodeReader(ExitStack):
 
     @cached_property
     def replay_rejection(self) -> np.ndarray:
-        """过流告警不影响已确认的训练标签。真机回放仍排除受影响的动作。"""
+        """回放额外排除匹配到过流告警的动作，保留训练标签的原判定。"""
         if issue := self.replay_issue:
             return np.broadcast_to(issue, (self.num_ticks, ))
         reasons = self.rejection.copy()
@@ -176,7 +198,7 @@ class RawEpisodeReader(ExitStack):
 
     @cached_property
     def replay_ranges(self):
-        return actions.row_ranges(self.replay_rejection == "", breaks=self.boundaries.breaks)
+        return self.boundaries.row_ranges(self.replay_rejection == "")
 
     @cached_property
     @schema.raw_input()

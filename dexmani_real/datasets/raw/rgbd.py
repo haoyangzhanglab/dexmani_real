@@ -32,9 +32,13 @@ def camera_metadata(camera: geom.CameraSnapshot) -> dict[str, str | float | list
 def _intrinsics(meta, stream: str) -> geom.CameraIntrinsics:
     key = f"camera_{stream}_"
     width, height = (np.asarray(meta[key + axis]).item() for axis in ("width", "height"))
-    (fx, _, cx), (_, fy, cy), _ = geom.parse_camera_matrix(meta[key + "intrinsics"]).tolist()
+    matrix = np.asarray(meta[key + "intrinsics"]).reshape(3, 3)
+    require_raw(matrix.dtype.kind in "fiu", "camera intrinsics must contain numeric values")
+    (fx, _, cx), (_, fy, cy), _ = matrix
     model, coeffs = meta[key + "distortion_model"], np.asarray(meta[key + "distortion_coeffs"]).tolist()
-    return geom.CameraIntrinsics(width, height, fx, fy, cx, cy, model, coeffs)
+    intrinsics = geom.CameraIntrinsics(width, height, fx, fy, cx, cy, model, coeffs)
+    require_raw(np.allclose(matrix, intrinsics.matrix(), rtol=0, atol=1e-9), "expected pinhole matrix")
+    return intrinsics
 
 def recorded_camera(meta) -> geom.CameraSnapshot:
     require_raw(meta["camera_payload_mode"] == geom.NATIVE_RGBD, f"expected {geom.NATIVE_RGBD}")
@@ -51,9 +55,10 @@ def validate_camera_clocks(rows: np.ndarray) -> None:
     published = rows["available_ns"].astype(np.uint64)  # 发布时间已校验为正，统一到 uint64 保留纳秒精度。
     for identity, clock in (("color_frame_number", "rgb_timestamp_ns"), ("depth_frame_number", "depth_timestamp_ns")):
         ids, ts = rows[identity], rows[clock]
-        require_raw(ids[0] >= 0 and (np.diff(ids) >= 0).all(), f"invalid {identity}")
-        require_raw((ts[1:] >= ts[:-1]).all() and (ts <= published).all(), f"inconsistent camera clock {clock}")
-        require_raw(np.array_equal(np.diff(ids) == 0, np.diff(ts) == 0), f"inconsistent camera clock {clock}")
+        step = np.diff(ids)
+        require_raw(ids[0] >= 0 and (step >= 0).all(), f"invalid {identity}")
+        paired = np.array_equal(step == 0, ts[1:] == ts[:-1])
+        require_raw(paired and (ts[1:] >= ts[:-1]).all() and (ts <= published).all(), f"inconsistent camera clock {clock}")
 
 def decode_frames(path: Path, camera: np.ndarray, color_shape: tuple[int, int], depth, needed):
     """按相机帧组迭代，未选中时仍核对视频和深度载荷。"""

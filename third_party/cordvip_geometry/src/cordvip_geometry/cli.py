@@ -2,14 +2,9 @@
 
 import argparse
 from pathlib import Path
-
-from .mesh import validate_scale
-from .weights import (
-    DEFAULT_MODELS_DIR,
-    SAM_MODELS,
-    resolve_sam_model,
-)
-
+from .mesh import scale_parameters
+from .reconstruction import RECONSTRUCTION_MINIMUMS, reconstruction_parameters
+from .weights import DEFAULT_MODELS_DIR, DEFAULT_SAM_VARIANT, SAM_MODELS, resolve_sam_model
 
 def probability(value):
     number = float(value)
@@ -18,18 +13,15 @@ def probability(value):
     return number
 
 
-def add_models_directory(parser, workspace):
-    parser.add_argument("--models-dir", type=Path, default=workspace / DEFAULT_MODELS_DIR)
+def models_directory(path):
+    return Path(path).expanduser().resolve()
 
 
-def add_segment_arguments(parser, workspace):
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--image", type=Path, help="按 EXIF 纠正朝向的物体照片")
-    source.add_argument("--rgbd", type=Path, help="含 rgb uint8 [H,W,3] 的 NPZ（仅读取 rgb）")
+def add_segment_arguments(parser):
+    parser.add_argument("--image", type=Path, required=True, help="按 EXIF 纠正朝向的物体照片")
     parser.add_argument("--prompt", required=True, help="英文物体描述")
     parser.add_argument("--instance", type=int, help="分割后按检测置信度降序排列的零起始候选索引")
     parser.add_argument("--headless", action="store_true")
-    add_models_directory(parser, workspace)
     parser.add_argument("--sam-variant", choices=SAM_MODELS, help="官方 SAM2.1 型号，默认 small")
     parser.add_argument("--sam-checkpoint", type=Path, help="自训权重，须与 --sam-config 配对")
     parser.add_argument("--sam-config", help="自训模型在 SAM2 包内的配置")
@@ -38,28 +30,25 @@ def add_segment_arguments(parser, workspace):
 
 
 def add_generate_arguments(parser):
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--steps", type=int, default=50)
-    parser.add_argument("--octree-resolution", type=int, default=384)
-    parser.add_argument("--num-chunks", type=int, default=8000)
+    for key in RECONSTRUCTION_MINIMUMS:
+        parser.add_argument("--" + key.replace("_", "-"), type=int, default=argparse.SUPPRESS)
     parser.add_argument("--preview", action="store_true")
 
 
-def add_scale_arguments(parser, *, required=False):
-    scale = parser.add_mutually_exclusive_group(required=required)
-    scale.add_argument("--scale-to-meters", type=float)
-    scale.add_argument("--size-axis", choices=("x", "y", "z"))
+def add_scale_arguments(parser):
+    parser.add_argument("--scale-to-meters", type=float)
+    parser.add_argument("--size-axis", metavar="{x,y,z}")
     parser.add_argument("--size-meters", type=float)
 
 
-def parse_args(argv=None, *, workspace=None):
-    workspace = Path(workspace or Path.cwd()).expanduser().resolve()
+def parse_args(argv=None):
+    workspace = Path.cwd()
     parser = argparse.ArgumentParser(description="物体分割、重建和米制资产准备。")
     parser.set_defaults(workspace=workspace)
     commands = parser.add_subparsers(dest="command", required=True)
 
     segment = commands.add_parser("segment", help="分割并确认物体")
-    add_segment_arguments(segment, workspace)
+    add_segment_arguments(segment)
     segment.add_argument("--list-only", action="store_true", help="保存候选，稍后 select")
 
     select = commands.add_parser(
@@ -81,18 +70,17 @@ def parse_args(argv=None, *, workspace=None):
 
     generate = commands.add_parser("generate", help="从 RGBA 生成未定尺度网格")
     generate.add_argument("--image", type=Path, required=True, help="透明背景 RGBA 文件")
-    add_models_directory(generate, workspace)
     add_generate_arguments(generate)
 
     reconstruct = commands.add_parser("reconstruct", help="分割与重建，给定尺度时保存米制网格")
-    add_segment_arguments(reconstruct, workspace)
+    add_segment_arguments(reconstruct)
     add_generate_arguments(reconstruct)
     add_scale_arguments(reconstruct)
 
     scale = commands.add_parser("scale", help="将已有网格缩放为米制网格")
     scale.add_argument("--mesh", type=Path, required=True)
     scale.add_argument("--preview", action="store_true")
-    add_scale_arguments(scale, required=True)
+    add_scale_arguments(scale)
 
     preview = commands.add_parser("preview", help="预览网格")
     preview.add_argument("--mesh", type=Path, required=True)
@@ -101,46 +89,30 @@ def parse_args(argv=None, *, workspace=None):
         command.add_argument("--output", type=Path, required=True, help="输出目录")
 
     download = commands.add_parser("download", help="下载固定版本的模型权重")
-    add_models_directory(download, workspace)
+    for command in (segment, generate, reconstruct, download):
+        command.add_argument("--models-dir", type=models_directory, default=workspace / DEFAULT_MODELS_DIR)
     download.add_argument(
         "--models",
         nargs="+",
         choices=("grounding", "sam", "shape", "cutie"),
         default=["grounding", "sam", "cutie"],
     )
-    download.add_argument("--sam-variant", choices=SAM_MODELS, default="small")
+    download.add_argument("--sam-variant", choices=SAM_MODELS, default=DEFAULT_SAM_VARIANT)
 
     args = parser.parse_args(argv)
     if args.command == "reconstruct" and args.headless and args.preview:
         parser.error("--headless 与 --preview 不能同时使用")
-    if args.command in {"generate", "reconstruct"}:
-        from .reconstruction import validate_reconstruction_parameters
-
-        try:
-            validate_reconstruction_parameters(
-                seed=args.seed, steps=args.steps, octree_resolution=args.octree_resolution,
-                num_chunks=args.num_chunks,
-            )
-        except ValueError as error:
-            parser.error(str(error))
-    if hasattr(args, "models_dir"):
-        args.models_dir = args.models_dir.expanduser().resolve()
-    if args.command in {"scale", "reconstruct"}:
-        scaling = {
-            key: getattr(args, key) for key in ("scale_to_meters", "size_axis", "size_meters")
-        }
-        if any(value is not None for value in scaling.values()):
-            try:
-                validate_scale(**scaling)
-            except ValueError as error:
-                parser.error(str(error))
-    if args.command in {"segment", "reconstruct"}:
-        try:
+    try:
+        if args.command in {"generate", "reconstruct"}:
+            args.parameters = reconstruction_parameters(vars(args))
+        if args.command in {"scale", "reconstruct"}:
+            args.scaling = scale_parameters(vars(args), required=args.command == "scale")
+        if args.command in {"segment", "reconstruct"}:
             args.sam_checkpoint, args.sam_config = resolve_sam_model(
                 args.models_dir, args.sam_variant, args.sam_checkpoint, args.sam_config
             )
-        except ValueError as error:
-            parser.error(str(error))
+    except ValueError as error:
+        parser.error(str(error))
     return args
 
 
@@ -153,13 +125,7 @@ def main(argv=None):
         download_models(args.models, args.models_dir, args.sam_variant)
         return 0
     from .mesh import load_mesh, scale_mesh
-    from .visualization import (
-        choose,
-        load_rgb_image,
-        preview_mesh,
-        save_candidates,
-        save_selection,
-    )
+    from .visualization import choose, load_rgb_image, preview_mesh, save_candidates, save_selection
 
     if command == "preview":
         preview_mesh(args.mesh, units=args.units)
@@ -167,12 +133,7 @@ def main(argv=None):
     output = args.output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     if command == "scale":
-        mesh = scale_mesh(
-            load_mesh(args.mesh),
-            scale_to_meters=args.scale_to_meters,
-            size_axis=args.size_axis,
-            size_meters=args.size_meters,
-        )
+        mesh = scale_mesh(load_mesh(args.mesh), **args.scaling)
         mesh.export(output / "mesh_m.obj")
         if args.preview:
             preview_mesh(output / "mesh_m.obj", units="m")
@@ -194,19 +155,8 @@ def main(argv=None):
     elif command in {"segment", "reconstruct"}:
         from .segmentation import SAM2Segmenter
 
-        if args.image is not None:
-            rgb = load_rgb_image(args.image)
-        else:
-            with np.load(args.rgbd, allow_pickle=False) as saved:
-                rgb = saved["rgb"]
-            if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3:
-                raise ValueError("RGB-D NPZ 的 rgb 必须为 uint8 [H,W,3]")
-        segmenter = SAM2Segmenter(
-            args.workspace,
-            args.sam_checkpoint,
-            args.sam_config,
-            args.models_dir,
-        )
+        rgb = load_rgb_image(args.image)
+        segmenter = SAM2Segmenter(args.workspace, args.sam_checkpoint, args.sam_config, args.models_dir)
         candidates = segmenter.predict(rgb, args.prompt, args.box_threshold, args.text_threshold)
         if not candidates:
             raise ValueError("没有检测到目标，请调整 prompt")
@@ -221,38 +171,20 @@ def main(argv=None):
             return 0
         del segmenter
         import gc
-
         import torch
 
         gc.collect()
         torch.cuda.empty_cache()
     from .reconstruction import load_shape_model, reconstruct_mesh
 
-    model = load_shape_model(
-        args.workspace,
-        args.models_dir,
-    )
+    model = load_shape_model(args.workspace, args.models_dir)
     with (Image.open(args.image) if command == "generate" else rgba) as image:
-        mesh = reconstruct_mesh(
-            model,
-            image,
-            seed=args.seed,
-            steps=args.steps,
-            octree_resolution=args.octree_resolution,
-            num_chunks=args.num_chunks,
-        )
+        mesh = reconstruct_mesh(model, image, **args.parameters)
     mesh.export(output / "mesh_unscaled.obj")
-    if command == "generate" or (args.scale_to_meters is None and args.size_axis is None):
+    if command == "reconstruct" and args.scaling:
+        scale_mesh(mesh, **args.scaling).export(output / "mesh_m.obj")
         if args.preview:
-            preview_mesh(output / "mesh_unscaled.obj")
-        return 0
-    mesh = scale_mesh(
-        mesh,
-        scale_to_meters=args.scale_to_meters,
-        size_axis=args.size_axis,
-        size_meters=args.size_meters,
-    )
-    mesh.export(output / "mesh_m.obj")
-    if args.preview:
-        preview_mesh(output / "mesh_m.obj", units="m")
+            preview_mesh(output / "mesh_m.obj", units="m")
+    elif args.preview:
+        preview_mesh(output / "mesh_unscaled.obj")
     return 0

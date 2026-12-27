@@ -1,6 +1,5 @@
 import time
 from dexmani_real.actions import ActionRequest, correct_model_step, decode_action
-from dexmani_real.experiments.rollout import dagger
 from dexmani_real.geometry.pose import DegenerateRotationError
 from dexmani_real.kinematics import IKTargetRejected
 from dexmani_real.kinematics.robot_model import PositionLimitError
@@ -10,8 +9,6 @@ from dexmani_real.utils import SERVICE_POLL_S, reject_if
 
 def run_policy_tick(trial, skipped):
     scheduler, generation = trial.clock, trial.generation
-    if trial.waiting_since_ns is None and trial.phase == "POLICY":
-        trial.waiting_since_ns = time.monotonic_ns()
     if trial.phase == "POLICY" and trial.targets.last and skipped * scheduler.dt_ns >= scheduler.max_age_ns:
         return trial.stop("prediction_expired")
     discard = trial.model.request is not None and trial.model.request is not scheduler.pending  # 接管前的推理可结束，结果作废。
@@ -26,9 +23,9 @@ def run_policy_tick(trial, skipped):
     if discard:
         return trial.skip("discard_pending")
     collect_prediction(trial)
-    if trial.phase == "HOLD" and dagger.observe_return(trial, row) is None:
+    if trial.phase == "HOLD" and trial.observe_recovery(row) is None:
         return trial.skip("return_pending")
-    scheduler.history.append(row)
+    scheduler.history.append(row.aligned)
     trial.check_motion()
     if not trial.should_end():
         execute_prediction(trial, row)
@@ -67,7 +64,6 @@ def execute_prediction(trial, row):
         return trial.stop(str(exc))
     if submission is not None:
         trial.clock.commit(selected)
-        trial.policy_submissions += 1
         trial.activate("POLICY")
         trial.ik_reference = step.commit(submission) if step is not None else None
 
@@ -82,7 +78,7 @@ def send_policy_action(trial, row, command, selected, submit_by):
     if trial.control_changed() or selected.request is not scheduler.current:
         return trial.skip("control_changed")
     initial = None
-    if trial.phase == "HOLD" and (initial := dagger.observe_return(trial)) is None:
+    if trial.phase == "HOLD" and (initial := trial.observe_recovery()) is None:
         return trial.skip("return_pending")
     if trial.targets.last_joint_submission is None:
         initial = robot.require_feedback(initial)
@@ -100,10 +96,9 @@ def send_policy_action(trial, row, command, selected, submit_by):
     expiry = min(now + commands.COMMAND_LEASE_NS, selected.arm_expires_ns)
     return trial.submit_target(command, expiry, request, submit_by_ns=submit_by, origin=row, state=initial)
 
-def collect_prediction(trial, service=None, *, closing=False):
+def collect_prediction(trial, service=None):
     model, request = trial.model, trial.model.request
     actions = model.collect(service)
-    reject_if(closing and model.request is not None, "prediction unfinished at shutdown", TimeoutError)
     return trial.clock.resolve(request, actions) if request and actions is not None and not trial.reason else None
 
 def check_inputs(trial, row) -> bool:

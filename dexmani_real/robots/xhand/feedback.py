@@ -1,4 +1,4 @@
-"""XHand SDK 状态、SDK / 255 触觉缓存与反馈时效。"""
+"""解析 XHand SDK 状态，按手指缓存触觉值及其来源时间。"""
 
 from operator import attrgetter
 from operator import index as integer_index
@@ -33,7 +33,7 @@ HAND_STATE_DTYPE = np.dtype([
 ])
 
 def tactile_calibration_flags(parameters: dict) -> dict[str, bool | None]:
-    """复校结果与实际偏置独立记录。回执丢失时设备明确给出 bias_applied=None。"""
+    """复校结果与偏置是否生效独立记录。回执丢失时父进程用 None 表示偏置状态未知。"""
     return {key: parameters["tactile_calibration"][key] for key in ("calibrated", "bias_applied")}
 
 def tactile_columns(channels) -> list[str]:
@@ -65,7 +65,7 @@ def clear_tactile(frame: np.void) -> None:
         frame[f"tactile_{channel}"] = np.nan
         frame[f"tactile_{channel}_timestamp_ns"] = 0
 
-def parse_joints(state, *, timed_out: bool):
+def parse_joint_boards(state, *, timed_out: bool):
     raw = state.finger_state  # 超时的零填充帧没有有效关节 ID。独立的板卡故障仍须上报。
     if timed_out and not any(j.commboard_err or j.jonitboard_err for j in raw):
         return None
@@ -82,8 +82,7 @@ def parse_joints(state, *, timed_out: bool):
     if crc_error:
         require(not overcurrent.any(), "XHand board CRC and joint overcurrent in the same frame")
         return None
-    qpos = np.array([j.position for j in joints], dtype=np.float64)
-    return robot_model.validate_hand_qpos(qpos), joints, overcurrent
+    return joints, overcurrent
 
 def tactile_samples(state, joints, summary_code, channels, bias):
     """按指尖板状态分别解析合力和分布力。不能定位的告警影响该模态的所有手指。"""

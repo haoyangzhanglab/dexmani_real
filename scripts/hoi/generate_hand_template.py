@@ -2,7 +2,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 import numpy as np
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.geometry import sampling as mesh_sampling
+from dexmani_real.geometry.sampling import sample_mesh_surfaces
 from dexmani_real.kinematics.robot_model import XHAND_RIGHT_URDF_PATH
 from dexmani_real.observations.point_cloud import hand_template_path
 from dexmani_real.ui.cli import ConfigParser
@@ -29,13 +29,13 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
         mesh.apply_transform(transform)
         if not np.isfinite(mesh.vertices).all() or not np.isfinite(mesh.area) or mesh.area <= 0:
             raise ValueError(f"Invalid hand visual mesh: {link.attrib['name']}")
-        if mesh.area < sampling.hand_min_area_m2:  # 默认与仿真一致，剔除辅助标记并保留 bend links。
+        if mesh.area < sampling.hand_min_area_m2:
             continue
         meshes.append(mesh)
         names.append(link.attrib["name"])
     require(meshes, f"No hand visual surfaces in {XHAND_RIGHT_URDF_PATH}")
     seeds = range(sampling.seed, sampling.seed + len(meshes))
-    points, offsets = mesh_sampling.sample_mesh_surfaces(meshes, runtime.hand_num_points, seeds, sampling)
+    points, offsets = sample_mesh_surfaces(meshes, runtime.hand_num_points, seeds, sampling)
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=overwrite) as stream:
         np.savez_compressed(stream, points=points, part_names=np.asarray(names), part_offsets=offsets)
@@ -44,5 +44,5 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
 if __name__ == "__main__":
     parser = ConfigParser("从手部网格采样模板")
     parser.add_argument("--overwrite", action="store_true", help="替换已有结果")
-    with parser.options() as (cfg, opts):
-        print(generate_hand_template(cfg, **opts))
+    cfg, opts = parser.options()
+    print(generate_hand_template(cfg, **opts))

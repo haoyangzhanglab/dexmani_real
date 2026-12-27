@@ -3,9 +3,10 @@ import numpy as np
 from dexmani_real.configs.real import FEEDBACK_HZ, HOI_NUM_POINTS, HOI_POINT_SHAPE, PointCloudConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
 from dexmani_real.geometry.pose import EEF_POSE_DIM, encode_eef_pose
-from dexmani_real.geometry.sampling import geometry_id, transform_point_segments
+from dexmani_real.geometry.sampling import transform_point_segments
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
+from dexmani_real.observations.alignment import history_lengths
 from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand_template
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, TACTILE_SCALE_DIVISOR
 from dexmani_real.utils import require, require_value
@@ -25,11 +26,11 @@ FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
 }
 
 class ObservationSpec:
-    def __init__(self, fields: Collection[str]):
+    def __init__(self, fields: Collection[str], runtime):
         selected = set(fields)
         if unknown := selected.difference(OBSERVATION_FIELDS):
             raise ValueError(f"unknown observation fields: {sorted(unknown)}")
-        self.fields = tuple(fields)
+        self.fields, self.runtime = tuple(fields), runtime
         clouds = selected & {"point_cloud", "object_pointcloud"}
         require(len(clouds) <= 1, "场景点云和物体点云使用不同的配图时间，请分别导出")
         self.cloud_field = next(iter(clouds), None)
@@ -38,6 +39,7 @@ class ObservationSpec:
         self.needs_camera = not selected.isdisjoint(VISUAL_FIELDS)
         self.needs_extrinsics = self.cloud_field is not None or "camera_extrinsic" in selected
         self.needs_rgb = self.rgb or self.scene
+        self.needs_depth = self.depth or self.cloud_field is not None
         self.needs_images = self.needs_rgb or self.depth
         # 点云和成对图像使用较早的来源时间，单通道只看本通道。
         self.camera_clock: str | None = None
@@ -56,59 +58,51 @@ class ObservationSpec:
         streams = {
             "arm": self.joint_inputs, "hand": "hand_qpos" in self.joint_inputs or self.tactile_fields, "camera": self.camera_clock
         }
-        self.streams = tuple(name for name, used in streams.items() if used)
+        lengths = history_lengths(runtime.arm.feedback_hz, runtime.arm.feedback_max_age_s, runtime.hand.feedback_max_age_s)
+        self.history_lengths = {name: lengths[name] for name, used in streams.items() if used}
 
-    def alignment_metadata(self, runtime) -> dict:
+    def alignment_metadata(self) -> dict:
         """新增一种模态可能改变整组观测的参考时间，所有字段都要保留完整的对齐条件。"""
+        runtime = self.runtime
         alignment: dict = {
             "reference": "min_latest_visible", "joint_interpolation": "linear_bracket_2_periods",
             "tactile_sampling": "last_valid_per_finger", "joints": list(self.joint_inputs),
             "tactile": list(self.tactile_fields.values())
         }
         for name, hz in (("arm", runtime.arm.feedback_hz), ("hand", FEEDBACK_HZ)):
-            if name in self.streams:
+            if name in self.history_lengths:
                 alignment[f"{name}_hz"], alignment[f"{name}_max_age_s"] = hz, getattr(runtime, name).feedback_max_age_s
-        if "camera" in self.streams:
+        if self.camera_clock:
             alignment.update(camera_clock=self.camera_clock, camera_hz=runtime.camera.fps, max_offset_periods=1)
             alignment["image"] = "tracked_source" if self.hoi else "nearest"
         return alignment
 
 def scene_metadata(scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None) -> dict:
-    config = scene.model_dump(mode="json", exclude={"filter"})
-    if not scene.remove_table:
-        config.pop("table_margin_m")
+    exclude = {"filter"} if scene.remove_table else {"filter", "table_margin_m"}
+    config = scene.model_dump(mode="json", exclude=exclude)
     metadata: dict = {"xyz_unit": "m", "depth_geometry": NATIVE_RGBD, "config": config, **scene.filter.model_dump(mode="json")}
     if scene.remove_table:
         metadata["table_plane_abcd"] = list(require_value(table_plane_abcd, "remove_table requires a table plane"))
     return metadata
 
-def object_processing(template: Mapping[str, np.ndarray], tracking_config: dict) -> dict:  # 训练与部署共用模板的对象顺序、分段和点序。
-    identity = geometry_id(template["offsets"].astype("<i8", copy=False), template["points_local"])
-    return {"object_names": template["object_names"].tolist(), "template_id": identity, "tracking_config": tracking_config}
-
-def parse_object_processing(field):
-    names, template = field.get("object_names"), field.get("template_id")
-    require(isinstance(names, list) and names and len(set(names)) == len(names), "invalid object names")
-    require(all(isinstance(n, str) and n.strip() for n in names + [template]), "invalid object template")
-    config = field.get("tracking_config")
-    require(isinstance(config, dict), "invalid object tracking config")
-    return {"object_names": names, "template_id": template, "tracking_config": config}
+def object_processing(hoi) -> dict:
+    return {"object_names": hoi.template["object_names"].tolist(), "tracking_config": hoi.tracking_config}
 
 class ObservationFeatures:
-    def __init__(self, spec: ObservationSpec, runtime):
-        self.runtime, self.spec = runtime, spec
+    def __init__(self, spec: ObservationSpec):
+        self.spec = spec
         self.arm_fk = XArm7Kinematics() if spec.fk_inputs else None
         if "hand_qpos" in spec.fk_inputs:
             self.hand_fk = XHandKinematics()
             tips = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in spec.fields else ()
             self.tip_count, self.frame_ids = len(tips), tips
             if "hand_pointcloud" in spec.fields:
-                self.points, self.offsets, links, self.template_id = load_hand_template(self.hand_fk, runtime)
+                self.points, self.offsets, links = load_hand_template(self.hand_fk, spec.runtime)
                 self.frame_ids += links
 
     def configure_camera(self, camera, table_plane):
         spec = self.spec
-        self.processor = PointCloudProcessor(camera, self.runtime.pointcloud, table_plane) if spec.scene else None
+        self.processor = PointCloudProcessor(camera, spec.runtime.pointcloud, table_plane) if spec.scene else None
         self.projector = DepthProjector(camera) if spec.scene or spec.depth else None
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
@@ -130,7 +124,7 @@ class ObservationFeatures:
         return image
 
     def processing_metadata(self, table_plane, *, rgb_shape) -> dict[str, dict]:
-        spec, runtime = self.spec, self.runtime
+        spec, runtime = self.spec, self.spec.runtime
         tactile = {"max_age_s": runtime.hand.tactile_max_age_s, "scale_divisor": TACTILE_SCALE_DIVISOR}
         metadata: dict[str, dict] = {k: tactile.copy() for k in spec.tactile_fields}
         source = "hoi_camera_sequence" if spec.hoi else "camera_sequence"
@@ -142,12 +136,12 @@ class ObservationFeatures:
         if spec.scene:
             metadata["point_cloud"] = dict(scene_metadata(runtime.pointcloud, table_plane), max_age_s=image["max_age_s"])
         if "hand_pointcloud" in spec.fields:
-            metadata["hand_pointcloud"] = {"num_points": len(self.points), "template_id": self.template_id}
+            metadata["hand_pointcloud"] = {"num_points": len(self.points)}
         if spec.hoi:
             metadata["object_pointcloud"] = {
                 "depth_geometry": NATIVE_RGBD, "num_points": HOI_NUM_POINTS, "max_age_s": runtime.execution.hoi_max_age_s
             }
-        alignment = spec.alignment_metadata(runtime)
+        alignment = spec.alignment_metadata()
         return {k: dict(metadata.get(k, {}), alignment=alignment) for k in spec.fields}
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:

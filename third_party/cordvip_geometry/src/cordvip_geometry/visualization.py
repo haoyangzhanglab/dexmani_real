@@ -17,7 +17,7 @@ def require_display():
     if sys.platform.startswith("linux") and not (
         os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
     ):
-        raise RuntimeError("没有图形会话；请使用 --headless 或 --list-only")
+        raise RuntimeError("预览网格或交互选择物体需要图形会话")
 
 
 def preview_mesh(mesh_path, *, units="unscaled"):

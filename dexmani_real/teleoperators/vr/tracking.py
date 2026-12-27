@@ -75,7 +75,7 @@ class VRRecovery:
             self.reset()
             return None
         if self.hand is None:
-            return row if self.arm.stable_since(stamp) else None
+            return row if settled else None
         assert row.hand is not None
         hand_settled = self.hand.observe(row.hand, observed_ns=now)
         return row if settled and hand_settled else None

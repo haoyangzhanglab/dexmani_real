@@ -29,7 +29,7 @@ def preprocess_packets(packets, *, source: VRSource):
             if not isinstance(packet, hts.HeadPosePacket) or packet.side != hts.HandSide.HEAD:
                 continue
             if pose := _pose_to_flu(packet.data):
-                yield {"wrist_pos": pose[0], "wrist_quat_wxyz": pose[1], "wrist_recv_ts_ns": stamp, "recv_ts_ns": stamp}
+                yield {"wrist_quat_wxyz": pose[1], "recv_ts_ns": stamp}
             continue
         if packet.side != hts.HandSide.RIGHT:
             continue

@@ -70,5 +70,5 @@ def preview(runtime):
             rr.log("scene/cloud", rr.Points3D(points[:, :3], colors=points[:, 3:6]))
 
 if __name__ == "__main__":
-    with ConfigParser("连接 RealSense 预览图像和点云").options() as (cfg, _):
-        preview(cfg)
+    cfg, _ = ConfigParser("连接 RealSense 预览图像和点云").options()
+    preview(cfg)

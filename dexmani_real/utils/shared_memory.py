@@ -10,6 +10,10 @@ from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 SPAWN = get_context("spawn")
 SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
 
+def sample_dtype(payload: np.dtype) -> np.dtype:
+    """共享内存和 Raw 都按字段顺序紧密存储，不带设备结构体的对齐填充。"""
+    return np.dtype([*SAMPLE_HEADER, *((key, payload[key]) for key in payload.names or ())])
+
 def start_worker(process: BaseProcess) -> None:  # 终端中断和退出信号由父进程处理，子进程继续服务停机与断开请求。
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
@@ -70,10 +74,11 @@ class SharedMemoryRingBuffer:
     def __init__(self, dtype: DTypeLike, capacity: int = 64):
         payload: np.dtype = np.dtype(dtype)
         reject_if(capacity < 2, "capacity must allow a published sample and a writing slot")
-        reject_if(not payload.names or payload.hasobject, "shared samples require named fields without Python objects")
-        self.field_names, self.capacity = payload.names or (), capacity
+        if not payload.names or payload.hasobject:
+            raise ValueError("shared samples require named fields without Python objects")
+        self.field_names, self.capacity = payload.names, capacity
         self._keys = frozenset(self.field_names)
-        self.dtype = np.dtype([*SAMPLE_HEADER, *((key, payload[key]) for key in self.field_names)])
+        self.dtype = sample_dtype(payload)
         self.buffer, self._sequence = SPAWN.RawArray("b", capacity * self.dtype.itemsize), SPAWN.RawValue("Q", 0)
 
     @property

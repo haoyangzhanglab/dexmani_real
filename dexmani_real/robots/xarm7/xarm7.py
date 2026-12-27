@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from typing import Any
 import numpy as np
 from dexmani_real.configs.real import XArm7Config
-from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE
+from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE, validate_arm_feedback
 from dexmani_real.utils import reject_if
 
 SDK_TIMEOUT_S, SDK_STREAM_TIMEOUT_S = 1.0, 0.020  # 低频命令允许较慢回复；set_state 内还会查询状态，需给 3 s 停止等待留余量。
@@ -54,8 +54,8 @@ class XArm7:
             code, states = self.api.get_joint_states(is_radian=True, num=2)
         check_sdk_return_code(code, "get_joint_states")
         qpos, qvel = (np.array(value, dtype=np.float64, copy=True) for value in states)
-        reject_if(any(v.shape != ARM_JOINT_SHAPE or not np.isfinite(v).all() for v in (qpos, qvel)), "invalid joints", RuntimeError)
-        return qpos, qvel
+        reject_if(qvel.shape != ARM_JOINT_SHAPE or not np.isfinite(qvel).all(), "invalid joint velocities", RuntimeError)
+        return validate_arm_feedback(qpos), qvel
 
     def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
         angles = qpos.tolist()

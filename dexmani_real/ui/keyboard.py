@@ -161,21 +161,21 @@ class KeyboardSession:
     def execute(self):
         raise NotImplementedError
 
-def standby_operation(robot, epoch, poll_operator=None, audio=None, *, tactile=False) -> None:
+def standby_operation(robot, epoch, *, audio=None, tactile=False) -> None:
     """待命时的回位与触觉校准。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
             return
         robot.motion.stop_signal.set()
-    if robot.operation_cancelled(epoch, poll_operator) or (tactile and not robot.hand_config.enabled):
+    if robot.operation_cancelled(epoch) or (tactile and not robot.hand_config.enabled):
         return
     try:
         if tactile:
             logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")
-            return robot.calibrate_tactile(cancel_epoch=epoch, poll_operator=poll_operator)
+            return robot.calibrate_tactile(cancel_epoch=epoch)
         if audio:
             audio.submit(play_wav, "即将回到初始姿态.wav")
-        home_robot(robot, cancel_epoch=epoch, poll_operator=poll_operator)
+        home_robot(robot, cancel_epoch=epoch)
         if audio:
             audio.submit(play_wav, "已经回到初始姿态.wav")
     except (commands.HomePathRejected, commands.FeedbackUnavailable, commands.HomeTimeout) as exc:
@@ -185,5 +185,3 @@ def standby_operation(robot, epoch, poll_operator=None, audio=None, *, tactile=F
     except commands.OperationCancelled:
         if not robot.operation_cancelled(epoch):
             raise
-    if poll_operator:
-        poll_operator()

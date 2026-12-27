@@ -20,6 +20,7 @@ CONNECT_TIMEOUT_S, CONNECT_POLL_INTERVAL_S = 2.0, 0.02
 # 读可能拿到全零或缓存帧，写不能据此确认。此期限独立于上层的反馈时效和动作截止时间。
 SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
+_TACTILE_OR_CRC_ERRORS = feedback.TACTILE_ERRORS | {feedback.COMMUNICATION_CRC_ERROR_CODE}
 POSITION_MODE = 3
 MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)  # XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
 
@@ -76,7 +77,7 @@ class XHand:
             self.control = self.command = None
 
     def reset_tactile_sensors(self, cancel_requested) -> dict[int, int]:
-        """一次五指请求；返回码不证明物理零点效果，操作者可显式重试。"""
+        """依次请求各指复位。SDK 返回码不能证明物理零点已校准。"""
         results: dict[int, int] = {}
         for sensor_id in TACTILE_SENSOR_IDS:
             reject_if(cancel_requested(), f"复位取消，已调用 SDK {len(results)}/5 次", commands.OperationCancelled)
@@ -88,7 +89,7 @@ class XHand:
             if code == feedback.OVERCURRENT_WARNING_CODE:
                 self._report_overcurrent(operation, reply.error_message)
                 break
-            if code == feedback.COMMUNICATION_CRC_ERROR_CODE or code in feedback.TACTILE_ERRORS:
+            if code in _TACTILE_OR_CRC_ERRORS:
                 logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
             elif code != 0:
                 raise XHandError(operation, code, reply.error_message)
@@ -105,23 +106,23 @@ class XHand:
         error, raw = self.control.read_state(self.cfg.device_id, True)
         reply, code = time.monotonic_ns(), int(error.error_code)
         timeout, warned = self._serial_reply_timed_out(start, reply), code == feedback.OVERCURRENT_WARNING_CODE
-        if not warned and code not in (0, feedback.COMMUNICATION_CRC_ERROR_CODE, *feedback.TACTILE_ERRORS):
+        if code and not warned and code not in _TACTILE_OR_CRC_ERRORS:
             raise XHandError("read", code, error.error_message)
-        parsed = None
+        mask = None
         try:
-            if raw is not None and code != feedback.COMMUNICATION_CRC_ERROR_CODE:
-                parsed = feedback.parse_joints(raw, timed_out=timeout)
+            parsed = None if raw is None or code == feedback.COMMUNICATION_CRC_ERROR_CODE else feedback.parse_joint_boards(
+                raw, timed_out=timeout)
+            if parsed is None:
+                raise XHandError("invalid feedback", code, f"serial_timeout={timeout}")
+            joints, mask = parsed
+            warned = warned or bool(mask.any())
+            qpos = validate_hand_feedback([joint.position for joint in joints])
         finally:
-            if warned and parsed is None:  # 即使帧不可用也要处理回包携带的过流告警。
-                self._report_overcurrent("read", error.error_message, reply_ns=reply)
-        if parsed is None:
-            raise XHandError("invalid feedback", code, f"serial_timeout={timeout}")
-        qpos, joints, mask = parsed
-        warned = warned or bool(mask.any())
-        expires, now = start + self.cfg.feedback_max_age_ns, time.monotonic_ns()
-        valid = not timeout and now < expires and (deadline_ns is None or now < deadline_ns)
-        if warned:
-            self._report_overcurrent("read", error.error_message, code, mask if valid else None, reply_ns=reply)
+            # 汇总和板卡过流按回包只记一次，位置无效也要保留告警。
+            now = time.monotonic_ns()
+            valid = not timeout and now < start + self.cfg.feedback_max_age_ns and (deadline_ns is None or now < deadline_ns)
+            if warned:
+                self._report_overcurrent("read", error.error_message, code, mask if valid else None, reply_ns=reply)
         if timeout:
             raise XHandError("read", code, "serial timeout")
         reject_if(not valid, "XHand feedback expired during read", commands.FeedbackUnavailable)

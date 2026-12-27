@@ -39,9 +39,9 @@ class XArm7XHand:
             reason = self.arm.io.stop_reason.value.decode() if self.arm and stopped else None
             raise commands.OperationCancelled(reason or "device operation cancelled")
 
-    def operation_cancelled(self, epoch: int, poll_operator: Callable[[], bool] | None = None) -> bool:
+    def operation_cancelled(self, epoch: int) -> bool:
         self.check_health()
-        return (poll_operator is not None and poll_operator()) or not self.motion.operation_current(epoch)
+        return not self.motion.operation_current(epoch)
 
     def connect(self, *, tactile_channels: tuple[str, ...] = ()):
         reject_if(self.arm is not None or self.hand is not None, "robot already connected", commands.RobotError)
@@ -68,11 +68,11 @@ class XArm7XHand:
                 return check()
             time.sleep(utils.SERVICE_POLL_S)
 
-    def calibrate_tactile(self, *, cancel_epoch: int, poll_operator: Callable[[], bool]) -> None:
+    def calibrate_tactile(self, *, cancel_epoch: int) -> None:
         hand = require_value(self.hand, "XHand unavailable for tactile calibration", commands.RobotError)
 
         def check():
-            reject_if(self.operation_cancelled(cancel_epoch, poll_operator), "calibration cancelled", commands.OperationCancelled)
+            reject_if(self.operation_cancelled(cancel_epoch), "calibration cancelled", commands.OperationCancelled)
 
         check()
         self.stop()
@@ -81,10 +81,13 @@ class XArm7XHand:
     def read_hand(self) -> np.void | None:
         return self.hand.latest_feedback() if self.hand is not None else None
 
+    def arm_servo_accepted(self, command_id: int) -> bool:
+        return self.arm is not None and self.arm.io.servo_accepted(command_id)
+
     @property
     def arm_hold_pending(self) -> bool:
         last = self.targets.last
-        return bool(last and last.command.arm_hold and (self.arm is None or not self.arm.io.servo_accepted(last.command_id)))
+        return bool(last and last.command.arm_hold and not self.arm_servo_accepted(last.command_id))
 
     def _connected_arm(self) -> XArm7Process:
         return require_value(self.arm if self.connected else None, "robot is not connected", commands.RobotError)

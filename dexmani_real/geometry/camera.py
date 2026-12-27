@@ -12,15 +12,6 @@ from dexmani_real.utils import reject_if, require, require_value
 
 NATIVE_RGBD = "native_depth_rgbd"
 
-def parse_camera_matrix(values) -> np.ndarray:
-    values = np.asarray(values)
-    require(values.dtype.kind in "fiu", "camera intrinsics must contain numeric values")
-    matrix = values.astype(np.float64).reshape(3, 3)
-    pinhole = np.array([[matrix[0, 0], 0, matrix[0, 2]], [0, matrix[1, 1], matrix[1, 2]], [0, 0, 1]])
-    require(np.isfinite(matrix).all() and min(matrix[0, 0], matrix[1, 1]) > 0, "invalid intrinsics")
-    require(np.allclose(matrix, pinhole, rtol=0, atol=1e-9), "expected pinhole matrix")
-    return pinhole
-
 @validated(config=RULES, frozen=True)
 class CameraIntrinsics:
     width: Count
@@ -126,8 +117,8 @@ class DepthProjection:
     native_m: np.ndarray
     color_z_m: np.ndarray
     scale_m: float
-    depth_pixels: np.ndarray
-    color_pixels: np.ndarray
+    center_pixels: np.ndarray
+    center_z_m: np.ndarray
 
     def color_counts(self) -> np.ndarray:  # Zarr 保留 uint16 和原计数尺度，无效或不可表示的深度写零。
         counts = np.rint(self.color_z_m / self.scale_m)
@@ -136,9 +127,11 @@ class DepthProjection:
 
     def color_samples(self, rectified_rgb: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         require(rectified_rgb.shape == (*self.color_z_m.shape, 3) and rectified_rgb.dtype == np.uint8, "invalid RGB layout")
-        keep = valid.ravel()[self.depth_pixels]
-        colors = rectified_rgb.reshape(-1, 3).take(self.color_pixels[keep], axis=0)
-        return self.depth_pixels[keep], colors.astype(np.float32) / 255.0
+        # 仅点云需要可见性索引。等深时保留所有命中点，无效中心的 Z 是 NaN。
+        visible = self.center_z_m == self.color_z_m.ravel()[self.center_pixels]
+        pixels = np.flatnonzero(visible & valid.ravel())
+        colors = rectified_rgb.reshape(-1, 3).take(self.center_pixels[pixels], axis=0)
+        return pixels, colors.astype(np.float32) / 255.0
 
 def transform_rays(rays: np.ndarray, matrix: np.ndarray) -> np.ndarray:  # 对深度射线施加线性变换，按轴连续存储为 float32[3, H, W]。
     return np.ascontiguousarray(np.moveaxis(rays @ matrix.T, -1, 0), dtype=np.float32)
@@ -165,8 +158,7 @@ class DepthProjector:
         image, centers, z = _rasterize(depth, self.uvw, self.corners, self.offset, self.shape)
         if self.outside_color is not None:
             image.ravel()[self.outside_color] = 0
-        pixels = np.flatnonzero(z == image.ravel()[centers])  # 等深时保留所有命中点。无效中心的 Z 是 NaN，不会命中。
-        return DepthProjection(depth, image, self.depth.scale_m, pixels, centers[pixels])
+        return DepthProjection(depth, image, self.depth.scale_m, centers, z)
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def _rasterize(depth, rays, corners, offset, shape):

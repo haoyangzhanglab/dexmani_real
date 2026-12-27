@@ -63,14 +63,15 @@ class PolicyInference:
         return task.result()
 
     def load(self, policy, runtime, *, service):
+        self.execution = runtime.execution
         self.model = self._submit(lambda: load_checkpoint(policy, runtime), service=service, stage="policy model load")
         return self.model
 
-    def prepare_episode(self, inputs, row, *, service):
+    def prepare_episode(self, inputs, aligned, *, service):
         def prepare():
             assert self.model is not None
             if not self.warmed_up:
-                cfg, history = inputs.runtime.execution, inputs.stack_history((row, ))
+                cfg, history = self.execution, inputs.stack_history((aligned, ))
                 delay = cfg.prefetch_steps if cfg.mode == "rtc" else 0
                 self.model.warmup(history, rtc_delay=delay, rtc_guidance_cap=cfg.rtc_guidance_cap)
                 self.warmed_up = True
@@ -84,7 +85,7 @@ class PolicyInference:
             options: dict[str, object] = {}
             if request.prefix is not None:
                 options.update(rtc_prefix=request.prefix, delay_steps=request.handoff_slot - request.slot,
-                               rtc_guidance_cap=inputs.runtime.execution.rtc_guidance_cap)
+                               rtc_guidance_cap=self.execution.rtc_guidance_cap)
             return self.model.predict(inputs.stack_history(rows), **options).copy()  # 复制供控制与 RTC 使用，防模型复用缓冲。
 
         self._submit(predict_window, request=request)

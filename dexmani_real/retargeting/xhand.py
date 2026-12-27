@@ -44,6 +44,7 @@ class XHandRetargeter:
         ids = sorted(self.solver.idx_pin2target)
         reject_if(ids != list(range(robot_model.HAND_DOF)) or len(self.solver.idx_pin2fixed), "XHand SDK/URDF joint mismatch")
         self.solver.set_joint_limit(np.column_stack((self.inner_lower, self.inner_upper)), epsilon=0)
+        # DexPilot 使用 21 点手骨架中的腕根和指尖索引 0、4、8、12、16、20。
         self.vector_start, self.vector_end = self.solver.target_link_human_indices // 4
         opt = self.solver.opt
         opt.set_ftol_abs(config.ftol_abs)
@@ -52,7 +53,7 @@ class XHandRetargeter:
 
     def _solve(self, tips, seed, projected):
         solver, opt = self.solver, self.solver.opt
-        points = np.vstack((np.zeros(3), tips))  # Unitree 的点对索引。掌系只保留腕根与五个指尖，SDK 顺序已由目标关节名指定。
+        points = np.vstack((np.zeros(3), tips))
         vectors = points[self.vector_end] - points[self.vector_start]
         seed = np.clip(seed, self.inner_lower, self.inner_upper)
         solver.projected[:] = projected
@@ -82,7 +83,6 @@ class XHandRetargeter:
         submission, previous = reference  # SDK 回复时间来自完整提交，VR 估计仍按样本时间更新。
         last_command, reply_ns = submission.command.hand_qpos, submission.hand_write.reply_ns
         reject_if(timestamp_ns < reply_ns, "hand computation time moved backwards")
-        reject_if(source_ns <= previous.source_ns, "landmark sample time must advance")
         # 只允许保持或退出已提交位置所在的余量区，退回后不能再次越过。
         lower, upper = np.minimum(last_command, self.inner_lower), np.maximum(last_command, self.inner_upper)
         desired, projected = self._solve(tips, previous.seed, previous.projected)

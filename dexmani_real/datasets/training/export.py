@@ -6,18 +6,15 @@ import numpy as np
 import zarr
 from more_itertools import all_equal
 from dexmani_real.actions import ACTION_FIELDS, TRAINING_ACTION_SEMANTICS, action_metadata
-from dexmani_real.datasets.raw import schema
-from dexmani_real.datasets.raw.actions import row_ranges
 from dexmani_real.datasets.raw.reader import RawEpisodeReader, discover_episode_dirs
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
-from dexmani_real.datasets.training.quality import SUPERVISION_SOURCES, training_mask
+from dexmani_real.datasets.training.quality import SUPERVISION_SOURCES, sample_age_limits, training_mask
 from dexmani_real.datasets.training.samples import AlignedRows
-from dexmani_real.geometry.sampling import geometry_id
 from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.observations import features as obs
 from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
-from dexmani_real.utils import logger, reject_if, require, same_control_period
+from dexmani_real.utils import logger, reject_if, require
 from dexmani_real.utils.io import publish, write_json
 
 # 固定导出顺序，避免命令行参数顺序影响数据清单。模型输入顺序由检查点决定。
@@ -30,12 +27,15 @@ def select_episodes(source, *, sessions, include):
         require(name.strip() and name not in names and "/" not in name and "\0" not in name, f"invalid session {name!r}")
         names.add(name)
         episodes.update({f"{name}/{p.name}": p for p in discover_episode_dirs(root)})
-    requested = set(include) if include is not None else episodes.keys()
-    require(requested, "export has no selected episodes")
-    if unknown := requested - episodes.keys():
-        raise ValueError(f"unknown source ID(s): {sorted(unknown)}")
-    selected = {k: p for k, p in episodes.items() if k in requested}
-    return selected, episodes.keys() - requested
+    excluded = set()
+    if include is not None:
+        requested = set(include)
+        if unknown := requested - episodes.keys():
+            raise ValueError(f"unknown source ID(s): {sorted(unknown)}")
+        excluded = episodes.keys() - requested
+        episodes = {k: p for k, p in episodes.items() if k in requested}
+    require(episodes, "export has no selected episodes")
+    return episodes, excluded
 
 STORAGE_CHUNK_BYTES, STORAGE_CHUNK_MAX_ROWS = 1024 * 1024, 128
 
@@ -43,7 +43,7 @@ CANONICAL_FORMAT = "dexmani.real.canonical"
 
 def check_episode_layout(root, arrays, reader):
     attrs = root.attrs
-    require_raw(reader.task_label == attrs["task_name"] and same_control_period(1 / reader.control_hz, attrs["dt"]),
+    require_raw(reader.task_label == attrs["task_name"] and math.isclose(1 / reader.control_hz, attrs["dt"], rel_tol=1e-6),
                 "task/dt mismatch")
     if "depth" in arrays:
         same = math.isclose(reader.camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6)
@@ -95,16 +95,17 @@ def export_zarr(input_root, output_path, runtime, *, fields, supervision=None, h
     fields = tuple(k for k in FEATURE_FIELDS if k in fields)
     held = holdout_ids(holdout) if holdout is not None else set()
     actions = tuple(k for k in ACTION_FIELDS if k in fields)
-    spec = obs.ObservationSpec(tuple(k for k in fields if k not in actions))
+    spec = obs.ObservationSpec(tuple(k for k in fields if k not in actions), runtime)
     if actions and supervision is None:
         supervision = "human"
     target.parent.mkdir(parents=True, exist_ok=True)
-    report_path = target.with_suffix(".export_report.json")
+    report_path = target.with_name(target.name + ".export_report.json")
     with TemporaryDirectory(prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True) as staging:
-        writer = TrainingZarrWriter(staging, obs.ObservationFeatures(spec, runtime), actions)
+        writer = TrainingZarrWriter(staging, obs.ObservationFeatures(spec), actions)
         decisions = _write_episodes(writer, selected, excluded, held, supervision=supervision, required=include is not None)
         rejected = decisions["rejected_episodes"]
-        report = dict(decisions, accepted_episodes=list(writer.sources), output=str(target), total_frames=writer.total_frames)
+        report = dict(decisions, accepted_episodes=list(writer.sources), output=str(target), total_frames=writer.total_frames,
+                      max_sample_age_s=writer.max_age)
         write_json(report, report_path)
         logger.info("验收 %d 轮，拒绝 %d 轮，报告 %s", len(writer.sources), len(rejected), report_path)
         if rejected and include is not None:
@@ -117,7 +118,7 @@ def export_zarr(input_root, output_path, runtime, *, fields, supervision=None, h
     return dict(manifest, path=str(target), total_frames=writer.total_frames, segment_lengths=lengths)
 
 def _write_episodes(writer, selected, excluded, held, *, supervision, required):
-    """按选择顺序验收。只有写完的来源才占用 episode_id，显式指定的来源不能跳过。"""
+    """按发现顺序验收。只有写完的来源才占用 episode_id，显式指定的来源不能跳过。"""
     accepted: dict[str, str] = {}
     rejected, skipped = [], []
     for name, path in selected.items():
@@ -131,7 +132,7 @@ def _write_episodes(writer, selected, excluded, held, *, supervision, required):
                     continue
                 if previous := accepted.get(episode_id):
                     raise RawDataError(f"duplicate Raw episode identity: {previous} ({selected[previous]})")
-                mask = training_mask(reader, writer.features.runtime, supervision)
+                mask = training_mask(reader, writer.max_age, supervision)
                 if mask is None:
                     require_raw(not required, "no_expert_intervention")
                     skipped.append({"episode": name, "episode_id": episode_id, "reason": "no_expert_intervention"})
@@ -157,13 +158,15 @@ class TrainingZarrWriter:
     """整轮写完才登记来源和监督区间。某批次失败时撤销本轮已写入的所有列。"""
     def __init__(self, staging, features, actions):
         self.staging, self.features, self.actions = staging, features, actions
+        self.max_age = sample_age_limits(features.spec.runtime)
         self.fk = features.arm_fk
         if "action_ee" in actions and self.fk is None:
             self.fk = XArm7Kinematics()
         self.sources: dict[str, dict] = {}
         self.segments: list[tuple[str, int, int]] = []
         self.total_frames = 0
-        self.root = self.plane = None
+        self.root = self.plane = self.hoi_processing = None
+        self.hoi_template = None
         self.arrays: dict[str, zarr.Array] = {}
 
     def append(self, name, reader, mask):
@@ -171,29 +174,33 @@ class TrainingZarrWriter:
         spec = self.features.spec
         if self.root is not None:
             check_episode_layout(self.root, self.arrays, reader)
-        require_raw(reader.hand_enabled or not self.actions, "action labels require XHand")
-        require_raw(set(spec.tactile_fields.values()) <= set(reader.tactile_channels), "requested tactile channel was not recorded")
-        if spec.tactile_fields:
-            source["tactile_calibration"] = reader.read_tactile_calibration()
-        plane = reader.table_plane if spec.scene and self.features.runtime.pointcloud.remove_table else None
-        require_raw(not self.sources or plane == self.plane, "inconsistent recorded table calibration")
-        hoi = self._hoi_source(reader, source) if spec.hoi else None
         rows = np.flatnonzero(mask)
-        ranges = row_ranges(mask, breaks=reader.boundaries.breaks)
+        if self.actions:
+            require_raw(reader.hand_enabled, "action labels require XHand")
+            reader.check_label_targets(rows)
+        if spec.tactile_fields:
+            channels = set(spec.tactile_fields.values())
+            require_raw(channels.issubset(reader.tactile_channels), "requested tactile channel was not recorded")
+            source["tactile_calibration"] = reader.read_tactile_calibration()
+        plane = reader.table_plane if spec.scene and spec.runtime.pointcloud.remove_table else None
+        require_raw(not self.sources or plane == self.plane, "inconsistent recorded table calibration")
+        hoi, processing = _hoi_source(reader) if spec.hoi else (None, None)
+        require_raw(not self.sources or processing == self.hoi_processing, "inconsistent HOI processing")
+        if hoi is not None:
+            require_raw(self.hoi_template is None or hoi.matches_template(self.hoi_template), "inconsistent HOI template")
+            aligned = set(spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
+            source["annotations"] = dict.fromkeys(sorted(aligned), hoi.annotation_id)
+        ranges = reader.boundaries.row_ranges(mask)
         inputs = AlignedRows(reader, self.features, rows, hoi)
         if spec.needs_images:
             self.features.configure_camera(reader.calibrated_camera if spec.cloud_field else reader.camera, plane)
-        if hoi is not None:
-            indices = inputs.image_rows
-            aligned = set(spec.fields) - {"camera_intrinsic", "camera_extrinsic"}
-            source["annotations"] = dict.fromkeys(sorted(aligned), geometry_id(indices, hoi.poses[indices]))
-
         self.root, self.arrays = self._write_batches(inputs)
-        self.plane = plane
+        self.plane, self.hoi_processing = plane, processing
+        if hoi is not None:
+            self.hoi_template = hoi.template
         self.sources[name] = source
         self.segments.extend((name, a, b) for a, b in ranges)
         self.total_frames += len(rows)
-        logger.info("[ACCEPT] %s  %d frames", name, len(rows))
 
     def _write_batches(self, inputs):
         # 首轮失败时尚未接纳任何列，后续首个有效批次会重建暂存目录。
@@ -211,20 +218,6 @@ class TrainingZarrWriter:
             raise
         return root, arrays
 
-    def _hoi_source(self, reader, source):
-        hoi = None
-        if "cloud" in reader.datasets:
-            settings = reader.parameter("actual_processing", "object_pointcloud")
-            require_raw(isinstance(settings, dict), "invalid recorded object_pointcloud settings")
-            with schema.raw_input():
-                source["hoi"] = obs.parse_object_processing(settings)
-        else:
-            hoi = reader.read_hoi()
-            source["hoi"] = obs.object_processing(hoi.template, hoi.tracking_config)
-        if self.sources:
-            require_raw(source["hoi"] == next(iter(self.sources.values()))["hoi"], "inconsistent HOI processing")
-        return hoi
-
     def finish(self, manifest):
         root, spec = self.root, self.features.spec
         if root is None:
@@ -236,11 +229,10 @@ class TrainingZarrWriter:
         meta.update({k: action_metadata(k) for k in self.actions})
         if spec.depth:
             meta["depth"]["depth_scale_m_per_unit"] = root.attrs["depth_scale_m_per_unit"]
-        first = next(iter(self.sources.values()))
-        if spec.hoi:
-            meta["object_pointcloud"].update(first["hoi"])
+        if self.hoi_processing is not None:
+            meta["object_pointcloud"].update(self.hoi_processing)
         if spec.tactile_fields:
-            flags = first["tactile_calibration"]
+            flags = next(iter(self.sources.values()))["tactile_calibration"]
             if not all_equal(s["tactile_calibration"] for s in self.sources.values()):
                 flags = {"mixed": True}
                 logger.warning("触觉校准条件混用，请核对 source_metadata。")
@@ -255,3 +247,16 @@ class TrainingZarrWriter:
                         source_row_ranges=[[a, b] for _, a, b in self.segments])
         root.attrs.update(manifest)
         return lengths
+
+def _hoi_source(reader):
+    if "cloud" in reader.datasets:
+        settings = reader.parameter("actual_processing", "object_pointcloud")
+        require_raw(isinstance(settings, dict), "invalid recorded object_pointcloud settings")
+        names, config = settings.get("object_names"), settings.get("tracking_config")
+        require_raw(
+            isinstance(names, list) and names and all(isinstance(n, str) and n.strip() for n in names)
+            and len(set(names)) == len(names), "invalid object names")
+        require_raw(isinstance(config, dict), "invalid object tracking config")
+        return None, {"object_names": names, "tracking_config": config}
+    hoi = reader.read_hoi()
+    return hoi, obs.object_processing(hoi)

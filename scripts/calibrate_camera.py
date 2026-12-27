@@ -29,8 +29,7 @@ class CameraCalibrator(KeyboardTeleoperator):
 
     def run(self, termination_requested=None) -> int:
         try:
-            with ExitStack() as resources:
-                self.resources = resources
+            with ExitStack() as self.resources:
                 exit_code = super().run(termination_requested)
         except KeyboardInterrupt:
             return 130
@@ -96,20 +95,20 @@ class CameraCalibrator(KeyboardTeleoperator):
             return q
 
         arm_before = stationary_qpos()
-        last_stamp, last_color_frame = time.monotonic_ns(), -1
+        last_stamp = time.monotonic_ns()  # 纯 RGB 流已按彩色帧号去重，采样还需排除按键前的积压帧。
         poses = []
         for _ in range(self.hand_eye.capture_frames):
             deadline = time.monotonic() + self.hand_eye.frame_timeout_s
             while time.monotonic() < deadline:
                 stationary_qpos(arm_before)
                 frame = camera.read(timeout_s=0)
-                if (frame and frame["timestamp_ns"] > last_stamp and frame["color_frame_number"] > last_color_frame
+                if (frame and frame["timestamp_ns"] > last_stamp
                         and sample_is_fresh(frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns())):
                     break
                 time.sleep(0.01)
             else:
                 raise SampleRejected("fresh calibration image unavailable")
-            last_stamp, last_color_frame = frame["timestamp_ns"], frame["color_frame_number"]
+            last_stamp = frame["timestamp_ns"]
             _, pose = self.sampler.detect(frame["rgb"])
             if pose is not None:
                 poses.append(pose)
@@ -151,10 +150,8 @@ class CameraCalibrator(KeyboardTeleoperator):
         return False
 
     def solve_and_save(self, check):
-        if len(self.samples) < self.hand_eye.min_samples:
-            print(f"至少需要 {self.hand_eye.min_samples} 组有效样本")
-            return
-        eef, markers = map(np.stack, zip(*self.samples, strict=True))
+        eef = np.asarray([pose for pose, _ in self.samples])
+        markers = np.asarray([marker for _, marker in self.samples])
         try:
             result = solve_hand_eye(eef, markers, self.hand_eye)
         except ValueError as exc:
@@ -179,5 +176,5 @@ class CameraCalibrator(KeyboardTeleoperator):
         print(f"外参已保存到 {self.output_path}")
 
 if __name__ == "__main__":
-    with ConfigParser("通过真机点动标定相机外参").options() as (cfg, _):
-        raise SystemExit(run_session_cli(CameraCalibrator(cfg).run))
+    cfg, _ = ConfigParser("通过真机点动标定相机外参").options()
+    raise SystemExit(run_session_cli(CameraCalibrator(cfg).run))

@@ -1,13 +1,14 @@
-# Project-local Codex defaults. Effective in new trusted-project sessions.
-sandbox_mode = "workspace-write"
-approval_policy = "on-request"
-approvals_reviewer = "auto_review"
+#:schema https://developers.openai.com/codex/config-schema.json
+
+model_verbosity = "low"
 web_search = "live"
 
-[agents]
-enabled = true
-max_concurrent_threads_per_session = 3
-interrupt_message = true
+approval_policy = "on-request"
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
 
 [sandbox_workspace_write]
 network_access = true
+
+[agents]
+max_concurrent_threads_per_session = 8

@@ -3,16 +3,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 import numpy as np
 from dexmani_real.actions import ACTION_BY_MODE, ACTION_DIMS, action_metadata
-from dexmani_real.configs.real import XYZRGB_DIM, ExecutionConfig
+from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.geometry.camera import CameraSnapshot, camera_features
 from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations import features
-from dexmani_real.observations.alignment import HISTORY_SAMPLES, ObservationUnavailable, align_observation
+from dexmani_real.observations.alignment import AlignedObservation, ObservationUnavailable, align_observation
 from dexmani_real.observations.snapshot import CAMERA_TIMESTAMPS, Observation, read_control_state
+from dexmani_real.policies.action_chunking import policy_control_hz
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.robots.commands import COMMAND_LEASE_NS
 from dexmani_real.robots.xhand.feedback import tactile_columns
-from dexmani_real.utils import logger, reject_if, require, require_value, same_control_period
+from dexmani_real.utils import logger, reject_if, require, require_value
 
 def check_policy_layout(policy, runtime) -> None:
     info = policy.info
@@ -34,33 +35,26 @@ def check_policy_layout(policy, runtime) -> None:
     if (hw := policy.calibrated_rgb_hw) is not None and hw != runtime.camera.image_shape:
         raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
 
-def _resolve_execution(info, execution: ExecutionConfig) -> ExecutionConfig:
-    mode, prefetch = execution.mode, execution.prefetch_steps
-    require(mode != "rtc" or info.supports_rtc, "Policy does not support RTC", NotImplementedError)
-    dt = execution.control_dt_s or info.control_dt_s
-    require(same_control_period(dt, info.control_dt_s), f"训练周期 {info.control_dt_s:g}s 与部署周期 {dt:g}s 不一致")
-    if prefetch is not None:
-        # 预取后至少留出一步动作和一拍交接，超出范围时不替实验者改值。
-        reject_if(info.future_steps < 3, f"{mode} requires future_steps >= 3 for prediction, execution and handoff")
-        maximum = min(info.n_action_steps, info.future_steps - 2)
-        reject_if(prefetch > maximum, f"{mode} requires execution.prefetch_steps in [1, {maximum}], got {prefetch!r}")
-    return execution.updated(control_dt_s=dt, action_steps=info.n_action_steps)
-
-def resolve_deployment_config(policy, runtime):
+def check_deployment(policy, runtime) -> float:
+    """按检查点的训练周期核对设备和调度约束，返回部署频率。"""
     require(runtime.hand.enabled, "Dexterous policy deployment requires hand.enabled=true")
     check_policy_layout(policy, runtime)
-    execution = _resolve_execution(policy.info, runtime.execution)
-    budget_ns, period_ns = runtime.hand.submission_budget_ns, runtime.control_period_ns(execution.control_hz)
+    info, execution = policy.info, runtime.execution
+    mode, prefetch = execution.mode, execution.prefetch_steps
+    require(mode != "rtc" or info.supports_rtc, "Policy does not support RTC", NotImplementedError)
+    if prefetch is not None:
+        require(prefetch <= info.n_action_steps and prefetch + 2 <= info.future_steps,
+                f"{mode} prefetch_steps={prefetch} 不能超过动作步数 {info.n_action_steps}，且需在预测长度 {info.future_steps} 内预留一步动作和一拍交接")
+    hz = policy_control_hz(info)
+    budget_ns, period_ns = runtime.hand.submission_budget_ns, runtime.control_period_ns(hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
     require(period_ns < COMMAND_LEASE_NS, "control_dt_s must fit the arm command lease")
-    first_step_ns = budget_ns + (0 if execution.mode == "sync" else period_ns)
+    first_step_ns = budget_ns + (0 if mode == "sync" else period_ns)
     require(max_age_ns > first_step_ns,
             f"max_prediction_age_s must cover first handoff and hand submission (> {first_step_ns/1e9:g}s)")
-    logger.info("%s 首步预算 %.2f ms，控制周期 %.2f ms，手部提交预留 %.2f ms，预测最大年龄 %.2f ms", execution.mode, (max_age_ns - first_step_ns) / 1e6,
-                period_ns / 1e6, budget_ns / 1e6, max_age_ns / 1e6)
-    if execution.prefetch_steps and max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
+    if prefetch and max_age_ns <= prefetch * period_ns + budget_ns:
         logger.warning("按预取上限等待将耗尽首步提交预算，请核对 prefetch_steps。")
-    return runtime.updated(execution=execution)
+    return hz
 
 def check_processing(inputs):
     for name, actual in inputs.processing.items():
@@ -72,9 +66,9 @@ def check_processing(inputs):
 
 class PolicyInputs:
     def __init__(self, info, runtime, *, task_dir: str | Path | None = None):
-        self.info, self.runtime = info, runtime
-        self.spec = features.ObservationSpec(info.observation_fields)
-        self.features = features.ObservationFeatures(self.spec, runtime)
+        self.info = info
+        self.spec = features.ObservationSpec(info.observation_fields, runtime)
+        self.features = features.ObservationFeatures(self.spec)
         self.table_plane = runtime.load_pointcloud_plane() if self.spec.scene else None
         self.processing = self.features.processing_metadata(self.table_plane, rgb_shape=runtime.camera.image_shape)
         self.hoi = None
@@ -82,7 +76,7 @@ class PolicyInputs:
             if task_dir is None:
                 raise ValueError("HOI policy requires --task-dir")
             self.hoi = HOITrackingTask(task_dir, runtime)
-            self.processing["object_pointcloud"].update(features.object_processing(self.hoi.template, self.hoi.tracking_config))
+            self.processing["object_pointcloud"].update(features.object_processing(self.hoi))
         check_processing(self)
         if self.hoi:
             self.hoi.check_resources()
@@ -91,9 +85,9 @@ class PolicyInputs:
         self.scene_task: Future | None = None
         self.scene_key: tuple[int, int] | None = None
         hand = ["timestamp_ns", "qpos", *tactile_columns(self.spec.tactile_fields.values())]
-        clocks = CAMERA_TIMESTAMPS if self.spec.cloud_field else ("rgb_timestamp_ns", )
-        columns = {"arm": None, "hand": hand, "camera": clocks}
-        self.history_fields = {name: columns[name] for name in self.spec.streams}
+        clock = self.spec.camera_clock
+        clocks = CAMERA_TIMESTAMPS if clock == "timestamp_ns" else (clock, )
+        self.history_fields = {"arm": None, "hand": hand, "camera": clocks}
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         if self.spec.needs_images:
@@ -127,15 +121,14 @@ class PolicyInputs:
 
     def get_observation(self, hoi, robot, streams, *, tick, payload, service, deadline_ns=None):
         """给模型的是已对齐样本。IK、限速和健康检查仍使用最新实测。"""
-        state, history = read_control_state(robot, tick), {}
-        for name, fields in self.history_fields.items():
-            end = int(tick[name + "_sequence"])
-            history[name] = streams[name].read_range(max(1, end + 1 - HISTORY_SAMPLES), end + 1, fields=fields)
+        def read_range(name, start, stop):
+            return streams[name].read_range(start, stop, fields=self.history_fields[name])
+
+        state = read_control_state(robot, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
         aligned = missing = None
         try:
-            aligned = align_observation(tick, history, self.spec, self.runtime,
-                                        hoi_sequence=cloud["sequence_id"] if cloud else None)
+            aligned = align_observation(tick, self.spec, read_range, hoi_sequence=cloud["sequence_id"] if cloud else None)
             for name in ("reference_ns", "source_ns", "image_sequence"):
                 tick[name] = getattr(aligned, name)
             if self.spec.scene:
@@ -150,12 +143,12 @@ class PolicyInputs:
             missing = str(exc)
         return Observation(state.arm, state.hand, int(tick["control_ns"]), aligned=aligned, missing=missing)
 
-    def stack_history(self, rows) -> dict[str, np.ndarray]:
+    def stack_history(self, rows: tuple[AlignedObservation, ...]) -> dict[str, np.ndarray]:
         # 先对不同控制拍做 FK 和图像矫正，再统一在时间维度左侧补首帧。
-        spec, samples = self.spec, [row.aligned.values for row in rows]
+        spec, samples = self.spec, [row.values for row in rows]
         arrays = self.features.measured({k: np.stack([s[k] for s in samples]) for k in spec.joint_inputs})
         if spec.rgb and not spec.scene:
-            sequences = [row.aligned.image_sequence for row in rows]
+            sequences = [row.image_sequence for row in rows]
             cache, frames = self._rgb, dict(zip(sequences, samples, strict=True))
             self._rgb = {k: cache[k] if k in cache else self.features.image(v)["rgb"] for k, v in frames.items()}
             arrays["rgb"] = np.stack([self._rgb[k] for k in sequences])

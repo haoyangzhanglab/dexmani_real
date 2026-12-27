@@ -1,5 +1,5 @@
 import json
-from collections.abc import Collection
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
 from typing import Literal
@@ -11,7 +11,7 @@ from dexmani_real.robots.commands import ARM_RECEIPT_FIELDS
 from dexmani_real.robots.xarm7.protocol import ARM_STATE_DTYPE
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, WARNING_DTYPE
 from dexmani_real.utils import fields, reject_if, require
-from dexmani_real.utils.shared_memory import SAMPLE_HEADER
+from dexmani_real.utils.shared_memory import sample_dtype
 
 class RawDataError(ValueError):
     """一轮数据自身的错误。写盘、程序和系统故障单独上抛。"""
@@ -82,19 +82,14 @@ def json_metadata(meta, key: str):
     require_raw(isinstance(value, (str, bytes)), f"Raw metadata {key}: expected JSON text")
     return json.loads(value)
 
-# 触觉载荷大，读取时只选实际使用的通道。其余字段按设备发布时的类型与维度核对。
-STREAM_DTYPES = {"arm": ARM_STATE_DTYPE, "hand": HAND_STATE_DTYPE, "overcurrent": WARNING_DTYPE}
-STREAM_DTYPES.update(camera=RGBD_FRAME_FIELDS, vr=VR_DTYPE, cloud=CLOUD_DTYPE)
-
-def stream_columns(name: str, dtype: np.dtype, tactile: Collection[str]) -> list[str]:
-    expected = np.dtype([*SAMPLE_HEADER, *STREAM_DTYPES[name].descr])
-    keys = [k for k in expected.names or () if not k.startswith("tactile_") or k in tactile]
-    for key in keys:
-        require_raw(key in (dtype.names or ()) and dtype[key] == expected[key], f"invalid {name}.{key} layout")
-    return [k for k in keys if k != "object_pointcloud"]
+# 相机像素另存为视频和深度数组，帧表只保留时钟和帧号。
+STREAM_DTYPES = {
+    "arm": sample_dtype(ARM_STATE_DTYPE), "hand": sample_dtype(HAND_STATE_DTYPE), "overcurrent": sample_dtype(WARNING_DTYPE),
+    "camera": sample_dtype(RGBD_FRAME_FIELDS), "vr": sample_dtype(VR_DTYPE), "cloud": sample_dtype(CLOUD_DTYPE)
+}
 
 def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
-    """来源时间可重复。序号从 1 开始，0 只表示本拍尚未收到任何样本。"""
+    """来源时间可重复。录制可从任意正序号开始，后续样本必须连续。"""
     if not len(rows):
         require_raw(name == "overcurrent", f"empty {name} stream")
         return
@@ -119,9 +114,20 @@ def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, meta
     control = ticks[f"control_{name}_sequence"]  # 求解用的实测可以晚于冻结时刻。没有进入求解的等待拍允许没有实测序号。
     outside = (control < ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
     reject_first(outside & (control != 0), f"invalid {name} control sample", name)
-    for field in rows.dtype.names or ():  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
+    for field in rows.dtype.names:  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
         if field.startswith("tactile_") and field.endswith("_timestamp_ns"):
             require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")
+
+def checked_joint_positions(name: str, samples: np.ndarray, tick_at: Callable[[int], int]) -> np.ndarray:
+    """仅校验调用方选中的实测，出错时才从样本行定位 Raw 控制拍。"""
+    qpos = samples["qpos"]
+    valid = robot_model.valid_feedback_positions(name, qpos)
+    if not valid.all():
+        row, joint = divmod(int(valid.argmin()), valid.shape[1])
+        tick, stamp = int(tick_at(row)), int(samples["timestamp_ns"][row])
+        reason = f"invalid_joint_feedback: Raw row {tick}, {JOINT_NAMES[name][joint]}={qpos[row, joint]} rad"
+        raise RawDataError(reason, tick=tick, device=name, timestamp_ns=stamp)
+    return qpos
 
 def validate_cloud_source(rows: np.ndarray, camera: np.ndarray) -> None:
     """录制开始时可能仍缓存更早的点云。只核对文件中存在的原始相机帧。"""

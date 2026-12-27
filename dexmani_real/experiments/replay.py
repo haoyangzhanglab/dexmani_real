@@ -4,8 +4,9 @@ from typing import NamedTuple
 import numpy as np
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
+from dexmani_real.datasets.raw.schema import checked_joint_positions
 from dexmani_real.kinematics.forward import XArm7Kinematics
-from dexmani_real.kinematics.robot_model import ARM_DOF, ARM_HAND_JOINT_NAMES
+from dexmani_real.kinematics.robot_model import ARM_DOF
 from dexmani_real.robots import commands
 from dexmani_real.robots.homing import home_robot
 from dexmani_real.ui.keyboard import KeyboardSession
@@ -16,10 +17,13 @@ class ReplayTrajectory(NamedTuple):
     targets: np.ndarray  # 每行一次完整提交，臂关节在前，手关节在后。
     raw_start_row: int
 
-    def check_start(self, state: commands.RobotState, tolerance_deg: float) -> None:
+    def joint_error_rad(self, row: int, state: commands.RobotState) -> np.ndarray:
         assert state.hand is not None
-        initial = np.concatenate((state.arm["qpos"], state.hand["qpos"]))
-        require(np.all(np.abs(initial - self.targets[0]) <= np.deg2rad(tolerance_deg)), f"start error exceeds {tolerance_deg}°")
+        measured = np.concatenate((state.arm["qpos"], state.hand["qpos"]))
+        return np.abs(measured - self.targets[row])
+
+    def check_start(self, state: commands.RobotState, tolerance_deg: float) -> None:
+        require(self.joint_error_rad(0, state).max() <= np.deg2rad(tolerance_deg), f"start error exceeds {tolerance_deg}°")
 
 def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=None, rows=None) -> ReplayTrajectory:
     require(runtime.hand.enabled, "replay requires XHand")
@@ -31,19 +35,18 @@ def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=
             raise ValueError(f"{reader.path}: {issue}")
         hz, period_ns = reader.control_hz, runtime.control_period_ns(reader.control_hz)
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
-        targets = reader.targets[start:end]
-        measured = np.column_stack([reader.latest(name, slice(start, end))["qpos"] for name in ("arm", "hand")])
-        require(np.isfinite(measured).all(), "nonfinite measured joints in replay segment")
-    lower = np.r_[runtime.arm.joint_limit_lower, runtime.hand.qpos_min_rad]
-    upper = np.r_[runtime.arm.joint_limit_upper, runtime.hand.qpos_max_rad]
-    valid = (lower <= targets) & (targets <= upper)
-    if not valid.all():
-        row, joint = divmod(valid.argmin(), valid.shape[1])
-        raise ValueError(f"Raw row {start + row}: {ARM_HAND_JOINT_NAMES[joint]} outside limits")
+        targets = reader.checked_targets(range(start, end), (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
+                                         (runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad))
+
+        def measured(name):
+            return checked_joint_positions(name, reader.latest(name, slice(start, end)), lambda i: start + i)
+
+        arm = measured("arm")
+        measured("hand")
     fk, bounds = XArm7Kinematics(), runtime.environment.eef_bounds_m
     for i, target in enumerate(targets):
         require(fk.in_workspace(target[:ARM_DOF], bounds), f"Raw row {start+i}: arm target outside workspace")
-        require(fk.in_workspace(measured[i, :ARM_DOF], bounds), f"Raw row {start+i}: measured arm outside workspace")
+        require(fk.in_workspace(arm[i], bounds), f"Raw row {start+i}: measured arm outside workspace")
     speeds = commands.target_speeds(runtime.arm, runtime.hand)
     commands.check_target_steps(np.diff(targets, axis=0), speeds, dt_s=period_ns * 1e-9, first_row=start + 1)
     targets.flags.writeable = False
@@ -74,8 +77,10 @@ class ReplaySession(KeyboardSession):
         self.robot.connect()
         self.check_input()
         self.robot.prepare_streaming(self.epoch, period_ns=self.trajectory.period_ns)
-        self.play()
+        final = self.play()
         self.robot.stop()
+        error = np.rad2deg(self.trajectory.joint_error_rad(-1, final))
+        logger.info("停止前最近反馈与末行目标的最大关节偏差，臂 %.2f°，手 %.2f°", error[:ARM_DOF].max(), error[ARM_DOF:].max())
         keys, epoch = self.keys, self.epoch
         keys.allow_start()
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")
@@ -91,16 +96,25 @@ class ReplaySession(KeyboardSession):
         require(self.motion.operation_current(self.epoch), "replay cancelled", commands.OperationCancelled)
         self.robot.check_motion_allowed()
 
-    def wait_for_feedback(self, deadline_ns: int) -> commands.RobotState:
+    def wait_for_feedback(self, until_ns: int, *, final: commands.CommandSubmission | None = None) -> commands.RobotState:
+        """驻留是最短等待时间。末行没有后继提交替它核对首次伺服回执。"""
         while True:
             state = self.robot.read_state()
             self.check_input()
             self.robot.require_feedback(state, stage="replay")
-            if (remaining_ns := deadline_ns - time.monotonic_ns()) <= 0:
-                return state
+            remaining_ns = until_ns - time.monotonic_ns()
+            if remaining_ns <= 0:
+                if final is None:
+                    return state
+                accepted = self.robot.arm_servo_accepted(final.command_id)
+                remaining_ns = final.arm_expires_ns - time.monotonic_ns()
+                if remaining_ns <= 0:
+                    raise commands.CommandExpired(f"replay final arm command {final.command_id} unconfirmed within lease")
+                if accepted:
+                    return state
             time.sleep(min(SERVICE_POLL_S, remaining_ns / 1e9))
 
-    def play(self) -> None:
+    def play(self) -> commands.RobotState:
         trajectory = self.trajectory
 
         def log_failure(event: dict) -> None:
@@ -119,4 +133,5 @@ class ReplaySession(KeyboardSession):
             submission = self.robot.send_action(command, expires, submit_by, state=current, failed=log_failure)
             assert submission is not None and submission.arm_published_ns is not None
             next_ns = submission.arm_published_ns + period_ns
-        self.wait_for_feedback(time.monotonic_ns() + round(self.runtime.replay.endpoint_dwell_s * 1e9))
+        dwell_until = time.monotonic_ns() + round(self.runtime.replay.endpoint_dwell_s * 1e9)
+        return self.wait_for_feedback(min(dwell_until, submission.arm_expires_ns), final=submission)

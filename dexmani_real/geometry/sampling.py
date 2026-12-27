@@ -1,14 +1,7 @@
-import hashlib
 from itertools import pairwise
 import numpy as np
 from fpsample import bucket_fps_kdline_sampling
 from dexmani_real.utils import reject_if, require
-
-def geometry_id(*arrays: np.ndarray) -> str:  # 只标识可独立重算的几何数据，忽略文件封装差异。
-    digest = hashlib.sha256()
-    for array in arrays:
-        digest.update(np.ascontiguousarray(array).data)
-    return digest.hexdigest()
 
 def sample_mesh_surfaces(meshes, num_points, seeds, sampling, *, minimum=0):
     """按面积分配点数，余数相同时保留输入顺序。返回各网格局部坐标和分段起点。"""

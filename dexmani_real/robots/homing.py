@@ -1,5 +1,4 @@
 import time
-from collections.abc import Callable
 import numpy as np
 from dexmani_real.kinematics.robot_model import arm_reference_from_feedback
 from dexmani_real.robots import commands
@@ -88,10 +87,10 @@ def _home_arm(robot, hand_anchor, cancel_epoch, check):
     check_motion()
     reject_if(np.max(np.abs(q - home)) > HOME_POSITION_TOLERANCE_RAD, "arm HOME target not confirmed", commands.FeedbackUnavailable)
 
-def home_robot(robot, *, cancel_epoch: int, poll_operator: Callable[[], bool] | None = None):
+def home_robot(robot, *, cancel_epoch: int):
     """先确认初始停稳，回位期间轮询运动授权，退出时确认最终停止。"""
     def check():
-        reject_if(robot.operation_cancelled(cancel_epoch, poll_operator), "HOME cancelled", commands.OperationCancelled)
+        reject_if(robot.operation_cancelled(cancel_epoch), "HOME cancelled", commands.OperationCancelled)
 
     def stop(mode):
         try:

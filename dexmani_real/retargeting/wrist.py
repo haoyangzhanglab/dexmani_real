@@ -32,7 +32,6 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
         # R_target = C R_wrist R_start⁻¹ C⁻¹ R_robot。右侧常量在建锚时固定。
         return WristMapping(stamp, pos.copy(), command.p.copy(), rot.inv() * current, command)
     dt = (stamp - previous.source_ns) * 1e-9
-    reject_if(dt <= 0, "wrist sample time must advance")
     last = previous.filtered
     lo, hi = np.minimum(lo, last.p), np.maximum(hi, last.p)
     displacement = config.vr_pos_scale * calibration.apply(pos - previous.wrist_origin)

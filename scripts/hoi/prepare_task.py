@@ -40,31 +40,27 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     print(f"已准备跟踪网格：{target}")
 
 def prepare_task(task: Path):
-    from cordvip_geometry.mesh import validate_scale
-    from cordvip_geometry.reconstruction import validate_reconstruction_parameters
+    from cordvip_geometry.mesh import scale_parameters
+    from cordvip_geometry.reconstruction import reconstruction_parameters
     jobs = []
     for obj in task_files.task_objects(task):
         directory = task / obj["name"]
         mesh = directory / task_files.METRIC_MESH_PATH
-        scaling = {k: obj[k] for k in ("scale_to_meters", "size_axis", "size_meters") if obj.get(k) is not None}
         existing = mesh.exists()
-        if not existing or scaling:
-            validate_scale(**scaling)
+        scaling = scale_parameters(obj, required=not existing)
         if existing:
             prepare_tracking_mesh(mesh, scaling)
             continue
         image, instance = obj.get("image", "reference.jpg"), obj.get("instance")
         require(isinstance(image, str) and image, f"{directory}: image 必须为非空路径字符串")
-        require((directory / image).is_file(), f"参考图不存在或不是文件：{directory / image}", FileNotFoundError)
+        reference = directory / image
+        require(reference.is_file(), f"参考图不存在或不是文件：{reference}", FileNotFoundError)
         require(instance is None or type(instance) is int and instance >= 0, f"{directory}: instance 必须为非负整数")
-        params = {k: obj[k] for k in ("seed", "steps", "octree_resolution", "num_chunks") if k in obj}
-        validate_reconstruction_parameters(**params)
         output = directory / "reconstruction"
-        jobs.append(ImageReconstruction(directory / image, obj["prompt"], instance, output, mesh, scaling, params))
-    if not jobs:
-        print(f"已由现有米制网格准备跟踪资产：{task}")
-        return
-    reconstruct(jobs)
+        params = reconstruction_parameters(obj)
+        jobs.append(ImageReconstruction(reference, obj["prompt"], instance, output, mesh, scaling, params))
+    if jobs:
+        reconstruct(jobs)
 
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry.segmentation import SAM2Segmenter
@@ -93,19 +89,13 @@ def reconstruct(jobs: list[ImageReconstruction]):
     for job in jobs:
         with Image.open(job.output / "foreground_rgba.png") as image:
             mesh = reconstruct_mesh(model, image, **job.parameters)
-        mesh.export(job.output / "mesh_unscaled.obj")
         metric_mesh = scale_mesh(mesh, **job.scaling)
         job.metric_mesh.parent.mkdir(exist_ok=True)
         with atomic_file(job.metric_mesh, "wb", overwrite=False) as stream:
             metric_mesh.export(stream, file_type="obj")
         prepare_tracking_mesh(job.metric_mesh, job.scaling)
-        print(f"已保存米制 Mesh：{job.metric_mesh}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="从 task.json 准备物体跟踪网格", allow_abbrev=False)
     parser.add_argument("task_dir", type=Path, help="含 task.json 的任务目录")
-    task = parser.parse_args().task_dir
-    try:
-        prepare_task(task.expanduser().resolve())
-    except (ImportError, OSError, KeyError, TypeError, ValueError) as exc:
-        parser.error(str(exc))
+    prepare_task(parser.parse_args().task_dir.expanduser().resolve())

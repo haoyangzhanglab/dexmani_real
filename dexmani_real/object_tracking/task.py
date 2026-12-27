@@ -11,13 +11,6 @@ from dexmani_real.utils import require
 
 METRIC_MESH_PATH, TRACKING_MESH_NAME = Path("mesh/mesh_m.obj"), "mesh_tracking.obj"
 
-def tracking_frame(projector: DepthProjector, row, *, source_sequence: int):
-    from cordvip_geometry import RGBDFrame
-    rgb = pinhole_rgb(row["rgb"], projector.maps)
-    depth, k = projector.project(row["depth"]).color_z_m, projector.color.matrix()
-    color = np.require(rgb, requirements=["W"])
-    return RGBDFrame(color, depth, k, "distortion.none", (0.0, ) * 5, source_sequence, row["timestamp_ns"])
-
 def tracking_mesh_path(task: Path, name: str) -> Path:
     path = task / name / METRIC_MESH_PATH.with_name(TRACKING_MESH_NAME)
     require(path.is_file(), f"缺少跟踪网格 {path}，请先运行 scripts/hoi/prepare_task.py", FileNotFoundError)
@@ -59,6 +52,13 @@ class HOITrackingTask:
     def create_tracker(self):
         from cordvip_geometry import SceneTracker
         return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
+
+    def track_frame(self, tracker, projector: DepthProjector, row, *, source_sequence: int, initialize: bool):
+        from cordvip_geometry import RGBDFrame
+        rgb = np.require(pinhole_rgb(row["rgb"], projector.maps), requirements=["W"])
+        depth, k = projector.project(row["depth"]).color_z_m, projector.color.matrix()
+        frame = RGBDFrame(rgb, depth, k, "distortion.none", (0.0, ) * 5, source_sequence, row["timestamp_ns"])
+        return tracker.initialize(frame, self.prompts) if initialize else tracker.track(frame)
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
     points, names, offsets = template["points_local"], template["object_names"], template["offsets"]

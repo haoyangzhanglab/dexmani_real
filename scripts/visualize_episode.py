@@ -10,11 +10,11 @@ from dexmani_real.datasets.raw.schema import JOINT_NAMES, TACTILE_FINGER_ORDER, 
 from dexmani_real.object_tracking.task import transform_task_points
 from dexmani_real.observations.features import ObservationFeatures, ObservationSpec
 from dexmani_real.ui.cli import ConfigParser
-from dexmani_real.utils import logger, require
+from dexmani_real.utils import logger, require, sample_is_fresh
 
 FINGERTIP_COLORS = ((255, 60, 60), (60, 255, 60), (60, 120, 255), (255, 200, 40), (220, 60, 255))
 
-def print_episode_info(reader, annotations):
+def print_episode_info(reader):
     source = reader.source_metadata
     print(reader.path, reader.task_label, reader.num_ticks, "ticks @", reader.control_hz, "Hz")
     print(source["collection_source"], source["termination_reason"])
@@ -25,11 +25,8 @@ def print_episode_info(reader, annotations):
     for index, (start, stop) in enumerate(reader.replay_ranges):
         owner = reader.actions["source"][start].decode()
         print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
-    if annotations is not None:
-        names = ", ".join(annotations.template["object_names"])
-        print(f"HOI  {names}，直接跟踪到的完整场景 {annotations.complete.sum()}/{len(annotations.complete)}")
 
-def show_episode(reader, runtime, annotations, max_frames):
+def show_episode(reader, runtime, max_frames):
     require("camera" in reader.datasets and reader.hand_enabled, "viewer needs RGB-D and XHand. Try --info")
     require(max_frames is None or max_frames > 0, "max_frames must be positive")
     ticks = reader.ticks[:max_frames]
@@ -45,7 +42,7 @@ def show_episode(reader, runtime, annotations, max_frames):
         fields.append("point_cloud")
         if runtime.pointcloud.remove_table:
             plane = reader.table_plane
-    geometry = ObservationFeatures(ObservationSpec(fields), runtime)
+    geometry = ObservationFeatures(ObservationSpec(fields, runtime))
     geometry.configure_camera(camera, plane)
     os.environ.setdefault("RUST_LOG", "error")
     import rerun as rr
@@ -61,16 +58,23 @@ def show_episode(reader, runtime, annotations, max_frames):
             _log_hand(rr, geometry, states["arm"]["qpos"][step], states["hand"]["qpos"][step])
             if "cloud" in reader.datasets:
                 cloud = reader.latest("cloud", step)
-                age = tick["cutoff_ns"] - cloud["timestamp_ns"]
-                valid = cloud["sequence_id"] >= tick["camera_floor"] and age < runtime.execution.hoi_max_age_s * 1e9
+                fresh = sample_is_fresh(cloud["timestamp_ns"], runtime.execution.hoi_max_age_s, tick["cutoff_ns"])
+                valid = fresh and cloud["sequence_id"] >= tick["camera_floor"]
                 if valid:
                     rr.set_time_nanos("time", int(cloud["timestamp_ns"]) - origin)
                 _log_points(rr, "object_pointcloud", cloud["object_pointcloud"] if valid else None, colors=[255, 170, 0])
-        _log_camera_frames(rr, reader, ticks, camera, geometry, annotations)
+        _log_camera_frames(rr, reader, ticks, geometry)
     finally:
         rr.disconnect()
 
-def _log_camera_frames(rr, reader, ticks, camera, geometry, annotations):
+def _log_camera_frames(rr, reader, ticks, geometry):
+    annotations = None
+    if "cloud" not in reader.datasets and (reader.path / "hoi.h5").is_file():
+        try:
+            annotations = reader.read_hoi()
+        except (RawDataError, OSError) as exc:
+            logger.warning("跳过无效的可选物体标注，%s", exc)
+    camera = reader.camera
     k, pose = camera.color, camera.T_xarm_base_from_color
     image = rr.Pinhole(image_from_camera=k.matrix(), resolution=[k.width, k.height], image_plane_distance=1.25)
     rr.log("camera/color", image, static=True)
@@ -133,7 +137,7 @@ def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
             chart(f"action/action_{device}_joint_target", targets, names, clock[submitted], submitted)
     hand = states["hand"]
     stamps, cutoff = hand["tactile_aggregate_timestamp_ns"].astype(np.int64), ticks["cutoff_ns"][:, None]
-    valid = (stamps > 0) & (cutoff - stamps < int(tactile_max_age_s * 1e9))
+    valid = sample_is_fresh(stamps, tactile_max_age_s, cutoff)
     magnitude = np.hypot.reduce(hand["tactile_aggregate"], axis=2, dtype=np.float64)
     magnitude[~valid] = np.nan
     tactile_ns = np.where(valid, stamps, cutoff)
@@ -156,16 +160,10 @@ if __name__ == "__main__":
     parser.add_argument("episode", type=Path)
     parser.add_argument("--info", action="store_true", help="只打印摘要与回放区间")
     parser.add_argument("--max-frames", type=int, help="只预览前 N 个控制拍")
-    with parser.options() as (cfg, opts):
-        info = opts["info"]
-        with RawEpisodeReader(opts["episode"], tactile=() if info else ("aggregate", )) as reader:
-            annotations = None
-            if "cloud" not in reader.datasets and (reader.path / "hoi.h5").is_file():
-                try:
-                    annotations = reader.read_hoi()
-                except (RawDataError, OSError) as exc:
-                    logger.warning("跳过无效的可选物体标注，%s", exc)
-            if info:
-                print_episode_info(reader, annotations)
-            else:
-                show_episode(reader, cfg, annotations, opts["max_frames"])
+    cfg, opts = parser.options()
+    info = opts["info"]
+    with RawEpisodeReader(opts["episode"], tactile=() if info else ("aggregate", )) as reader:
+        if info:
+            print_episode_info(reader)
+        else:
+            show_episode(reader, cfg, opts["max_frames"])

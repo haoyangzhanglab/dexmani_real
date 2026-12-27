@@ -1,4 +1,4 @@
-# 实验只需覆盖有变化的字段。周期、动作步数和推理步数为 null 时沿用检查点。
+# 策略控制周期由检查点决定。动作步数和推理步数为 null 时沿用检查点。
 run:
   num_episodes: 20
   max_duration_s: 60.0
@@ -12,7 +12,6 @@ replay:
   endpoint_dwell_s: 0.5
 
 execution:
-  control_dt_s: null
   action_steps: null
   mode: sync
   prefetch_steps: null
@@ -117,7 +116,7 @@ pointcloud:
     outlier_min_neighbors: 6
 
 hand_num_points: 1024
-# 只在生成模板时使用。运行时按模板点序和内容标识匹配训练数据。
+# 仅在生成模板时使用。导出和部署共用同一份模板文件。
 template_sampling:
   seed: 0
   candidates_per_point: 8

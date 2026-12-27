@@ -5,8 +5,8 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from dexmani_real.configs.real import XYZRGB_DIM, PointCloudConfig, PointCloudFilter, RealConfig
-from dexmani_real.geometry import sampling as mesh_sampling
 from dexmani_real.geometry.camera import DepthProjection, depth_rays, transform_rays
+from dexmani_real.geometry.sampling import farthest_point_indices, validate_point_segments
 from dexmani_real.kinematics.forward import XHandKinematics
 from dexmani_real.paths import ASSET_DIR
 from dexmani_real.utils import reject_if, require
@@ -21,12 +21,10 @@ def load_hand_template(fk: XHandKinematics, runtime: RealConfig):  # 模板中�
     path = hand_template_path(runtime)
     with np.load(path, allow_pickle=False) as template:
         points, names, offsets = template["points"], template["part_names"], template["part_offsets"]
-    mesh_sampling.validate_point_segments(points, names, offsets, num_points=runtime.hand_num_points, label=str(path))
+    validate_point_segments(points, names, offsets, num_points=runtime.hand_num_points, label=str(path))
     frames = tuple(fk.model.getFrameId(name) for name in names.tolist())
     reject_if(max(frames) >= fk.model.nframes, f"Hand template names a link missing from the FK model: {path}")
-    identity = mesh_sampling.geometry_id(np.asarray(names.tolist(), dtype="<U"), offsets.astype("<i8", copy=False),
-                                         points.astype("<f4", copy=False))
-    return points, offsets, frames, identity
+    return points, offsets, frames
 
 NEIGHBORHOOD_KERNEL = np.ones((3, 3), dtype=np.uint8)
 
@@ -101,7 +99,7 @@ class PointCloudProcessor:
 
         num_points = self.config.num_points  # 点序由 XYZ 决定，颜色只需按最终索引取一次。
         if len(indices) > num_points:
-            indices = indices[mesh_sampling.farthest_point_indices(points.take(indices, axis=0), num_points)]
+            indices = indices[farthest_point_indices(points.take(indices, axis=0), num_points)]
         elif 0 < len(indices) < num_points:
             indices = np.resize(indices, num_points)
         return np.column_stack((points[indices], colors[indices]))

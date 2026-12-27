@@ -4,10 +4,8 @@ from functools import cache
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from types import ModuleType
-
 import numpy as np
 from scipy.spatial.transform import Rotation
-
 
 def pose_vector(pose, reference_angles=None):
     """选择靠近预测值的等价 XYZ Euler 表示，包括 pitch 的奇异位置。"""
@@ -45,11 +43,10 @@ class KalmanPose:
         self.mean, self.covariance = self.filter.initiate(pose_vector(pose))
         self.timestamp_ns = timestamp_ns
 
-    def predict(self, timestamp_ns, xy=None):
+    def predict(self, timestamp_ns, xy):
         dt = (timestamp_ns - self.timestamp_ns) / 1e9
         mean, covariance = self.filter.predict(self.mean, self.covariance, dt)
-        if xy is not None:
-            mean, covariance = self.filter.update_from_xy(mean, covariance, xy)
+        mean, covariance = self.filter.update_from_xy(mean, covariance, xy)
         pose = np.eye(4)
         pose[:3, 3] = mean[:3]
         pose[:3, :3] = Rotation.from_euler("xyz", mean[3:6]).as_matrix()

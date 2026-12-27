@@ -29,6 +29,7 @@ ArmPose = Annotated[tuple[StrictFloat, ...], Field(min_length=7, max_length=7)]
 HandPose = Annotated[tuple[StrictFloat, ...], Field(min_length=12, max_length=12)]
 MAX_COMMAND_HZ, FEEDBACK_HZ = 83, 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
+FEEDBACK_CAPACITY = 64  # 臂、手各自的反馈环，最多一半用于回看，其余留给并发采样和录制。
 XYZRGB_DIM = 6
 HOI_NUM_POINTS = 1024
 HOI_POINT_SHAPE = (HOI_NUM_POINTS, 3)
@@ -48,15 +49,15 @@ class XArm7Config(Config):
     joint_limit_lower: ArmPose = robot_model.XARM7_HARD_LOWER
     joint_limit_upper: ArmPose = robot_model.XARM7_HARD_UPPER
     max_tracking_error_deg: Positive | None
-    max_joint_velocity_deg_per_s: Annotated[Positive, Field(ge=degrees(0.0001), le=180)]
-    max_joint_acceleration_deg_per_s2: Annotated[Positive, Field(ge=degrees(0.01), le=degrees(20))]
+    max_joint_velocity_deg_per_s: Annotated[StrictFloat, Field(ge=degrees(0.0001), le=180)]
+    max_joint_acceleration_deg_per_s2: Annotated[StrictFloat, Field(ge=degrees(0.01), le=degrees(20))]
     max_joint_jerk_deg_per_s3: Positive
     servo_hz: Positive
     feedback_hz: Positive
     feedback_max_age_s: Positive
     standstill_position_tolerance_rad: Positive
     standstill_velocity_tolerance_rad_s: Positive
-    home_speed_deg_s: Annotated[Positive, Field(ge=degrees(0.0001))]
+    home_speed_deg_s: Annotated[StrictFloat, Field(ge=degrees(0.0001))]
 
     @property
     def max_joint_velocity_rad_per_s(self) -> float:
@@ -67,7 +68,7 @@ class XArm7Config(Config):
 
     def model_post_init(self, context):
         limits = self.joint_limit_lower, self.joint_limit_upper
-        robot_model.validate_joint_limits("arm", limits, (robot_model.XARM7_HARD_LOWER, robot_model.XARM7_HARD_UPPER))
+        robot_model.validate_joint_limits("arm", limits, robot_model.XARM7_RATED_LIMITS)
         robot_model.validate_arm_target(self.home_qpos, *limits)
         sampling_period_ns(self.servo_hz)
         reject_if(sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9), "arm feedback too slow")
@@ -86,11 +87,11 @@ class XHandConfig(Config):
     kd: Index
     tor_max: Annotated[tuple[Annotated[Index, Field(le=400)], ...], Field(min_length=12, max_length=12)]
     feedback_max_age_s: Positive
-    submission_budget_s: Annotated[Positive, Field(ge=1e-9)]
+    submission_budget_s: Annotated[StrictFloat, Field(ge=1e-9)]
     max_joint_speed_rad_s: Positive
     tactile_max_age_s: Positive
-    tactile_calibration_samples: Annotated[Count, Field(ge=2)]
-    tactile_calibration_interval_s: Annotated[Positive, Field(ge=1e-9)]
+    tactile_calibration_samples: Annotated[StrictInt, Field(ge=2)]
+    tactile_calibration_interval_s: Annotated[StrictFloat, Field(ge=1e-9)]
     tactile_calibration_timeout_s: Positive
     tactile_contact_limits: tuple[Positive, Positive]
     tactile_residual_limits: tuple[Positive, Positive]
@@ -102,7 +103,9 @@ class XHandConfig(Config):
         robot_model.validate_joint_limits("hand", limits, robot_model.XHAND_RATED_LIMITS)
         robot_model.validate_hand_target(self.home_qpos_rad, *limits)
         require(self.feedback_max_age_ns > FEEDBACK_PERIOD_NS, "invalid hand feedback age")
-        require(self.submission_budget_s < self.feedback_max_age_s, "invalid hand write budget")
+        if self.enabled:  # 写后尚无新反馈时，保持需要先读再写。
+            require(2 * self.submission_budget_ns < self.hold_max_age_ns,
+                    f"XHand hold requires 2 * hand.submission_budget_s < {self.hold_max_age_ns / 1e9} s")
         required = (self.tactile_calibration_samples + 1) * round(self.tactile_calibration_interval_s * 1e9)
         require(int(self.tactile_calibration_timeout_s * 1e9) > required, "insufficient tactile calibration time")
 
@@ -181,7 +184,7 @@ class LandmarkConfig(Config):
 class HandRetargetingConfig(Config):
     low_pass_cutoff_hz: Positive
     joint_margin_rad: Nonnegative
-    max_evaluations: Annotated[Count, Field(ge=2)]
+    max_evaluations: Annotated[StrictInt, Field(ge=2)]
     max_solve_time_s: Positive
     landmarks: LandmarkConfig
     ftol_abs: Positive
@@ -199,7 +202,7 @@ class AnchorConfig(Config):
     tip_stability_m: Positive
     hand_stability_deg: Annotated[Positive, Field(lt=180)]
     min_duration_s: Positive
-    arm_samples: Annotated[Count, Field(ge=2)]
+    arm_samples: Annotated[StrictInt, Field(ge=2)]
     hand_intervals: Count
 
 class TeleopConfig(Config):
@@ -235,7 +238,6 @@ class ReplayConfig(Config):
     endpoint_dwell_s: Positive
 
 class ExecutionConfig(Config):
-    control_dt_s: Annotated[Positive, Field(ge=1e-9)] | None
     action_steps: Count | None
     mode: Literal["sync", "async", "rtc"]
     prefetch_steps: Count | None
@@ -250,14 +252,9 @@ class ExecutionConfig(Config):
         require((self.mode == "rtc") == (self.rtc_guidance_cap is not None), "only rtc requires rtc_guidance_cap")
         require(self.policy_stall_timeout_s > self.max_prediction_age_s, "stall timeout must exceed prediction age")
 
-    @property
-    def control_hz(self):
-        assert self.control_dt_s is not None
-        return 1 / self.control_dt_s
-
 class TemplateSamplingConfig(Config):
     seed: Index
-    candidates_per_point: Annotated[Count, Field(ge=2)]
+    candidates_per_point: Annotated[StrictInt, Field(ge=2)]
     hand_min_area_m2: Nonnegative
 
 class PointCloudFilter(Config):
@@ -278,7 +275,7 @@ class PointCloudConfig(Config):
     num_points: Count
     table_margin_m: Nonnegative | None
     workspace: Workspace
-    min_component_points: Annotated[Count, Field(ge=2)] | None
+    min_component_points: Annotated[StrictInt, Field(ge=2)] | None
     filter: PointCloudFilter
 
     def model_post_init(self, context):
@@ -289,11 +286,11 @@ class HandEyeConfig(Config):
     marker_size_m: Positive
     capture_frames: Count
     frame_timeout_s: Positive
-    min_detected_frames: Annotated[Count, Field(ge=2)]
+    min_detected_frames: Annotated[StrictInt, Field(ge=2)]
     max_reprojection_rms_px: Positive
     max_position_spread_m: Positive
     max_rotation_spread_deg: Positive
-    min_samples: Annotated[Count, Field(ge=4)]
+    min_samples: Annotated[StrictInt, Field(ge=4)]
     min_rotation_deg: Annotated[Positive, Field(lt=180)]
     min_axis_separation_deg: Annotated[Positive, Field(le=90)]
     max_position_rms_mm: Positive
@@ -306,10 +303,10 @@ class TablePlaneConfig(Config):
     capture_frames: Count
     inlier_distance_m: Positive
     max_tilt_deg: Annotated[Positive, Field(lt=90)]
-    min_inlier_points: Annotated[Count, Field(ge=3)]
+    min_inlier_points: Annotated[StrictInt, Field(ge=3)]
     min_inlier_ratio: Annotated[Positive, Field(le=1)]
-    max_points_per_frame: Annotated[Count, Field(ge=3)]
-    max_evaluated_points: Annotated[Count, Field(ge=3)]
+    max_points_per_frame: Annotated[StrictInt, Field(ge=3)]
+    max_evaluated_points: Annotated[StrictInt, Field(ge=3)]
     ransac_trials: Count
     refinement_steps: Count
     seed: Index
@@ -322,7 +319,7 @@ class VRHeadingConfig(Config):
     prepare_s: Positive
     tracking_timeout_s: Positive
     duration_s: Positive
-    min_samples: Annotated[Count, Field(ge=2)]
+    min_samples: Annotated[StrictInt, Field(ge=2)]
     outlier_sigma: Positive
     max_std_deg: Positive
 

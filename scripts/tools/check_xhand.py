@@ -30,5 +30,5 @@ def print_feedback(frame) -> None:
         print(f"{channel} 有效指尖 {np.count_nonzero(stamps)}/{len(stamps)}")
 
 if __name__ == "__main__":
-    with ConfigParser("读取 XHand 关节角与指尖触觉，不发送动作").options() as (cfg, _):
-        raise SystemExit(run_session_cli(partial(check_xhand, cfg.hand)))
+    cfg, _ = ConfigParser("读取 XHand 关节角与指尖触觉，不发送动作").options()
+    raise SystemExit(run_session_cli(partial(check_xhand, cfg.hand)))

@@ -14,7 +14,7 @@ import h5py
 import numpy as np
 from dexmani_real.actions import ACTION_SEMANTICS, ActionRequest
 from dexmani_real.datasets.raw import rgbd, schema
-from dexmani_real.observations.alignment import HISTORY_SAMPLES
+from dexmani_real.observations.alignment import history_lengths
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.commands import CommandSubmission, HandHold
 from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
@@ -26,8 +26,8 @@ def submission_failure_path(episode: Path) -> Path:
 
 def reserve(directory, index):  # 以暂存目录独占本轮名称，提交时再以 RENAME_NOREPLACE 保护最终目录。
     directory.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_%f")
-    name = f"episode_{stamp}" if index is None else f"episode_{index:03d}"
+    suffix = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_%f") if index is None else f"{index:03d}"
+    name = f"episode_{suffix}"
     staging, target = directory / (schema.STAGING_PREFIX + name), directory / name
     staging.mkdir()
     if any(map(os.path.lexists, (target, submission_failure_path(target)))):
@@ -75,7 +75,7 @@ def command_rows(commands, receipts):
     return rows
 
 class EpisodeRecorder:
-    """DexRoam 的采集、待发布、处置三阶段。每轮只有一个写线程和一次保存决定。"""
+    """每轮由一个写线程记录 Raw。封存时固定各流的末尾序号，随后决定保存或丢弃。"""
     def __init__(self, data_dir, *, control_hz, arm_results):
         self.directory, self.episode_id, self.control_hz = Path(data_dir), uuid4().hex, float(control_hz)
         self.arm_results, self.receipt_cursor = arm_results, arm_results.latest_sequence
@@ -123,15 +123,15 @@ class EpisodeRecorder:
         metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=hand is not None)
         metadata.update(rgbd.camera_metadata(camera_snapshot) if camera_snapshot else {})
         self.streams = {k: v for k, v in streams.items() if camera_snapshot or k not in ("camera", "cloud")}
-        self.cursor = {
-            k: max(1, s.latest_sequence + 1 - (1 if k in ("vr", "cloud") else HISTORY_SAMPLES)) for k, s in self.streams.items()
-        }
+        params = metadata["effective_parameters"]
+        arm = params["arm"]
+        lengths = history_lengths(arm["feedback_hz"], arm["feedback_max_age_s"], params["hand"]["feedback_max_age_s"])
+        self.cursor = {k: max(1, s.latest_sequence + 1 - lengths[k]) for k, s in self.streams.items()}
         if hand:
             self.streams["overcurrent"], self.cursor["overcurrent"] = hand.io.warnings, hand.io.warnings.latest_sequence + 1
             metadata["effective_parameters"] = metadata["effective_parameters"] | hand.tactile_metadata
         metadata["recorded_streams"] = json.dumps(sorted(self.streams))
         metadata["tactile_channels"] = json.dumps(hand.channels if hand else ())
-        logger.info("Raw 录制流 %s，触觉 %s", metadata["recorded_streams"], metadata["tactile_channels"])
         self.staging, self.target = reserve(self.directory, episode_index)
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer")
         ready: Future = Future()
@@ -159,12 +159,11 @@ class EpisodeRecorder:
             attrs.update(control_hz=self.control_hz, joint_units="rad", hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
                          hand_tactile_scale_divisor=TACTILE_SCALE_DIVISOR)
             group, self.datasets = data.create_group("streams"), {}
-            for name, stream in self.streams.items():
-                dtype = stream.dtype
+            for name in self.streams:
                 if name == "camera":
-                    dtype = np.dtype([(k, dtype[k]) for k in dtype.names if k not in ("rgb", "depth")])
                     self._open_camera(stack, self.staging / "rgb.mp4", metadata, group)
-                self.datasets[name] = group.create_dataset(name, (0, ), maxshape=(None, ), chunks=(32, ), dtype=dtype)
+                self.datasets[name] = group.create_dataset(name, (0, ), maxshape=(None, ), chunks=(32, ),
+                                                           dtype=schema.STREAM_DTYPES[name])
             ready.set_result(None)
             while not self.done.wait(0.01):
                 self._drain()
@@ -215,7 +214,7 @@ class EpisodeRecorder:
         reject_if(self.done.is_set(), "recording closed", RuntimeError)
 
     def seal(self, failures=()):
-        if self.hand:  # 只冻结最后的来源序号，等待操作员决定期间不再接收新样本。
+        if self.hand:
             self.hand.on_hold = None
         with self.lock:
             if self.end is None:
