@@ -9,15 +9,21 @@ from dexmani_real.robots import commands
 from dexmani_real.utils import fields, reject_if, require, sample_is_fresh
 from dexmani_real.utils.shared_memory import SPAWN, SharedMemoryRingBuffer, try_lock
 
-READY_TIMEOUT_S, EXECUTOR_TIMEOUT_S = 15.0, 3.0  # startup 和 prepare 的基础等待预算。
+READY_TIMEOUT_S, EXECUTOR_TIMEOUT_S = 15.0, 3.0
 STANDSTILL_DWELL_S = 0.30
 ARM_HOME_TIMEOUT_S = 60.0
 HOME_POSITION_TOLERANCE_RAD = 0.02
 
-ARM_STATE_DTYPE = np.dtype([("qpos", "<f8", ARM_JOINT_SHAPE), ("qvel", "<f8", ARM_JOINT_SHAPE), ("timestamp_ns", "<u8")])
+ARM_STATE_DTYPE = np.dtype([
+    ("qpos", "<f8", ARM_JOINT_SHAPE),
+    ("qvel", "<f8", ARM_JOINT_SHAPE),
+    ("timestamp_ns", "<u8"),
+])
 
 GOAL_DTYPE = np.dtype(
-    fields("command_id published_ns taken_ns", "i8") + [("hold", "?"), ("expires_ns", "i8"), ("q_goal", "f8", ARM_JOINT_SHAPE)])
+    fields("command_id published_ns taken_ns", "i8")
+    + [("hold", "?"), ("expires_ns", "i8"), ("q_goal", "f8", ARM_JOINT_SHAPE)]
+)
 
 class ArmRequest(NamedTuple):
     deadline_ns: int
@@ -46,12 +52,15 @@ class ArmChannels:
         with try_lock(self.goal_lock, max(0, publish_by_ns - time.monotonic_ns()) / 1e9) as acquired:
             require(acquired, "arm target publication expired waiting for mailbox", commands.CommandExpired)
             slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE, count=1)
-            previous, joint = slot[0].copy(), command.hand_qpos is not None
-            if joint and previous["published_ns"] and not self.servo_accepted(previous["command_id"]):
+            previous, has_hand = slot[0].copy(), command.hand_qpos is not None
+            if has_hand and previous["published_ns"] and not self.servo_accepted(previous["command_id"]):
                 raise commands.OperationCancelled("previous arm target has no successful servo reply")
-            if previous["expires_ns"]:  # 即使 Owner 已取走旧目标，也不能越过它的有效期续租。
+            # 即使伺服已取走旧目标，也不能越过它的有效期续租。
+            if previous["expires_ns"]:
                 publish_by_ns = min(publish_by_ns, int(previous["expires_ns"]))
-            try:  # 持锁时新值对 Owner 不可见。写完才判定提交，失败时恢复原槽。
+
+            # 持锁时写入仍不可见，超时或取消时可恢复旧目标。
+            try:
                 qpos = command.arm_qpos if command.arm_qpos is not None else 0.0
                 slot[0] = (attempt.command_id, 0, 0, command.arm_hold, expires_ns, qpos)
                 if self.closing.is_set() or self.stop.is_set() or self.emergency.is_set():
@@ -64,7 +73,7 @@ class ArmChannels:
                 slot[0] = previous
                 raise
 
-    def clear_goal(self, *, deadline_ns):  # 调用方已停止旧发布者；停止态持锁完成清空，不执行 SDK。
+    def clear_goal(self, *, deadline_ns):
         with try_lock(self.goal_lock, max(0, deadline_ns - time.monotonic_ns()) / 1e9) as acquired:
             require(acquired, "arm mailbox clear timed out", TimeoutError)
             np.frombuffer(self.goal, dtype=GOAL_DTYPE).fill(0)
@@ -87,7 +96,8 @@ class ArmChannels:
                 slot["taken_ns"] = time.monotonic_ns()
             return slot.copy()
 
-    def admit_servo(self, command_id):  # 与邮箱发布串行裁定本次准入。写入中或目标已换时跳过本步，锁不跨 SDK。
+    def admit_servo(self, command_id):
+        # 与发布共用锁，避免按已替换的目标准入。锁不跨 SDK 调用。
         with try_lock(self.goal_lock) as acquired:
             if acquired and np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]["command_id"] == command_id:
                 return time.monotonic_ns()
@@ -106,16 +116,18 @@ class ArmStandstillTracker:
         return self._stable is not None and self._stable[1] <= timestamp_ns
 
     def observe(self, sample: np.void, *, observed_ns: int, require_continuous: bool = False) -> bool:
-        sample_ns, previous = int(sample["timestamp_ns"]), self._previous_ns
+        sample_ns, previous_ns = int(sample["timestamp_ns"]), self._previous_ns
         q, v = sample["qpos"], sample["qvel"]
-        if previous is not None and not sample_is_fresh(previous, self.config.feedback_max_age_s, observed_ns):
+        if previous_ns is not None and not sample_is_fresh(previous_ns, self.config.feedback_max_age_s, observed_ns):
             self._stable = None  # 阻塞等待时断流即失败。持续监听时重置停稳窗口。
             reject_if(require_continuous, "arm feedback gap exceeded freshness budget", commands.FeedbackUnavailable)
         self._previous_ns = sample_ns
+
         at_target = self.target is None or np.max(np.abs(q - self.target)) <= HOME_POSITION_TOLERANCE_RAD
         if not at_target or not self.config.within_standstill_speed(v):
             self._stable = None
             return False
+
         if self._stable is None or np.max(np.abs(q - self._stable[0])) > self.config.standstill_position_tolerance_rad:
             self._stable = q.copy(), observed_ns
         return sample_ns - self._stable[1] >= int(STANDSTILL_DWELL_S * 1e9)

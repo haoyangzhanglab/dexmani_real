@@ -3,9 +3,19 @@ import numpy as np
 from dexmani_real.kinematics import robot_model
 from dexmani_real.utils import reject_if, require
 
-def xhand_joint_indices(model) -> np.ndarray:  # 将独立手模型的标量关节映射到 SDK 顺序，并核对手部额定限位。
+def _load_urdf(path):
+    # 仅导出关节数据时不需要 Pinocchio。
+    import pinocchio as pin
+
+    return pin, pin.buildModelFromUrdf(str(path))
+
+def xhand_joint_indices(model) -> np.ndarray:
     names = robot_model.XHAND_SDK_JOINT_NAMES
-    require(model.nq == model.nv == model.njoints - 1 == len(names) and set(model.names[1:]) == set(names), "XHand model mismatch")
+    require(
+        model.nq == model.nv == model.njoints - 1 == len(names) and set(model.names[1:]) == set(names),
+        "XHand model mismatch",
+    )
+    # URDF 遍历顺序可能不同于 SDK，限位也要按相同索引重排。
     indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
     limits = np.array([model.lowerPositionLimit, model.upperPositionLimit])[:, indices]
     require(np.array_equal(limits, robot_model.XHAND_RATED_LIMITS), "loaded XHand model limits differ from SDK limits")
@@ -13,21 +23,27 @@ def xhand_joint_indices(model) -> np.ndarray:  # 将独立手模型的标量关�
 
 class XArm7Kinematics:
     """URDF EEF 与 xArm 固件 EEF 的坐标定义不同。"""
+
     def __init__(self):
-        import pinocchio as pin
-        self.pin, robot = pin, pin.buildModelFromUrdf(str(robot_model.XARM7_XHAND_RIGHT_URDF_PATH))  # 锁定手指，保留实际掌根安装位姿。
+        # 锁定手指，保留实际掌根安装位姿。
+        self.pin, robot = _load_urdf(robot_model.XARM7_XHAND_RIGHT_URDF_PATH)
         fingers = [i for i, name in enumerate(robot.names) if name in robot_model.XHAND_SDK_JOINT_NAMES]
-        self.model = pin.buildReducedModel(robot, fingers, pin.neutral(robot))
+        self.model = self.pin.buildReducedModel(robot, fingers, self.pin.neutral(robot))
         if self.model.nq != robot_model.ARM_DOF or tuple(self.model.names[1:]) != robot_model.XARM7_JOINT_NAMES:
             raise ValueError("arm FK active q order must match xArm7 URDF joints")
+
         self.data = self.model.createData()
-        self.eef_frame_id, handbase_id = self.model.getFrameId("custom_eef_link"), self.model.getFrameId("right_hand_link")
+        self.eef_frame_id, handbase_id = (
+            self.model.getFrameId("custom_eef_link"),
+            self.model.getFrameId("right_hand_link"),
+        )
         reject_if(max(self.eef_frame_id, handbase_id) >= self.model.nframes, "missing arm links")
-        pin.framesForwardKinematics(self.model, self.data, np.zeros(self.model.nq))
+        self.pin.framesForwardKinematics(self.model, self.data, np.zeros(self.model.nq))
         self.eef_from_handbase = (self.data.oMf[self.eef_frame_id].inverse() * self.data.oMf[handbase_id]).homogeneous
 
-    def forward(self, qpos: np.ndarray) -> np.ndarray:  # 返回独立的基座系 EEF SE(3)，后续 FK 不会覆写它。
+    def forward(self, qpos: np.ndarray) -> np.ndarray:
         self.pin.forwardKinematics(self.model, self.data, np.asarray(qpos, dtype=np.float64))
+        # 取出 T_base_from_eef，避免后续 FK 覆写先前结果。
         return self.pin.updateFramePlacement(self.model, self.data, self.eef_frame_id).homogeneous
 
     def in_workspace(self, qpos: np.ndarray, bounds_m: np.ndarray) -> bool:
@@ -39,10 +55,10 @@ class XArm7Kinematics:
 
 class XHandKinematics:
     def __init__(self):
-        import pinocchio as pin
-        self.pin, self.model = pin, pin.buildModelFromUrdf(str(robot_model.XHAND_RIGHT_URDF_PATH))
+        self.pin, self.model = _load_urdf(robot_model.XHAND_RIGHT_URDF_PATH)
         self.sdk_to_urdf, self.data = np.argsort(xhand_joint_indices(self.model)), self.model.createData()
-        self.frames = tuple(self.data.oMf)  # Pinocchio 原地更新 oMf，复用对应视图。每次对外返回独立的 NumPy 数组。
+        # Pinocchio 原地更新 oMf，可复用视图，每次 FK 后再复制到结果数组。
+        self.frames = tuple(self.data.oMf)
         self.fingertip_frame_ids = tuple(self.model.getFrameId(n) for n in robot_model.XHAND_FINGERTIP_LINK_NAMES)
         reject_if(any(fid >= self.model.nframes for fid in self.fingertip_frame_ids), "missing fingertip frame")
 

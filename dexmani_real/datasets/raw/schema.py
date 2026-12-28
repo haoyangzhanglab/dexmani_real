@@ -15,6 +15,7 @@ from dexmani_real.utils.shared_memory import sample_dtype
 
 class RawDataError(ValueError):
     """一轮数据自身的错误。写盘、程序和系统故障单独上抛。"""
+
     def __init__(self, reason, *, tick=None, device=None, timestamp_ns=None):
         super().__init__(reason)
         self.tick, self.device, self.timestamp_ns = tick, device, timestamp_ns
@@ -29,7 +30,8 @@ def reject_first(mask, reason, device, *, stamps=None, ticks=None):
         raise RawDataError(reason, tick=tick, device=device, timestamp_ns=stamp)
 
 @contextmanager
-def raw_input():  # 只转换读取、解析 Raw 时的输入错误。计算、写入和磁盘故障仍向外传播。
+def raw_input():
+    # 仅在读取、解析 Raw 时使用，避免把计算或写入故障归为坏数据。
     try:
         yield
     except RawDataError:
@@ -51,12 +53,21 @@ TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
 EVENT_DTYPE = np.dtype([("timestamp_ns", "i8"), ("tick", "i8"), ("name", "S48")])
 COMMAND_DTYPE = np.dtype([
-    *fields("command_id tick", "i8"), *fields("source kind", "S10"), *fields("request_slot action_index", "i8"),
-    ("hand_mapping", "S8"), ("stage", "S32"), *fields("attempt_ns submit_by_ns arm_expires_ns arm_published_ns", "i8"),
-    *ARM_RECEIPT_FIELDS, *fields("arm_feedback_ns arm_feedback_sequence", "i8"), ("arm_target", "f8", robot_model.ARM_DOF),
-    ("hand_target", "f8", robot_model.HAND_DOF), *fields("hand_request_id hand_feedback_ns hand_confirmed_ns", "i8"),
-    *fields("sdk_started_ns sdk_reply_ns", "i8"), ("sdk_code", "i4"), ("request", "f8", max(ACTION_DIMS.values())),
-    ("request_size", "i1"), ("overcurrent", "?")
+    *fields("command_id tick", "i8"),
+    *fields("source kind", "S10"),
+    *fields("request_slot action_index", "i8"),
+    ("hand_mapping", "S8"), ("stage", "S32"),
+    *fields("attempt_ns submit_by_ns arm_expires_ns arm_published_ns", "i8"),
+    *ARM_RECEIPT_FIELDS,
+    *fields("arm_feedback_ns arm_feedback_sequence", "i8"),
+    ("arm_target", "f8", robot_model.ARM_DOF),
+    ("hand_target", "f8", robot_model.HAND_DOF),
+    *fields("hand_request_id hand_feedback_ns hand_confirmed_ns", "i8"),
+    *fields("sdk_started_ns sdk_reply_ns", "i8"),
+    ("sdk_code", "i4"),
+    ("request", "f8", max(ACTION_DIMS.values())),
+    ("request_size", "i1"),
+    ("overcurrent", "?"),
 ])
 
 def interruption_reason(source: dict) -> str | None:
@@ -84,8 +95,12 @@ def json_metadata(meta, key: str):
 
 # 相机像素另存为视频和深度数组，帧表只保留时钟和帧号。
 STREAM_DTYPES = {
-    "arm": sample_dtype(ARM_STATE_DTYPE), "hand": sample_dtype(HAND_STATE_DTYPE), "overcurrent": sample_dtype(WARNING_DTYPE),
-    "camera": sample_dtype(RGBD_FRAME_FIELDS), "vr": sample_dtype(VR_DTYPE), "cloud": sample_dtype(CLOUD_DTYPE)
+    "arm": sample_dtype(ARM_STATE_DTYPE),
+    "hand": sample_dtype(HAND_STATE_DTYPE),
+    "overcurrent": sample_dtype(WARNING_DTYPE),
+    "camera": sample_dtype(RGBD_FRAME_FIELDS),
+    "vr": sample_dtype(VR_DTYPE),
+    "cloud": sample_dtype(CLOUD_DTYPE),
 }
 
 def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
@@ -93,6 +108,7 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
     if not len(rows):
         require_raw(name == "overcurrent", f"empty {name} stream")
         return
+
     sequence, available = rows["sequence"], rows["available_ns"]
     stamps = rows["recv_ts_ns" if name == "vr" else "timestamp_ns"].astype(np.int64)
     require_raw(sequence[0] > 0 and (np.diff(sequence) == 1).all(), f"invalid {name} sequence")
@@ -100,8 +116,10 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
         require_raw(values[0] > 0 and (values[1:] >= values[:-1]).all(), f"invalid {name} timestamps")
     require_raw((stamps <= available).all(), f"{name}: published before sample")
     if name == "overcurrent":
-        reject_if((rows["request_id"] < 0).any(), "invalid overcurrent event", RawDataError)  # 异步告警的零编号代表独立采样。
+        # 独立采样的异步告警没有对应请求，编号为 0。
+        reject_if((rows["request_id"] < 0).any(), "invalid overcurrent event", RawDataError)
         return
+
     latest = ticks[name + "_sequence"]
     invalid = (latest < sequence[0]) | (latest > sequence[-1]) | np.r_[False, np.diff(latest) < 0]
     reject_first(invalid, f"invalid {name} tick index", name)
@@ -111,10 +129,14 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
 def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, metadata) -> None:
     names = json_metadata(metadata, f"{name}_joint_names")
     require_raw(metadata["joint_units"] == "rad" and names == list(JOINT_NAMES[name]), f"invalid {name} joint metadata")
-    control = ticks[f"control_{name}_sequence"]  # 求解用的实测可以晚于冻结时刻。没有进入求解的等待拍允许没有实测序号。
+
+    # 求解可使用冻结后的实测。未进入求解的等待拍允许序号为 0。
+    control = ticks[f"control_{name}_sequence"]
     outside = (control < ticks[f"{name}_sequence"]) | (control > rows["sequence"][-1])
     reject_first(outside & (control != 0), f"invalid {name} control sample", name)
-    for field in rows.dtype.names:  # 各指可以沿用更早的值，但不能带入查询之后才获得的触觉。
+
+    # 各指可沿用旧值，但不能使用查询之后才获得的触觉。
+    for field in rows.dtype.names:
         if field.startswith("tactile_") and field.endswith("_timestamp_ns"):
             require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")
 

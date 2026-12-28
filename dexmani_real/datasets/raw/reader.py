@@ -19,7 +19,10 @@ from dexmani_real.utils import positive_number, require, sampling_period_ns
 
 def published_raw_path(requested: Path) -> Path:
     resolved = requested.resolve()
-    require_raw(not any(p.name.startswith(schema.STAGING_PREFIX) for p in (requested, resolved)), f"unpublished Raw: {requested}")
+    require_raw(
+        not any(p.name.startswith(schema.STAGING_PREFIX) for p in (requested, resolved)),
+        f"unpublished Raw: {requested}",
+    )
     return resolved
 
 def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
@@ -35,7 +38,10 @@ def discover_episode_dirs(input_root: str | Path) -> tuple[Path, ...]:
 
 def _records(group: h5py.Group, name: str, dtype: np.dtype) -> h5py.Dataset:
     data = group[name]
-    require_raw(isinstance(data, h5py.Dataset) and data.ndim == 1 and data.dtype == dtype, f"{name}: invalid record layout")
+    require_raw(
+        isinstance(data, h5py.Dataset) and data.ndim == 1 and data.dtype == dtype,
+        f"{name}: invalid record layout",
+    )
     return data
 
 class RawEpisodeReader(ExitStack):
@@ -45,36 +51,50 @@ class RawEpisodeReader(ExitStack):
         channels = tuple(tactile)
         require(set(channels) <= set(feedback.TACTILE_CHANNELS), f"unknown tactile channels: {channels}")
         self._tactile = feedback.tactile_columns(channels)
+
         with schema.raw_input(), ExitStack() as cleanup:
             data = cleanup.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = data["meta"].attrs
             self.recorded_streams = schema.json_metadata(self.meta, "recorded_streams")
             self.tactile_channels = schema.json_metadata(self.meta, "tactile_channels")
             for names in (self.recorded_streams, self.tactile_channels):
-                require_raw(isinstance(names, list) and all(isinstance(s, str) for s in names), "invalid recording manifest")
+                require_raw(
+                    isinstance(names, list) and all(isinstance(s, str) for s in names),
+                    "invalid recording manifest",
+                )
             hand_enabled = self.meta["hand_enabled"]
             require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
             self.hand_enabled = bool(hand_enabled)
+
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
             self.events = _records(data, "control/events", schema.EVENT_DTYPE)[:]
+
             self.num_ticks = len(self.ticks)
             require_raw(self.num_ticks, "empty control log")
-            control, cutoff = self.ticks["control_ns"], self.ticks["cutoff_ns"]
-            require_raw(control[0] > 0 and (np.diff(control) > 0).all(), "invalid control clock")
-            require_raw((control <= cutoff).all() and (cutoff[:-1] <= control[1:]).all(), "invalid tick cutoff")
+            control_ns, cutoff_ns = self.ticks["control_ns"], self.ticks["cutoff_ns"]
+            require_raw(control_ns[0] > 0 and (np.diff(control_ns) > 0).all(), "invalid control clock")
+            require_raw(
+                (control_ns <= cutoff_ns).all() and (cutoff_ns[:-1] <= control_ns[1:]).all(),
+                "invalid tick cutoff",
+            )
+
             self.task_label, self.episode_id = self.meta["task_label"], self.meta["episode_id"]
             schema.validate_task_label(self.task_label)
             require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
             self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
             require_raw(all(self.meta.get(k) == v for k, v in ACTION_SEMANTICS.items()), "invalid action semantics")
+
             self.period_ns = sampling_period_ns(self.control_hz)
             self.actions, self.boundaries = actions.index_commands(self.ticks, self.commands, self.period_ns)
             self.action_mask = self.actions["kind"] == b"new"
             self.targets = np.column_stack((self.actions["arm_target"], self.actions["hand_target"]))
+
             self.parameters, self.datasets = schema.json_metadata(self.meta, "effective_parameters"), data["streams"]
             require_raw(
-                isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict), "invalid streams or parameters")
+                isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict),
+                "invalid streams or parameters",
+            )
             self._streams: dict[str, np.ndarray] = {}
             self.callback(cleanup.pop_all().close)
 
@@ -94,8 +114,8 @@ class RawEpisodeReader(ExitStack):
         targets = self.targets[rows]
         valid = (lower <= targets) & (targets <= upper)
         if not valid.all():
-            i, joint = divmod(valid.argmin(), valid.shape[1])
-            tick, name = int(rows[i]), robot_model.ARM_HAND_JOINT_NAMES[joint]
+            sample, joint = divmod(valid.argmin(), valid.shape[1])
+            tick, name = int(rows[sample]), robot_model.ARM_HAND_JOINT_NAMES[joint]
             device = "arm" if joint < robot_model.ARM_DOF else "hand"
             raise RawDataError(f"Raw row {tick}: {name} outside limits", tick=tick, device=device)
         return targets
@@ -119,19 +139,28 @@ class RawEpisodeReader(ExitStack):
     @schema.raw_input()
     def source_metadata(self) -> dict:
         collection = self.meta["collection_source"]
-        require_raw(isinstance(collection, str) and collection in get_args(schema.CollectionSource), "invalid collection_source")
+        require_raw(
+            isinstance(collection, str) and collection in get_args(schema.CollectionSource),
+            "invalid collection_source",
+        )
         result = json.loads((self.path / "episode.json").read_text(encoding="utf-8"))
         require_raw(isinstance(result, dict) and result["episode_id"] == self.episode_id, "episode.json mismatch")
         failures = result["submission_failures"]
         require_raw(isinstance(result["error_stages"], list) and isinstance(failures, list), "invalid report")
         for event in failures:
             require_raw(isinstance(event, dict) and type(event.get("tick")) is int, "invalid submission failure tick")
+
         source = {
             k: v for k, v in result.items()
             if k in ("episode_id", "error_stages", "termination_details", "hand_hold", "overcurrent_count")
         }
-        source.update(raw_ticks=self.num_ticks, collection_source=collection, termination_reason=result["termination_reason"],
-                      recorded_streams=self.recorded_streams, tactile_channels=self.tactile_channels)
+        source.update(
+            raw_ticks=self.num_ticks,
+            collection_source=collection,
+            termination_reason=result["termination_reason"],
+            recorded_streams=self.recorded_streams,
+            tactile_channels=self.tactile_channels,
+        )
         source["failure_tick"] = min((max(0, e["tick"]) for e in failures), default=None)
         return source
 
@@ -139,13 +168,17 @@ class RawEpisodeReader(ExitStack):
     def stream(self, name: str) -> np.ndarray:
         if name in self._streams:
             return self._streams[name]
-        ds = _records(self.datasets, name, schema.STREAM_DTYPES[name])
+        dataset = _records(self.datasets, name, schema.STREAM_DTYPES[name])
         if name == "hand" and self._tactile:
             require_raw(self.meta["hand_tactile_scale_divisor"] == feedback.TACTILE_SCALE_DIVISOR, "tactile scale")
             require_raw(self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER, "finger order")
-        # 触觉只加载请求的通道。点云载荷由验收和取样分别读取，不随帧表缓存。
-        columns = [k for k in ds.dtype.names if k != "object_pointcloud" and (not k.startswith("tactile_") or k in self._tactile)]
-        rows = ds.fields(columns)[:]
+
+        # 点云载荷由验收和取样分别读取，不随帧表缓存。
+        columns = [
+            key for key in dataset.dtype.names
+            if key != "object_pointcloud" and (not key.startswith("tactile_") or key in self._tactile)
+        ]
+        rows = dataset.fields(columns)[:]
         schema.validate_timing(name, rows, self.ticks)
         if name in schema.JOINT_NAMES:
             schema.validate_joint_feedback(name, rows, self.ticks, self.meta)
@@ -159,20 +192,24 @@ class RawEpisodeReader(ExitStack):
     def latest(self, name, rows):
         """按控制拍冻结的序号取样。物体点云只从 HDF5 读取选中的行。"""
         stream = self.stream(name)
-        indices = self.ticks[name + "_sequence"][rows] - stream["sequence"][0]
+        stream_rows = self.ticks[name + "_sequence"][rows] - stream["sequence"][0]
         if name != "cloud":
-            return stream[indices]
+            return stream[stream_rows]
+
         dataset = self.datasets[name]
-        if np.ndim(indices) == 0:
-            return dataset[int(indices)]
-        unique, inverse = np.unique(indices, return_inverse=True)  # h5py 要求索引递增，反向索引恢复重复帧和行顺序。
-        return dataset[unique][inverse.reshape(indices.shape)]
+        if np.ndim(stream_rows) == 0:
+            return dataset[int(stream_rows)]
+        # h5py 要求索引递增，反向索引恢复重复帧和行顺序。
+        unique, inverse = np.unique(stream_rows, return_inverse=True)
+        return dataset[unique][inverse.reshape(stream_rows.shape)]
 
     @cached_property
     def rejection(self) -> np.ndarray:
         self.stream("arm")
-        reasons = actions.rejection_reasons(self.ticks, self.commands, self.actions, hand_enabled=self.hand_enabled,
-                                            period_ns=self.period_ns)
+        reasons = actions.rejection_reasons(
+            self.ticks, self.commands, self.actions,
+            hand_enabled=self.hand_enabled, period_ns=self.period_ns,
+        )
         targets = self.targets if self.hand_enabled else self.actions["arm_target"]
         bad = (reasons == "") & ~np.isfinite(targets).all(axis=1)
         if bad.any():
@@ -191,8 +228,9 @@ class RawEpisodeReader(ExitStack):
         if issue := self.replay_issue:
             return np.broadcast_to(issue, (self.num_ticks, ))
         reasons = self.rejection.copy()
-        affected = actions.overcurrent_mask(self.ticks, self.actions, self.stream("hand"), self.stream("overcurrent"),
-                                            self.boundaries)
+        affected = actions.overcurrent_mask(
+            self.ticks, self.actions, self.stream("hand"), self.stream("overcurrent"), self.boundaries,
+        )
         reasons[affected & (reasons == "")] = "overcurrent"
         return reasons
 
@@ -222,13 +260,14 @@ class RawEpisodeReader(ExitStack):
         """按控制拍还原实时点云或离线标注引用的相机序号。0 表示没有完整场景。"""
         name = "cloud" if annotations is None else "camera"
         stream = self.stream(name)
-        first = int(stream["sequence"][0])
-        latest = self.ticks[name + "_sequence"] - first
+        first_seq = int(stream["sequence"][0])
+        stream_rows = self.ticks[name + "_sequence"] - first_seq
         if annotations is None:
-            return stream["sequence_id"][latest]
+            return stream["sequence_id"][stream_rows]
+
         # 与在线跟踪一样，只发布完整场景。对齐时统一检查原帧是否过期、是否早于本段。
-        sources = np.where(annotations.complete, stream["sequence"], 0)
-        return np.maximum.accumulate(sources)[latest]
+        complete_seq = np.where(annotations.complete, stream["sequence"], 0)
+        return np.maximum.accumulate(complete_seq)[stream_rows]
 
     @schema.raw_input()
     def read_hoi(self) -> HOIAnnotations:
@@ -249,7 +288,10 @@ class RawEpisodeReader(ExitStack):
         timing, depth = self.stream("camera"), self.datasets["depth"]
         color, native = self.camera.color, self.camera.require_depth().intrinsics
         expected = (len(timing), native.height, native.width)
-        require_raw(isinstance(depth, h5py.Dataset) and depth.shape == expected and depth.dtype == np.uint16, "invalid depth")
+        require_raw(
+            isinstance(depth, h5py.Dataset) and depth.shape == expected and depth.dtype == np.uint16,
+            "invalid depth",
+        )
         frames = rgbd.decode_frames(self.path / "rgb.mp4", timing, (color.height, color.width), depth, needed)
         self.callback(frames.close)
         return frames

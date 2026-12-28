@@ -44,7 +44,7 @@ def run_session_cli(run: Callable[[Callable[[], bool]], int | None]) -> int:
     try:
         result = run(lambda: bool(interrupted))
     except BackgroundShutdownTimeout:
-        os._exit(1)  # 设备已关闭，但未结束的后台线程会阻止解释器退出。
+        os._exit(1)
     finally:
         signal.signal(signal.SIGTERM, previous)
     return result or (128 + interrupted if interrupted else 0)

@@ -45,7 +45,9 @@ class XHand:
 
     def connect(self, *, cancel_requested) -> feedback.XHandState:
         reject_if(self.control is not None, "XHand already open", RuntimeError)
+
         from xhand_controller import xhand_control
+
         reject_if(cancel_requested(), "XHand connection cancelled", commands.OperationCancelled)
         cfg, name = self.cfg, self.cfg.device_name
         self.control = sdk = xhand_control.XHandControl()
@@ -54,17 +56,20 @@ class XHand:
             if len(devices) != 1:
                 raise XHandError("connect", -2, f"set hand.device_name, found {devices}")
             name = devices[0]
+
         if cfg.comm_type == "serial":
             require(Path(name).is_char_device(), f"invalid serial port {name}")
             error = sdk.open_serial(name, cfg.baudrate)
         else:
             error = sdk.open_ethercat(name)
         self._check_reply("connect", error)
-        deadline = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)  # 串口设备异步发现。首次有效实测之前不创建位置命令。
-        while time.monotonic_ns() < deadline:
+
+        # 串口设备异步发现，收到首帧有效实测后才能创建位置命令。
+        deadline_ns = time.monotonic_ns() + int(CONNECT_TIMEOUT_S * 1e9)
+        while time.monotonic_ns() < deadline_ns:
             reject_if(cancel_requested(), "XHand connection cancelled", commands.OperationCancelled)
             if cfg.device_id in sdk.list_hands_id():
-                state = self.get_state(deadline_ns=deadline)
+                state = self.get_state(deadline_ns=deadline_ns)
                 self.command = self._make_command(xhand_control)
                 logger.info("XHand %s on %s", cfg.device_id, name)
                 return state
@@ -101,58 +106,81 @@ class XHand:
 
     def get_state(self, *, deadline_ns=None, tactile_channels=None) -> feedback.XHandState:
         """用 SDK 查询起点标记关节反馈。过期回包中的过流告警仍要记录。"""
-        start = time.monotonic_ns()
-        reject_if(deadline_ns is not None and start >= deadline_ns, "XHand feedback deadline expired", commands.FeedbackUnavailable)
+        start_ns = time.monotonic_ns()
+        reject_if(
+            deadline_ns is not None and start_ns >= deadline_ns,
+            "XHand feedback deadline expired",
+            commands.FeedbackUnavailable,
+        )
         error, raw = self.control.read_state(self.cfg.device_id, True)
-        reply, code = time.monotonic_ns(), int(error.error_code)
-        timeout, warned = self._serial_reply_timed_out(start, reply), code == feedback.OVERCURRENT_WARNING_CODE
-        if code and not warned and code not in _TACTILE_OR_CRC_ERRORS:
+        reply_ns, code = time.monotonic_ns(), int(error.error_code)
+        timed_out, overcurrent = (
+            self._serial_reply_timed_out(start_ns, reply_ns),
+            code == feedback.OVERCURRENT_WARNING_CODE,
+        )
+        if code and not overcurrent and code not in _TACTILE_OR_CRC_ERRORS:
             raise XHandError("read", code, error.error_message)
-        mask = None
+
+        joint_mask = None
         try:
-            parsed = None if raw is None or code == feedback.COMMUNICATION_CRC_ERROR_CODE else feedback.parse_joint_boards(
-                raw, timed_out=timeout)
-            if parsed is None:
-                raise XHandError("invalid feedback", code, f"serial_timeout={timeout}")
-            joints, mask = parsed
-            warned = warned or bool(mask.any())
+            boards = (
+                None if raw is None or code == feedback.COMMUNICATION_CRC_ERROR_CODE
+                else feedback.parse_joint_boards(raw, timed_out=timed_out)
+            )
+            if boards is None:
+                raise XHandError("invalid feedback", code, f"serial_timeout={timed_out}")
+            joints, joint_mask = boards
+            overcurrent = overcurrent or bool(joint_mask.any())
             qpos = validate_hand_feedback([joint.position for joint in joints])
         finally:
             # 汇总和板卡过流按回包只记一次，位置无效也要保留告警。
-            now = time.monotonic_ns()
-            valid = not timeout and now < start + self.cfg.feedback_max_age_ns and (deadline_ns is None or now < deadline_ns)
-            if warned:
-                self._report_overcurrent("read", error.error_message, code, mask if valid else None, reply_ns=reply)
-        if timeout:
+            now_ns = time.monotonic_ns()
+            fresh = (
+                not timed_out
+                and now_ns < start_ns + self.cfg.feedback_max_age_ns
+                and (deadline_ns is None or now_ns < deadline_ns)
+            )
+            if overcurrent:
+                self._report_overcurrent(
+                    "read", error.error_message, code, joint_mask if fresh else None, reply_ns=reply_ns
+                )
+
+        if timed_out:
             raise XHandError("read", code, "serial timeout")
-        reject_if(not valid, "XHand feedback expired during read", commands.FeedbackUnavailable)
+        reject_if(not fresh, "XHand feedback expired during read", commands.FeedbackUnavailable)
+
         channels = self.tactile_channels if tactile_channels is None else tactile_channels
         bias = self.calibration.bias if self.calibration.bias_applied else None
         tactile = dict(feedback.tactile_samples(raw, joints, code, channels, bias)) if channels else {}
-        return feedback.XHandState(qpos, start, warned, mask, tactile)
+        return feedback.XHandState(qpos, start_ns, overcurrent, joint_mask, tactile)
 
     def send_position(self, target, feedback_timestamp_ns, deadline_ns, check_abort, *, tor_max: Sequence[int]):
         """位置目标只写一次，成功及过流回执均须按期到达。"""
         reject_if(self.command is None, "XHand uninitialized", RuntimeError)
-        target = validate_hand_target(target, *XHAND_RATED_LIMITS)  # 普通目标已校验操作限位，实测位置保持使用额定限位。
-        for joint, value, limit in zip(self.command.finger_command, target, tor_max, strict=True):
-            joint.position, joint.tor_max, joint.mode = float(value), int(limit), POSITION_MODE
+        # 普通目标已校验操作限位，实测位置保持使用额定限位。
+        target = validate_hand_target(target, *XHAND_RATED_LIMITS)
+        for joint, value, output_limit in zip(self.command.finger_command, target, tor_max, strict=True):
+            joint.position, joint.tor_max, joint.mode = float(value), int(output_limit), POSITION_MODE
+
         deadline_ns = min(deadline_ns, feedback_timestamp_ns + self.cfg.feedback_max_age_ns)
-        latest, earliest = deadline_ns - self.cfg.submission_budget_ns, self.io.next_send_ns.value
-        reject_if(earliest >= latest, "XHand insufficient time for submission", commands.CommandExpired)
-        if (delay := earliest - time.monotonic_ns()) > 0:
+        send_by_ns, next_send_ns = deadline_ns - self.cfg.submission_budget_ns, self.io.next_send_ns.value
+        reject_if(next_send_ns >= send_by_ns, "XHand insufficient time for submission", commands.CommandExpired)
+        if (delay_ns := next_send_ns - time.monotonic_ns()) > 0:
             check_abort()
-            time.sleep(delay / 1e9)
+            time.sleep(delay_ns / 1e9)
+
         check_abort()
         write = self.io.write
-        if (started := time.monotonic_ns()) >= latest:
+        if (started_ns := time.monotonic_ns()) >= send_by_ns:
             raise commands.CommandExpired("XHand command expired before SDK submission")
-        write.started_ns = started
-        self.hold_tor_max, self.io.next_send_ns.value = tor_max, started + MIN_SEND_PERIOD_NS
+        write.started_ns = started_ns
+        self.hold_tor_max, self.io.next_send_ns.value = tor_max, started_ns + MIN_SEND_PERIOD_NS
         try:
             error = self.control.send_command(self.cfg.device_id, self.command)
         finally:
-            self.last_write_ns = time.monotonic_ns()  # 即使写入结果未知，保持也要使用 SDK 调用结束后的实测。
+            # 即使写入结果未知，保持也要使用 SDK 调用结束后的实测。
+            self.last_write_ns = time.monotonic_ns()
+
         code = int(error.error_code)
         write.return_code, write.reply_ns = code, self.last_write_ns
         reject_if(code == feedback.COMMUNICATION_CRC_ERROR_CODE, "XHand write CRC", commands.HandCommandUnconfirmed)
@@ -167,21 +195,36 @@ class XHand:
         elif error.error_code:
             raise XHandError(operation, int(error.error_code), error.error_message)
 
-    def _report_overcurrent(self, operation, message, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
+    def _report_overcurrent(
+        self, operation, message,
+        code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None,
+    ):
         warn_only = self.io.safety.warn_only.value
         if not warn_only:
             self.io.safety.overcurrent.value = True
             self.io.stop.set()
-        now = time.monotonic_ns()
-        stamp = now if reply_ns is None else reply_ns  # 按 SDK 回包时间归属告警。解析与发布的延迟由 available_ns 单独反映。
-        self.io.warnings.write(operation=operation, request_id=self.request_id, sdk_code=code, timestamp_ns=stamp,
-                               joint_mask=False if mask is None else mask)
+
+        # 按 SDK 回包时间归属告警，available_ns 单独反映解析与发布延迟。
+        now_ns = time.monotonic_ns()
+        stamp_ns = now_ns if reply_ns is None else reply_ns
+        self.io.warnings.write(
+            operation=operation,
+            request_id=self.request_id,
+            sdk_code=code,
+            timestamp_ns=stamp_ns,
+            joint_mask=False if mask is None else mask,
+        )
+
         key = operation, bool(warn_only)
-        if now >= self.next_warning_ns.get(key, 0):
-            self.next_warning_ns[key] = now + 1_000_000_000
+        if now_ns >= self.next_warning_ns.get(key, 0):
+            self.next_warning_ns[key] = now_ns + 1_000_000_000
             joints = np.flatnonzero(mask).tolist() if mask is not None else []
-            logger.warning("XHand %s 过流%s sdk=%s board=%s joints=%s timestamp_ns=%s %s", operation, "告警" if warn_only else "已请求停止",
-                           code, feedback.OVERCURRENT_BOARD_CODE if joints else "unknown", joints, stamp, message)
+            logger.warning(
+                "XHand %s 过流%s sdk=%s board=%s joints=%s timestamp_ns=%s %s",
+                operation, "告警" if warn_only else "已请求停止",
+                code, feedback.OVERCURRENT_BOARD_CODE if joints else "unknown",
+                joints, stamp_ns, message,
+            )
 
     def _make_command(self, sdk: Any) -> Any:
         command = sdk.HandCommand_t()
@@ -193,15 +236,15 @@ class XHand:
         return command
 
     def read(self, *, deadline_ns=None):
-        started = time.monotonic_ns()
-        self.io.read_due_ns.value = started + self.cfg.submission_budget_ns
+        started_ns = time.monotonic_ns()
+        self.io.read_due_ns.value = started_ns + self.cfg.submission_budget_ns
         try:
             state = self.get_state(deadline_ns=deadline_ns)
         finally:
             self.io.read_due_ns.value = 0
-        finished = time.monotonic_ns()
-        if self.next_read_ns <= finished:
-            self.next_read_ns = next_tick_ns(self.next_read_ns or started, FEEDBACK_PERIOD_NS, finished)
+        finished_ns = time.monotonic_ns()
+        if self.next_read_ns <= finished_ns:
+            self.next_read_ns = next_tick_ns(self.next_read_ns or started_ns, FEEDBACK_PERIOD_NS, finished_ns)
         self._publish_feedback(state)
 
     def _publish_feedback(self, state=None):
@@ -209,28 +252,37 @@ class XHand:
             state.update_feedback(self.sample)
         self.io.feedback.write(**{key: self.sample[key] for key in self.io.feedback.field_names})
 
-    def hold(self, deadline_ns, check_abort):  # 保持以新的实测为准。无可靠反馈时结束会话，不在保护状态重试。
-        io, cfg, now = self.io, self.cfg, time.monotonic_ns()
-        stamp, after = int(self.sample["timestamp_ns"]), self.last_write_ns
-        earliest = max(now, io.next_send_ns.value)
-        if not (after < stamp <= now and earliest + cfg.submission_budget_ns < stamp + cfg.hold_max_age_ns):
+    def hold(self, deadline_ns, check_abort):
+        io, cfg, now_ns = self.io, self.cfg, time.monotonic_ns()
+        sample_ns, last_write_ns = int(self.sample["timestamp_ns"]), self.last_write_ns
+        earliest_ns = max(now_ns, io.next_send_ns.value)
+        # 复用的实测必须晚于上次写入，并能覆盖这次保持的完整提交预算。
+        if not (
+            last_write_ns < sample_ns <= now_ns
+            and earliest_ns + cfg.submission_budget_ns < sample_ns + cfg.hold_max_age_ns
+        ):
             check_abort()
-            read_by = deadline_ns - cfg.submission_budget_ns
-            reject_if(time.monotonic_ns() + cfg.submission_budget_ns >= read_by, "XHand hold budget exhausted",
-                      commands.CommandExpired)
-            self.read(deadline_ns=read_by)
-            stamp = int(self.sample["timestamp_ns"])
-            reject_if(stamp <= after, "XHand hold feedback stale", commands.FeedbackUnavailable)
+            read_by_ns = deadline_ns - cfg.submission_budget_ns
+            reject_if(
+                time.monotonic_ns() + cfg.submission_budget_ns >= read_by_ns,
+                "XHand hold budget exhausted",
+                commands.CommandExpired,
+            )
+            self.read(deadline_ns=read_by_ns)
+            sample_ns = int(self.sample["timestamp_ns"])
+            reject_if(sample_ns <= last_write_ns, "XHand hold feedback stale", commands.FeedbackUnavailable)
+
         io.safety.require_ready()
         target = np.clip(validate_hand_feedback(self.sample["qpos"]), *XHAND_RATED_LIMITS)
-        io.hold_target[:], io.hold_feedback_ns.value = target, stamp
-        deadline = min(deadline_ns, stamp + cfg.hold_max_age_ns)
-        return self.send_position(target, stamp, deadline, check_abort, tor_max=self.hold_tor_max)
+        io.hold_target[:], io.hold_feedback_ns.value = target, sample_ns
+        hold_by_ns = min(deadline_ns, sample_ns + cfg.hold_max_age_ns)
+        return self.send_position(target, sample_ns, hold_by_ns, check_abort, tor_max=self.hold_tor_max)
 
     def handle_request(self, op, deadline_ns, stamp, target):
-        io, streaming = self.io, op in ("stream", "stream_hold")  # 普通停止允许清理保持，急停禁写。父进程取消回位。
+        io, streaming = self.io, op in ("stream", "stream_hold")
 
         def cancelled():
+            # 普通停止中断 stream 和 stream_hold，保留收尾用的 hold。回位由父进程取消。
             return io.cancel.value or io.closing.value or io.emergency.is_set() or (streaming and io.stop.is_set())
 
         def check_abort():
@@ -240,11 +292,12 @@ class XHand:
         if op != "connect":
             io.safety.require_ready()
         check_abort()
+
         if op in HOLD_COMMANDS:
             return self.hold(deadline_ns, check_abort)
         if op in ("home", "stream"):
-            goal, limits = (self.cfg.home_qpos_rad, self.home_tor_max) if op == "home" else (target, self.cfg.tor_max)
-            return self.send_position(goal, stamp, deadline_ns, check_abort, tor_max=limits)
+            goal, tor_max = (self.cfg.home_qpos_rad, self.home_tor_max) if op == "home" else (target, self.cfg.tor_max)
+            return self.send_position(goal, stamp, deadline_ns, check_abort, tor_max=tor_max)
 
         def lifecycle_cancelled():
             return cancelled() or time.monotonic_ns() >= deadline_ns
@@ -263,26 +316,30 @@ class XHand:
     def run(self, pipe):
         io = self.io
         while not io.closing.value:
-            timeout = max(0, self.next_read_ns - time.monotonic_ns()) / 1e9 if io.ready.value else 0.005
-            if pipe.poll(min(timeout, FEEDBACK_PERIOD_NS / 1e9)):
+            timeout_s = max(0, self.next_read_ns - time.monotonic_ns()) / 1e9 if io.ready.value else 0.005
+            if pipe.poll(min(timeout_s, FEEDBACK_PERIOD_NS / 1e9)):
                 try:
-                    request_id, op, deadline_ns, stamp, target = pipe.recv()
+                    request_id, operation, deadline_ns, feedback_ns, target = pipe.recv()
                 except EOFError:
                     pipe.close()
                     return
+
                 result = error = None
                 try:
-                    self.request_id, self.operation = request_id, op
-                    result = self.handle_request(op, deadline_ns, stamp, target)
+                    self.request_id, self.operation = request_id, operation
+                    result = self.handle_request(operation, deadline_ns, feedback_ns, target)
                 except Exception as exc:  # noqa: BLE001 -- 保留可传输的 SDK 异常给请求方。
                     error = exc
                 finally:
                     self.request_id = 0
-                metadata = self.calibration.metadata if op in ("calibrate", "connect") else None
+
+                metadata = self.calibration.metadata if operation in ("calibrate", "connect") else None
                 pipe.send((request_id, result, error, metadata))
-                if op == "connect" and error is not None:
+                if operation == "connect" and error is not None:
                     return
-            if io.ready.value and not io.closing.value and time.monotonic_ns() >= self.next_read_ns:  # 每次一条，给反馈采样留时。
+
+            # 每轮只处理一条请求，为反馈采样留出时间。
+            if io.ready.value and not io.closing.value and time.monotonic_ns() >= self.next_read_ns:
                 self.read()
 
 def run_hand(cfg, channels, io, pipe):

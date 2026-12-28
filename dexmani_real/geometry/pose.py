@@ -37,6 +37,7 @@ def normalize_quat_wxyz(value):
 @dataclass
 class Pose:
     """位置单位米，四元数顺序 WXYZ。"""
+
     p: np.ndarray
     q: np.ndarray
 
@@ -52,12 +53,20 @@ def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     """对当前策略动作的两列做 Gram-Schmidt 正交化，返回 WXYZ。"""
     values = np.asarray(r6, dtype=np.float64)
     require(values.shape == (6, ) and np.isfinite(values).all(), "expected six finite rot6d values")
+
     basis = values.reshape(2, 3)
     norms = np.linalg.norm(basis, axis=1)
-    require(np.isfinite(norms).all() and norms.min() >= ROT6D_MIN_BASIS_NORM, "invalid rot6d basis", DegenerateRotationError)
+    require(
+        np.isfinite(norms).all() and norms.min() >= ROT6D_MIN_BASIS_NORM,
+        "invalid rot6d basis", DegenerateRotationError,
+    )
+
     x, y = basis[0] / norms[0], basis[1]
     y = y - np.sum(y * x) * x
-    norm = np.linalg.norm(y, axis=0)
-    require(np.isfinite(norm) and norm / norms[1] >= ROT6D_MIN_ORTHOGONAL_RATIO, "collinear rot6d basis", DegenerateRotationError)
-    y /= norm
+    y_norm = np.linalg.norm(y, axis=0)
+    require(
+        np.isfinite(y_norm) and y_norm / norms[1] >= ROT6D_MIN_ORTHOGONAL_RATIO,
+        "collinear rot6d basis", DegenerateRotationError,
+    )
+    y /= y_norm
     return Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y)))).as_quat(scalar_first=True)

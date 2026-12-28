@@ -43,14 +43,22 @@ def normalize_table_plane(abcd: object) -> tuple[float, float, float, float]:
     a, b, c, d = _PLANE.validate_python(abcd)
     norm = math.hypot(a, b, c)
     require(1e-9 < norm < math.inf and c > 0, "expected an upward, nonzero table normal")
-    if abs(norm - 1.0) <= 4 * math.ulp(1.0):  # 重读单位平面时保留原系数，避免归档和检查点间的舍入漂移。
+    # 重读单位平面时保留原系数，避免归档和检查点间的舍入漂移。
+    if abs(norm - 1.0) <= 4 * math.ulp(1.0):
         return a, b, c, d
-    require(math.isfinite(d / norm), "invalid table offset")
-    return a / norm, b / norm, c / norm, d / norm
+    offset = d / norm
+    require(math.isfinite(offset), "invalid table offset")
+    return a / norm, b / norm, c / norm, offset
 
 def load_vr_transform(path: Path) -> np.ndarray:
     theta_deg = float(json.loads(path.read_text(encoding="utf-8"))["theta_deg"])
     require(np.isfinite(theta_deg), "VR heading must be finite")
-    theta = np.deg2rad(theta_deg)  # R_z(-theta) 将 VR FLU 前向映射到机器人基座 +X。
-    cosine, sine = np.cos(theta), np.sin(theta)
-    return np.array([[cosine, sine, 0], [-sine, cosine, 0], [0, 0, 1]])
+
+    # 标定时朝向基座 +X，因此从 VR 转到基座系要绕 Z 轴旋转 -θ。
+    theta_rad = np.deg2rad(theta_deg)
+    cosine, sine = np.cos(theta_rad), np.sin(theta_rad)
+    return np.array([
+        [cosine, sine, 0],
+        [-sine, cosine, 0],
+        [0, 0, 1],
+    ])

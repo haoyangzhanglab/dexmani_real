@@ -15,10 +15,12 @@ POSITION_COMMANDS = ("stream", "home", *HOLD_COMMANDS)
 
 class SDKWrite(ctypes.Structure):
     """单次 SDK 写。reply_ns 最后发布，0 表示尚无回执。"""
+
     _fields_ = [("started_ns", ctypes.c_int64), ("return_code", ctypes.c_int64), ("reply_ns", ctypes.c_int64)]
 
 class HandChannels:
     """SDK 进程发布采样和写入结果，控制进程在同一请求结束前完成快照。"""
+
     def __init__(self, motion: MotionAuthority):
         self.stop, self.emergency, self.safety = motion.stop_signal, motion.emergency_signal, motion.hand_safety
         self.feedback = SharedMemoryRingBuffer(HAND_STATE_DTYPE, capacity=FEEDBACK_CAPACITY)
@@ -33,8 +35,13 @@ class HandChannels:
         write = self.write
         if not write.started_ns:
             return None
-        reply = write.reply_ns  # reply_ns 最后发布，0 时即使已经返回也不能读取未确认的返回码。
-        return HandWrite(started_ns=write.started_ns, reply_ns=reply or None, return_code=write.return_code if reply else None)
+        # reply_ns 最后发布，之前的返回码可能仍属于上一次写入。
+        reply_ns = write.reply_ns
+        return HandWrite(
+            started_ns=write.started_ns,
+            reply_ns=reply_ns or None,
+            return_code=write.return_code if reply_ns else None,
+        )
 
 HAND_HOLD_TOLERANCE_RAD, HAND_STABLE_SAMPLES = 0.02, 3
 HAND_STANDSTILL_DWELL_NS = 300_000_000
@@ -50,17 +57,18 @@ class HandStandstillTracker:
         self.samples = 0
 
     def observe(self, sample: np.void, *, observed_ns: int, dwell_from_receipt: bool = False) -> bool:
-        stamp, previous, q = int(sample["timestamp_ns"]), self._last_ns, sample["qpos"]
-        fresh = stamp >= previous and sample_is_fresh(stamp, self.max_age_s, observed_ns)
-        self._last_ns = stamp if fresh else previous
-        if not fresh or stamp <= self.after_ns or not np.isfinite(q).all():
+        stamp_ns, previous_ns, q = int(sample["timestamp_ns"]), self._last_ns, sample["qpos"]
+        fresh = stamp_ns >= previous_ns and sample_is_fresh(stamp_ns, self.max_age_s, observed_ns)
+        self._last_ns = stamp_ns if fresh else previous_ns
+        if not fresh or stamp_ns <= self.after_ns or not np.isfinite(q).all():
             self.reset()
             return False
-        if stamp > previous:
-            continuous = sample_is_fresh(previous, self.max_age_s, stamp)
+
+        if stamp_ns > previous_ns:
+            continuous = sample_is_fresh(previous_ns, self.max_age_s, stamp_ns)
             if not continuous or self.anchor is None or np.max(np.abs(q - self.anchor)) > HAND_HOLD_TOLERANCE_RAD:
                 self.anchor = q.copy()
-                self._ready_ns = (observed_ns if dwell_from_receipt else stamp) + HAND_STANDSTILL_DWELL_NS
+                self._ready_ns = (observed_ns if dwell_from_receipt else stamp_ns) + HAND_STANDSTILL_DWELL_NS
                 self.samples = 0
             self.samples += 1
-        return self.samples >= HAND_STABLE_SAMPLES and stamp >= self._ready_ns
+        return self.samples >= HAND_STABLE_SAMPLES and stamp_ns >= self._ready_ns

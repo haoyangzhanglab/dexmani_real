@@ -7,7 +7,7 @@ from dexmani_real.utils.shared_memory import SPAWN
 
 class HandSafety:
     def __init__(self):
-        # 仅实验控制期间允许过流告警。故障一旦锁存，切换模式或清除普通停止信号均不能恢复运动。
+        # 仅示教和策略控制允许过流告警。已锁存的故障不能靠切换模式或清除 stop 恢复。
         self.warn_only, self.overcurrent, self.hold_failed = (SPAWN.RawValue("b", False) for _ in range(3))
 
     @property
@@ -35,7 +35,8 @@ class MotionAuthority:
     def accepts_operations(self) -> bool:
         return not self.estop_request and not self.quit_requested
 
-    def operation_current(self, epoch: int | None) -> bool:  # 操作未被取消或退出；准备阶段允许 stop 置位，提交时仍须单独检查。
+    def operation_current(self, epoch: int | None) -> bool:
+        # 准备阶段允许 stop 置位，流式提交还需检查停止信号。
         return self.cancel_epoch == epoch and self.accepts_operations
 
     def streaming_allowed(self, epoch: int) -> bool:
@@ -50,7 +51,8 @@ class MotionAuthority:
     def request_emergency_stop(self) -> None:
         self.emergency_signal.set()
         self.stop_signal.set()
-        with self.lock:  # 准备边界可能正在锁内清 stop；急停先锁存，再确保停止信号保留。
+        # 准备流程可能正在锁内清除 stop，拿到锁后须再次置位。
+        with self.lock:
             self.stop_signal.set()
 
     def request_stop(self, *, quit_session=False) -> None:
@@ -70,7 +72,7 @@ class MotionAuthority:
         errors.append((stage, exc))
 
     @contextmanager
-    def stop_on_error(self) -> Iterator[None]:  # 反馈或提交中断时立即通知设备停止，原异常由调用方处理。
+    def stop_on_error(self) -> Iterator[None]:
         try:
             yield
         except BaseException:

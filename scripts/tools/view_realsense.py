@@ -20,6 +20,7 @@ def rgbd_panel(rgb: np.ndarray, depth_m: np.ndarray, *, depth_range_m: tuple[flo
 def _open_cloud_view(camera, runtime, stack):
     """首次打开点云时才加载外参和 Rerun，基础 RGB-D 预览无需标定。"""
     import rerun as rr
+
     path = runtime.environment.calibration_root / "cameras.json"
     transform = load_camera_transforms(path)(camera.active_serial)
     snapshot = camera.snapshot(transform)
@@ -34,28 +35,31 @@ def _open_cloud_view(camera, runtime, stack):
     return rr, snapshot
 
 def preview(runtime):
-    enabled, processed = False, True
+    show_cloud, processed = False, True
     rr = processor = None
     with ExitStack() as stack:
         camera = stack.enter_context(RealSenseCamera(runtime.camera, prioritize_fps=False).stream())
         projector = DepthProjector(camera.snapshot())
         viewer = ImageViewer("RealSense | P=cloud S=raw/processed Q/Esc=quit")
         stack.callback(viewer.close)
+
         while (key := viewer.poll_key()) not in ("closed", "q", "\x1b"):
             if key == "p":
-                enabled = not enabled
-                if not enabled and rr:
+                show_cloud = not show_cloud
+                if not show_cloud and rr:
                     rr.log("scene/cloud", rr.Clear(recursive=False))
             elif key == "s":
                 processed = not processed
+
             frame = camera.read()
             if frame is None:
                 continue
             proj = projector.project(frame["depth"])
             rgb = pinhole_rgb(frame["rgb"], projector.maps)
             viewer.show(rgbd_panel(rgb, proj.color_z_m, depth_range_m=runtime.pointcloud.filter.depth_range_m))
-            if not enabled:
+            if not show_cloud:
                 continue
+
             if rr is None:
                 rr, snapshot = _open_cloud_view(camera, runtime, stack)
             if processed:
@@ -64,9 +68,9 @@ def preview(runtime):
                 points = processor.process_projected(proj, rgb)
             else:
                 pixels, colors = proj.color_samples(rgb, frame["depth"] > 0)
-                base = snapshot.T_xarm_base_from_depth
-                xyz = projector.rays.reshape(-1, 3)[pixels] * proj.native_m.ravel()[pixels, None]
-                points = np.column_stack((xyz @ base[:3, :3].T + base[:3, 3], colors))
+                base_from_depth = snapshot.T_xarm_base_from_depth
+                xyz_depth = projector.rays.reshape(-1, 3)[pixels] * proj.native_m.ravel()[pixels, None]
+                points = np.column_stack((xyz_depth @ base_from_depth[:3, :3].T + base_from_depth[:3, 3], colors))
             rr.log("scene/cloud", rr.Points3D(points[:, :3], colors=points[:, 3:6]))
 
 if __name__ == "__main__":

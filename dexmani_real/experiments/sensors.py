@@ -27,10 +27,11 @@ class SensorWorkers:
         process = SPAWN.Process(name=name, target=target, args=(self.channels, *args))
         self.processes.append(process)
         start_worker(process)
-        deadline = time.monotonic() + timeout
+
+        deadline_s = time.monotonic() + timeout
         while True:
             self.check_startup()
-            reject_if(time.monotonic() >= deadline, f"{name} startup timed out", TimeoutError)
+            reject_if(time.monotonic() >= deadline_s, f"{name} startup timed out", TimeoutError)
             if ready():
                 return
             time.sleep(0.05)
@@ -43,10 +44,10 @@ class SensorWorkers:
     def shutdown(self, motion):
         errors: list[tuple[str, BaseException]] = []
         self.channels.is_running.value = False
-        deadline = time.monotonic() + 5  # L515 RGB-only 的 SDK stop 实测可达 3.2 秒。
+        deadline_s = time.monotonic() + 5  # L515 RGB-only 的 SDK stop 实测可达 3.2 秒。
 
         def close(worker):
-            code = join_worker(worker, max(0, deadline - time.monotonic()), kill_after=1)
+            code = join_worker(worker, max(0, deadline_s - time.monotonic()), kill_after=1)
             reject_if(code, f"{worker.name} exit={code}", RobotError)
 
         for process in self.processes:

@@ -26,14 +26,16 @@ def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, n
     reject_if(poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32, "invalid HOI pose layout")
     require(valid.shape == (frames, objects) and valid.dtype == bool, "invalid HOI object_valid shape/dtype")
     poses, valid = np.asarray(poses), np.asarray(valid)
-    used = poses[valid].astype(np.float64)
-    good = np.isfinite(used).all(axis=(1, 2))
-    if good.all():
-        good &= (np.abs(used[:, 3] - [0, 0, 0, 1]) <= 1e-6).all(axis=1)
-        good &= is_proper_rotation(used[:, :3, :3], atol=1e-3)
-    if not good.all():
-        row, obj = np.argwhere(valid)[good.argmin()]
-        raise ValueError(f"invalid HOI pose at row {row}, object {obj}")
+
+    tracked = poses[valid].astype(np.float64)
+    is_rigid = np.isfinite(tracked).all(axis=(1, 2))
+    if is_rigid.all():
+        is_rigid &= (np.abs(tracked[:, 3] - [0, 0, 0, 1]) <= 1e-6).all(axis=1)
+        is_rigid &= is_proper_rotation(tracked[:, :3, :3], atol=1e-3)
+
+    if not is_rigid.all():
+        frame_idx, obj_idx = np.argwhere(valid)[is_rigid.argmin()]
+        raise ValueError(f"invalid HOI pose at row {frame_idx}, object {obj_idx}")
     return poses, valid
 
 def write_hoi(reader, task, poses, object_valid, *, overwrite):
@@ -41,12 +43,15 @@ def write_hoi(reader, task, poses, object_valid, *, overwrite):
     path, timing = reader.path / "hoi.h5", reader.stream("camera")
     template = task.template
     _pose_arrays(poses, object_valid, len(timing), len(template["object_names"]))
+
     with atomic_file(path, "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
-        data.attrs["annotation_id"] = uuid4().hex  # 标注重算时更新，重复导出同一份标注时保持不变。
+        # 重复导出同一份标注时需要复用 ID。
+        data.attrs["annotation_id"] = uuid4().hex
         data.attrs["tracking_config"] = json.dumps(task.tracking_config)
         data["camera_timing"] = timing
         data["object_pose_camera"], data["object_valid"] = poses, object_valid
         data.create_group("camera").attrs.update(camera_metadata(reader.calibrated_camera))
+
         saved_template = data.create_group("template")
         for key, value in template.items():
             if value.dtype.kind == "U":
@@ -59,21 +64,33 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
         try:
             annotation_id = data.attrs["annotation_id"]
             require(isinstance(annotation_id, str) and annotation_id, "invalid HOI annotation_id")
+
             saved_camera = data["camera"].attrs
             for key, value in camera_metadata(camera).items():
                 require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
-            saved = data["camera_timing"]
-            require(saved.dtype == raw_timing.dtype and np.array_equal(saved[()], raw_timing), "HOI camera timing differs from Raw")
-            config = json.loads(data.attrs["tracking_config"])
-            require(isinstance(config, dict), "invalid HOI tracking config")
+            saved_timing = data["camera_timing"]
+            require(
+                saved_timing.dtype == raw_timing.dtype and np.array_equal(saved_timing[()], raw_timing),
+                "HOI camera timing differs from Raw",
+            )
+
+            tracking_config = json.loads(data.attrs["tracking_config"])
+            require(isinstance(tracking_config, dict), "invalid HOI tracking config")
+
             group = data["template"]
             template = {
-                "object_names": np.asarray(group["object_names"].asstr()[()], dtype=str), "offsets": group["offsets"][()],
-                "points_local": group["points_local"][()]
+                "object_names": np.asarray(group["object_names"].asstr()[()], dtype=str),
+                "offsets": group["offsets"][()],
+                "points_local": group["points_local"][()],
             }
             validate_task_template(template)
-            poses, valid = _pose_arrays(data["object_pose_camera"], data["object_valid"], len(raw_timing),
-                                        len(template["object_names"]))
+
+            poses, object_valid = _pose_arrays(
+                data["object_pose_camera"], data["object_valid"],
+                len(raw_timing), len(template["object_names"]),
+            )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc
-    return HOIAnnotations(template, poses, valid.all(axis=1), config, annotation_id)
+
+    # 物体点云按模板拼接，缺任一物体都无法生成该帧的完整点云。
+    return HOIAnnotations(template, poses, object_valid.all(axis=1), tracking_config, annotation_id)

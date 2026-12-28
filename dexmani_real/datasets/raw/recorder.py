@@ -24,7 +24,8 @@ from dexmani_real.utils.io import publish, write_json
 def submission_failure_path(episode: Path) -> Path:
     return episode.with_name(f"{episode.name}.submission-failures.json")
 
-def reserve(directory, index):  # 以暂存目录独占本轮名称，提交时再以 RENAME_NOREPLACE 保护最终目录。
+def reserve(directory, index):
+    # 暂存目录独占本轮名称，提交时再用 RENAME_NOREPLACE 保护最终目录。
     directory.mkdir(parents=True, exist_ok=True)
     suffix = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_%f") if index is None else f"{index:03d}"
     name = f"episode_{suffix}"
@@ -40,6 +41,7 @@ def _arm_fields(row, attempt, receipt):
         row[key] = getattr(attempt, key) or 0
     for key, value in receipt.items():
         row[key] = value
+
     if (arm := attempt.command.arm_qpos) is None or arm.shape != row["arm_target"].shape:
         return
     row["arm_target"] = arm
@@ -52,6 +54,7 @@ def command_rows(commands, receipts):
     for key in ("arm_target", "hand_target", "request"):
         rows[key].fill(np.nan)
     rows["sdk_code"] = rows["request_slot"] = rows["action_index"] = -1
+
     for row, (tick, attempt, request) in zip(rows, commands, strict=True):
         row["tick"] = tick
         if request:
@@ -63,6 +66,7 @@ def command_rows(commands, receipts):
         else:
             row["source"] = "hold"
             row["kind"] = "hand_hold" if isinstance(attempt, HandHold) else "arm_hold"
+
         for key in ("stage", "attempt_ns", "submit_by_ns", "hand_confirmed_ns", "hand_request_id", "hand_feedback_ns"):
             row[key] = getattr(attempt, key) or 0
         if isinstance(attempt, CommandSubmission):
@@ -76,6 +80,7 @@ def command_rows(commands, receipts):
 
 class EpisodeRecorder:
     """每轮由一个写线程记录 Raw。封存时固定各流的末尾序号，随后决定保存或丢弃。"""
+
     def __init__(self, data_dir, *, control_hz, arm_results):
         self.directory, self.episode_id, self.control_hz = Path(data_dir), uuid4().hex, float(control_hz)
         self.arm_results, self.receipt_cursor = arm_results, arm_results.latest_sequence
@@ -86,6 +91,7 @@ class EpisodeRecorder:
         self.errors: list[tuple[str, BaseException]] = []
         self.raw: dict = {"status": "pending"}
         self.first_issue: str | None = None
+
         self.lock, self.done = threading.Lock(), threading.Event()
         self.end: dict | None = None
         self.streams: dict = {}
@@ -97,18 +103,20 @@ class EpisodeRecorder:
         return len(self.ticks) - 1
 
     def _collect_receipts(self):
-        stop = self.arm_results.latest_sequence  # 只收本轮。下次发布前取上一拍回执，停稳后补齐末拍和晚到的回执。
-        for seq in range(self.receipt_cursor + 1, stop + 1):
+        # 停稳后还要补收末拍及晚到回执，按登记的指令号排除其他轮次。
+        last_seq = self.arm_results.latest_sequence
+        for seq in range(self.receipt_cursor + 1, last_seq + 1):
             reply = self.arm_results.read_sequence(seq)
             if (command_id := reply.pop("command_id")) in self.receipts:
                 self.receipts[command_id] = reply
-        self.receipt_cursor = stop
+        self.receipt_cursor = last_seq
 
     def add_command(self, attempt, *, request=None):
+        # 提交前登记，部分写入也保留同一回执。
         if isinstance(attempt, CommandSubmission):
             self._collect_receipts()
-            self.receipts[attempt.command_id] = {}  # 已登记的指令才接收首次伺服结果。
-        self.commands.append((self.tick_index, attempt, request))  # 提交前登记，部分写入也保留同一回执。
+            self.receipts[attempt.command_id] = {}
+        self.commands.append((self.tick_index, attempt, request))
 
     def mark_stop_before_submission(self):
         """保留正常停止时尚未提交的末拍，不能覆盖已有的跳拍原因或提交证据。"""
@@ -121,17 +129,26 @@ class EpisodeRecorder:
         require(self.job is None and not self.done.is_set(), "recorder is single-use", RuntimeError)
         self.source = metadata["collection_source"]
         metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=hand is not None)
-        metadata.update(rgbd.camera_metadata(camera_snapshot) if camera_snapshot else {})
+        if camera_snapshot:
+            metadata.update(rgbd.camera_metadata(camera_snapshot))
+
         self.streams = {k: v for k, v in streams.items() if camera_snapshot or k not in ("camera", "cloud")}
         params = metadata["effective_parameters"]
         arm = params["arm"]
         lengths = history_lengths(arm["feedback_hz"], arm["feedback_max_age_s"], params["hand"]["feedback_max_age_s"])
-        self.cursor = {k: max(1, s.latest_sequence + 1 - lengths[k]) for k, s in self.streams.items()}
+        # 首个控制拍也可能需要录制开始前的样本做插值。
+        self.cursor = {
+            name: max(1, stream.latest_sequence + 1 - lengths[name])
+            for name, stream in self.streams.items()
+        }
         if hand:
-            self.streams["overcurrent"], self.cursor["overcurrent"] = hand.io.warnings, hand.io.warnings.latest_sequence + 1
-            metadata["effective_parameters"] = metadata["effective_parameters"] | hand.tactile_metadata
+            self.streams["overcurrent"], self.cursor["overcurrent"] = (
+                hand.io.warnings, hand.io.warnings.latest_sequence + 1,
+            )
+            metadata["effective_parameters"] = params | hand.tactile_metadata
         metadata["recorded_streams"] = json.dumps(sorted(self.streams))
         metadata["tactile_channels"] = json.dumps(hand.channels if hand else ())
+
         self.staging, self.target = reserve(self.directory, episode_index)
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer")
         ready: Future = Future()
@@ -142,7 +159,11 @@ class EpisodeRecorder:
             raise
         finally:
             worker.shutdown(wait=False)
-        require(wait((ready, self.job), timeout=10, return_when=FIRST_COMPLETED).done, "Raw writer startup timed out", TimeoutError)
+
+        require(
+            wait((ready, self.job), timeout=10, return_when=FIRST_COMPLETED).done,
+            "Raw writer startup timed out", TimeoutError,
+        )
         self.check_accepting()
         if hand:
             hand.on_hold, self.hand = self.add_command, hand
@@ -156,19 +177,28 @@ class EpisodeRecorder:
             params = json.dumps(metadata["effective_parameters"], allow_nan=False)
             names = {f"{k}_joint_names": json.dumps(v) for k, v in schema.JOINT_NAMES.items()}
             attrs.update(metadata | ACTION_SEMANTICS | names | {"effective_parameters": params})
-            attrs.update(control_hz=self.control_hz, joint_units="rad", hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
-                         hand_tactile_scale_divisor=TACTILE_SCALE_DIVISOR)
+            attrs.update(
+                control_hz=self.control_hz,
+                joint_units="rad",
+                hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
+                hand_tactile_scale_divisor=TACTILE_SCALE_DIVISOR,
+            )
+
             group, self.datasets = data.create_group("streams"), {}
             for name in self.streams:
                 if name == "camera":
                     self._open_camera(stack, self.staging / "rgb.mp4", metadata, group)
-                self.datasets[name] = group.create_dataset(name, (0, ), maxshape=(None, ), chunks=(32, ),
-                                                           dtype=schema.STREAM_DTYPES[name])
+                self.datasets[name] = group.create_dataset(
+                    name, (0, ), maxshape=(None, ), chunks=(32, ), dtype=schema.STREAM_DTYPES[name],
+                )
+
             ready.set_result(None)
             while not self.done.wait(0.01):
                 self._drain()
             if not self.save or self.errors:
                 return
+
+            # 周期写入可能早于封存，补齐各流至本轮末尾序号。
             self._drain()
             control = data.create_group("control")
             control["ticks"] = np.asarray(self.ticks, dtype=TICK_DTYPE)
@@ -177,8 +207,11 @@ class EpisodeRecorder:
 
     def _open_camera(self, stack, video_path: Path, metadata, group):
         shape = metadata["camera_depth_height"], metadata["camera_depth_width"]
-        self.depth = group.create_dataset("depth", (0, *shape), maxshape=(None, *shape), dtype="u2", chunks=(1, *shape),
-                                          shuffle=True, compression="gzip", compression_opts=1)
+        self.depth = group.create_dataset(
+            "depth", (0, *shape), maxshape=(None, *shape), dtype="u2", chunks=(1, *shape),
+            shuffle=True, compression="gzip", compression_opts=1,
+        )
+
         self.video = stack.enter_context(av.open(str(video_path), "w", format="mp4"))
         fps = metadata["effective_parameters"]["camera"]["fps"]
         self.stream = cast(av.video.stream.VideoStream, self.video.add_stream("libx264rgb", rate=fps))
@@ -191,22 +224,26 @@ class EpisodeRecorder:
         self.first_rgb_ns, self.last_color_number = 0, None
 
     def _append(self, name, rows):
-        ds = self.datasets[name]
-        start, stop = len(ds), len(ds) + len(rows)
-        ds.resize(stop, axis=0)
+        dataset = self.datasets[name]
+        start = len(dataset)
+        stop = start + len(rows)
+        dataset.resize(stop, axis=0)
+
         if name == "camera":
             self.depth.resize(stop, axis=0)
             self.depth[start:] = rows["depth"]
+
             for row in rows:
                 if row["color_frame_number"] == self.last_color_number:
                     continue
-                self.last_color_number, stamp = row["color_frame_number"], int(row["rgb_timestamp_ns"])
-                self.first_rgb_ns = self.first_rgb_ns or stamp
+                self.last_color_number, rgb_ns = row["color_frame_number"], int(row["rgb_timestamp_ns"])
+                self.first_rgb_ns = self.first_rgb_ns or rgb_ns
                 frame = av.VideoFrame.from_ndarray(row["rgb"], format="rgb24")
-                frame.pts, frame.time_base = rgbd.rgb_pts(stamp - self.first_rgb_ns), rgbd.RGB_TIME_BASE
+                frame.pts, frame.time_base = rgbd.rgb_pts(rgb_ns - self.first_rgb_ns), rgbd.RGB_TIME_BASE
                 self.video.mux(self.stream.encode(frame))
-            rows = rows[list(ds.dtype.names)].astype(ds.dtype)
-        ds[start:] = rows
+
+            rows = rows[list(dataset.dtype.names)].astype(dataset.dtype)
+        dataset[start:] = rows
 
     def check_accepting(self):
         if self.job and self.job.done():
@@ -222,7 +259,8 @@ class EpisodeRecorder:
                 self._collect_receipts()
                 for event in failures:
                     event.update(self.receipts[event["command_id"]])
-                self.end = limits  # 回执读取失败时保持未封存，finish 禁止发布。
+                # 最后再封存，避免回执读取失败后仍被 finish 发布。
+                self.end = limits
 
     def _limits(self):
         return self.end if self.end is not None else {k: s.latest_sequence for k, s in self.streams.items()}
@@ -230,15 +268,18 @@ class EpisodeRecorder:
     def _drain(self):
         with self.lock:
             limits = self._limits()
-        for name, last in limits.items():
-            while (start := self.cursor[name]) <= last:
-                stop = min(last + 1, start + 4) if name == "camera" else last + 1
+        for name, last_seq in limits.items():
+            while (start := self.cursor[name]) <= last_seq:
+                stop = min(last_seq + 1, start + 4) if name == "camera" else last_seq + 1
                 self._append(name, self.streams[name].read_range(start, stop))
                 self.cursor[name] = stop
 
     @property
     def writer_timed_out(self):
-        return self.job is not None and not self.job.done() and self.done.is_set() and time.monotonic() >= self.deadline
+        return (
+            self.job is not None and not self.job.done()
+            and self.done.is_set() and time.monotonic() >= self.deadline
+        )
 
     def finish(self, save, summary, service=None):
         if self.raw["status"] != "pending":
@@ -249,12 +290,14 @@ class EpisodeRecorder:
             if self.end is None:
                 self.errors.append(("seal", RuntimeError("Raw streams not sealed")))
             self.done.set()
+
         while self.job and wait([self.job], timeout=SERVICE_POLL_S).not_done:
             if self.writer_timed_out:
                 self.errors.append(("writer", TimeoutError("recording writer timeout")))
                 break
             if service and not service():
                 return False
+
         if self.job and self.job.done() and (error := self.job.exception()):
             self.errors.append(("writer", error))
         self._finalize_files(summary)
@@ -263,6 +306,7 @@ class EpisodeRecorder:
     def _finalize_files(self, summary):
         stage, rows = self.staging, len(self.ticks) if self.save and not self.errors else 0
         published = sidecar = None
+
         if stage and rows:
             try:
                 write_json(dict(summary, episode_id=self.episode_id), stage / "episode.json")
@@ -270,11 +314,12 @@ class EpisodeRecorder:
                 try:
                     publish(stage, self.target)
                 finally:
-                    # 目录改名后可能立即收到中断。仅当目标就是本轮暂存目录时才登记为已发布。
+                    # 改名后可能立即收到中断，用目录身份确认是否发布成功。
                     if not stage.exists() and self.target.exists() and os.path.samestat(original, self.target.stat()):
                         published = self.target.name
             except BaseException as exc:  # noqa: BLE001
                 self.errors.append(("recording_disposition", exc))
+
         if stage and not published:
             try:
                 if failures := summary["submission_failures"]:
@@ -285,6 +330,7 @@ class EpisodeRecorder:
                     shutil.rmtree(stage)
             except BaseException as exc:  # noqa: BLE001
                 self.errors.append(("recording_disposition", exc))
+
         status = "failed" if self.errors else "not_published"
         if published:
             status = "published"

@@ -19,7 +19,7 @@ def _read_poses(events, timeout_s):
         raise _ReadDeadline
 
     poses = []
-    previous = signal.signal(signal.SIGALRM, expire)
+    previous_handler = signal.signal(signal.SIGALRM, expire)
     try:
         signal.setitimer(signal.ITIMER_REAL, timeout_s)
         poses.extend(events)
@@ -27,31 +27,39 @@ def _read_poses(events, timeout_s):
         pass
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        signal.signal(signal.SIGALRM, previous_handler)
     return poses
 
 def calibrate_heading(runtime, ref):
     vr, config = runtime.vr, runtime.calibration.vr_heading
-    target = "面朝" if ref == "head" else "伸直右臂指向"
-    print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{target}机器人 +X 方向，启动追踪。")
+    instruction = "面朝" if ref == "head" else "伸直右臂指向"
+    print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{instruction}机器人 +X 方向，启动追踪。")
+
     with closing(iter_vr_events(vr, source=ref, running=lambda: True)) as events:
         require(_read_poses(islice(events, 1), config.tracking_timeout_s), f"等待 {ref} 姿态超时", TimeoutError)
         print(f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。", flush=True)
-        start = time.monotonic_ns() + int(config.prepare_s * 1e9)
-        stop = start + int(config.duration_s * 1e9)
+        start_ns = time.monotonic_ns() + int(config.prepare_s * 1e9)
+        stop_ns = start_ns + int(config.duration_s * 1e9)
         poses = _read_poses(events, config.prepare_s + config.duration_s)
-    frames = [p for p in poses if start <= p["recv_ts_ns"] < stop]
+
+    # 读取覆盖准备期，按接收时间截取静止窗口。
+    frames = [pose for pose in poses if start_ns <= pose["recv_ts_ns"] < stop_ns]
     require(frames, "未收到采样窗口内的有效位姿")
-    stamps = np.array([p["recv_ts_ns"] for p in frames])
-    quats = np.stack([p["wrist_quat_wxyz"] for p in frames])
-    forwards = Rotation.from_quat(quats, scalar_first=True).apply([1, 0, 0])
-    theta, std, used = estimate_heading(forwards, stamps, config)
+    stamps_ns = np.array([frame["recv_ts_ns"] for frame in frames])
+    quats_wxyz = np.stack([frame["wrist_quat_wxyz"] for frame in frames])
+    forwards = Rotation.from_quat(quats_wxyz, scalar_first=True).apply([1, 0, 0])
+    theta_deg, std_deg, inlier_count = estimate_heading(forwards, stamps_ns, config)
+
     stats = {
-        "settings": config.model_dump(), "theta_deg": theta, "std_deg": std, "frames": used, "source": ref,
-        "calibrated_at_utc": utc_now()
+        "settings": config.model_dump(),
+        "theta_deg": theta_deg,
+        "std_deg": std_deg,
+        "frames": inlier_count,
+        "source": ref,
+        "calibrated_at_utc": utc_now(),
     }
     path = write_json(stats, runtime.environment.calibration_root / "vr_transform.json")
-    print(f"VR 朝向 {theta:.2f}°，σ={std:.2f}°，采用 {used}/{len(stamps)} 帧，已保存到 {path}")
+    print(f"VR 朝向 {theta_deg:.2f}°，σ={std_deg:.2f}°，采用 {inlier_count}/{len(stamps_ns)} 帧，已保存到 {path}")
     play_wav("轴向已标定.wav")
 
 if __name__ == "__main__":

@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from dexmani_real.utils import logger, require
 
-def publish(src: str | Path, dst: str | Path) -> None:  # Linux 上原子发布到未占用的同文件系统目标。
+def publish(src: str | Path, dst: str | Path) -> None:
     source_bytes, target_bytes = os.fsencode(src), os.fsencode(dst)
     require(b"\x00" not in source_bytes and b"\x00" not in target_bytes, "embedded null byte")
+
+    # 用 RENAME_NOREPLACE 将检查重名和发布合为一次原子操作。
     rename = ctypes.CDLL(None, use_errno=True).renameat2
     rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     if rename(-100, source_bytes, -100, target_bytes, 1) != 0:  # AT_FDCWD = -100，RENAME_NOREPLACE = 1。

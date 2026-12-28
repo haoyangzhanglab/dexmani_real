@@ -12,6 +12,7 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
     episodes = discover_episode_dirs(input_root)
     task = HOITrackingTask(task_dir, runtime)
     tracker = None
+
     for episode in episodes:
         with RawEpisodeReader(episode) as reader:
             output = reader.path / "hoi.h5"
@@ -21,26 +22,33 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
                     raise RawDataError(f"{output}: HOI 模板或跟踪设置不一致，确认重算后使用 --overwrite")
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
-            timing = reader.stream("camera")
+
+            camera_timing = reader.stream("camera")
             projector = DepthProjector(reader.calibrated_camera)
-            synced = rgbd_in_sync(timing, round(1e9 / reader.camera_fps))
-            rows = reader.iter_camera_frames(needed=synced)
+            synced = rgbd_in_sync(camera_timing, round(1e9 / reader.camera_fps))
+            frames = reader.iter_camera_frames(needed=synced)
             if tracker is None:
                 task.check_resources()
                 tracker = task.create_tracker()
+
             print(f"标注 {reader.path}")
-            poses = np.full((len(timing), len(task.prompts), 4, 4), np.nan, np.float32)
-            valid = np.zeros(poses.shape[:2], bool)
+            # 跳过的帧仍占原行，保证标注与 Raw 相机序列一一对应。
+            poses = np.full((len(camera_timing), len(task.prompts), 4, 4), np.nan, np.float32)
+            object_valid = np.zeros(poses.shape[:2], bool)
             scene = None
-            for index, row in enumerate(rows):
-                if row is None:
+            for frame_idx, frame in enumerate(frames):
+                if frame is None:
                     continue
-                scene = task.track_frame(tracker, projector, row, source_sequence=row["sequence_id"], initialize=scene is None)
-                for obj, name in enumerate(task.prompts):
+                scene = task.track_frame(
+                    tracker, projector, frame,
+                    source_sequence=frame["sequence_id"], initialize=scene is None,
+                )
+                for obj_idx, name in enumerate(task.prompts):
                     if name in scene.poses:
-                        poses[index, obj], valid[index, obj] = scene.poses[name], True
-            write_hoi(reader, task, poses, valid, overwrite=overwrite)
-        print(f"{output} 已写入 {len(timing)} 帧")
+                        poses[frame_idx, obj_idx], object_valid[frame_idx, obj_idx] = scene.poses[name], True
+
+            write_hoi(reader, task, poses, object_valid, overwrite=overwrite)
+        print(f"{output} 已写入 {len(camera_timing)} 帧")
 
 if __name__ == "__main__":
     parser = ConfigParser("离线标注录制中的物体轨迹")

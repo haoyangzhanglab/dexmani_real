@@ -16,8 +16,12 @@ class KeyboardTeleoperator(KeyboardSession):
 
     def __init__(self, runtime):
         from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
+
         self.runtime, config = runtime, runtime.jog
-        self.target_max_age_ns, self.period_ns = int(config.target_max_age_s * 1e9), sampling_period_ns(config.control_hz)
+        self.target_max_age_ns, self.period_ns = (
+            int(config.target_max_age_s * 1e9),
+            sampling_period_ns(config.control_hz),
+        )
         require(self.period_ns < self.target_max_age_ns, "short jog target lifetime")
         self.solver = DifferentialIK(runtime)
         self.ik_reference: IKReference | None = None
@@ -36,7 +40,7 @@ class KeyboardTeleoperator(KeyboardSession):
         self.robot.prepare_streaming(cancel_epoch, period_ns=self.period_ns)
         require(self.motion.streaming_allowed(cancel_epoch), "jog cancelled during preparation", OperationCancelled)
         self.send_target(None)
-        self.tick_due_ns = time.monotonic_ns() + self.period_ns  # 启动或回位完成后都从同一入口重置点动时钟。
+        self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
     def execute(self):
         self.start()
@@ -46,6 +50,7 @@ class KeyboardTeleoperator(KeyboardSession):
             if now_ns < scheduled_ns:
                 time.sleep(min(SERVICE_POLL_S, (scheduled_ns - now_ns) / 1e9))
                 continue
+
             self.tick_due_ns = next_tick_ns(scheduled_ns, self.period_ns, now_ns)
             self.keys.allow_start()
             events = self.keys.poll()
@@ -68,23 +73,32 @@ class KeyboardTeleoperator(KeyboardSession):
         command = ARM_HOLD if target is None else RobotCommand(target)
         return self.robot.send_action(command, state=state, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns)
 
-    def step(self) -> None:  # 仅在目标提交后推进 IK 参考，松键时减速保持。
+    def step(self) -> None:
         robot, keys, runtime = self.robot, self.keys, self.runtime
         pressed_keys = keys.snapshot() & JOG_CONTROL_KEYS
         with robot.motion.lock:
             if not robot.motion.accepts_operations or robot.motion.stop_signal.is_set():
                 raise OperationCancelled("jog authority revoked")
         row = robot.require_feedback(stage="jog feedback rejected")
-        if robot.arm_hold_pending:  # 纯臂目标可覆盖邮箱。先让伺服取走制动，未取走时也不刷新它的期限。
+        # 新的纯臂目标会覆盖邮箱，先让伺服取走制动指令，期间不续期。
+        if robot.arm_hold_pending:
             return
-        directions = np.array([(a in pressed_keys) - (b in pressed_keys) for a, b in JOG_KEY_PAIRS])
+
+        directions = np.array([(pos in pressed_keys) - (neg in pressed_keys) for pos, neg in JOG_KEY_PAIRS])
         if directions.any() and not pressed_keys & JOG_OVERRIDE_KEYS:
-            step = self.solver.prepare_step(self.ik_reference, row.arm["qpos"], control_ns=time.monotonic_ns(),
-                                            period_s=self.period_ns * 1e-9)
-            qpos = self.solver.solve(jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace), step)
+            step = self.solver.prepare_step(
+                self.ik_reference, row.arm["qpos"],
+                control_ns=time.monotonic_ns(), period_s=self.period_ns * 1e-9,
+            )
+            qpos = self.solver.solve(
+                jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace),
+                step,
+            )
+            # 求解期间可能已经松键，只有实际提交后才推进参考。
             if keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
                 self.ik_reference = step.commit(self.send_target(qpos, row))
                 return
+
         self.send_target(None)
         self.ik_reference = None
 
@@ -92,8 +106,10 @@ def jog_pose(command_pose: Pose, directions, config, workspace: np.ndarray) -> P
     axes = directions.reshape(2, 3)
     scale = [config.delta_pos_m, config.delta_rpy_rad] / np.maximum(1, np.linalg.norm(axes, axis=1))
     dx, drpy = axes * scale[:, None]
+
+    # 从内缩范围外逐步退回时，无平移输入的轴保持原位。
     p = command_pose.p
-    lo, hi = workspace.T  # 允许从内缩范围外逐步退回；无平移输入的轴保持原位。
+    lo, hi = workspace.T
     position, quaternion = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p)), command_pose.q
     if drpy.any():
         rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion, scalar_first=True)

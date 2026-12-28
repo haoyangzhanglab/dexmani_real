@@ -17,12 +17,13 @@ class XArm7Process(DeviceProcess):
 
     def connect(self, *, check_abort: Callable[[], None]):
         from dexmani_real.robots.xarm7.controller import run_arm
-        deadline = time.monotonic_ns() + PREPARE_TIMEOUT_NS
+
+        deadline_ns = time.monotonic_ns() + PREPARE_TIMEOUT_NS
         check_abort()
-        self.launch("xarm-owner", run_arm, self.io, self.eef_bounds_m, deadline)
-        wait_owner(self.io.ready.wait, deadline, check_abort, "arm startup")
+        self.launch("xarm-owner", run_arm, self.io, self.eef_bounds_m, deadline_ns)
+        wait_owner(self.io.ready.wait, deadline_ns, check_abort, "arm startup")
         check_abort()
-        reject_if(time.monotonic_ns() >= deadline, "arm startup timed out", TimeoutError)
+        reject_if(time.monotonic_ns() >= deadline_ns, "arm startup timed out", TimeoutError)
 
     def check_error(self):
         io = self.io
@@ -31,7 +32,11 @@ class XArm7Process(DeviceProcess):
                 raise RobotError(error.decode(errors="replace"))
         if self.process and self.process.exitcode is not None:
             reject_if(self.process.exitcode or not io.closing.is_set(), f"arm exit {self.process.exitcode}", RobotError)
-            reject_if(io.device_claimed.is_set() and not io.sdk_stop_handled.is_set(), "owner exited without SDK stop", RobotError)
+            reject_if(
+                io.device_claimed.is_set() and not io.sdk_stop_handled.is_set(),
+                "owner exited without SDK stop",
+                RobotError,
+            )
 
     def _require_connected(self):
         self.check_error()
@@ -48,7 +53,7 @@ class XArm7Process(DeviceProcess):
 
     def prepare(self, cancel_epoch, *, service, home: protocol.ArmRequest | None = None):
         request = home or protocol.ArmRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS)
-        io, motion, deadline = self.io, self.motion, request.deadline_ns
+        io, motion, deadline_ns = self.io, self.motion, request.deadline_ns
         allowed = motion.operation_current if request.samples is not None else motion.streaming_allowed
 
         def check():
@@ -59,23 +64,26 @@ class XArm7Process(DeviceProcess):
 
         self._require_connected()
         io.stop.set()
-        limit = min(deadline, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS)
-        wait_owner(io.sdk_stop_handled.wait, limit, self._require_connected, "arm SDK stop")
-        io.clear_goal(deadline_ns=min(deadline, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
+        stop_by_ns = min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS)
+        wait_owner(io.sdk_stop_handled.wait, stop_by_ns, self._require_connected, "arm SDK stop")
+        io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
+
         with motion.lock:
             self._require_connected()
             require(motion.operation_current(cancel_epoch), "cancelled before preparation", OperationCancelled)
             motion.hand_safety.require_ready()
             io.stop.clear()
+
         with motion.stop_on_error():
             check()
-            reject_if(time.monotonic_ns() >= deadline, "arm operation expired before submission", TimeoutError)
+            reject_if(time.monotonic_ns() >= deadline_ns, "arm operation expired before submission", TimeoutError)
             self.pipe.send(request)
             try:
-                wait_owner(self.pipe.poll, deadline, check, "arm operation")
+                wait_owner(self.pipe.poll, deadline_ns, check, "arm operation")
                 error = self.pipe.recv()
             except BaseException as exc:
-                io.stop.set()  # 未回收生命周期回复时结束当前连接，禁止后续操作误用迟到回包。
+                # 回执未收回时结束连接，避免下次请求误用迟到回包。
+                io.stop.set()
                 io.closing.set()
                 if isinstance(exc, OperationCancelled):
                     raise RobotError("in-flight arm request cancelled, reconnect before reuse") from exc
@@ -95,11 +103,11 @@ class XArm7Process(DeviceProcess):
                 service()
 
         require(io.stop.is_set(), "stop not requested", OperationCancelled)
-        wait_owner(io.sdk_stop_handled.wait, (time.monotonic_ns() + EXECUTOR_TIMEOUT_NS), check, "SDK stop")
-        deadline = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
+        wait_owner(io.sdk_stop_handled.wait, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS, check, "SDK stop")
+        deadline_ns = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
         while not io.standstill_confirmed(self.cfg):
             check()
-            reject_if(time.monotonic_ns() >= deadline, "arm standstill unconfirmed", RobotError)
+            reject_if(time.monotonic_ns() >= deadline_ns, "arm standstill unconfirmed", RobotError)
             time.sleep(SERVICE_POLL_S)
 
     def close(self):
@@ -108,6 +116,10 @@ class XArm7Process(DeviceProcess):
         join_worker(self.process, protocol.EXECUTOR_TIMEOUT_S)
         try:
             self.check_error()
-            reject_if(self.io.device_claimed.is_set() and not self.io.stop_observed_ns.value, "arm stop unconfirmed", RobotError)
+            reject_if(
+                self.io.device_claimed.is_set() and not self.io.stop_observed_ns.value,
+                "arm stop unconfirmed",
+                RobotError,
+            )
         finally:
             self.close_handles()

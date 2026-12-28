@@ -18,41 +18,56 @@ from dexmani_real.utils import logger, reject_if, require, require_value
 def check_policy_layout(policy, runtime) -> None:
     info = policy.info
     key = policy.action_key
-    require(key in ACTION_DIMS and ACTION_BY_MODE.get(info.action_mode) == key, f"invalid action mode {info.action_mode}")
+    require(
+        key in ACTION_DIMS and ACTION_BY_MODE.get(info.action_mode) == key,
+        f"invalid action mode {info.action_mode}",
+    )
     require(info.control_action_dim == ACTION_DIMS[key], f"{key}: invalid action dimension")
     training = info.data_processing
     require(isinstance(training, dict) and training.get(key) == action_metadata(key), f"{key} 动作定义或提交条件不符")
-    fields = policy.observation_shapes
-    require(fields.keys() <= features.POLICY_OBSERVATIONS,
-            f"unsupported modalities: {fields.keys() - features.POLICY_OBSERVATIONS}")
+
+    shapes = policy.observation_shapes
+    require(
+        shapes.keys() <= features.POLICY_OBSERVATIONS,
+        f"unsupported modalities: {shapes.keys() - features.POLICY_OBSERVATIONS}",
+    )
     fixed = features.FIXED_OBSERVATION_SHAPES | {"hand_pointcloud": (runtime.hand_num_points, 3)}
-    for name in fixed.keys() & fields.keys():
-        require(fields[name] == fixed[name], f"{name}: checkpoint {fields[name]}, Real {fixed[name]}")
-    if "point_cloud" in fields:
-        shape = fields["point_cloud"]
+    for name in fixed.keys() & shapes.keys():
+        require(shapes[name] == fixed[name], f"{name}: checkpoint {shapes[name]}, Real {fixed[name]}")
+
+    if "point_cloud" in shapes:
+        shape = shapes["point_cloud"]
         reject_if(len(shape) != 2 or shape[-1] not in (3, XYZRGB_DIM), "expected point cloud [N,3] or [N,6]")
         policy.check_point_count(runtime.pointcloud.num_points)
-    if (hw := policy.calibrated_rgb_hw) is not None and hw != runtime.camera.image_shape:
-        raise ValueError(f"Calibrated RGB requires camera (height, width)={hw}, got {runtime.camera.image_shape}")
+
+    if (rgb_hw := policy.calibrated_rgb_hw) is not None and rgb_hw != runtime.camera.image_shape:
+        raise ValueError(f"Calibrated RGB requires camera (height, width)={rgb_hw}, got {runtime.camera.image_shape}")
 
 def check_deployment(policy, runtime) -> float:
     """按检查点的训练周期核对设备和调度约束，返回部署频率。"""
     require(runtime.hand.enabled, "Dexterous policy deployment requires hand.enabled=true")
     check_policy_layout(policy, runtime)
+
     info, execution = policy.info, runtime.execution
-    mode, prefetch = execution.mode, execution.prefetch_steps
+    mode, prefetch_steps = execution.mode, execution.prefetch_steps
     require(mode != "rtc" or info.supports_rtc, "Policy does not support RTC", NotImplementedError)
-    if prefetch is not None:
-        require(prefetch <= info.n_action_steps and prefetch + 2 <= info.future_steps,
-                f"{mode} prefetch_steps={prefetch} 不能超过动作步数 {info.n_action_steps}，且需在预测长度 {info.future_steps} 内预留一步动作和一拍交接")
+    if prefetch_steps is not None:
+        require(
+            prefetch_steps <= info.n_action_steps and prefetch_steps + 2 <= info.future_steps,
+            f"{mode} prefetch_steps={prefetch_steps} 不能超过动作步数 {info.n_action_steps}，"
+            f"且需在预测长度 {info.future_steps} 内预留一步动作和一拍交接",
+        )
+
     hz = policy_control_hz(info)
     budget_ns, period_ns = runtime.hand.submission_budget_ns, runtime.control_period_ns(hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
     require(period_ns < COMMAND_LEASE_NS, "control_dt_s must fit the arm command lease")
     first_step_ns = budget_ns + (0 if mode == "sync" else period_ns)
-    require(max_age_ns > first_step_ns,
-            f"max_prediction_age_s must cover first handoff and hand submission (> {first_step_ns/1e9:g}s)")
-    if prefetch and max_age_ns <= prefetch * period_ns + budget_ns:
+    require(
+        max_age_ns > first_step_ns,
+        f"max_prediction_age_s must cover first handoff and hand submission (> {first_step_ns / 1e9:g}s)",
+    )
+    if prefetch_steps and max_age_ns <= prefetch_steps * period_ns + budget_ns:
         logger.warning("按预取上限等待将耗尽首步提交预算，请核对 prefetch_steps。")
     return hz
 
@@ -71,6 +86,7 @@ class PolicyInputs:
         self.features = features.ObservationFeatures(self.spec)
         self.table_plane = runtime.load_pointcloud_plane() if self.spec.scene else None
         self.processing = self.features.processing_metadata(self.table_plane, rgb_shape=runtime.camera.image_shape)
+
         self.hoi = None
         if self.spec.hoi:
             if task_dir is None:
@@ -80,14 +96,16 @@ class PolicyInputs:
         check_processing(self)
         if self.hoi:
             self.hoi.check_resources()
+
         self.camera_parameters: dict[str, np.ndarray] = {}
         self.scene_worker: ThreadPoolExecutor | None = None
         self.scene_task: Future | None = None
         self.scene_key: tuple[int, int] | None = None
-        hand = ["timestamp_ns", "qpos", *tactile_columns(self.spec.tactile_fields.values())]
+
+        hand_fields = ["timestamp_ns", "qpos", *tactile_columns(self.spec.tactile_fields.values())]
         clock = self.spec.camera_clock
-        clocks = CAMERA_TIMESTAMPS if clock == "timestamp_ns" else (clock, )
-        self.history_fields = {"arm": None, "hand": hand, "camera": clocks}
+        camera_fields = CAMERA_TIMESTAMPS if clock == "timestamp_ns" else (clock, )
+        self.history_fields = {"arm": None, "hand": hand_fields, "camera": camera_fields}
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         if self.spec.needs_images:
@@ -103,8 +121,10 @@ class PolicyInputs:
             if self.scene_task is not None:
                 self.scene_task.result(timeout=MODEL_SHUTDOWN_TIMEOUT_S)
 
-    def _scene(self, camera, key, deadline_ns, service):  # 单个任务兼作最近一帧缓存。超时或控制权改变后，迟到结果只回收不复用。
+    def _scene(self, camera, key, deadline_ns, service):
         reject_if(time.monotonic_ns() >= deadline_ns, "scene_timeout", ObservationUnavailable)
+
+        # 同一控制权下的同一帧可复用计算结果，迟到的旧任务只回收。
         if key != self.scene_key:
             if self.scene_task is not None:
                 require(self.scene_task.done(), "scene_busy", ObservationUnavailable)
@@ -112,6 +132,7 @@ class PolicyInputs:
             assert self.scene_worker is not None
             frame = camera.read_sequence(key[1], fields=("rgb", "depth"))
             self.scene_task, self.scene_key = self.scene_worker.submit(self.features.image, frame), key
+
         task = self.scene_task
         assert task is not None
         if (status := wait_for_task(task, service, deadline_ns)) != "done":
@@ -121,40 +142,54 @@ class PolicyInputs:
 
     def get_observation(self, hoi, robot, streams, *, tick, payload, service, deadline_ns=None):
         """给模型的是已对齐样本。IK、限速和健康检查仍使用最新实测。"""
+
         def read_range(name, start, stop):
             return streams[name].read_range(start, stop, fields=self.history_fields[name])
 
-        state = read_control_state(robot, tick)
+        control = read_control_state(robot, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
         aligned = missing = None
         try:
             aligned = align_observation(tick, self.spec, read_range, hoi_sequence=cloud["sequence_id"] if cloud else None)
             for name in ("reference_ns", "source_ns", "image_sequence"):
                 tick[name] = getattr(aligned, name)
+
             if self.spec.scene:
-                key = int(tick["generation"]), aligned.image_sequence
-                expires = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
-                aligned.values.update(self._scene(streams["camera"], key, expires, service))
+                scene_key = int(tick["generation"]), aligned.image_sequence
+                scene_by_ns = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
+                aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))
             elif payload and self.spec.rgb:
                 aligned.values.update(streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb", )))
+
             if payload and cloud is not None:
                 aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
         except ObservationUnavailable as exc:
             missing = str(exc)
-        return Observation(state.arm, state.hand, int(tick["control_ns"]), aligned=aligned, missing=missing)
+
+        return Observation(control.arm, control.hand, int(tick["control_ns"]), aligned=aligned, missing=missing)
 
     def stack_history(self, rows: tuple[AlignedObservation, ...]) -> dict[str, np.ndarray]:
-        # 先对不同控制拍做 FK 和图像矫正，再统一在时间维度左侧补首帧。
         spec, samples = self.spec, [row.values for row in rows]
-        arrays = self.features.measured({k: np.stack([s[k] for s in samples]) for k in spec.joint_inputs})
+        arrays = self.features.measured({
+            key: np.stack([sample[key] for sample in samples])
+            for key in spec.joint_inputs
+        })
+
         if spec.rgb and not spec.scene:
+            # 多个控制拍可能对齐到同一帧，只校正一次。
             sequences = [row.image_sequence for row in rows]
-            cache, frames = self._rgb, dict(zip(sequences, samples, strict=True))
-            self._rgb = {k: cache[k] if k in cache else self.features.image(v)["rgb"] for k, v in frames.items()}
-            arrays["rgb"] = np.stack([self._rgb[k] for k in sequences])
+            cached_rgb, frames = self._rgb, dict(zip(sequences, samples, strict=True))
+            self._rgb = {
+                seq: cached_rgb[seq] if seq in cached_rgb else self.features.image(frame)["rgb"]
+                for seq, frame in frames.items()
+            }
+            arrays["rgb"] = np.stack([self._rgb[seq] for seq in sequences])
+
         for key in set(spec.fields) - arrays.keys() - self.camera_parameters.keys():
-            arrays[key] = np.stack([s[key] for s in samples])
-        arrays.update({k: v[None].repeat(len(rows), axis=0) for k, v in self.camera_parameters.items()})
-        missing = self.info.n_obs_steps - len(rows)
-        indices = [0] * missing + list(range(len(rows))) if missing else slice(None)
-        return {k: arrays[k][indices] for k in spec.fields}
+            arrays[key] = np.stack([sample[key] for sample in samples])
+        arrays.update({key: value[None].repeat(len(rows), axis=0) for key, value in self.camera_parameters.items()})
+
+        # 最后统一左填充，避免为重复的首帧重算 FK 和图像特征。
+        pad_steps = self.info.n_obs_steps - len(rows)
+        indices = [0] * pad_steps + list(range(len(rows))) if pad_steps else slice(None)
+        return {key: arrays[key][indices] for key in spec.fields}

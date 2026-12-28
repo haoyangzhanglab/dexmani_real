@@ -31,33 +31,46 @@ def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], d
     with np.load(task / "hoi/template.npz", allow_pickle=False) as saved:
         template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
     validate_task_template(template)
-    names, prompts = template["object_names"].tolist(), {obj["name"]: obj["prompt"] for obj in task_objects(task)}
+
+    names = template["object_names"].tolist()
+    prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
     require(set(names) == prompts.keys(), "模板对象与任务对象不对应")
     meshes = {name: tracking_mesh_path(task, name) for name in names}
     return template, meshes, {name: prompts[name] for name in names}
 
 class HOITrackingTask:
     """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
+
     def __init__(self, directory: str | Path, runtime: RealConfig):
+        # 只读模板的离线导出无需安装跟踪依赖。
         from cordvip_geometry import TrackingConfig
         from cordvip_geometry.tracking import normalized_prompts
+
         self.template, self.mesh_paths, self.prompts = load_hoi_task(Path(directory).expanduser().resolve())
         self.config = runtime.hoi_tracking or TrackingConfig()
         self.tracking_config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
 
     def check_resources(self) -> None:
         from cordvip_geometry.tracking import check_tracking_resources
+
         check_tracking_resources(PROJECT_DIR, self.config)
 
     def create_tracker(self):
         from cordvip_geometry import SceneTracker
+
         return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
 
     def track_frame(self, tracker, projector: DepthProjector, row, *, source_sequence: int, initialize: bool):
         from cordvip_geometry import RGBDFrame
+
         rgb = np.require(pinhole_rgb(row["rgb"], projector.maps), requirements=["W"])
-        depth, k = projector.project(row["depth"]).color_z_m, projector.color.matrix()
-        frame = RGBDFrame(rgb, depth, k, "distortion.none", (0.0, ) * 5, source_sequence, row["timestamp_ns"])
+        depth_m = projector.project(row["depth"]).color_z_m
+        intrinsics = projector.color.matrix()
+        frame = RGBDFrame(
+            rgb, depth_m, intrinsics,
+            "distortion.none", (0.0, ) * 5,
+            source_sequence, row["timestamp_ns"],
+        )
         return tracker.initialize(frame, self.prompts) if initialize else tracker.track(frame)
 
 def validate_task_template(template: Mapping[str, np.ndarray]) -> None:

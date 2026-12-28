@@ -11,21 +11,31 @@ from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.robots.commands import RobotCommand
 from dexmani_real.utils import reject_if
 
-ACTION_SEMANTICS = {"arm_action_semantics": "q_goal_first_servo_accepted", "hand_action_semantics": "q_goal_sdk_write_acknowledged"}
+ACTION_SEMANTICS = {
+    "arm_action_semantics": "q_goal_first_servo_accepted",
+    "hand_action_semantics": "q_goal_sdk_write_acknowledged",
+}
 OBSERVATION_TIMING = "before_action"
-TRAINING_ACTION_SEMANTICS = dict(ACTION_SEMANTICS, observation_timing=OBSERVATION_TIMING, action_semantics="submitted_joint_target")
+TRAINING_ACTION_SEMANTICS = dict(
+    ACTION_SEMANTICS,
+    observation_timing=OBSERVATION_TIMING,
+    action_semantics="submitted_joint_target",
+)
+
 ACTION_BY_MODE = {"joint": "action", "eef": "action_ee"}
 ActionSource = Literal["teleop", "expert", "policy"]
 ACTION_FIELDS = tuple(ACTION_BY_MODE.values())
 ACTION_DIMS = {"action": ARM_DOF + HAND_DOF, "action_ee": EEF_POSE_DIM + HAND_DOF}
 _ACTION_GEOMETRY = {"action": "xarm7_rad_xhand_rad", "action_ee": "base_xyz_m_rot6d_xhand_rad"}
 
-MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps  # 为反归一化保留各设备关节量程内的两个 float32 间距。
+# 反归一化会引入舍入误差，按臂、手各自量程留两个 float32 间距。
+MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
 MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 @dataclass(frozen=True, slots=True)
 class ActionRequest:
     """控制器提出的原始动作。限速和 IK 都可能使实际目标与请求不同。"""
+
     source: ActionSource
     values: np.ndarray
     mapping: str | None = None
@@ -33,7 +43,8 @@ class ActionRequest:
     action_index: int = -1
 
     def __post_init__(self):
-        values = np.array(self.values, copy=True)  # 写盘发生在停机后。请求要保留当时的值，提交回执则留给设备继续补全。
+        # 停机后才写盘，先冻结请求，设备回执仍可补全。
+        values = np.array(self.values, copy=True)
         values.flags.writeable = False
         object.__setattr__(self, "values", values)
 
@@ -50,29 +61,41 @@ def encode_actions(targets, fields: Collection[str], *, arm_fk):
     return labels
 
 def _correct_roundoff(values, lower, upper, tolerance):
-    return np.where((values >= lower - tolerance) & (values <= upper + tolerance), np.clip(values, lower, upper), values)
+    # 保留超出容差的值，让后续限位检查能拒绝目标。
+    within_tolerance = (values >= lower - tolerance) & (values <= upper + tolerance)
+    return np.where(within_tolerance, np.clip(values, lower, upper), values)
 
 def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
-    limits = robot.target_speeds * (robot.targets.period_ns * 1e-9)
+    max_step = robot.target_speeds * (robot.targets.period_ns * 1e-9)
     if joint:
-        step = limits[:ARM_DOF]
+        step = max_step[:ARM_DOF]
         arm = _correct_roundoff(arm, previous_arm - step, previous_arm + step, MODEL_ARM_ROUNDOFF_RAD)
-    step = limits[ARM_DOF:]
+
+    step = max_step[ARM_DOF:]
     hand = _correct_roundoff(hand, previous_hand - step, previous_hand + step, MODEL_HAND_ROUNDOFF_RAD)
     return RobotCommand(arm, hand)
 
 def decode_action(action, robot, solver, measured, reference):
-    action, step = np.asarray(action, dtype=np.float64), None
+    action, ik_step = np.asarray(action, dtype=np.float64), None
     if solver is None:
         arm = _correct_roundoff(action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD)
     else:
         lo, hi = solver.limits.workspace_with_tolerance.T
         reject_if(np.any((action[:3] < lo) | (action[:3] > hi)), "EEF target outside workspace", IKTargetRejected)
-        rotation = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
-        target = Pose(np.clip(action[:3], *solver.limits.workspace.T), rotation)
-        step = solver.prepare_step(reference, measured, control_ns=time.monotonic_ns(), period_s=robot.targets.period_ns * 1e-9)
-        arm = solver.solve(target, step)
+        quat_wxyz = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
+        target = Pose(np.clip(action[:3], *solver.limits.workspace.T), quat_wxyz)
+        ik_step = solver.prepare_step(
+            reference, measured,
+            control_ns=time.monotonic_ns(),
+            period_s=robot.targets.period_ns * 1e-9,
+        )
+        arm = solver.solve(target, ik_step)
+
     hand = _correct_roundoff(action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD)
     if (last := robot.targets.last_joint_submission) is not None:
-        return correct_model_step(arm, hand, robot, last.command.arm_qpos, last.command.hand_qpos, joint=solver is None), step
-    return RobotCommand(arm, hand), step
+        return correct_model_step(
+            arm, hand, robot,
+            last.command.arm_qpos, last.command.hand_qpos,
+            joint=solver is None,
+        ), ik_step
+    return RobotCommand(arm, hand), ik_step

@@ -31,9 +31,10 @@ def show_episode(reader, runtime, max_frames):
     require(max_frames is None or max_frames > 0, "max_frames must be positive")
     ticks = reader.ticks[:max_frames]
     states = {name: reader.latest(name, slice(len(ticks))) for name in JOINT_NAMES}
+
     camera = reader.camera
     fields = ["fingertip_xyz", "hand_pointcloud", "rgb", "depth"]
-    plane = None
+    table_plane = None
     if camera.T_xarm_base_from_color is None:
         logger.warning("录制缺少相机外参，跳过场景点云")
     elif runtime.pointcloud.remove_table and reader.parameters.get("table_plane_abcd") is None:
@@ -41,28 +42,34 @@ def show_episode(reader, runtime, max_frames):
     else:
         fields.append("point_cloud")
         if runtime.pointcloud.remove_table:
-            plane = reader.table_plane
+            table_plane = reader.table_plane
+
     geometry = ObservationFeatures(ObservationSpec(fields, runtime))
-    geometry.configure_camera(camera, plane)
+    geometry.configure_camera(camera, table_plane)
+
+    # 在导入 Rerun 前设置日志级别，--info 无需可视化依赖。
     os.environ.setdefault("RUST_LOG", "error")
     import rerun as rr
+
     name = reader.path.name
     rr.init(f"DexMani - {name}", recording_id=f"{name}-{time.time_ns()}")
     try:
         rr.spawn()
         _log_channels(rr, reader, ticks, states, runtime.hand.tactile_max_age_s)
-        origin = int(ticks["control_ns"][0])
+        origin_ns = int(ticks["control_ns"][0])
         for step, tick in enumerate(ticks):
             rr.set_time_sequence("step", step)
-            rr.set_time_nanos("time", int(tick["cutoff_ns"]) - origin)
+            rr.set_time_nanos("time", int(tick["cutoff_ns"]) - origin_ns)
             _log_hand(rr, geometry, states["arm"]["qpos"][step], states["hand"]["qpos"][step])
+
             if "cloud" in reader.datasets:
                 cloud = reader.latest("cloud", step)
                 fresh = sample_is_fresh(cloud["timestamp_ns"], runtime.execution.hoi_max_age_s, tick["cutoff_ns"])
-                valid = fresh and cloud["sequence_id"] >= tick["camera_floor"]
-                if valid:
-                    rr.set_time_nanos("time", int(cloud["timestamp_ns"]) - origin)
-                _log_points(rr, "object_pointcloud", cloud["object_pointcloud"] if valid else None, colors=[255, 170, 0])
+                show_cloud = fresh and cloud["sequence_id"] >= tick["camera_floor"]
+                if show_cloud:
+                    rr.set_time_nanos("time", int(cloud["timestamp_ns"]) - origin_ns)
+                _log_points(rr, "object_pointcloud", cloud["object_pointcloud"] if show_cloud else None, colors=[255, 170, 0])
+
         _log_camera_frames(rr, reader, ticks, geometry)
     finally:
         rr.disconnect()
@@ -74,34 +81,47 @@ def _log_camera_frames(rr, reader, ticks, geometry):
             annotations = reader.read_hoi()
         except (RawDataError, OSError) as exc:
             logger.warning("跳过无效的可选物体标注，%s", exc)
+
     camera = reader.camera
-    k, pose = camera.color, camera.T_xarm_base_from_color
-    image = rr.Pinhole(image_from_camera=k.matrix(), resolution=[k.width, k.height], image_plane_distance=1.25)
-    rr.log("camera/color", image, static=True)
-    if pose is not None:
-        axes = rr.Transform3D(translation=pose[:3, 3], mat3x3=pose[:3, :3], axis_length=0.15)
+    intrinsics, base_from_color = camera.color, camera.T_xarm_base_from_color
+    pinhole = rr.Pinhole(
+        image_from_camera=intrinsics.matrix(),
+        resolution=[intrinsics.width, intrinsics.height],
+        image_plane_distance=1.25,
+    )
+    rr.log("camera/color", pinhole, static=True)
+    if base_from_color is not None:
+        axes = rr.Transform3D(translation=base_from_color[:3, 3], mat3x3=base_from_color[:3, :3], axis_length=0.15)
         rr.log("camera/color", axes, static=True)
-    origin, scale = int(ticks["control_ns"][0]), camera.require_depth().scale_m
+
+    # 每帧归到首次可见的控制拍，RGB 和深度各自保留主机首次接收时间。
+    origin_ns, scale_m = int(ticks["control_ns"][0]), camera.require_depth().scale_m
     samples = reader.stream("camera")
-    steps = ticks["camera_sequence"].searchsorted(samples["sequence"])  # 首个可见拍引用原帧，各通道保留原始时钟。
-    needed = steps < len(ticks)
+    first_step = ticks["camera_sequence"].searchsorted(samples["sequence"])
+    needed = first_step < len(ticks)
     frames = reader.iter_camera_frames(needed=needed)
     if len(ticks) < reader.num_ticks:
         frames = islice(frames, int(needed.sum()))
-    for i, frame in enumerate(frames):
+
+    for frame_idx, frame in enumerate(frames):
         if frame is None:
             continue
         image = geometry.image(frame, keep_empty=True)
-        rr.set_time_sequence("step", int(steps[i]))
-        rr.set_time_nanos("time", int(samples["rgb_timestamp_ns"][i]) - origin)
+        rr.set_time_sequence("step", int(first_step[frame_idx]))
+
+        rr.set_time_nanos("time", int(samples["rgb_timestamp_ns"][frame_idx]) - origin_ns)
         rr.log("camera/color/rgb", rr.Image(image["rgb"], color_model="RGB"))
-        rr.set_time_nanos("time", int(samples["depth_timestamp_ns"][i]) - origin)
-        rr.log("depth/image", rr.DepthImage(image["depth"], meter=1.0 / scale, depth_range=(0, 10000)))
-        rr.set_time_nanos("time", frame["timestamp_ns"] - origin)
+        rr.set_time_nanos("time", int(samples["depth_timestamp_ns"][frame_idx]) - origin_ns)
+        rr.log("depth/image", rr.DepthImage(image["depth"], meter=1.0 / scale_m, depth_range=(0, 10000)))
+
+        rr.set_time_nanos("time", frame["timestamp_ns"] - origin_ns)
         if "point_cloud" in image:
             _log_points(rr, "pcd", image["point_cloud"])
         if annotations is not None:
-            points = (transform_task_points(annotations.template, annotations.poses[i], pose) if annotations.complete[i] else None)
+            points = (
+                transform_task_points(annotations.template, annotations.poses[frame_idx], base_from_color)
+                if annotations.complete[frame_idx] else None
+            )
             _log_points(rr, "object_pointcloud", points, colors=[255, 170, 0])
 
 def _log_points(rr, path: str, points: np.ndarray | None, *, colors=None, radii=0.003) -> None:
@@ -114,15 +134,16 @@ def _log_points(rr, path: str, points: np.ndarray | None, *, colors=None, radii=
 
 def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
     """按设备对照观测和目标。目标曲线分别使用臂发布时间与手部 SDK 回执时间。"""
-    origin, steps = int(ticks["control_ns"][0]), np.arange(len(ticks))
-    submitted = np.flatnonzero(reader.rejection[:len(ticks)] == "")
+    origin_ns, steps = int(ticks["control_ns"][0]), np.arange(len(ticks))
+    action_steps = np.flatnonzero(reader.rejection[:len(ticks)] == "")
 
     def chart(path, values, labels, stamps, idx=steps):
         step = rr.TimeSequenceColumn("step", idx)
-        timestamps = stamps.astype(np.int64) - origin
+        relative_ns = stamps.astype(np.int64) - origin_ns
         for index, (label, column) in enumerate(zip(labels, values.T, strict=True)):
-            ns = timestamps if timestamps.ndim == 1 else timestamps[:, index]
-            indexes = [step, rr.TimeNanosColumn("time", ns)]
+            # 同一设备的关节共用一列时间戳，触觉各指可能来自不同帧。
+            series_ns = relative_ns if relative_ns.ndim == 1 else relative_ns[:, index]
+            indexes = [step, rr.TimeNanosColumn("time", series_ns)]
             entity = f"{path}/{index}"
             rr.log(entity, rr.SeriesLine(name=label), static=True)
             rr.send_columns(entity, indexes=indexes, columns=rr.Scalar.columns(scalar=column))
@@ -131,16 +152,17 @@ def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
     for device, joint_names in JOINT_NAMES.items():
         names = [name.removeprefix("right_hand_") for name in joint_names]
         chart(f"state/{device}_qpos", states[device]["qpos"], names, states[device]["timestamp_ns"])
-        if submitted.size:
-            clock = actions["arm_published_ns"] if device == "arm" else actions["sdk_reply_ns"]
-            targets = actions[f"{device}_target"][submitted]
-            chart(f"action/action_{device}_joint_target", targets, names, clock[submitted], submitted)
+        if action_steps.size:
+            target_ns = actions["arm_published_ns"] if device == "arm" else actions["sdk_reply_ns"]
+            targets = actions[f"{device}_target"][action_steps]
+            chart(f"action/action_{device}_joint_target", targets, names, target_ns[action_steps], action_steps)
+
     hand = states["hand"]
-    stamps, cutoff = hand["tactile_aggregate_timestamp_ns"].astype(np.int64), ticks["cutoff_ns"][:, None]
-    valid = sample_is_fresh(stamps, tactile_max_age_s, cutoff)
+    stamps_ns, cutoff_ns = hand["tactile_aggregate_timestamp_ns"].astype(np.int64), ticks["cutoff_ns"][:, None]
+    valid = sample_is_fresh(stamps_ns, tactile_max_age_s, cutoff_ns)
     magnitude = np.hypot.reduce(hand["tactile_aggregate"], axis=2, dtype=np.float64)
     magnitude[~valid] = np.nan
-    tactile_ns = np.where(valid, stamps, cutoff)
+    tactile_ns = np.where(valid, stamps_ns, cutoff_ns)
     fingers = [f"{name} (SDK / 255)" for name in TACTILE_FINGER_ORDER.split(",")]
     chart("state/hand_contact_mag", magnitude, fingers, tactile_ns)
 

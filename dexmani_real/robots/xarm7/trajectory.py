@@ -8,7 +8,7 @@ from dexmani_real.robots.commands import HomePathRejected, HomeTimeout
 from dexmani_real.robots.xarm7.protocol import ARM_HOME_TIMEOUT_S
 from dexmani_real.utils import reject_if, require
 
-_POSITION_ROUNDOFF_RAD = 1e-12  # 仅容纳轨迹计算的浮点舍入误差（rad），不是运动或到位容差。
+_POSITION_ROUNDOFF_RAD = 1e-12
 
 class ArmTrajectory:
     def __init__(self, cfg: XArm7Config, q: np.ndarray, v: np.ndarray) -> None:
@@ -24,59 +24,80 @@ class ArmTrajectory:
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
         self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
         reject_if(np.any(np.abs(v) > self.input.max_velocity[0] + 1e-08), "initial arm velocity exceeds limit")
-        self.input.current_velocity = np.where(np.abs(v) < 1e-12, 0.0, v).tolist()  # 同位噪声可能导致 Ruckig 近零时长同步退化。
+        # 同位噪声可能导致 Ruckig 在近零时长下同步退化。
+        self.input.current_velocity = np.where(np.abs(v) < 1e-12, 0.0, v).tolist()
         self.input.target_position = self.input.current_position
 
-    def propose(self, goal: np.ndarray | None) -> np.ndarray:  # 从上一次成功发送的参考计算候选，制动可以在 SDK 准入前撤销它。
-        # 保持请求只制动；各关节独立停稳，不继续追赶此前积累的位置目标。
+    def propose(self, goal: np.ndarray | None) -> np.ndarray:
+        # 保持时各关节独立制动，避免继续追赶旧位置目标。
         if goal is None:
-            self.input.control_interface, self.input.synchronization = ruckig.ControlInterface.Velocity, ruckig.Synchronization.No
+            self.input.control_interface, self.input.synchronization = (
+                ruckig.ControlInterface.Velocity, ruckig.Synchronization.No
+            )
         else:
-            self.input.control_interface, self.input.synchronization = ruckig.ControlInterface.Position, ruckig.Synchronization.Time
+            self.input.control_interface, self.input.synchronization = (
+                ruckig.ControlInterface.Position, ruckig.Synchronization.Time
+            )
             self.input.target_position = goal.tolist()
+
         result = self.otg.update(self.input, self.output)
         require(result in (ruckig.Result.Working, ruckig.Result.Finished), f"Ruckig: {result}")
         if self.output.new_calculation:
             validate_extrema(self.output.trajectory, self.input.current_position, self.lower, self.upper)
-        q = robot_model.validate_arm_target(self.output.new_position, self.lower - _POSITION_ROUNDOFF_RAD,
-                                            self.upper + _POSITION_ROUNDOFF_RAD)
-        return np.clip(q, self.lower, self.upper)  # 完整轨迹已通过极值检查；只归一采样点的舍入越界。
+
+        # 连续轨迹已通过极值检查，仅修正采样点的舍入越界。
+        q = robot_model.validate_arm_target(
+            self.output.new_position, self.lower - _POSITION_ROUNDOFF_RAD, self.upper + _POSITION_ROUNDOFF_RAD
+        )
+        return np.clip(q, self.lower, self.upper)
 
     def commit(self, q: np.ndarray) -> None:
+        # SDK 准入前候选仍可撤销，只有成功发送后才能推进参考。
         self.output.pass_to_input(self.input)
         self.input.current_position = q.tolist()
 
-def _stationary_times(v, a, j) -> tuple[float, ...]:  # 求恒 jerk 段内 v(t) = v + at + jt²/2 的零点，包含恒加速度情形。
+def _stationary_times(v, a, j) -> tuple[float, ...]:
+    # 恒 jerk 段内，位置极值只能出现在端点或 v(t) = v + at + jt²/2 的零点。
     if j == 0:
-        return (-v / a, ) if a != 0 else ()
-    if (d := a * a - 2 * j * v) < 0:
+        return (-v / a,) if a != 0 else ()
+    if (discriminant := a * a - 2 * j * v) < 0:
         return ()
-    delta = sqrt(d)
+    delta = sqrt(discriminant)
     return ((-a - delta) / j, (-a + delta) / j)
 
 def validate_extrema(trajectory, start, lower, upper):
-    for i, profile in enumerate(trajectory.profiles[0]):  # 检查端点与零速点，position_extrema 可能漏掉恒加速度段极值。
-        extrema = [start[i], *profile.p]
+    # Ruckig 的 position_extrema 可能漏掉恒加速度段的极值。
+    for joint, profile in enumerate(trajectory.profiles[0]):
+        positions = [start[joint], *profile.p]
         for segment in (profile.brake, profile):
-            # 主轨迹的 p、v、a 还包含终点。终点已纳入 extrema，不再对应新的时间段。
+            # 主轨迹的 p、v、a 比 t 多一个终点，已通过 profile.p 纳入检查。
             for p, v, a, j, t in zip(segment.p, segment.v, segment.a, segment.j, segment.t, strict=False):
                 if t == 0:
                     continue
-                extrema.append(p)
-                extrema.extend(p + u * (v + u * (a / 2 + u * j / 6)) for u in _stationary_times(v, a, j) if 0 < u < t)
-        require(np.isfinite(extrema).all(), "non-finite Ruckig profile", RuntimeError)
-        if min(extrema) < lower[i] - _POSITION_ROUNDOFF_RAD or max(extrema) > upper[i] + _POSITION_ROUNDOFF_RAD:
-            raise robot_model.PositionLimitError(f"reference braking/position extremum outside joint {i + 1} limits")
+                positions.append(p)
+                positions.extend(
+                    p + tau * (v + tau * (a / 2 + tau * j / 6))
+                    for tau in _stationary_times(v, a, j) if 0 < tau < t
+                )
 
-def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarray:  # 按伺服周期离散化，先检查连续轨迹再取样。
+        require(np.isfinite(positions).all(), "non-finite Ruckig profile", RuntimeError)
+        if (
+            min(positions) < lower[joint] - _POSITION_ROUNDOFF_RAD
+            or max(positions) > upper[joint] + _POSITION_ROUNDOFF_RAD
+        ):
+            raise robot_model.PositionLimitError(f"reference braking/position extremum outside joint {joint + 1} limits")
+
+def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarray:
     check()
     home_speed = min(radians(cfg.home_speed_deg_s), cfg.max_joint_velocity_rad_per_s)
     reject_if(np.any(np.abs(v) > home_speed), "HOME initial overspeed", HomePathRejected)
+
     planner = ArmTrajectory(cfg, q, v)
     inp = planner.input
     inp.target_position, inp.max_velocity = list(cfg.home_qpos), [home_speed] * ARM_DOF
     inp.max_jerk = [np.deg2rad(min(cfg.max_joint_jerk_deg_per_s3, 3000))] * ARM_DOF
     inp.duration_discretization = ruckig.DurationDiscretization.Discrete
+
     trajectory = ruckig.Trajectory(ARM_DOF)
     result = planner.otg.calculate(inp, trajectory)
     reject_if(result not in (ruckig.Result.Working, ruckig.Result.Finished), f"Ruckig HOME {result}", RuntimeError)
@@ -86,6 +107,7 @@ def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarr
         validate_extrema(trajectory, q, planner.lower, planner.upper)
     except robot_model.PositionLimitError as exc:
         raise HomePathRejected(str(exc)) from exc
+
     count = round(trajectory.duration * cfg.servo_hz)
     samples = np.array([trajectory.at_time(i / cfg.servo_hz)[0] for i in range(count + 1)])
     samples[-1] = cfg.home_qpos

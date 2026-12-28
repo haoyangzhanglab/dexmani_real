@@ -2,14 +2,14 @@ import logging
 import math
 import sys
 from datetime import datetime, timezone
-from math import inf
 from numbers import Real
 from typing import TypeVar
 import numpy as np
 
 logger = logging.getLogger("dexmani_real")
 
-def fields(names, dtype, *shape):  # 一组相同类型的 NumPy 记录字段，顺序与文件及共享内存一致。
+def fields(names, dtype, *shape):
+    # Raw 与共享内存按字段顺序共享布局。
     return [(name, dtype, *shape) for name in names.split()]
 
 T = TypeVar("T")
@@ -47,18 +47,19 @@ def raise_cleanup_errors(resource: str, errors: list[tuple[str, BaseException]])
     raise primary
 
 def positive_number(name: str, value: float | None) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < inf:
+    if isinstance(value, bool) or not isinstance(value, Real) or not 0 < value < math.inf:
         raise ValueError(f"{name} must be finite and positive")
     return float(value)
 
-SERVICE_POLL_S, INITIAL_STATE_TIMEOUT_S = 0.005, 1.0  # 等待键盘、推理或写盘时，控制线程仍需定期检查反馈与取消。
-
+# 等待键盘、推理或写盘时，控制线程仍需定期检查反馈与取消。
+SERVICE_POLL_S, INITIAL_STATE_TIMEOUT_S = 0.005, 1.0
 CONTINUITY_FACTOR = 1.5
 
 def tick_gap(planned_delta, control_delta, period_ns):
     return (planned_delta != period_ns) | (control_delta > CONTINUITY_FACTOR * period_ns)
 
-def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:  # 跳到时钟网格的下一个未来时刻，不补发已错过的点。
+def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
+    # 补发已错过的控制拍会压缩指令间隔。
     return planned_ns + max(1, (now_ns - planned_ns) // period_ns + 1) * period_ns
 
 def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
@@ -69,5 +70,5 @@ def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
 
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):
     """采集和导出共用同一时效边界。设备时钟可为 uint64，比较前转成有符号整数。"""
-    stamp = timestamp_ns.astype(np.int64, copy=False) if isinstance(timestamp_ns, np.ndarray) else int(timestamp_ns)
-    return (stamp > 0) & (stamp <= now_ns) & (stamp > now_ns - int(max_age_s * 1e9))
+    stamp_ns = timestamp_ns.astype(np.int64, copy=False) if isinstance(timestamp_ns, np.ndarray) else int(timestamp_ns)
+    return (stamp_ns > 0) & (stamp_ns <= now_ns) & (stamp_ns > now_ns - int(max_age_s * 1e9))

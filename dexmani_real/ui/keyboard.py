@@ -17,7 +17,8 @@ class Keyboard:
         self.condition = threading.Condition(threading.Lock())
         self.listener: Any = None
         self.motion, self.bindings = motion, bindings
-        self.operation_keys = operation_keys  # 只拦截需要待命授权的键。同一个空格在标定中触发采样，在 VR 跟随中触发制动。
+        # 空格在标定中采样，在 VR 中制动。只有前者需要待命授权。
+        self.operation_keys = operation_keys
         self.active = False
 
     def _key(self, key, pressed):
@@ -28,6 +29,7 @@ class Keyboard:
             if not pressed:
                 self.held_keys.remove(name)
                 return
+
             self.held_keys.add(name)
             if name == "esc":
                 self.motion.request_emergency_stop()
@@ -52,6 +54,7 @@ class Keyboard:
                 return self.motion.cancel_epoch if self.motion.accepts_operations else None
 
     def start(self):
+        # pynput 导入时连接 Xorg，离线预检无需显示服务。
         from pynput import keyboard
 
         class Listener(keyboard.Listener):
@@ -121,10 +124,15 @@ class KeyboardSession:
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
         if bindings is None:
-            bindings = {"q": motion.request_quit, "s": motion.request_stop} if self.stop_key else {"q": motion.request_quit}
+            bindings = {"q": motion.request_quit}
+            if self.stop_key:
+                bindings["s"] = motion.request_stop
         self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
-        self.robot = XArm7XHand(self.runtime.arm, self.runtime.hand, self.runtime.environment.eef_bounds_m, motion=motion,
-                                check_services=self.check_services)
+        self.robot = XArm7XHand(
+            self.runtime.arm, self.runtime.hand, self.runtime.environment.eef_bounds_m,
+            motion=motion,
+            check_services=self.check_services,
+        )
         return motion
 
     def close_devices(self, sensors=None) -> list[tuple[str, BaseException]]:
@@ -162,13 +170,13 @@ class KeyboardSession:
         raise NotImplementedError
 
 def standby_operation(robot, epoch, *, audio=None, tactile=False) -> None:
-    """待命时的回位与触觉校准。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
             return
         robot.motion.stop_signal.set()
     if robot.operation_cancelled(epoch) or (tactile and not robot.hand_config.enabled):
         return
+
     try:
         if tactile:
             logger.info("正在校准触觉，请保持五指无接触。可按 S 或 Esc 中断。")

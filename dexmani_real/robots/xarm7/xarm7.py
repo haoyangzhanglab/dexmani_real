@@ -8,7 +8,8 @@ from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE, validate_arm_feedback
 from dexmani_real.utils import reject_if
 
-SDK_TIMEOUT_S, SDK_STREAM_TIMEOUT_S = 1.0, 0.020  # 低频命令允许较慢回复；set_state 内还会查询状态，需给 3 s 停止等待留余量。
+# set_state 内还会查询状态，低频命令的超时仍须给 3 s 停止等待留余量。
+SDK_TIMEOUT_S, SDK_STREAM_TIMEOUT_S = 1.0, 0.020
 MOTION_READY_TIMEOUT_NS, MOTION_READY_POLL_S = 2_000_000_000, 0.05
 STREAMING_STATES = (0, 1, 2)
 
@@ -22,17 +23,20 @@ class XArm7:
 
     def connect(self, *, check_abort) -> None:
         check_abort()
+
         from xarm.wrapper import XArmAPI
 
-        logging.getLogger("origin.print").setLevel(logging.WARNING)  # SDK 的启停提示使用独立 logger；保留控制器告警和错误。
+        # 抑制 SDK 启停提示时，也会过滤同一通道的 INFO 级伺服诊断。
+        logging.getLogger("origin.print").setLevel(logging.WARNING)
         self.api = XArmAPI(self.cfg.ip.strip(), is_radian=True, report_type="real")
         check_abort()
         self.api.set_timeout(SDK_TIMEOUT_S)
         reject_if(self.api.axis != ARM_JOINT_SHAPE[0], f"unexpected axis count {self.api.axis}", RuntimeError)
 
-    def stop(self) -> None:  # SDK 接受停止请求不代表物理停稳。
+    def stop(self) -> None:
         if self.api is not None:
-            check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")  # SDK emergency_stop 丢弃返回码，直接检查状态 4。
+            # SDK emergency_stop 会丢弃返回码，直接检查 set_state 的回执。
+            check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")
 
     def close(self) -> None:
         if self.api is not None:
@@ -49,12 +53,16 @@ class XArm7:
 
     def read(self) -> tuple[np.ndarray, np.ndarray]:
         reject_if(self.api is None, "xArm offline", RuntimeError)
-        with self._stream_timeout():  # real 上报没有错误码，且 SDK 的关节读取会将控制器错误标志归一化为成功。
+        with self._stream_timeout():
+            # real 上报没有错误码，SDK 读取关节也可能掩盖控制器故障。
             self.check_controller_error()
             code, states = self.api.get_joint_states(is_radian=True, num=2)
         check_sdk_return_code(code, "get_joint_states")
         qpos, qvel = (np.array(value, dtype=np.float64, copy=True) for value in states)
-        reject_if(qvel.shape != ARM_JOINT_SHAPE or not np.isfinite(qvel).all(), "invalid joint velocities", RuntimeError)
+        reject_if(
+            qvel.shape != ARM_JOINT_SHAPE or not np.isfinite(qvel).all(),
+            "invalid joint velocities", RuntimeError,
+        )
         return validate_arm_feedback(qpos), qvel
 
     def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
@@ -83,8 +91,13 @@ class XArm7:
         for command, value in ((api.motion_enable, True), (api.set_mode, 1), (api.set_state, 0)):
             configure(command, value)
         if not self._motion_configured:
-            configure(self.api.set_tcp_load, weight=self.cfg.tcp_load_mass_kg, center_of_gravity=list(self.cfg.tcp_load_cog_mm))
+            configure(
+                self.api.set_tcp_load,
+                weight=self.cfg.tcp_load_mass_kg,
+                center_of_gravity=list(self.cfg.tcp_load_cog_mm),
+            )
         configure(api.set_joint_maxacc, np.deg2rad(self.cfg.max_joint_acceleration_deg_per_s2), is_radian=True)
+
         deadline_ns = min(deadline_ns, time.monotonic_ns() + MOTION_READY_TIMEOUT_NS)
         with self._stream_timeout():
             while time.monotonic_ns() < deadline_ns:

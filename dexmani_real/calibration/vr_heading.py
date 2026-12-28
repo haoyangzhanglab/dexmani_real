@@ -16,14 +16,18 @@ def estimate_heading(forwards: np.ndarray, stamps: np.ndarray, config: VRHeading
     norms = np.linalg.norm(directions, axis=1)
     valid = np.isfinite(norms) & (norms >= MIN_FORWARD_NORM)
     directions = directions[valid] / norms[valid, None]
-    center = _mean_heading(directions, config.min_samples)
-    angles = np.arctan2(directions[:, 1], directions[:, 0])
-    delta = np.angle(np.exp(1j * (angles - center)))  # 用最短角差筛除离群帧，避免把跨越 ±π 的样本分到两侧。
-    inliers = np.abs(delta) <= max(1e-12, config.outlier_sigma * np.sqrt(np.mean(delta**2)))
-    theta = _mean_heading(directions[inliers], config.min_samples)
-    deviation = np.rad2deg(np.angle(np.exp(1j * (angles[inliers] - theta))))
-    std = float(deviation.std())
-    require(std <= config.max_std_deg, f"VR heading spread {std:.2f}° too high")
-    used = stamps[valid][inliers]
-    require(np.ptp(used) > 0, "VR heading inliers have zero receive span. Calibration unchanged.")
-    return float(np.rad2deg(theta)), std, len(used)
+
+    # 用最短角差筛除离群帧，避免把跨越 ±π 的样本分到两侧。
+    center_rad = _mean_heading(directions, config.min_samples)
+    angles_rad = np.arctan2(directions[:, 1], directions[:, 0])
+    delta_rad = np.angle(np.exp(1j * (angles_rad - center_rad)))
+    inliers = np.abs(delta_rad) <= max(1e-12, config.outlier_sigma * np.sqrt(np.mean(delta_rad**2)))
+
+    heading_rad = _mean_heading(directions[inliers], config.min_samples)
+    deviation_deg = np.rad2deg(np.angle(np.exp(1j * (angles_rad[inliers] - heading_rad))))
+    std_deg = float(deviation_deg.std())
+    require(std_deg <= config.max_std_deg, f"VR heading spread {std_deg:.2f}° too high")
+
+    inlier_stamps = stamps[valid][inliers]
+    require(np.ptp(inlier_stamps) > 0, "VR heading inliers have zero receive span. Calibration unchanged.")
+    return float(np.rad2deg(heading_rad)), std_deg, len(inlier_stamps)

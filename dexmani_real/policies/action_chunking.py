@@ -15,6 +15,7 @@ class WindowEnded(RuntimeError):
 @dataclass(frozen=True, slots=True, eq=False)
 class PredictionRequest:
     """一次预测的不可变参数。slot 为观测拍，handoff_slot 为最早可切换的控制拍。"""
+
     slot: int
     handoff_slot: int
     deadline_ns: int
@@ -56,14 +57,22 @@ class ControlClock:
 
 class ActionChunkScheduler(ControlClock):
     """只允许一个在途预测。commit 只消耗完整提交的动作，中断清空窗口且保留时钟。"""
+
     def __init__(self, runtime, info, targets):
         execution = runtime.execution
         self.stall_ns = round(execution.policy_stall_timeout_s * 1e9)
         super().__init__(sampling_period_ns(policy_control_hz(info)))
+
         self.mode, self.prefetch_steps = execution.mode, execution.prefetch_steps or 0
         self.action_steps, self.future_steps = info.n_action_steps, info.future_steps
-        self.handoff_delay_steps = 0 if self.mode == "sync" else 1  # 同步可当拍交接，异步最早在下一拍。
-        self.max_age_ns, self.submission_budget_ns = round(execution.max_prediction_age_s * 1e9), runtime.hand.submission_budget_ns
+
+        # 同步推理可当拍交接，异步结果最早在下一拍可用。
+        self.handoff_delay_steps = 0 if self.mode == "sync" else 1
+        self.max_age_ns, self.submission_budget_ns = (
+            round(execution.max_prediction_age_s * 1e9),
+            runtime.hand.submission_budget_ns,
+        )
+
         self.targets = targets
         self.history: deque = deque(maxlen=info.n_obs_steps)
         self.invalidate()
@@ -81,33 +90,41 @@ class ActionChunkScheduler(ControlClock):
     def prefetch(self, now_ns, source_ns, selected):
         if self.pending or now_ns >= self.next_step_ns:
             return None
+
         slot = self.last_slot
         if self.current is None:
-            index = 0
-            delay = self.handoff_delay_steps
+            prefix_start = 0
+            delay_steps = self.handoff_delay_steps
         else:
             if self.mode == "sync" or selected is None:
                 return None
-            index = selected.action_index
-            delay = self.stop - index
+
+            prefix_start = selected.action_index
+            delay_steps = self.stop - prefix_start
             if self.mode == "rtc":
-                delay = min(delay, self._remaining(self.current, slot))
-            if delay > self.prefetch_steps:
+                delay_steps = min(delay_steps, self._remaining(self.current, slot))
+            if delay_steps > self.prefetch_steps:
                 return None
-        handoff, first_by = slot + delay, source_ns + self.max_age_ns
-        if max(now_ns, self.slot_time(handoff)) + self.submission_budget_ns >= first_by:
+
+        # 首步时效从观测源时间起算，需要覆盖推理等待和臂手提交。
+        handoff_slot, first_by_ns = slot + delay_steps, source_ns + self.max_age_ns
+        if max(now_ns, self.slot_time(handoff_slot)) + self.submission_budget_ns >= first_by_ns:
             require(self.current, "prediction_expired", WindowEnded)
             return None
+
         prefix = None
         if self.mode == "rtc" and self.current is not None:
-            # 推理可原地归一化。快照包含执行上界后的引导动作。
+            # 推理可能原地归一化，复制时保留执行窗口以外的引导动作。
             assert self.actions is not None
-            prefix = self.actions[index:].copy()
-        self.pending = PredictionRequest(slot, handoff, self.slot_time(slot + self.future_steps), first_by, index, prefix)
+            prefix = self.actions[prefix_start:].copy()
+
+        deadline_ns = self.slot_time(slot + self.future_steps)
+        self.pending = PredictionRequest(slot, handoff_slot, deadline_ns, first_by_ns, prefix_start, prefix)
         return self.pending
 
     def resolve(self, request: PredictionRequest, actions: np.ndarray):
-        if self.pending is not None and request is self.pending and self.ready is None:  # 旧请求不能覆盖新窗口。
+        # 控制权切换会清空 pending，回收旧请求时丢弃其结果。
+        if request is self.pending and self.ready is None:
             self.ready = actions
             return request
         return None
@@ -118,19 +135,23 @@ class ActionChunkScheduler(ControlClock):
     def _activate_ready(self, slot, request):
         if self.ready is None or slot < request.handoff_slot:
             return
+
         if self.mode == "sync":
             offset = 0
         elif self.mode == "async":
             if self.current and slot > request.handoff_slot:
                 raise WindowEnded("handoff_missed")
+            # 异步动作按观测拍对齐，不能补发推理期间错过的动作。
             offset = slot - request.slot
         else:
             if self.current and self.cursor < self.stop and self._remaining(self.current, slot) > 0:
                 return
             # 只跳过推理期间已完整提交的前缀，冷启动时为零。
             offset = self.cursor - request.prefix_start
+
         count = min(self.action_steps, self._remaining(request, slot))
         reject_if(offset < 0 or count <= 0 or offset + count > len(self.ready), "invalid_action_window", WindowEnded)
+
         self.current, self.actions = request, self.ready
         self.cursor, self.stop = offset, offset + count
         self.step_deadline_ns = request.first_by_ns
@@ -145,45 +166,53 @@ class ActionChunkScheduler(ControlClock):
         slot = self._slot_at(now_ns)
         expired = self.targets.expired(now_ns) or (self.current and now_ns >= self.current.deadline_ns)
         reject_if(expired, "prediction_expired", WindowEnded)
-        if req := self.pending:
-            expires = min(req.first_by_ns, req.deadline_ns - self.handoff_delay_steps * self.dt_ns)
-            reject_if(now_ns >= expires, "prediction_expired", WindowEnded)
+
+        if pending := self.pending:
+            handoff_by_ns = min(pending.first_by_ns, pending.deadline_ns - self.handoff_delay_steps * self.dt_ns)
+            reject_if(now_ns >= handoff_by_ns, "prediction_expired", WindowEnded)
             if handoff:
-                self._activate_ready(slot, req)
+                self._activate_ready(slot, pending)
+
         if not self.current:
             return
         exhausted = self.cursor == self.stop
         reject_if(not exhausted and now_ns >= self.step_deadline_ns, "prediction_expired", WindowEnded)
+
         if self.mode == "async":
             reject_if(self._index(slot) >= self.stop, "handoff_missed", WindowEnded)
         elif self.mode == "rtc":
             reject_if(exhausted and not self.pending, "handoff_missed", WindowEnded)
-            deadline = self.targets.limit(self.current.deadline_ns) if exhausted else self.current.deadline_ns
-            reject_if(deadline < self.slot_time(slot + 2), "handoff_missed", WindowEnded)
+            # 动作用尽后，交接还受最后一次提交的目标租期约束。
+            valid_until_ns = self.targets.limit(self.current.deadline_ns) if exhausted else self.current.deadline_ns
+            reject_if(valid_until_ns < self.slot_time(slot + 2), "handoff_missed", WindowEnded)
 
     def select_ready(self, now_ns):
         on_time = now_ns < self.next_step_ns
         self.update_window(now_ns, handoff=on_time)
         if not on_time or not self.current:
             return None
-        i = self._index(self.last_slot)
+
+        index = self._index(self.last_slot)
         if self.mode == "sync":
-            self.stop = min(self.stop, i + self._remaining(self.current, self.last_slot))
-        if i >= self.stop:
+            self.stop = min(self.stop, index + self._remaining(self.current, self.last_slot))
+        if index >= self.stop:
             return None
-        deadline = self.current.deadline_ns
-        expires = min(deadline, self.next_step_ns + self.max_age_ns)
-        if self.mode == "sync" and i + 1 == self.stop:
+
+        window_end_ns = self.current.deadline_ns
+        arm_expires_ns = min(window_end_ns, self.next_step_ns + self.max_age_ns)
+        if self.mode == "sync" and index + 1 == self.stop:
             # 留出下一段推理和制动的时间，不延长旧预测的提交期限。
-            expires = self.next_step_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
+            arm_expires_ns = self.next_step_ns + min(self.max_age_ns, self.future_steps * self.dt_ns) + self.dt_ns
+
         assert self.actions is not None
-        return SelectedAction(self.actions[i], min(self.step_deadline_ns, deadline), expires, self.current, i)
+        prediction_by_ns = min(self.step_deadline_ns, window_end_ns)
+        return SelectedAction(self.actions[index], prediction_by_ns, arm_expires_ns, self.current, index)
 
     def commit(self, selected: SelectedAction):
-        i = selected.action_index
-        if selected.request is not self.current or i < self.cursor or i != self._index(self.last_slot):
+        index = selected.action_index
+        if selected.request is not self.current or index < self.cursor or index != self._index(self.last_slot):
             raise RuntimeError("stale or duplicate policy action")
-        self.cursor = i + 1
+        self.cursor = index + 1
         self.step_deadline_ns += self.dt_ns
         if self.mode == "sync" and self.cursor == self.stop:
             self._clear_window()

@@ -19,6 +19,7 @@ class XArm7XHand:
         self.fk, self.eef_bounds_m = XArm7Kinematics(), eef_bounds_m
         self.arm_lower, self.arm_upper = np.array([arm_config.joint_limit_lower, arm_config.joint_limit_upper])
         self.hand_lower, self.hand_upper = np.array([hand_config.qpos_min_rad, hand_config.qpos_max_rad])
+
         self.motion, self.check_services = motion, check_services
         self.arm: XArm7Process | None = None
         self.targets, self.target_speeds = commands.CommandStream(), commands.target_speeds(arm_config, hand_config)
@@ -34,9 +35,9 @@ class XArm7XHand:
     def check_motion_allowed(self) -> None:
         self.check_health()
         self.motion.hand_safety.require_ready()
-        stopped = self.motion.stop_signal.is_set()
-        if stopped or self.motion.estop_request:
-            reason = self.arm.io.stop_reason.value.decode() if self.arm and stopped else None
+        stop_requested = self.motion.stop_signal.is_set()
+        if stop_requested or self.motion.estop_request:
+            reason = self.arm.io.stop_reason.value.decode() if self.arm and stop_requested else None
             raise commands.OperationCancelled(reason or "device operation cancelled")
 
     def operation_cancelled(self, epoch: int) -> bool:
@@ -51,20 +52,25 @@ class XArm7XHand:
         def check():
             self.check_health()
             require(
-                self.motion.streaming_allowed(cancel_epoch) and not arm.io.closing.is_set(), "startup cancelled",
-                commands.OperationCancelled)
+                self.motion.streaming_allowed(cancel_epoch) and not arm.io.closing.is_set(),
+                "startup cancelled",
+                commands.OperationCancelled,
+            )
 
         arm.connect(check_abort=check)
         if self.hand_config.enabled:
-            utils.logger.warning("XHand 过流在示教和策略控制期间仅告警，待命、回位、复校和回放时请求停止。请核对设备保护设置。")
+            utils.logger.warning(
+                "XHand 过流在示教和策略控制期间仅告警，待命、回位、复校和回放时请求停止。请核对设备保护设置。"
+            )
             self.hand = XHandProcess(self.hand_config, tactile_channels=tactile_channels, motion=self.motion)
             self.hand.connect(check_abort=check)
-        self.connected, deadline = True, time.monotonic() + utils.INITIAL_STATE_TIMEOUT_S
+
+        self.connected, deadline_s = True, time.monotonic() + utils.INITIAL_STATE_TIMEOUT_S
         while True:
             check()
-            row = self.read_state()
-            reject_if(time.monotonic() >= deadline, "startup feedback timeout", commands.RobotError)
-            if not self.feedback_issue(row):
+            state = self.read_state()
+            reject_if(time.monotonic() >= deadline_s, "startup feedback timeout", commands.RobotError)
+            if not self.feedback_issue(state):
                 return check()
             time.sleep(utils.SERVICE_POLL_S)
 
@@ -98,13 +104,13 @@ class XArm7XHand:
             return commands.RobotState(arm.snapshot(), self.read_hand())
 
     def feedback_issue(self, state: commands.RobotState) -> str | None:
-        now = time.monotonic_ns()
-        if not utils.sample_is_fresh(state.arm["timestamp_ns"], self.arm_config.feedback_max_age_s, now):
+        now_ns = time.monotonic_ns()
+        if not utils.sample_is_fresh(state.arm["timestamp_ns"], self.arm_config.feedback_max_age_s, now_ns):
             return "arm_feedback_stale"
         if self.hand_config.enabled:
             if state.hand is None:
                 return "hand_feedback_unavailable"
-            if not utils.sample_is_fresh(state.hand["timestamp_ns"], self.hand_config.feedback_max_age_s, now):
+            if not utils.sample_is_fresh(state.hand["timestamp_ns"], self.hand_config.feedback_max_age_s, now_ns):
                 return "hand_timestamp_ns_unavailable_or_stale"
         return None
 
@@ -119,15 +125,15 @@ class XArm7XHand:
         with self.motion.stop_on_error():
             if snapshot is None and self.arm is not None:  # read_state 已检查两个设备进程及其故障通道。
                 self.arm.check_error()
-            frame = self.read_hand() if snapshot is None else snapshot.hand
+            hand_frame = self.read_hand() if snapshot is None else snapshot.hand
             self.check_services()
-            if frame is not None and not self.motion.stop_signal.is_set():
-                self.hand_feedback_deadline_ns(int(frame["timestamp_ns"]))
+            if hand_frame is not None and not self.motion.stop_signal.is_set():
+                self.hand_feedback_deadline_ns(int(hand_frame["timestamp_ns"]))
 
     def hand_feedback_deadline_ns(self, stamp: int) -> int:
-        deadline = stamp + self.hand_config.feedback_max_age_ns
-        require(0 < stamp <= time.monotonic_ns() < deadline, "stale hand feedback", commands.FeedbackUnavailable)
-        return deadline
+        expires_ns = stamp + self.hand_config.feedback_max_age_ns
+        require(0 < stamp <= time.monotonic_ns() < expires_ns, "stale hand feedback", commands.FeedbackUnavailable)
+        return expires_ns
 
     def prepare_streaming(self, cancel_epoch, *, period_ns: int, service=None):
         service = service or self.service_feedback
@@ -137,17 +143,24 @@ class XArm7XHand:
         self.check_motion_allowed()
         self.targets.period_ns, self.targets.last = period_ns, None
 
-    def send_action(self, command, arm_expires_ns, submit_by_ns=None, *, state, failed=None, register=None, origin=None):
+    def send_action(
+        self, command, arm_expires_ns, submit_by_ns=None,
+        *, state, failed=None, register=None, origin=None,
+    ):
         """在线预算不足且未发布时返回 None。只有臂已发布且手部已确认才推进连续限速参考。"""
-        deadline = self.targets.limit(arm_expires_ns if submit_by_ns is None else min(arm_expires_ns, submit_by_ns))
+        deadline_ns = self.targets.limit(arm_expires_ns if submit_by_ns is None else min(arm_expires_ns, submit_by_ns))
         if origin is not None and submit_by_ns is not None:
-            budget = self.hand_config.submission_budget_ns if command.hand_qpos is not None else 0
-            if time.monotonic_ns() + budget >= submit_by_ns:
+            hand_budget_ns = self.hand_config.submission_budget_ns if command.hand_qpos is not None else 0
+            if time.monotonic_ns() + hand_budget_ns >= submit_by_ns:
                 return None
+
         self.command_id += 1
-        attempt = commands.CommandSubmission(time.monotonic_ns(), int(deadline), command, int(arm_expires_ns), self.command_id)
+        attempt = commands.CommandSubmission(
+            time.monotonic_ns(), int(deadline_ns), command, int(arm_expires_ns), self.command_id
+        )
         if register is not None:
             register(attempt)
+
         try:
             with self.motion.stop_on_error():
                 if origin is not None and command.hand_qpos is not None:
@@ -166,76 +179,107 @@ class XArm7XHand:
 
     def earliest_submission_ns(self, command, *, state=None):
         """首步相对实测限速。连续动作分别用邮箱发布和 SDK 写入起点算最早提交时间。"""
-        previous, period = self.targets.last_joint_submission, self.targets.period_ns
-        require(period > 0, "streaming period is unset")
+        previous, period_ns = self.targets.last_joint_submission, self.targets.period_ns
+        require(period_ns > 0, "streaming period is unset")
         if previous is not None:
-            delta = command.joint_delta(previous.command.arm_qpos, previous.command.hand_qpos)
+            delta_rad = command.joint_delta(previous.command.arm_qpos, previous.command.hand_qpos)
         elif state is not None:
-            delta = command.joint_delta(state.arm["qpos"], robot_model.validate_hand_feedback(state.hand["qpos"]))
+            delta_rad = command.joint_delta(state.arm["qpos"], robot_model.validate_hand_feedback(state.hand["qpos"]))
         else:
             return 0
-        steps = (np.abs(delta) if state is None else commands.check_target_steps(delta, self.target_speeds, dt_s=period * 1e-9))
+
+        step_rad = (
+            np.abs(delta_rad) if state is None
+            else commands.check_target_steps(delta_rad, self.target_speeds, dt_s=period_ns * 1e-9)
+        )
         if previous is None:
             return 0
-        required = steps / self.target_speeds * 1e9
-        if state is None and (not np.isfinite(required).all() or required.max() > period + 1):
+
+        joint_dt_ns = step_rad / self.target_speeds * 1e9
+        if state is None and (not np.isfinite(joint_dt_ns).all() or joint_dt_ns.max() > period_ns + 1):
             return 0  # 等待不能解决超速，交由提交入口拒绝并记录。
-        arm, write = previous.arm_published_ns, previous.hand_write
-        assert arm is not None and write is not None
-        arm_dt, hand_dt = math.ceil(required[:robot_model.ARM_DOF].max()), math.ceil(required[robot_model.ARM_DOF:].max())
-        return max(arm + min(period, arm_dt), write.started_ns + min(period, hand_dt))
+
+        arm_published_ns, hand_write = previous.arm_published_ns, previous.hand_write
+        assert arm_published_ns is not None and hand_write is not None
+        arm_dt_ns, hand_dt_ns = (
+            math.ceil(joint_dt_ns[:robot_model.ARM_DOF].max()),
+            math.ceil(joint_dt_ns[robot_model.ARM_DOF:].max()),
+        )
+        return max(
+            arm_published_ns + min(period_ns, arm_dt_ns),
+            hand_write.started_ns + min(period_ns, hand_dt_ns),
+        )
 
     def _check_position(self, attempt: commands.CommandSubmission, state: commands.RobotState | None) -> None:
         command = attempt.command
-        target = robot_model.validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
+        arm_target = robot_model.validate_arm_target(command.arm_qpos, self.arm_lower, self.arm_upper)
         attempt.stage = "arm_workspace"
-        require(self.fk.in_workspace(target, self.eef_bounds_m), "arm target outside workspace", commands.OperationCancelled)
+        require(
+            self.fk.in_workspace(arm_target, self.eef_bounds_m),
+            "arm target outside workspace", commands.OperationCancelled,
+        )
         if command.hand_qpos is not None:
             attempt.stage = "hand_validation"
             robot_model.validate_hand_target(command.hand_qpos, self.hand_lower, self.hand_upper)
+
         state = self.require_feedback(state)
         attempt.stage, attempt.arm_feedback = "arm_tracking", state.arm
-        measured = state.arm["qpos"]
-        require(np.isfinite(measured).all(), "nonfinite arm feedback", commands.FeedbackUnavailable)
-        require(self.fk.in_workspace(measured, self.eef_bounds_m), "arm feedback outside workspace", commands.FeedbackUnavailable)
-        if (limit := self.arm_config.max_tracking_error_deg) is not None:
+        q_measured = state.arm["qpos"]
+        require(np.isfinite(q_measured).all(), "nonfinite arm feedback", commands.FeedbackUnavailable)
+        require(
+            self.fk.in_workspace(q_measured, self.eef_bounds_m),
+            "arm feedback outside workspace",
+            commands.FeedbackUnavailable,
+        )
+
+        if (limit_deg := self.arm_config.max_tracking_error_deg) is not None:
             previous = self.targets.last
-            targets = (command.arm_qpos, previous.command.arm_qpos if previous else None)
-            peak = max(np.max(np.abs(q - measured)) for q in targets if q is not None)
-            if peak > math.radians(limit) + 1e-9:
-                raise commands.OperationCancelled(f"arm tracking error {math.degrees(peak):.3f}° exceeds {limit:g}°")
+            arm_targets = (command.arm_qpos, previous.command.arm_qpos if previous else None)
+            max_error_rad = max(
+                np.max(np.abs(q_target - q_measured)) for q_target in arm_targets if q_target is not None
+            )
+            if max_error_rad > math.radians(limit_deg) + 1e-9:
+                raise commands.OperationCancelled(
+                    f"arm tracking error {math.degrees(max_error_rad):.3f}° exceeds {limit_deg:g}°"
+                )
+
         if command.hand_qpos is not None:
             attempt.observe_hand(state.hand)
             attempt.stage = "target_step"
             try:
-                due = self.earliest_submission_ns(command, state=state)
+                due_ns = self.earliest_submission_ns(command, state=state)
             except ValueError as exc:
                 raise commands.OperationCancelled(str(exc)) from exc
-            reject_if(attempt.attempt_ns < due, "target step too early", commands.OperationCancelled)
+            reject_if(attempt.attempt_ns < due_ns, "target step too early", commands.OperationCancelled)
 
     def _submit_command(self, attempt, state):
-        cmd = attempt.command  # 所有目标在首次副作用前校验。预算不足可以跳过未发布的一拍。
+        command = attempt.command
         arm = self._connected_arm()
-        hand = self.hand if cmd.hand_qpos is not None else None
-        require(cmd.hand_qpos is None or (hand and hand.is_connected), "hand device unavailable", commands.RobotError)
-        if not cmd.arm_hold:
+        hand = self.hand if command.hand_qpos is not None else None
+        require(command.hand_qpos is None or (hand and hand.is_connected), "hand device unavailable", commands.RobotError)
+        if not command.arm_hold:
             self._check_position(attempt, state)
-        publish_by = attempt.submit_by_ns
+
+        # 臂目标一旦发布就可能开始执行，须提前为手部写入预留时间。
+        publish_by_ns = attempt.submit_by_ns
         if hand:
             attempt.stage = "hand_feedback"
             attempt.observe_hand(self.read_hand())
-            attempt.submit_by_ns = min(publish_by, self.hand_feedback_deadline_ns(attempt.hand_feedback_ns))
-            publish_by = attempt.submit_by_ns - self.hand_config.submission_budget_ns
+            attempt.submit_by_ns = min(publish_by_ns, self.hand_feedback_deadline_ns(attempt.hand_feedback_ns))
+            publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
+
         attempt.stage = "runtime_precheck"
         self.check_motion_allowed()
         if hand and not hand.submission_fits(attempt.submit_by_ns):
             attempt.stage = "insufficient_budget"
             return False
+
         attempt.stage = "arm_publication"
-        attempt.arm_published_ns = arm.submit(attempt, publish_by)
+        attempt.arm_published_ns = arm.submit(attempt, publish_by_ns)
         if hand:
             attempt.stage = "hand_submission"
             hand.submit(attempt, self.check_motion_allowed)
+
         attempt.stage = "runtime_postcheck"
         self.check_motion_allowed()
         return True
@@ -247,10 +291,12 @@ class XArm7XHand:
         hand, arm, closing = self.hand, self.arm, mode == "close"
         if mode != "home" and hand and (not closing or hand.is_connected):
             self.motion.cleanup(errors, "hand_hold", self._stop_hand, hand)
+
         # 已进入关闭流程的臂由 arm.close() 核对最终停稳回执，不能再等实时反馈。
         if arm and (not closing or (arm.io.device_claimed.is_set() and not arm.io.closing.is_set())):
             service = self.service_feedback if mode == "home" and hand else None
             self.motion.cleanup(errors, "arm_stop_confirm", arm.wait_physical_stop, service=service)
+
         errors.sort(key=lambda e: isinstance(e[1], commands.OperationCancelled))
         utils.raise_cleanup_errors("robot", errors)
 

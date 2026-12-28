@@ -1,4 +1,4 @@
-from itertools import accumulate, pairwise
+from itertools import accumulate
 from math import pi
 import numpy as np
 from dexmani_real.paths import ASSET_DIR
@@ -6,9 +6,9 @@ from dexmani_real.utils import reject_if, require
 
 ARM_DOF = 7
 XHAND_FINGER_DOFS = (3, 3, 2, 2, 2)  # SDK 顺序，拇指至小指
-XHAND_FINGERS = tuple(slice(a, b) for a, b in pairwise(accumulate(XHAND_FINGER_DOFS, initial=0)))
-XHAND_DISTAL_JOINT_IDS = tuple(finger.stop - 1 for finger in XHAND_FINGERS)
-HAND_DOF = sum(XHAND_FINGER_DOFS)
+XHAND_FINGER_OFFSETS = tuple(accumulate(XHAND_FINGER_DOFS, initial=0))
+XHAND_DISTAL_JOINT_IDS = tuple(end - 1 for end in XHAND_FINGER_OFFSETS[1:])
+HAND_DOF = XHAND_FINGER_OFFSETS[-1]
 ARM_JOINT_SHAPE = (ARM_DOF, )
 HAND_JOINT_SHAPE = (HAND_DOF, )
 
@@ -33,12 +33,11 @@ XARM7_RATED_LIMITS = XARM7_HARD_LOWER, XARM7_HARD_UPPER
 # 本仓右手 XHand URDF 的 revolute limits，按 SDK ID 排列，单位 rad。
 XHAND_RATED_QPOS_MIN_RAD = (0.0, -0.698, 0.0, -0.174) + (0.0, ) * 8
 XHAND_RATED_QPOS_MAX_RAD = (1.832, 1.745, 1.745, 0.174) + (1.919, ) * 8
-
 XHAND_RATED_LIMITS = XHAND_RATED_QPOS_MIN_RAD, XHAND_RATED_QPOS_MAX_RAD
 
-XHAND_FEEDBACK_TOLERANCE_RAD = 0.02  # 沿用 XHand 保持时允许的模型边界读数偏差。仅用于判断实测是否可信，不扩展下发范围。
-
-FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6  # 当前关节范围内 float32 反馈的位置舍入容差（rad），不适用于外部目标。
+# 在线与 Raw 验收共用实测容差，下发目标仍须满足原限位。
+XHAND_FEEDBACK_TOLERANCE_RAD = 0.02
+FEEDBACK_POSITION_ROUNDOFF_RAD = 1e-6  # float32 反馈舍入误差。
 
 class HandTargetRejected(ValueError):
     """XHand 目标在发送前被拒绝。"""

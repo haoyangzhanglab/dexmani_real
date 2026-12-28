@@ -23,30 +23,41 @@ class ReplayTrajectory(NamedTuple):
         return np.abs(measured - self.targets[row])
 
     def check_start(self, state: commands.RobotState, tolerance_deg: float) -> None:
-        require(self.joint_error_rad(0, state).max() <= np.deg2rad(tolerance_deg), f"start error exceeds {tolerance_deg}°")
+        require(
+            self.joint_error_rad(0, state).max() <= np.deg2rad(tolerance_deg),
+            f"start error exceeds {tolerance_deg}°",
+        )
 
 def load_replay_trajectory(episode: str | Path, runtime: RealConfig, *, segment=None, rows=None) -> ReplayTrajectory:
     require(runtime.hand.enabled, "replay requires XHand")
-    # 驻留从联合提交返回算起。末行的设备租期还必须覆盖本次提交的反馈预算。
-    require(runtime.replay.endpoint_dwell_s + runtime.arm.feedback_max_age_s < commands.COMMAND_LEASE_NS * 1e-9,
-            "short replay lease")
+    # 驻留从联合提交返回算起，末行臂目标的租期还须覆盖提交时的反馈预算。
+    require(
+        runtime.replay.endpoint_dwell_s + runtime.arm.feedback_max_age_s < commands.COMMAND_LEASE_NS * 1e-9,
+        "short replay lease",
+    )
+
     with RawEpisodeReader(episode) as reader:
         if issue := reader.replay_issue:
             raise ValueError(f"{reader.path}: {issue}")
         hz, period_ns = reader.control_hz, runtime.control_period_ns(reader.control_hz)
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
-        targets = reader.checked_targets(range(start, end), (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
-                                         (runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad))
+        targets = reader.checked_targets(
+            range(start, end),
+            (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
+            (runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad),
+        )
 
         def measured(name):
             return checked_joint_positions(name, reader.latest(name, slice(start, end)), lambda i: start + i)
 
-        arm = measured("arm")
+        measured_arm = measured("arm")
         measured("hand")
+
     fk, bounds = XArm7Kinematics(), runtime.environment.eef_bounds_m
-    for i, target in enumerate(targets):
-        require(fk.in_workspace(target[:ARM_DOF], bounds), f"Raw row {start+i}: arm target outside workspace")
-        require(fk.in_workspace(arm[i], bounds), f"Raw row {start+i}: measured arm outside workspace")
+    for row, target in enumerate(targets):
+        require(fk.in_workspace(target[:ARM_DOF], bounds), f"Raw row {start + row}: arm target outside workspace")
+        require(fk.in_workspace(measured_arm[row], bounds), f"Raw row {start + row}: measured arm outside workspace")
+
     speeds = commands.target_speeds(runtime.arm, runtime.hand)
     commands.check_target_steps(np.diff(targets, axis=0), speeds, dt_s=period_ns * 1e-9, first_row=start + 1)
     targets.flags.writeable = False
@@ -57,8 +68,8 @@ def _select_replay_range(segments, segment, rows):
     if rows is not None:
         require(segment is None, "choose --segment or --rows")
         start, end = rows
-        for index, (a, b) in enumerate(segments):
-            if a <= start < end <= b:
+        for index, (first, stop) in enumerate(segments):
+            if first <= start < end <= stop:
                 return index, start, end
         raise ValueError(f"replay cannot cross gaps: {segments}")
     segment = 0 if segment is None and len(segments) == 1 else segment
@@ -77,10 +88,15 @@ class ReplaySession(KeyboardSession):
         self.robot.connect()
         self.check_input()
         self.robot.prepare_streaming(self.epoch, period_ns=self.trajectory.period_ns)
-        final = self.play()
+
+        final_state = self.play()
         self.robot.stop()
-        error = np.rad2deg(self.trajectory.joint_error_rad(-1, final))
-        logger.info("停止前最近反馈与末行目标的最大关节偏差，臂 %.2f°，手 %.2f°", error[:ARM_DOF].max(), error[ARM_DOF:].max())
+        error_deg = np.rad2deg(self.trajectory.joint_error_rad(-1, final_state))
+        logger.info(
+            "停止前最近反馈与末行目标的最大关节偏差，臂 %.2f°，手 %.2f°",
+            error_deg[:ARM_DOF].max(), error_deg[ARM_DOF:].max(),
+        )
+
         keys, epoch = self.keys, self.epoch
         keys.allow_start()
         logger.info("回放结束。H 回初始位后退出，S/Q 直接退出，Esc 急停。")
@@ -102,10 +118,12 @@ class ReplaySession(KeyboardSession):
             state = self.robot.read_state()
             self.check_input()
             self.robot.require_feedback(state, stage="replay")
+
             remaining_ns = until_ns - time.monotonic_ns()
             if remaining_ns <= 0:
                 if final is None:
                     return state
+
                 accepted = self.robot.arm_servo_accepted(final.command_id)
                 remaining_ns = final.arm_expires_ns - time.monotonic_ns()
                 if remaining_ns <= 0:
@@ -118,20 +136,23 @@ class ReplaySession(KeyboardSession):
         trajectory = self.trajectory
 
         def log_failure(event: dict) -> None:
-            logger.error("回放 Raw 行 %d 提交失败，%s", trajectory.raw_start_row + i, event)
+            logger.error("回放 Raw 行 %d 提交失败，%s", trajectory.raw_start_row + row, event)
 
         period_ns, arm_max_age_ns = trajectory.period_ns, int(self.runtime.arm.feedback_max_age_s * 1e9)
-        next_ns = 0
-        for i, target in enumerate(trajectory.targets):
+        next_step_ns = 0
+        for row, target in enumerate(trajectory.targets):
             command = commands.RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
-            current = self.wait_for_feedback(max(next_ns, self.robot.earliest_submission_ns(command)))
-            if i == 0:
-                trajectory.check_start(current, self.runtime.replay.max_start_error_deg)
-            last_row = i == len(trajectory.targets) - 1
-            expires = (time.monotonic_ns() + (0 if last_row else period_ns)) + commands.COMMAND_LEASE_NS  # 提交受反馈期限约束，租期覆盖下一拍或末行驻留。
-            submit_by = int(current.arm["timestamp_ns"]) + arm_max_age_ns
-            submission = self.robot.send_action(command, expires, submit_by, state=current, failed=log_failure)
+            state = self.wait_for_feedback(max(next_step_ns, self.robot.earliest_submission_ns(command)))
+            if row == 0:
+                trajectory.check_start(state, self.runtime.replay.max_start_error_deg)
+
+            # 反馈新鲜度限制本次提交，臂目标的租期还要覆盖下一拍或末行驻留。
+            last_row = row == len(trajectory.targets) - 1
+            arm_expires_ns = (time.monotonic_ns() + (0 if last_row else period_ns)) + commands.COMMAND_LEASE_NS
+            submit_by_ns = int(state.arm["timestamp_ns"]) + arm_max_age_ns
+            submission = self.robot.send_action(command, arm_expires_ns, submit_by_ns, state=state, failed=log_failure)
             assert submission is not None and submission.arm_published_ns is not None
-            next_ns = submission.arm_published_ns + period_ns
-        dwell_until = time.monotonic_ns() + round(self.runtime.replay.endpoint_dwell_s * 1e9)
-        return self.wait_for_feedback(min(dwell_until, submission.arm_expires_ns), final=submission)
+            next_step_ns = submission.arm_published_ns + period_ns
+
+        dwell_until_ns = time.monotonic_ns() + round(self.runtime.replay.endpoint_dwell_s * 1e9)
+        return self.wait_for_feedback(min(dwell_until_ns, submission.arm_expires_ns), final=submission)

@@ -7,18 +7,23 @@ import numpy as np
 from dexmani_real.kinematics import robot_model
 from dexmani_real.utils import require
 
-OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE = 1_501_035, 1_501_070  # SDK 汇总代码与 XHand 原始板卡码。
+OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE = 1_501_035, 1_501_070
 OVERCURRENT_BOARD_CODE, CRC_BOARD_CODE = 110, 307
 # 200 / 201 / 202 分别表示合力、分布力、温度不可用。板卡没有 204。
 TACTILE_BOARD_CODES = dict(zip(range(1_501_018, 1_501_025), (200, 201, 202, 203, 205, 206, 207), strict=True))
 TACTILE_ERRORS = frozenset((*TACTILE_BOARD_CODES, *TACTILE_BOARD_CODES.values()))
 
-FINGER_COUNT = len(robot_model.XHAND_FINGERS)  # 指尖传感器接在各指末关节板上。
+FINGER_COUNT = len(robot_model.XHAND_FINGER_DOFS)  # 指尖传感器接在各指末关节板上。
 TACTILE_CHANNELS = ("aggregate", "dense")
 TACTILE_SCALE_DIVISOR = 255.0
 
-WARNING_DTYPE = np.dtype([("timestamp_ns", "i8"), ("operation", "S32"), ("request_id", "i8"), ("sdk_code", "i4"),
-                          ("joint_mask", "?", robot_model.HAND_JOINT_SHAPE)])
+WARNING_DTYPE = np.dtype([
+    ("timestamp_ns", "i8"),
+    ("operation", "S32"),
+    ("request_id", "i8"),
+    ("sdk_code", "i4"),
+    ("joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
+])
 
 HAND_STATE_DTYPE = np.dtype([
     ("qpos", "f8", robot_model.HAND_JOINT_SHAPE),
@@ -45,13 +50,14 @@ class TactileSample(NamedTuple):
 
 class XHandState(NamedTuple):
     """每个请求的触觉通道都有一份 SDK 样本。valid 决定哪些手指可以更新缓存。"""
+
     qpos: np.ndarray
     timestamp_ns: int
     overcurrent: bool
     overcurrent_joint_mask: np.ndarray
     tactile: dict[str, TactileSample]
 
-    def update_feedback(self, frame: np.void) -> None:  # 写入本次实测，按指更新共享帧中的 SDK / 255 触觉值与来源时间。
+    def update_feedback(self, frame: np.void) -> None:
         frame["qpos"], frame["timestamp_ns"] = self.qpos, self.timestamp_ns
         frame["overcurrent"], frame["overcurrent_joint_mask"] = self.overcurrent, self.overcurrent_joint_mask
         for channel, (values, valid) in self.tactile.items():
@@ -66,52 +72,61 @@ def clear_tactile(frame: np.void) -> None:
         frame[f"tactile_{channel}_timestamp_ns"] = 0
 
 def parse_joint_boards(state, *, timed_out: bool):
-    raw = state.finger_state  # 超时的零填充帧没有有效关节 ID。独立的板卡故障仍须上报。
+    # 超时的零填充帧没有有效关节 ID，独立的板卡故障仍须上报。
+    raw = state.finger_state
     if timed_out and not any(j.commboard_err or j.jonitboard_err for j in raw):
         return None
     joints = sorted(raw, key=lambda joint: integer_index(joint.id))
     require([j.id for j in joints] == list(range(robot_model.HAND_DOF)), "missing or duplicate XHand joint id")
+
     crc_error = False
-    overcurrent = np.empty(robot_model.HAND_DOF, dtype=bool)
+    overcurrent_mask = np.empty(robot_model.HAND_DOF, dtype=bool)
     for i, joint in enumerate(joints):
-        comm, board = int(joint.commboard_err), int(joint.jonitboard_err)  # SDK 字段拼作 jonitboard_err。
-        if comm not in (0, CRC_BOARD_CODE) or board not in (0, OVERCURRENT_BOARD_CODE):
-            raise ValueError(f"XHand SDK id {i}: commboard_err={comm}, jointboard_err={board}")
-        crc_error |= comm == CRC_BOARD_CODE
-        overcurrent[i] = board == OVERCURRENT_BOARD_CODE
+        comm_code, joint_code = int(joint.commboard_err), int(joint.jonitboard_err)  # SDK 字段拼作 jonitboard_err。
+        if comm_code not in (0, CRC_BOARD_CODE) or joint_code not in (0, OVERCURRENT_BOARD_CODE):
+            raise ValueError(f"XHand SDK id {i}: commboard_err={comm_code}, jointboard_err={joint_code}")
+        crc_error |= comm_code == CRC_BOARD_CODE
+        overcurrent_mask[i] = joint_code == OVERCURRENT_BOARD_CODE
+
     if crc_error:
-        require(not overcurrent.any(), "XHand board CRC and joint overcurrent in the same frame")
+        require(not overcurrent_mask.any(), "XHand board CRC and joint overcurrent in the same frame")
         return None
-    return joints, overcurrent
+    return joints, overcurrent_mask
 
 def tactile_samples(state, joints, summary_code, channels, bias):
     """按指尖板状态分别解析合力和分布力。不能定位的告警影响该模态的所有手指。"""
     summary_code, tip_codes = TACTILE_BOARD_CODES.get(summary_code, summary_code), []
-    for finger_id in robot_model.XHAND_DISTAL_JOINT_IDS:
+    for joint_id in robot_model.XHAND_DISTAL_JOINT_IDS:
         try:
-            code = int(joints[finger_id].tipboard_err)
+            code = int(joints[joint_id].tipboard_err)
         except (AttributeError, TypeError, ValueError, OverflowError):
             code = -1
         tip_codes.append(TACTILE_BOARD_CODES.get(code, code))
+
     sensors, force = state.sensor_data, attrgetter("fx", "fy", "fz")
-    for name in channels:
-        dense = name == "dense"
-        usable = (0, OVERCURRENT_WARNING_CODE, 202, 200 if dense else 201)
-        codes = tip_codes if summary_code in usable or summary_code in tip_codes else ()
-        shape = HAND_STATE_DTYPE[f"tactile_{name}"].shape
+    for channel in channels:
+        dense = channel == "dense"
+        # 温度或另一种力信号失效时，本通道仍可用。
+        usable_codes = (0, OVERCURRENT_WARNING_CODE, 202, 200 if dense else 201)
+        finger_codes = tip_codes if summary_code in usable_codes or summary_code in tip_codes else ()
+
+        shape = HAND_STATE_DTYPE[f"tactile_{channel}"].shape
         values = np.full(shape, np.nan, dtype=np.float32)
         with np.errstate(over="ignore", invalid="ignore"):
-            for index, code in enumerate(codes):
-                if code not in usable:
+            for finger, code in enumerate(finger_codes):
+                if code not in usable_codes:
                     continue
                 try:
-                    sensor = sensors[index]
+                    sensor = sensors[finger]
                     xyz = list(map(force, sensor.raw_force)) if dense else force(sensor.calc_force)
                     sample = np.asarray(xyz, dtype=np.float32)
                 except (AttributeError, IndexError, TypeError, ValueError, OverflowError):
                     continue
                 if sample.shape == shape[1:]:
-                    values[index] = sample
+                    values[finger] = sample
+
             if bias is not None:
-                values -= bias[name]
-        yield name, TactileSample(values, np.isfinite(values).reshape(FINGER_COUNT, -1).all(axis=1))
+                values -= bias[channel]
+
+        # 每个通道按指计时，任一分量无效时该指沿用此通道的旧缓存。
+        yield channel, TactileSample(values, np.isfinite(values).reshape(FINGER_COUNT, -1).all(axis=1))

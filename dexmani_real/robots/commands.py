@@ -6,21 +6,25 @@ from dexmani_real.kinematics.robot_model import ARM_DOF, ARM_HAND_JOINT_NAMES, H
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
 from dexmani_real.utils import error_detail, fields, require, require_value
 
-COMMAND_LEASE_NS = 2_000_000_000  # 设备 owner 检查目标租期；它不代表物理停止延迟。
+# 臂控制进程在伺服下发前检查租期，停稳时间以实测为准。
+COMMAND_LEASE_NS = 2_000_000_000
 ARM_RECEIPT_FIELDS = fields("arm_taken_ns servo_started_ns servo_returned_ns", "i8") + [("servo_ok", "?")]
 
 @dataclass(slots=True)
 class CommandStream:
     """一次流式控制的周期和最近完整提交。XArm7XHand 独占更新，调度和恢复流程只读。"""
+
     period_ns: int = 0
     last: CommandSubmission | None = None
 
     @property
-    def last_joint_submission(self) -> CommandSubmission | None:  # 只有紧邻的完整臂手提交可作为连续限速起点。
+    def last_joint_submission(self) -> CommandSubmission | None:
+        # 保持会打断连续限速，不能跨过它追溯更早的臂手目标。
         last = self.last
         return last if last is not None and last.command.hand_qpos is not None else None
 
-    def limit(self, deadline_ns: int) -> int:  # 新请求必须在旧目标到期前完成，不能用新目标的有效期延长提交时间。
+    def limit(self, deadline_ns: int) -> int:
+        # 新请求须在旧目标过期前完成提交。
         return min(self.last.arm_expires_ns, deadline_ns) if self.last else deadline_ns
 
     def expired(self, now_ns: int) -> bool:
@@ -64,6 +68,7 @@ def check_target_steps(delta, speeds, *, dt_s, first_row=None):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class HandWrite:
     """每次实际进入 SDK 的写入一条记录。回执尚未发布时返回码未知。"""
+
     started_ns: int
     reply_ns: int | None
     return_code: int | None
@@ -88,6 +93,7 @@ class Submission:
 @dataclass
 class HandHold(Submission):
     """独立保持的目标由设备进程根据实测位置限幅。"""
+
     hand_target: np.ndarray | None = None
     stage: str = "hand_feedback"
 
@@ -105,43 +111,66 @@ class CommandSubmission(Submission):
     def hand_target(self):
         return self.command.hand_qpos
 
-    def observe_hand(self, frame: np.void | None) -> None:  # 复查可补充过流证据，不能延长首次反馈的有效期。
+    def observe_hand(self, frame: np.void | None) -> None:
+        # 复查可补充过流证据，不能延长首次反馈的有效期。
         frame = require_value(frame, "missing hand feedback for position command", FeedbackUnavailable)
         if self.hand_feedback_ns is None:
             self.hand_feedback_ns = int(frame["timestamp_ns"])
         self.feedback_overcurrent |= bool(frame["overcurrent"])
 
     @property
-    def overcurrent(self) -> bool:  # RPC 确认丢失时仍保留已收到的 SDK 告警。
-        return self.feedback_overcurrent or (self.hand_write is not None
-                                             and self.hand_write.return_code == OVERCURRENT_WARNING_CODE)
+    def overcurrent(self) -> bool:
+        # RPC 确认丢失时仍保留已收到的 SDK 告警。
+        return self.feedback_overcurrent or (
+            self.hand_write is not None and self.hand_write.return_code == OVERCURRENT_WARNING_CODE
+        )
 
     def failure_event(self, error: BaseException) -> dict:
         """邮箱发布只证明臂目标可见。手部 SDK 进入、回包和本进程确认分别记录。"""
-        interrupted, published = not isinstance(error, Exception), self.arm_published_ns is not None
-        arm: str | None = "published_to_mailbox" if published else "not_submitted"
-        if interrupted and self.stage == "arm_publication" and not published:
-            arm = None
-        unknown = self.hand_submission_unknown
-        hand: str | None = "rejected_before_write" if self.stage.startswith("hand_") else "not_attempted"
+        published = self.arm_published_ns is not None
+        if published:
+            arm_status: str | None = "published_to_mailbox"
+        elif self.stage == "arm_publication" and not isinstance(error, Exception):
+            arm_status = None
+        else:
+            arm_status = "not_submitted"
+
+        hand_unknown = self.hand_submission_unknown
         if self.hand_target is None:
-            hand = "not_requested"
+            hand_status: str | None = "not_requested"
         elif self.hand_confirmed_ns is not None:
-            hand = "sdk_reply_received"
-        elif unknown:
-            hand = "write_attempted_unconfirmed" if self.hand_write else None
-        if arm is None or unknown:
+            hand_status = "sdk_reply_received"
+        elif hand_unknown:
+            hand_status = "write_attempted_unconfirmed" if self.hand_write else None
+        else:
+            hand_status = "rejected_before_write" if self.stage.startswith("hand_") else "not_attempted"
+
+        if arm_status is None or hand_unknown:
             outcome = "submission_unknown"
-        elif published and hand in ("sdk_reply_received", "not_requested"):
+        elif published and hand_status in ("sdk_reply_received", "not_requested"):
             outcome = "rejected_after_submission"
         else:
-            outcome = "partial_submission" if published or self.hand_confirmed_ns is not None else "rejected_before_any_submission"
-        keys = ("command_id", "attempt_ns", "submit_by_ns", "arm_published_ns", "hand_request_id", "hand_confirmed_ns",
-                "overcurrent")
+            outcome = (
+                "partial_submission"
+                if published or self.hand_confirmed_ns is not None
+                else "rejected_before_any_submission"
+            )
+
+        keys = (
+            "command_id", "attempt_ns", "submit_by_ns", "arm_published_ns",
+            "hand_request_id", "hand_confirmed_ns", "overcurrent",
+        )
         event = error_detail(self.stage, error) | {k: getattr(self, k) for k in keys}
-        return dict(event, outcome=outcome, arm_status=arm, arm_hold=self.command.arm_hold, hand_status=hand,
-                    arm_target_rad=target_values(self.command.arm_qpos), hand_target_rad=target_values(self.hand_target),
-                    hand_write=asdict(self.hand_write) if self.hand_write else None)
+        return dict(
+            event,
+            outcome=outcome,
+            arm_status=arm_status,
+            arm_hold=self.command.arm_hold,
+            hand_status=hand_status,
+            arm_target_rad=target_values(self.command.arm_qpos),
+            hand_target_rad=target_values(self.hand_target),
+            hand_write=asdict(self.hand_write) if self.hand_write else None,
+        )
 
 def target_values(q):
     return [float(v) if np.isfinite(v) else None for v in q.flat] if q is not None else None
@@ -173,4 +202,6 @@ class RobotState:
     hand: np.void | None
 
     def sampled_since(self, after_ns: int) -> bool:
-        return int(self.arm["timestamp_ns"]) >= after_ns and (self.hand is None or int(self.hand["timestamp_ns"]) >= after_ns)
+        return int(self.arm["timestamp_ns"]) >= after_ns and (
+            self.hand is None or int(self.hand["timestamp_ns"]) >= after_ns
+        )
