@@ -38,9 +38,7 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             object_valid = np.zeros(poses.shape[:2], bool)
             frame_poses = None
 
-            for frame_idx, frame in enumerate(frames):
-                if frame is None:
-                    continue
+            for frame_idx, frame in frames:
                 frame_poses = task.track_frame(
                     tracker, projector, frame,
                     source_sequence=frame["sequence_id"],

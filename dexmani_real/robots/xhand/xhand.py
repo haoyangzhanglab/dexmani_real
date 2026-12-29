@@ -98,7 +98,7 @@ class XHand:
             code = results[sensor_id] = reply.error_code
             operation = f"tactile reset sensor=0x{sensor_id:02x}"
             if code == feedback.OVERCURRENT_WARNING_CODE:
-                self._report_overcurrent(operation, reply.error_message)
+                self._report_overcurrent(operation)
                 break
             if code in feedback.TACTILE_OR_CRC_ERRORS:
                 logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
@@ -127,9 +127,8 @@ class XHand:
 
         joint_mask = None
         try:
-            if raw is None or code == feedback.COMMUNICATION_CRC_ERROR_CODE:
-                boards = None
-            else:
+            boards = None
+            if raw is not None and code != feedback.COMMUNICATION_CRC_ERROR_CODE:
                 boards = feedback.parse_joint_boards(raw, timed_out=timed_out)
             if boards is None:
                 raise XHandError("invalid feedback", code, f"serial_timeout={timed_out}")
@@ -146,11 +145,7 @@ class XHand:
                 and (deadline_ns is None or now_ns < deadline_ns)
             )
             if overcurrent:
-                self._report_overcurrent(
-                    "read", error.error_message, code,
-                    joint_mask if fresh else None,
-                    reply_ns=reply_ns,
-                )
+                self._report_overcurrent("read", code, joint_mask if fresh else None, reply_ns=reply_ns)
 
         if timed_out:
             raise XHandError("read", code, "serial timeout")
@@ -216,27 +211,22 @@ class XHand:
     def _check_reply(self, operation, error, reply_ns=None):
         code = error.error_code
         if code == feedback.OVERCURRENT_WARNING_CODE:
-            self._report_overcurrent(operation, error.error_message, reply_ns=reply_ns)
+            self._report_overcurrent(operation, reply_ns=reply_ns)
         elif code:
             raise XHandError(operation, code, error.error_message)
 
-    def _report_overcurrent(
-        self, operation, message,
-        code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None,
-    ):
+    def _report_overcurrent(self, operation, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
         warn_only = self.io.safety.warn_only.value
         if not warn_only:
             self.io.safety.overcurrent.value = True
             self.io.stop.set()
 
-        # 连接和触觉复位没有独立的回包时间，按处理告警的时刻记录。
         now_ns = time.monotonic_ns()
-        stamp_ns = now_ns if reply_ns is None else reply_ns
         self.io.warnings.write(
             operation=operation,
             request_id=self.request_id,
             sdk_code=code,
-            timestamp_ns=stamp_ns,
+            timestamp_ns=now_ns if reply_ns is None else reply_ns,
             joint_mask=False if mask is None else mask,
         )
 
@@ -244,11 +234,8 @@ class XHand:
         if now_ns >= self.next_warning_ns.get(key, 0):
             self.next_warning_ns[key] = now_ns + 1_000_000_000
             joints = np.flatnonzero(mask).tolist() if mask is not None else []
-            logger.warning(
-                "XHand %s 过流%s sdk=%s joints=%s timestamp_ns=%s %s",
-                operation, "告警" if warn_only else "已请求停止",
-                code, joints, stamp_ns, message,
-            )
+            action = "告警" if warn_only else "已请求停止"
+            logger.warning("XHand %s 过流%s sdk=%s joints=%s", operation, action, code, joints)
 
     def _make_command(self, sdk: Any) -> Any:
         command = sdk.HandCommand_t()

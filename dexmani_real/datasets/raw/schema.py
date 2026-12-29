@@ -1,8 +1,6 @@
 import json
-from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
-from typing import Literal
 import numpy as np
 from dexmani_real.actions import ACTION_SPECS
 from dexmani_real.kinematics import robot_model
@@ -47,7 +45,11 @@ def raw_input():
         raise RawDataError(str(exc)) from exc
 
 STAGING_PREFIX = ".tmp_"
-CollectionSource = Literal["teleop", "policy_rollout", "dagger_intervention"]
+CONTROL_SOURCES = {
+    "teleop": {b"EXPERT": b"teleop"},
+    "policy_rollout": {b"POLICY": b"policy"},
+    "dagger_intervention": {b"EXPERT": b"expert", b"POLICY": b"policy"},
+}
 
 TACTILE_FINGER_ORDER = "thumb,index,middle,ring,pinky"
 NORMAL_ENDINGS = ("operator", "quit", "duration_complete")
@@ -149,13 +151,13 @@ def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, meta
         if field in rows.dtype.fields:
             require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")
 
-def checked_joint_positions(name: str, samples: np.ndarray, tick_at: Callable[[int], int]) -> np.ndarray:
-    """仅校验调用方选中的实测，出错时才从样本行定位 Raw 控制拍。"""
+def checked_joint_positions(name: str, samples: np.ndarray, ticks: int | np.ndarray) -> np.ndarray:
+    """插值端点共用一个 Raw 拍号，批量反馈按行对应拍号。"""
     qpos = samples["qpos"]
     valid = robot_model.valid_feedback_positions(name, qpos)
     if not valid.all():
         row, joint = divmod(int(valid.argmin()), valid.shape[1])
-        tick = int(tick_at(row))
+        tick = int(ticks[row] if isinstance(ticks, np.ndarray) else ticks)
         stamp_ns = int(samples["timestamp_ns"][row])
         reason = f"invalid_joint_feedback: Raw row {tick}, {robot_model.JOINT_NAMES[name][joint]}={qpos[row, joint]} rad"
         raise RawDataError(reason, tick=tick, device=name, timestamp_ns=stamp_ns)

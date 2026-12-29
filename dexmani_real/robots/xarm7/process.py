@@ -32,12 +32,8 @@ class XArm7Process(DeviceProcess):
         for field in (io.fault, io.stop_error, io.disconnect_error):
             if error := field.value:
                 raise RobotError(error.decode(errors="replace"))
-        if self.process and self.process.exitcode is not None:
-            reject_if(
-                self.process.exitcode or not io.closing.is_set(),
-                f"arm exit {self.process.exitcode}",
-                RobotError,
-            )
+        if self.process and (exitcode := self.process.exitcode) is not None:
+            reject_if(exitcode or not io.closing.is_set(), f"arm exit {exitcode}", RobotError)
             reject_if(
                 io.device_claimed.is_set() and not io.sdk_stop_handled.is_set(),
                 "owner exited without SDK stop",

@@ -55,18 +55,15 @@ SERVICE_POLL_S = 0.005
 INITIAL_STATE_TIMEOUT_S = 1.0
 CONTINUITY_FACTOR = 1.5
 
-def tick_gap(planned_delta, control_delta, period_ns):
-    return (planned_delta != period_ns) | (control_delta > CONTINUITY_FACTOR * period_ns)
-
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
     # 调用时本拍已到期，跳过错过的周期以免压缩指令间隔。
     periods = (now_ns - planned_ns) // period_ns + 1
     return planned_ns + periods * period_ns
 
-def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
-    period_ns = 1e9 / positive_number(name, hz)
+def sampling_period_ns(hz: float) -> int:
+    period_ns = 1e9 / positive_number("frequency", hz)
     if not math.isfinite(period_ns) or (rounded := round(period_ns)) < 1:
-        raise ValueError(f"{name}: period must round to at least one finite nanosecond")
+        raise ValueError("period must round to at least one finite nanosecond")
     return rounded
 
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):

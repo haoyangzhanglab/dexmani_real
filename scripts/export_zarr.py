@@ -1,5 +1,5 @@
 from pathlib import Path
-from dexmani_real.datasets.training.export import FEATURE_FIELDS, export_zarr
+from dexmani_real.datasets.training.export import DEFAULT_SUPERVISION, FEATURE_FIELDS, export_zarr
 from dexmani_real.datasets.training.quality import SUPERVISION_SOURCES
 from dexmani_real.ui.cli import ConfigParser
 
@@ -23,7 +23,10 @@ if __name__ == "__main__":
         help="新的 Zarr 目录，验收报告在完整目录名后追加 .export_report.json",
     )
     add("--holdout", type=Path, help="按已有 Zarr 的 episode_id 排除留出集")
-    add("--supervision", choices=SUPERVISION_SOURCES, help="含动作时默认 human，纯观测默认保留所有控制来源")
+    add(
+        "--supervision", choices=SUPERVISION_SOURCES, default=DEFAULT_SUPERVISION,
+        help="human 选示教和 DAgger 专家段，policy 仅选自主执行录制。默认 %(default)s，纯观测也适用",
+    )
 
     field = parser.add_mutually_exclusive_group().add_argument
     field("--preset", choices=FIELD_PRESETS, help="默认 dp3")

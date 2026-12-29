@@ -1,7 +1,6 @@
 import os
 import time
-from collections import Counter
-from itertools import islice, pairwise
+from itertools import pairwise
 from pathlib import Path
 import numpy as np
 from dexmani_real.configs.real import XYZRGB_DIM
@@ -25,8 +24,10 @@ def print_episode_info(reader):
         print("本轮不可回放", issue)
         return
 
-    if failures := Counter(filter(None, reader.replay_rejection)):
-        print("不参与回放的控制拍", dict(failures))
+    if source.get("overcurrent_count"):
+        print("XHand 过流告警次数", source["overcurrent_count"])
+    if not reader.replay_ranges:
+        print("没有满足回放条件的动作")
     for index, (start, stop) in enumerate(reader.replay_ranges):
         owner = reader.actions["source"][start].decode()
         print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
@@ -98,14 +99,7 @@ def _log_camera_frames(rr, reader, ticks, geometry):
     samples = reader.stream("camera")
     first_step = ticks["camera_sequence"].searchsorted(samples["sequence"])
     needed = first_step < len(ticks)
-    frames = reader.iter_camera_frames(needed=needed)
-    if len(ticks) < reader.num_ticks:
-        frames = islice(frames, int(needed.sum()))
-
-    for frame_idx, frame in enumerate(frames):
-        if frame is None:
-            continue
-
+    for frame_idx, frame in reader.iter_camera_frames(needed=needed):
         image = geometry.image(frame, keep_empty=True)
         rr.set_time_sequence("step", int(first_step[frame_idx]))
 
@@ -137,7 +131,7 @@ def _log_channels(rr, reader, ticks, states, tactile_max_age_s):
     """按设备对照观测和目标。目标曲线分别使用臂发布时间与手部 SDK 回执时间。"""
     origin_ns = int(ticks["control_ns"][0])
     steps = np.arange(len(ticks))
-    action_steps = np.flatnonzero(reader.rejection[:len(ticks)] == "")
+    action_steps = np.flatnonzero(reader.rejection[:len(ticks)] == b"")
 
     def chart(path, values, labels, stamps, idx=steps):
         step = rr.TimeSequenceColumn("step", idx)

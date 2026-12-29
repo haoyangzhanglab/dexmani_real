@@ -131,44 +131,17 @@ class CommandSubmission(Submission):
 
     def failure_event(self, error: BaseException) -> dict:
         """邮箱发布只证明臂目标可见。手部 SDK 进入、回包和本进程确认分别记录。"""
-        published = self.arm_published_ns is not None
-        if published:
-            arm_status: str | None = "published_to_mailbox"
-        elif self.stage == "arm_publication" and not isinstance(error, Exception):
-            arm_status = None
-        else:
-            arm_status = "not_submitted"
-
-        hand_unknown = self.hand_submission_unknown
-        if self.hand_target is None:
-            hand_status: str | None = "not_requested"
-        elif self.hand_confirmed_ns is not None:
-            hand_status = "sdk_reply_received"
-        elif hand_unknown:
-            hand_status = "write_attempted_unconfirmed" if self.hand_write else None
-        else:
-            hand_status = "rejected_before_write" if self.stage.startswith("hand_") else "not_attempted"
-
-        if arm_status is None or hand_unknown:
-            outcome = "submission_unknown"
-        elif not published:
-            outcome = "rejected_before_any_submission"
-        elif hand_status in ("sdk_reply_received", "not_requested"):
-            outcome = "rejected_after_submission"
-        else:
-            outcome = "partial_submission"
-
         keys = (
             "command_id", "attempt_ns", "submit_by_ns", "arm_published_ns",
-            "hand_request_id", "hand_confirmed_ns", "overcurrent",
+            "hand_request_id", "hand_confirmed_ns", "hand_submission_unknown", "overcurrent",
         )
-        event = error_detail(self.stage, error) | {key: getattr(self, key) for key in keys}
+        # 中断可能落在邮箱解锁与记录发布时间之间。
+        interrupted = self.stage == "arm_publication" and not isinstance(error, Exception)
         return dict(
-            event,
-            outcome=outcome,
-            arm_status=arm_status,
+            error_detail(self.stage, error),
+            **{key: getattr(self, key) for key in keys},
+            arm_publication_unknown=interrupted and self.arm_published_ns is None,
             arm_hold=self.command.arm_hold,
-            hand_status=hand_status,
             arm_target_rad=target_values(self.command.arm_qpos),
             hand_target_rad=target_values(self.hand_target),
             hand_write=asdict(self.hand_write) if self.hand_write else None,

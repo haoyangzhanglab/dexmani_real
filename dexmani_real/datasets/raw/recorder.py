@@ -58,7 +58,6 @@ class EpisodeRecorder:
         self.events: list[tuple[int, int, str]] = []
         self.errors: list[tuple[str, BaseException]] = []
         self.raw: dict = {"status": "pending"}
-        self.first_issue: str | None = None
 
         self.lock = threading.Lock()
         self.done = threading.Event()
@@ -338,6 +337,5 @@ class EpisodeRecorder:
             "row_count": rows,
             "submission_failure_path": sidecar,
             "staging_path": str(stage) if stage and stage.exists() else None,
-            "recording_issue": self.first_issue,
         }
         logger.info("Raw %s · %d 拍 · %s", status, rows, published or stage)

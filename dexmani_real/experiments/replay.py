@@ -35,17 +35,15 @@ def load_replay_trajectory(
         control_hz = reader.control_hz
         period_ns = runtime.control_period_ns(control_hz)
         segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
+        ticks = np.arange(start, end)
         targets = reader.checked_targets(
-            range(start, end),
+            ticks,
             (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
             (runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad),
         )
 
-        def measured(name):
-            return checked_joint_positions(name, reader.latest(name, slice(start, end)), lambda i: start + i)
-
-        measured_arm = measured("arm")
-        measured("hand")
+        measured_arm = checked_joint_positions("arm", reader.latest("arm", ticks), ticks)
+        checked_joint_positions("hand", reader.latest("hand", ticks), ticks)
 
     fk = XArm7Kinematics()
     bounds_m = runtime.environment.eef_bounds_m

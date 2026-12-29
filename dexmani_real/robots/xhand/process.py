@@ -92,27 +92,6 @@ class XHandProcess(DeviceProcess):
         assert hold.hand_confirmed_ns is not None
         return hold.hand_confirmed_ns
 
-    def hold_summary(self, *, reused):
-        hold = self.last_hold
-        if not hold:
-            return {"outcome": "not_attempted"}
-
-        code = hold.hand_write.return_code if hold.hand_write else None
-        confirmed_ns = hold.hand_confirmed_ns
-        if confirmed_ns:
-            outcome = "confirmed_warning" if code else "confirmed"
-        else:
-            outcome = "submission_unknown" if hold.hand_submission_unknown else "rejected_before_write"
-        return {
-            "outcome": outcome,
-            "reused": reused and bool(confirmed_ns),
-            "code": code,
-            "confirmed_ns": confirmed_ns,
-            "request_id": hold.hand_request_id,
-            "attempt_ns": hold.attempt_ns,
-            "recovery_reason": self.io.safety.fault,
-        }
-
     def calibrate_tactile(self, *, check_abort) -> None:
         # 复位前检查、复位和复位后验证各留一段时间。
         deadline_ns = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)

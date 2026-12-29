@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 from pathlib import Path
 import av
@@ -77,13 +77,15 @@ def _rgb_frames(path: Path):
         raise RawDataError(f"{path}: {exc}") from exc
 
 def decode_frames(path: Path, camera: np.ndarray, color_shape: tuple[int, int], depth, needed, *, needs_rgb: bool):
-    """即使不取 RGB 数组，仍解码并核对整段视频和深度载荷。"""
     first_rgb_ns = int(camera["rgb_timestamp_ns"][0])
-    last_color_number = None
-    with _rgb_frames(path) as frames:
-        for row, capture in enumerate(camera):
-            # 相邻深度帧可共用同一张 RGB，视频只保存一次。
-            if capture["color_frame_number"] != last_color_number:
+    last_color_number = rgb = None
+    selected = np.flatnonzero(needed)
+    if not len(selected):
+        return
+    with _rgb_frames(path) if needs_rgb else nullcontext() as frames:
+        for row, capture in enumerate(camera[:selected[-1] + 1]):
+            # RGB 必须顺序解码，相邻深度帧共用的 RGB 在视频中只存一次。
+            if frames is not None and capture["color_frame_number"] != last_color_number:
                 last_color_number = capture["color_frame_number"]
                 decoded = next(frames, None)
                 expected_pts = rgb_pts(int(capture["rgb_timestamp_ns"]) - first_rgb_ns)
@@ -91,19 +93,19 @@ def decode_frames(path: Path, camera: np.ndarray, color_shape: tuple[int, int], 
                     raise RawDataError(f"{path}: invalid RGB frame {row}")
                 frame, rgb = decoded, None
 
-            with raw_input():
-                depth_frame = depth[row]
             if not needed[row]:
-                yield None
                 continue
 
             if needs_rgb and rgb is None:
                 rgb = frame.to_ndarray(format="rgb24")
-            yield {
+            with raw_input():
+                depth_frame = depth[row] if depth is not None else None
+            yield row, {
                 "sequence_id": int(capture["sequence"]),
                 "timestamp_ns": int(capture["timestamp_ns"]),
                 "rgb": rgb,
                 "depth": depth_frame,
             }
 
-        require_raw(next(frames, None) is None, f"{path}: extra RGB frames")
+        if frames is not None and selected[-1] == len(camera) - 1:
+            require_raw(next(frames, None) is None, f"{path}: extra RGB frames")

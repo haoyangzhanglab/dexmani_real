@@ -5,7 +5,7 @@ from dexmani_real.datasets.raw import schema
 from dexmani_real.datasets.raw.schema import require_raw
 from dexmani_real.robots.commands import CommandSubmission, HandHold
 from dexmani_real.robots.xhand import feedback
-from dexmani_real.utils import tick_gap
+from dexmani_real.utils import CONTINUITY_FACTOR
 
 _POSITION_SOURCES = tuple(source.encode() for source in get_args(ActionSource))
 _HOLD_KINDS = (b"arm_hold", b"hand_hold")
@@ -107,17 +107,20 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBound
         np.maximum(ticks["control_ns"], actions["attempt_ns"]), "right",
     )
 
-    gaps = tick_gap(np.diff(ticks["planned_ns"]), np.diff(ticks["control_ns"]), period_ns)
-    gaps |= np.diff(ticks["slot"]) != 1
+    # 时钟断点会使整轮训练数据失效，正常接管只改变控制段。
+    gaps = np.diff(ticks["slot"]) != 1
+    gaps |= np.diff(ticks["planned_ns"]) != period_ns
+    gaps |= np.diff(ticks["control_ns"]) > CONTINUITY_FACTOR * period_ns
     breaks = gaps.copy()
     for values in (ticks["generation"], actions["source"], next_hold):
         breaks |= values[:-1] != values[1:]
     return actions, CommandBoundaries(holds, next_hold, gaps, breaks)
 
 def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):
-    """同拍动作和跳拍互斥。缺拍、部分提交和回执失败优先保留原始原因。"""
-    skipped = ticks["skip_reason"] != b""
-    reasons = np.where(skipped, b"conflicting_action_and_skip", b"")
+    """按回执判断新目标。无目标拍的等待、跳过和停止由训练验收区分。"""
+    stage = actions["stage"]
+    reasons = np.zeros(len(actions), dtype=stage.dtype)
+    reasons[ticks["skip_reason"] != b""] = b"conflicting_action_and_skip"
 
     if hand_enabled:
         reasons[~hand_confirmed(actions)] = b"hand_unconfirmed"
@@ -131,14 +134,10 @@ def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):
     servo_start_ns = actions["servo_started_ns"]
     expires_ns = actions["arm_expires_ns"]
 
-    arm_ok = (ticks["cutoff_ns"] <= actions["attempt_ns"]) & (actions["attempt_ns"] <= published_ns)
+    arm_ok = (ticks["cutoff_ns"] <= actions["attempt_ns"]) & arm_published(actions)
     arm_ok &= (
-        (published_ns < actions["submit_by_ns"])
-        & (actions["submit_by_ns"] <= expires_ns)
-        & (published_ns <= taken_ns)
-    )
-    arm_ok &= (
-        (taken_ns <= servo_start_ns)
+        (published_ns <= taken_ns)
+        & (taken_ns <= servo_start_ns)
         & (servo_start_ns < expires_ns)
         & (servo_start_ns <= actions["servo_returned_ns"])
         & actions["servo_ok"]
@@ -153,15 +152,17 @@ def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):
     )
     reasons[outside_window] = b"control_window"
 
-    missing = actions["kind"] == b""
-    stage = actions["stage"]
-    reasons = np.select(
-        [missing & skipped, missing, stage == b"", stage != b"complete"],
-        [ticks["skip_reason"], b"no_action", b"incomplete", stage],
-        default=reasons,
-    )
-    with schema.raw_input():
-        return reasons.astype(str)
+    incomplete = stage != b"complete"
+    reasons[incomplete] = stage[incomplete]
+    reasons[stage == b""] = b"incomplete"
+    reasons[actions["kind"] == b""] = b"no_action"
+    return reasons
+
+def arm_published(commands):
+    """位置目标和制动共用发布时间窗。是否完成首次伺服另看回执。"""
+    published = commands["arm_published_ns"]
+    deadline = commands["submit_by_ns"]
+    return (commands["attempt_ns"] <= published) & (published < deadline) & (deadline <= commands["arm_expires_ns"])
 
 def hand_confirmed(actions):
     start_ns, reply_ns = actions["sdk_started_ns"], actions["sdk_reply_ns"]

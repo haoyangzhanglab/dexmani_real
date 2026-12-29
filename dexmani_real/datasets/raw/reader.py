@@ -3,7 +3,6 @@ from collections.abc import Iterable
 from contextlib import ExitStack
 from functools import cached_property
 from pathlib import Path
-from typing import get_args
 import h5py
 import numpy as np
 from numpy.lib.recfunctions import structured_to_unstructured
@@ -17,7 +16,7 @@ from dexmani_real.kinematics import robot_model
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.xhand import feedback
 from dexmani_real.robots.xhand.tactile_calibration import tactile_calibration_flags
-from dexmani_real.utils import positive_number, require, sampling_period_ns
+from dexmani_real.utils import require, sampling_period_ns
 
 def published_raw_path(requested: Path) -> Path:
     resolved = requested.resolve()
@@ -93,13 +92,18 @@ class RawEpisodeReader(ExitStack):
 
             self.period_ns = sampling_period_ns(self.control_hz)
             self.actions, self.boundaries = command_log.index_commands(self.ticks, self.commands, self.period_ns)
-            self.action_mask = self.actions["kind"] == b"new"
 
             self.parameters = json.loads(self.meta["effective_parameters"])
             self.datasets = data["streams"]
             require_raw(
                 isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict),
                 "invalid streams or parameters",
+            )
+            names = set(self.recorded_streams)
+            require_raw("arm" in names and ("hand" in names) == self.hand_enabled, "invalid robot streams")
+            require_raw(
+                set(self.tactile_channels) <= set(feedback.TACTILE_CHANNELS) and (self.hand_enabled or not self.tactile_channels),
+                "invalid tactile channels",
             )
             self._streams: dict[str, np.ndarray] = {}
             self.callback(cleanup.pop_all().close)
@@ -109,13 +113,8 @@ class RawEpisodeReader(ExitStack):
         require_raw(isinstance(values, dict) and key in values, f"missing effective_parameters.{section}.{key}")
         return values[key]
 
-    @schema.raw_input()
-    def check_arm_rate(self, hz: float) -> None:
-        recorded = positive_number("arm.feedback_hz", self.parameter("arm", "feedback_hz"))
-        require_raw(recorded == hz, f"arm feedback_hz mismatch: Raw {recorded}, export {hz}")
-
     def checked_targets(self, rows, arm_limits, hand_limits) -> np.ndarray:
-        """监督行可以不连续，限位错误始终指向 Raw 拍号。"""
+        """训练和回放共用限位检查，错误位置始终用 Raw 拍号。"""
         lower, upper = np.column_stack((arm_limits, hand_limits))
         targets = structured_to_unstructured(self.actions[["arm_target", "hand_target"]], copy=False)[rows]
         valid = (lower <= targets) & (targets <= upper)
@@ -147,17 +146,14 @@ class RawEpisodeReader(ExitStack):
     @schema.raw_input()
     def source_metadata(self) -> dict:
         collection = self.meta["collection_source"]
-        require_raw(
-            isinstance(collection, str) and collection in get_args(schema.CollectionSource),
-            "invalid collection_source",
-        )
+        require_raw(collection in schema.CONTROL_SOURCES, "invalid collection_source")
 
         result = json.loads((self.path / "episode.json").read_text(encoding="utf-8"))
-        require_raw(isinstance(result, dict) and result["episode_id"] == self.episode_id, "episode.json mismatch")
+        require_raw(result["episode_id"] == self.episode_id, "episode.json mismatch")
         failures = result["submission_failures"]
         require_raw(isinstance(result["error_stages"], list) and isinstance(failures, list), "invalid report")
         for event in failures:
-            require_raw(isinstance(event, dict) and type(event.get("tick")) is int, "invalid submission failure tick")
+            require_raw(type(event["tick"]) is int, "invalid submission failure tick")
 
         source = {
             key: value
@@ -179,12 +175,13 @@ class RawEpisodeReader(ExitStack):
         if name in self._streams:
             return self._streams[name]
 
+        require_raw(name in self.recorded_streams, f"missing recorded {name} stream")
         dataset = _records(self.datasets, name, schema.STREAM_DTYPES[name])
         if name == "hand" and self._tactile:
             require_raw(self.meta["hand_tactile_scale_divisor"] == feedback.TACTILE_SCALE_DIVISOR, "tactile scale")
             require_raw(self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER, "finger order")
 
-        # 点云载荷由验收和取样分别读取，不随帧表缓存。
+        # 点云载荷仅在取样时读取，不随帧表缓存。
         columns = [
             key
             for key in dataset.dtype.names
@@ -211,7 +208,9 @@ class RawEpisodeReader(ExitStack):
 
         # h5py 要求索引递增，反向索引恢复重复帧和行顺序。
         unique, inverse = np.unique(stream_rows, return_inverse=True)
-        return self.datasets[name][unique][inverse.reshape(stream_rows.shape)]
+        with schema.raw_input():
+            selected = self.datasets[name][unique]
+        return selected[inverse.reshape(stream_rows.shape)]
 
     @cached_property
     def rejection(self) -> np.ndarray:
@@ -225,7 +224,7 @@ class RawEpisodeReader(ExitStack):
         finite = np.isfinite(self.actions["arm_target"]).all(axis=1)
         if self.hand_enabled:
             finite &= np.isfinite(self.actions["hand_target"]).all(axis=1)
-        schema.reject_first((reasons == "") & ~finite, "nonfinite confirmed targets", "control")
+        schema.reject_first((reasons == b"") & ~finite, "nonfinite confirmed targets", "control")
         return reasons
 
     @cached_property
@@ -235,12 +234,11 @@ class RawEpisodeReader(ExitStack):
         return None if self.hand_enabled else "replay requires recorded XHand targets"
 
     @cached_property
-    def replay_rejection(self) -> np.ndarray:
-        """回放额外排除匹配到过流告警的动作，保留训练标签的原判定。"""
-        if issue := self.replay_issue:
-            return np.broadcast_to(issue, (self.num_ticks,))
-
-        reasons = self.rejection.copy()
+    def replay_ranges(self) -> list[list[int]]:
+        """回放额外排除匹配到过流告警的动作。"""
+        if self.replay_issue:
+            return []
+        valid = self.rejection == b""
         affected = command_log.overcurrent_mask(
             self.ticks,
             self.actions,
@@ -248,12 +246,7 @@ class RawEpisodeReader(ExitStack):
             self.stream("overcurrent"),
             self.boundaries,
         )
-        reasons[affected & (reasons == "")] = "overcurrent"
-        return reasons
-
-    @cached_property
-    def replay_ranges(self):
-        return self.boundaries.row_ranges(self.replay_rejection == "")
+        return self.boundaries.row_ranges(valid & ~affected)
 
     @cached_property
     @schema.raw_input()
@@ -294,7 +287,6 @@ class RawEpisodeReader(ExitStack):
 
     @schema.raw_input()
     def read_tactile_calibration(self):
-        require_raw(isinstance(self.parameters.get("tactile_calibration"), dict), "invalid tactile_calibration")
         flags = tactile_calibration_flags(self.parameters)
         bias = flags["bias_applied"]
         require_raw(
@@ -304,16 +296,16 @@ class RawEpisodeReader(ExitStack):
         return flags
 
     @schema.raw_input()
-    def iter_camera_frames(self, *, needed: np.ndarray, needs_rgb: bool = True):
+    def iter_camera_frames(self, *, needed: np.ndarray, needs_rgb: bool = True, needs_depth: bool = True):
+        """仅迭代选中的 (Raw 相机行号, 帧)，行号与 HOI 标注对应。"""
         timing = self.stream("camera")
-        depth = self.datasets["depth"]
         color = self.camera.color
-        depth_intrinsics = self.camera.require_depth().intrinsics
-        depth_shape = (len(timing), depth_intrinsics.height, depth_intrinsics.width)
-        require_raw(
-            isinstance(depth, h5py.Dataset) and depth.shape == depth_shape and depth.dtype == np.uint16,
-            "invalid depth",
-        )
+        depth = None
+        if needs_depth:
+            depth = self.datasets["depth"]
+            intrinsics = self.camera.require_depth().intrinsics
+            shape = (len(timing), intrinsics.height, intrinsics.width)
+            require_raw(isinstance(depth, h5py.Dataset) and depth.shape == shape and depth.dtype == np.uint16, "invalid depth")
 
         frames = rgbd.decode_frames(
             self.path / "rgb.mp4", timing, (color.height, color.width), depth, needed, needs_rgb=needs_rgb,

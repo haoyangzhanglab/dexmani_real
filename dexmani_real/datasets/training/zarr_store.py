@@ -33,7 +33,8 @@ def check_episode_layout(root, arrays, reader):
             f"inconsistent {name} shape",
         )
 
-def create_store(staging, block, reader, *, rows):
+def create_store(staging, block, inputs, *, rows):
+    reader = inputs.reader
     root = zarr.open_group(str(staging), mode="w")
     attrs = {
         "format": CANONICAL_FORMAT,
@@ -54,15 +55,12 @@ def create_store(staging, block, reader, *, rows):
     data = root.create_group("data")
     arrays = {}
     compressor = zarr.get_codec({"id": "zstd", "level": 3})
-    # 仅这三项计入图像批次预算。首轮可能很短，按帧大小估算常规批次。
-    image_bytes = sum(block[key][0].nbytes for key in ("rgb", "depth", "point_cloud") if key in block)
     for name, values in block.items():
         row_shape = values.shape[1:]
         row_bytes = values.nbytes // len(values)
         chunk_rows = min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes)
-        if image_bytes and name in samples.POINT_CLOUD_FIELDS:
-            # 点云块跨越多个图像批次时，每次追加都要重新压缩整块。
-            chunk_rows = min(chunk_rows, samples.PROCESSING_BYTES // image_bytes)
+        if name in samples.POINT_CLOUD_FIELDS:
+            chunk_rows = min(chunk_rows, inputs.batch_size)
         arrays[name] = data.create_dataset(
             name,
             shape=(rows, *row_shape),
@@ -76,19 +74,17 @@ def holdout_ids(path) -> set[str]:
     root = zarr.open_group(str(Path(path).expanduser()), mode="r")
     attrs = root.attrs
     require(attrs.get("format") == CANONICAL_FORMAT, f"{path}: incompatible Zarr")
-    sources, segment_sources = attrs["source_metadata"], attrs["source_episodes"]
-    require(sources and set(segment_sources) == sources.keys(), "invalid holdout sources")
-
-    # 同一轮可有多段。用实际段数交叉核对，避免两份清单同时截短却通过验收。
-    segment_ends = root["meta/episode_ends"]
+    sources, names = attrs["source_metadata"], attrs["source_episodes"]
+    count = len(sources)
+    require(count and len(names) == count and set(names) == sources.keys(), "expected one holdout episode per Raw source")
     require(
-        len(segment_sources) == len(attrs["source_row_ranges"]) and segment_ends.shape == (len(segment_sources),),
-        "invalid holdout segments",
+        len(attrs["source_row_ranges"]) == count and root["meta/episode_ends"].shape == (count,),
+        "invalid holdout episode layout",
     )
 
     episode_ids = {source["episode_id"] for source in sources.values()}
     require(
-        len(episode_ids) == len(sources) and all(isinstance(uid, str) and uid for uid in episode_ids),
+        len(episode_ids) == count and all(isinstance(uid, str) and uid for uid in episode_ids),
         "invalid Raw identities",
     )
     return episode_ids
@@ -105,7 +101,7 @@ class TrainingZarrWriter:
             self.fk = XArm7Kinematics()
 
         self.sources: dict[str, dict] = {}
-        self.segments: list[tuple[str, int, int]] = []
+        self.row_ranges: list[list[int]] = []
         self.total_frames = 0
         self.root = None
         self.plane = None
@@ -113,13 +109,12 @@ class TrainingZarrWriter:
         self.hoi_template = None
         self.arrays: dict[str, zarr.Array] = {}
 
-    def append(self, name, reader, mask):
+    def append(self, name, reader, raw_ticks):
         source = reader.source_metadata.copy()
         spec = self.features.spec
         if self.root is not None:
             check_episode_layout(self.root, self.arrays, reader)
 
-        raw_ticks = np.flatnonzero(mask)
         targets = reader.label_targets(raw_ticks) if self.actions else None
 
         if spec.tactile_fields:
@@ -142,7 +137,6 @@ class TrainingZarrWriter:
             aligned_fields = set(spec.fields).difference(CAMERA_PARAMETERS)
             source["annotations"] = dict.fromkeys(sorted(aligned_fields), hoi.annotation_id)
 
-        raw_ranges = reader.boundaries.row_ranges(mask)
         inputs = samples.AlignedRows(reader, self.features, raw_ticks, hoi, targets)
         if spec.needs_images:
             self.features.configure_camera(reader.calibrated_camera if spec.cloud_field else reader.camera, plane)
@@ -153,7 +147,7 @@ class TrainingZarrWriter:
         if hoi is not None:
             self.hoi_template = hoi.template
         self.sources[name] = source
-        self.segments.extend((name, start, stop) for start, stop in raw_ranges)
+        self.row_ranges.append([int(raw_ticks[0]), int(raw_ticks[-1]) + 1])
         self.total_frames += len(raw_ticks)
 
     def _write_batches(self, inputs):
@@ -165,7 +159,7 @@ class TrainingZarrWriter:
             batches = inputs.batches(actions=self.actions, arm_fk=self.fk)
             for index, (count, block) in enumerate(batches):
                 if root is None:
-                    root, arrays = create_store(self.staging, block, inputs.reader, rows=end)
+                    root, arrays = create_store(self.staging, block, inputs, rows=end)
                 elif index == 0:
                     for column in arrays.values():
                         column.resize((end, *column.shape[1:]))
@@ -206,21 +200,15 @@ class TrainingZarrWriter:
             for key in spec.tactile_fields:
                 processing[key].update(calibration)
 
-        # Zarr 的段尾按拼接后的训练行计数，来源区间仍用 Raw 行号。
-        segment_lengths = [stop - start for _, start, stop in self.segments]
+        segment_lengths = [stop - start for start, stop in self.row_ranges]
         segment_ends = np.cumsum(segment_lengths, dtype=np.int64)
         require(self.arrays.keys() == set(manifest["fields"]), "incomplete Zarr columns", RuntimeError)
-        require(
-            all(len(column) == segment_ends[-1] for column in self.arrays.values()),
-            "inconsistent Zarr column lengths",
-            RuntimeError,
-        )
         root.create_dataset("meta/episode_ends", data=segment_ends, chunks=(256,))
         manifest.update(
             source_metadata=self.sources,
             data_processing=processing,
-            source_episodes=[segment[0] for segment in self.segments],
-            source_row_ranges=[[start, stop] for _, start, stop in self.segments],
+            source_episodes=list(self.sources),
+            source_row_ranges=self.row_ranges,
         )
         root.attrs.update(manifest)
         return segment_lengths

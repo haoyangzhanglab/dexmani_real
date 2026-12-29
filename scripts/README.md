@@ -20,7 +20,7 @@ python scripts/collect_teleop.py pnp_apple_banana
 
 按 **B** 开始，**S** 或 **C** 停止并保存，**D** 丢弃本轮，**Q** 退出，**Esc** 触发软件急停。
 
-按空格可暂停跟随，保持稳定后按 **V** 恢复。纯 VR 示教一旦使用空格离合，整轮数据就无法用于训练。
+按空格可暂停跟随，保持稳定后按 **V** 恢复。纯 VR 示教一旦使用空格离合，训练导出就会拒绝整轮。保存提示只确认 Raw 已写入，训练数据的验收结果见导出报告。
 
 ## 查看与回放
 
@@ -41,7 +41,7 @@ python scripts/replay_episode.py "$EPISODE" --segment 0
 python scripts/export_zarr.py episodes/pnp_apple_banana --output datasets/pnp_apple_banana.zarr
 ```
 
-输入为单轮目录或直接包含多轮录制的目录，输出须为新目录。验收报告与输出目录同级，文件名为 `<输出名>.export_report.json`。
+输入为单轮目录或直接包含多轮录制的目录，输出须为新目录。默认只写入合格轮次。使用 `--include` 时，指定的每轮都必须通过，否则只生成验收报告。
 
 | 所需特征 | 导出选项 |
 | --- | --- |
@@ -50,8 +50,18 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --output datasets/pnp_ap
 | 场景点云、RGB 和相机内外参 | `--preset flowmatch` |
 | 手部和物体点云 | `--preset cordvip`，先[准备模板与物体位姿](../third_party/cordvip_geometry/README.md) |
 | 仅关节状态和动作 | `--fields joint_state action`，适用于 `state` 录制 |
+| 关节、触觉和动作 | `--fields joint_state finger_tactile_force taxel_tactile_force action`，可只选一种触觉 |
 
-各预设均包含关节状态和动作，需要录制 XHand 数据。默认选取人工示教和 DAgger 的专家接管片段。导出自主执行的动作时加 `--supervision policy`。
+各预设均包含关节状态和动作，需要录制 XHand 数据。即使只导出观测（如 `--fields joint_state`），也按 `--supervision` 选择控制拍。
+
+- `human`（默认）选取人工示教和 DAgger 的专家动作。DAgger 无专家动作时跳过，多段接管时整轮拒绝。
+- `policy` 只选取自主执行录制（`policy_rollout`），不提取 DAgger 中的策略动作。
+
+**每轮 Raw 最多导出一个连续训练段。** 漏拍、预算不足跳拍、异常结束、部分提交、回执缺失或选中样本无效都会导致整轮拒绝。允许启动等待、正常接管交接和停止前尚未提交的末拍。
+
+在 `<输出名>.export_report.json` 的 `rejected_episodes` 中查看拒绝原因 `reason` 和出错的 Raw 拍号 `tick`（若可定位）。Zarr 的 `source_row_ranges` 记录每轮入选的原始拍号范围。
+
+`--holdout` 按 `episode_id` 排除留出集，要求留出集的每个 Raw 来源恰好对应一个 Zarr episode。
 
 ## 部署与接管
 
@@ -65,3 +75,13 @@ python scripts/run_policy_with_dagger.py "$POLICY" --check
 确认工位就绪后，选一条命令去掉 `--check` 运行，按 **B** 开始。自主执行默认不录制，可加 `--record rgbd`。DAgger 默认录制 RGB-D，按 **V** 接管，再按 **V** 交还策略。录制保存在 `rollouts/session_*/`。
 
 > 示教、策略执行和 DAgger 单轮运行期间，XHand 过流仅告警并记录。真机回放时，过流会触发停止请求并锁存故障。
+
+## 查看结果与提交故障
+
+- 已发布的录制在 `episode.json` 中查看结束原因和 `submission_failures`。
+- 策略和 DAgger 的 `session_result.json` 用 `episodes[].episode` 指向已发布的报告。未发布或未录制时直接查 `episodes[].submission_failures`。
+- 录制未发布且有提交故障时，查看录制根目录下 `episode_*.submission-failures.json` 的 `events`。有会话报告时可按 `episodes[].raw.submission_failure_path` 定位。
+
+有 Raw 时，按 `command_id` 对照 `data.h5` 的 `control/commands`。故障事件中，`arm_published_ns` 仅表示臂目标已发布到邮箱，`hand_write` 记录手部 SDK 写入，`hand_confirmed_ns` 记录主进程确认时间。`arm_publication_unknown` 或 `hand_submission_unknown` 为真时，对应结果仍未确认。是否到位以实测反馈为准。
+
+`hand_hold` 是最近一次手部保持的摘要，可能为 `null`。停机可复用已有保持。

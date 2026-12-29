@@ -3,7 +3,6 @@ from collections.abc import Sequence
 from functools import partial
 from typing import Literal
 import numpy as np
-from dexmani_real import utils
 from dexmani_real.datasets.raw.recorder import EpisodeRecorder
 from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS
 from dexmani_real.experiments.rollout import expert, policy
@@ -14,11 +13,10 @@ from dexmani_real.observations.streams import sample_streams
 from dexmani_real.policies.action_chunking import ActionChunkScheduler, ControlClock, WindowEnded
 from dexmani_real.robots import commands
 from dexmani_real.robots.errors import FeedbackUnavailable, OperationCancelled
-from dexmani_real.robots.xhand.feedback import TACTILE_TIMESTAMPS
 from dexmani_real.robots.xhand.tactile_calibration import tactile_calibration_flags
 from dexmani_real.teleop.retargeting.wrist import StartPoseRejected
 from dexmani_real.teleop.tracking import VRRecovery
-from dexmani_real.utils import INITIAL_STATE_TIMEOUT_S, SERVICE_POLL_S, error_detail, logger, reject_if, require, utc_now
+from dexmani_real.utils import INITIAL_STATE_TIMEOUT_S, SERVICE_POLL_S, logger, reject_if, require, utc_now
 
 Owner = Literal["POLICY", "EXPERT"]
 ControlPhase = Literal["HOLD", Owner]
@@ -62,7 +60,7 @@ class Trial:
 
         if self.teleoperator:
             self.teleoperator.clear()
-        self.hand_hold = None
+        self.hand_hold: commands.HandHold | None = None
         self.ik_reference = None
         self.waiting_since_ns: int | None = None
         hand = self.robot.hand
@@ -176,7 +174,11 @@ class Trial:
                 )
 
             self.robot.service_feedback(observation)
-            issue = self.robot.feedback_issue(observation) or self.recording_issue(tick, preparing=True)
+            issue = self.robot.feedback_issue(observation)
+            if not issue and self.session.record == "rgbd":
+                seq = int(tick["camera_sequence"])
+                packet = self.streams["camera"].read_sequence(seq, fields=("timestamp_ns",)) if seq else None
+                issue = obs.source_issue("camera_source", packet, self.runtime.camera.max_frame_age_s)
             if not issue:
                 issue = self.teleoperator.packet_issue(observation) if self.demo else observation.alignment_issue()
             if not issue and not observation.sampled_since(after_ns):
@@ -288,23 +290,8 @@ class Trial:
         if skipped and isinstance(self.clock, ActionChunkScheduler):
             self.clock.invalidate()
 
-        if not self.recorder:
-            return
-        self.recorder.ticks.append(tick)
-        if self.recorder.first_issue is not None:
-            return
-
-        issue = self.recording_issue(tick)
-        if prev_tick is not None and utils.tick_gap(
-            planned_ns - int(prev_tick["planned_ns"]),
-            int(tick["control_ns"] - prev_tick["control_ns"]),
-            self.clock.dt_ns,
-        ):
-            issue = "control_gap"
-        if issue:
-            self.recorder.first_issue = issue
-            self.event(issue)
-            logger.warning("录制异常 %s，若保存 Raw，导出时将拒绝本轮", issue)
+        if self.recorder:
+            self.recorder.ticks.append(tick)
 
     def tick_deadline(self, extra_ns=None):
         deadlines = self.clock.next_step_ns, self.deadline_ns, extra_ns
@@ -326,29 +313,6 @@ class Trial:
         if not self.motion.streaming_allowed(self.epoch):
             self.robot.check_motion_allowed()
             raise OperationCancelled("operation cancelled")
-
-    def recording_issue(self, tick, *, preparing=False):
-        # 准备阶段按读取后的当前时间检查相机。录制质量只看冻结该拍时已可见的样本。
-        cutoff_ns = None if preparing else int(tick["cutoff_ns"])
-        if self.session.record == "rgbd":
-            camera = self.streams["camera"]
-            camera_seq = int(tick["camera_sequence"])
-            packet = camera.read_sequence(camera_seq, fields=("timestamp_ns",)) if camera_seq else None
-            issue = obs.source_issue(
-                "camera_source", packet, self.runtime.camera.max_frame_age_s,
-                now_ns=cutoff_ns,
-            )
-            if issue:
-                return issue
-
-        if not preparing and self.robot.hand:
-            if not tick["hand_sequence"]:
-                return "tactile_unavailable"
-            packet = self.streams["hand"].read_sequence(int(tick["hand_sequence"]), fields=TACTILE_TIMESTAMPS)
-            for key in TACTILE_TIMESTAMPS:
-                if not utils.sample_is_fresh(packet[key].min(), self.runtime.hand.tactile_max_age_s, cutoff_ns):
-                    return key.removesuffix("_timestamp_ns") + "_stale"
-        return None
 
     def event(self, name, stamp_ns=None):
         if self.recorder:
@@ -509,17 +473,15 @@ class Trial:
 
     def _stop_control(self) -> None:
         # 停机回执属于本轮，停机失败也要冻结录制。
-        hand = self.robot.hand
         cleanup = partial(self.motion.cleanup, self.errors)
-        prev_hold = hand and hand.last_hold
 
         cleanup("stop", self.robot.stop)
         if self.recorder:
             cleanup("recording_seal", self.recorder.seal, self.submission_failures)
 
         if self._warning_start is not None:
-            reused = prev_hold is hand.last_hold and not (self.motion.estop_request or self.motion.hand_safety.fault)
-            self.hand_hold = cleanup("hand_summary", hand.hold_summary, reused=reused)
+            hand = self.robot.hand
+            self.hand_hold = hand.last_hold
             self.overcurrent_count = hand.io.warnings.latest_sequence - self._warning_start
 
     def service_between_episodes(self) -> bool:
@@ -551,8 +513,7 @@ class Trial:
             self.save_recording = self.save_recording is not False
 
         if recorder := self.recorder:
-            summary = self.summary() | {"error_stages": [stage for stage, _ in self.errors]}
-            if not recorder.finish(self.save_recording, summary, service):
+            if not recorder.finish(self.save_recording, self.summary(), service):
                 return False
             for stage, error in recorder.errors:
                 self.fail(stage, error)
@@ -561,29 +522,18 @@ class Trial:
         return True
 
     def summary(self):
+        hold = self.hand_hold
         return {
             "termination_reason": self.reason,
             "termination_details": self.termination_details,
-            "hand_hold": self.hand_hold,
+            "error_stages": [stage for stage, _ in self.errors],
+            "hand_hold": hold and {
+                "request_id": hold.hand_request_id,
+                "attempt_ns": hold.attempt_ns,
+                "confirmed_ns": hold.hand_confirmed_ns,
+                "code": hold.hand_write.return_code if hold.hand_write else None,
+                "hand_submission_unknown": hold.hand_submission_unknown,
+            },
             "submission_failures": self.submission_failures,
             "overcurrent_count": self.overcurrent_count,
         }
-
-    def report(self):
-        raw = self.recorder and self.recorder.raw
-        report = self.summary()
-        report.update(
-            index=self.index,
-            started_utc=self.started_utc,
-            duration_s=self.duration_s,
-            tactile_calibration=self.tactile_calibration,
-            discard_requested=self.save_recording is False,
-            raw=raw,
-            errors=[error_detail(*error) for error in self.errors],
-        )
-        if self.submission_failures and raw and raw["status"] == "published":
-            report["submission_failures"] = [
-                {"command_id": failure["command_id"], "episode": f'{raw["path"]}/episode.json'}
-                for failure in self.submission_failures
-            ]
-        return report

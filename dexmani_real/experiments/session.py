@@ -88,7 +88,7 @@ class ExperimentSession(KeyboardSession):
         self.policy = policy
         self.task_dir, self.task_name = task_dir, task_name
         self.output_root = Path(output or ("episodes" if self.demo else "rollouts")).expanduser().resolve()
-        self.tactile_channels: tuple[str, ...] = TACTILE_CHANNELS if self.record else ()
+        self.tactile_channels: tuple[str, ...] = TACTILE_CHANNELS if self.record and runtime.hand.enabled else ()
 
         self.episodes: list[dict] = []
         self.errors: list[tuple[str, BaseException]] = []
@@ -144,7 +144,6 @@ class ExperimentSession(KeyboardSession):
 
         if policy:
             assert inputs and self.output_dir
-            info = policy.info
             params["acquisition"] = {
                 "rgb": self.stream_camera,
                 "depth": camera is not None and camera.depth is not None,
@@ -152,16 +151,14 @@ class ExperimentSession(KeyboardSession):
                 "paired_visual_source": inputs.spec.cloud_field,
             }
             params["policy"] = dict(
-                vars(info),
+                vars(policy.info),
                 policy_name=policy.policy_name,
                 global_step=policy.global_step,
                 training_action_steps=policy.training_action_steps,
             )
 
-            # 训练时的预处理与本次部署实际使用的参数须能独立核对。
             training_processing = params["policy"].pop("data_processing")
             params["actual_processing"] = inputs.processing
-
             report = {
                 "effective_parameters": params,
                 "training_processing": training_processing,
@@ -272,12 +269,7 @@ class ExperimentSession(KeyboardSession):
             self.period_ns = self.runtime.control_period_ns(self.control_hz)
 
         runtime, inputs = self.runtime, self.inputs
-        logger.info(
-            "末端允许范围 %s m，Raw %s，触觉 %s",
-            runtime.environment.eef_bounds_m.tolist(),
-            self.record or "none",
-            self.tactile_channels if runtime.hand.enabled else (),
-        )
+        logger.info("末端允许范围 %s m，Raw %s", runtime.environment.eef_bounds_m.tolist(), self.record or "none")
 
         calibration_root = runtime.environment.calibration_root
         needs_extrinsics = bool(inputs and inputs.spec.needs_extrinsics)
@@ -333,6 +325,8 @@ class ExperimentSession(KeyboardSession):
         if self.runtime.hand.enabled:
             keys.append("T 触觉校准")
         print(" | ".join([*keys, "Q 退出", "Esc 急停"]))
+        if self.source == "dagger_intervention":
+            print("DAgger 训练导出每轮只接受一段连续专家动作。无专家动作时跳过，多段接管时整轮拒绝。")
 
     def start_devices(self):
         cfg, inputs = self.runtime, self.inputs
@@ -343,12 +337,11 @@ class ExperimentSession(KeyboardSession):
         self.stream_camera = record_rgbd or bool(spec and spec.camera_clock)
 
         if camera or use_vr:
-            use_depth = record_rgbd or bool(spec and spec.needs_depth)
             channels = SensorChannels(
                 camera=camera,
                 vr=use_vr,
                 hoi=bool(spec and spec.hoi),
-                depth_enabled=use_depth,
+                depth_enabled=record_rgbd or bool(spec and spec.needs_depth),
             )
             self.sensors = SensorWorkers(channels, self.check_startup)
 
@@ -402,22 +395,37 @@ class ExperimentSession(KeyboardSession):
                 if not remaining:
                     return self.motion.request_quit()
 
-            if not trial.finalize():
+            if not self.finish_episode(trial):
                 return
-            self.report(trial)
+            self.episode = None
             if self.output_dir:
                 self.save_results()
-            self.episode = None
 
-    def report(self, trial):
+    def finish_episode(self, trial, *, closing=False) -> bool:
+        # 轮间等待允许被退出打断。关闭设备后继续同一次等待，写入结果只登记一次。
+        if closing:
+            self.motion.cleanup(self.errors, "episode_finalize", trial.finalize, closing=True, retry_interrupt=True)
+        elif not trial.finalize():
+            return False
+
+        raw = trial.recorder and trial.recorder.raw
         if self.output_dir:
-            self.episodes[trial.index - 1:] = [trial.report()]
-        elif self.audio and trial.recorder and trial.reason in NORMAL_ENDINGS and not self.motion.estop_request:
-            raw = trial.recorder.raw
+            if raw and raw["status"] == "published":
+                report = {"termination_reason": trial.reason, "episode": f'{raw["path"]}/episode.json'}
+            else:
+                report = trial.summary()
+            report.update(
+                index=trial.index, started_utc=trial.started_utc, duration_s=trial.duration_s,
+                tactile_calibration=trial.tactile_calibration, discard_requested=trial.save_recording is False,
+                raw=raw, errors=[error_detail(*error) for error in trial.errors],
+            )
+            self.episodes[trial.index - 1:] = [report]
+        elif self.audio and raw and trial.reason in NORMAL_ENDINGS and not self.motion.estop_request:
             if trial.save_recording is False:
                 self.audio.submit(play_wav, "放弃保存轨迹.wav")
-            elif raw["status"] == "published" and not raw["recording_issue"]:
+            elif raw["status"] == "published":
                 self.audio.submit(play_wav, "成功保存轨迹.wav")
+        return True
 
     def save_results(self, reason=None):
         assert self.output_dir
@@ -462,8 +470,7 @@ class ExperimentSession(KeyboardSession):
                 cleanup(stage, worker.close)
 
         if trial:
-            cleanup("episode_finalize", trial.finalize, closing=True, retry_interrupt=True)
-            cleanup("reporting", self.report, trial)
+            cleanup("reporting", self.finish_episode, trial, closing=True)
         elif self.model:
             cleanup("model_collect", self.model.collect)
 

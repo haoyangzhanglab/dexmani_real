@@ -28,7 +28,6 @@ class XArm7:
         # SDK 会配置日志，延迟到设备子进程连接时再加载。
         from xarm.wrapper import XArmAPI
 
-        # 抑制 SDK 启停提示时，也会过滤同一通道的 INFO 级伺服诊断。
         logging.getLogger("origin.print").setLevel(logging.WARNING)
         self.api = XArmAPI(self.cfg.ip.strip(), is_radian=True, report_type="real")
         check_abort()
