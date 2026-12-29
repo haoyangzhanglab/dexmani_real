@@ -3,7 +3,7 @@ import numpy as np
 from dexmani_real.datasets.raw.hoi_annotations import write_hoi
 from dexmani_real.datasets.raw.reader import RawEpisodeReader, discover_episode_dirs
 from dexmani_real.datasets.raw.schema import RawDataError
-from dexmani_real.geometry.camera import DepthProjector
+from dexmani_real.geometry.projection import DepthProjector
 from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations.alignment import rgbd_in_sync
 from dexmani_real.ui.cli import ConfigParser
@@ -27,6 +27,7 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             projector = DepthProjector(reader.calibrated_camera)
             synced = rgbd_in_sync(camera_timing, round(1e9 / reader.camera_fps))
             frames = reader.iter_camera_frames(needed=synced)
+
             if tracker is None:
                 task.check_resources()
                 tracker = task.create_tracker()
@@ -35,17 +36,20 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             # 跳过的帧仍占原行，保证标注与 Raw 相机序列一一对应。
             poses = np.full((len(camera_timing), len(task.prompts), 4, 4), np.nan, np.float32)
             object_valid = np.zeros(poses.shape[:2], bool)
-            scene = None
+            frame_poses = None
+
             for frame_idx, frame in enumerate(frames):
                 if frame is None:
                     continue
-                scene = task.track_frame(
+                frame_poses = task.track_frame(
                     tracker, projector, frame,
-                    source_sequence=frame["sequence_id"], initialize=scene is None,
+                    source_sequence=frame["sequence_id"],
+                    initialize=frame_poses is None,
                 )
                 for obj_idx, name in enumerate(task.prompts):
-                    if name in scene.poses:
-                        poses[frame_idx, obj_idx], object_valid[frame_idx, obj_idx] = scene.poses[name], True
+                    if name in frame_poses:
+                        poses[frame_idx, obj_idx] = frame_poses[name]
+                        object_valid[frame_idx, obj_idx] = True
 
             write_hoi(reader, task, poses, object_valid, overwrite=overwrite)
         print(f"{output} 已写入 {len(camera_timing)} 帧")

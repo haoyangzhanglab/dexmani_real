@@ -4,7 +4,7 @@ import numpy as np
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.geometry.sampling import sample_mesh_surfaces
 from dexmani_real.kinematics.robot_model import XHAND_RIGHT_URDF_PATH
-from dexmani_real.observations.point_cloud import hand_template_path
+from dexmani_real.observations.hand_template import hand_template_path
 from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.utils import reject_if, require
 from dexmani_real.utils.io import atomic_file
@@ -18,11 +18,12 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
 
     meshes, link_names = [], []
     for link in ET.parse(XHAND_RIGHT_URDF_PATH).findall("link[visual]"):
-        (visual, ) = link.findall("visual")
+        (visual,) = link.findall("visual")
         mesh_tag = visual.find("geometry/mesh")
         if mesh_tag is None:
             raise ValueError(f"Hand visual requires a mesh: {link.attrib['name']}")
-        mesh = trimesh.load_mesh(XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"], process=False)
+        mesh_path = XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"]
+        mesh = trimesh.load_mesh(mesh_path, process=False)
 
         # FK 提供连杆位姿，模板点需先从网格局部系变换到连杆系。
         origin = visual.find("origin")
@@ -34,10 +35,11 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
         )
         mesh.apply_transform(link_from_mesh)
 
-        if not np.isfinite(mesh.vertices).all() or not np.isfinite(mesh.area) or mesh.area <= 0:
+        if not np.isfinite(mesh.vertices).all() or not 0 < mesh.area < np.inf:
             raise ValueError(f"Invalid hand visual mesh: {link.attrib['name']}")
         if mesh.area < sampling.hand_min_area_m2:
             continue
+
         meshes.append(mesh)
         link_names.append(link.attrib["name"])
 
@@ -47,7 +49,12 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=overwrite) as stream:
-        np.savez_compressed(stream, points=points_local, part_names=np.asarray(link_names), part_offsets=offsets)
+        np.savez_compressed(
+            stream,
+            points=points_local,
+            part_names=np.asarray(link_names),
+            part_offsets=offsets,
+        )
     return path
 
 if __name__ == "__main__":

@@ -11,25 +11,33 @@ from urllib.parse import quote
 import numpy as np
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.kinematics.robot_model import ARM_DOF
-from dexmani_real.robots.commands import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
+from dexmani_real.robots.errors import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
+from dexmani_real.robots.standstill import HOME_POSITION_TOLERANCE_RAD, ArmStandstillTracker, within_standstill_speed
 from dexmani_real.robots.xarm7 import protocol
 from dexmani_real.robots.xarm7.trajectory import ArmTrajectory
 from dexmani_real.robots.xarm7.xarm7 import XArm7
 from dexmani_real.utils import configure_logging, logger, next_tick_ns, reject_if, require, require_value, sample_is_fresh
 
 class XArm7Controller:
-    def __init__(self, cfg, io, pipe, driver, eef_bounds_m):
-        self.fk, self.eef_bounds_m = XArm7Kinematics(), eef_bounds_m
-        self.cfg, self.io, self.pipe, self.driver = cfg, io, pipe, driver
-        # 配置入口已检查两个时钟，流式控制、停稳和 HOME 使用相同的整数周期。
-        self.servo_period_ns, self.feedback_period_ns = round(1e9 / cfg.servo_hz), round(1e9 / cfg.feedback_hz)
-        self.status, self.stopped = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)[0], protocol.ArmStandstillTracker(cfg)
+    def __init__(self, driver: XArm7, io, pipe, eef_bounds_m):
+        self.fk = XArm7Kinematics()
+        self.eef_bounds_m = eef_bounds_m
+        self.driver = driver
+        self.cfg = driver.cfg
+        self.io = io
+        self.pipe = pipe
+
+        # 流式控制、停稳和 HOME 共用整数周期，避免时钟换算不一致。
+        self.servo_period_ns = round(1e9 / self.cfg.servo_hz)
+        self.feedback_period_ns = round(1e9 / self.cfg.feedback_hz)
+        self.status = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)[0]
+        self.stopped = ArmStandstillTracker(self.cfg)
         self.active = None
         self.reference: ArmTrajectory | None = None
 
     def cancelled(self):
         io = self.io
-        return io.stop.is_set() or io.emergency.is_set() or io.closing.is_set() or bool(io.fault.value)
+        return io.stop.is_set() or io.emergency.is_set() or io.closing.is_set()
 
     def check_lifecycle(self, *, deadline_ns, stage, timeout_error=TimeoutError):
         if self.pipe.poll():
@@ -39,6 +47,7 @@ class XArm7Controller:
                 self.io.closing.set()
                 raise OperationCancelled("parent pipe closed") from exc
             raise RuntimeError("overlapping arm lifecycle requests")
+
         reject_if(self.cancelled(), f"{stage} cancelled", OperationCancelled)
         now_ns = time.monotonic_ns()
         reject_if(now_ns >= deadline_ns, f"{stage} execution deadline expired", timeout_error)
@@ -62,9 +71,9 @@ class XArm7Controller:
         self.io.feedback.write(timestamp_ns=started_ns, qpos=qpos, qvel=qvel)
 
     def require_feedback(self, now_ns: int, reason: str) -> int:
-        stamp_ns = int(self.status["timestamp_ns"])
-        require(sample_is_fresh(stamp_ns, self.cfg.feedback_max_age_s, now_ns), reason, FeedbackUnavailable)
-        return stamp_ns
+        sample_ns = int(self.status["timestamp_ns"])
+        require(sample_is_fresh(sample_ns, self.cfg.feedback_max_age_s, now_ns), reason, FeedbackUnavailable)
+        return sample_ns
 
     def check_measured_workspace(self):
         require(
@@ -74,7 +83,7 @@ class XArm7Controller:
         )
 
     def wait_settled(self, check: Callable[[], int] | None, *, stage, deadline_ns, target=None):
-        tracker = protocol.ArmStandstillTracker(self.cfg, target=target)
+        tracker = ArmStandstillTracker(self.cfg, target=target)
         wait = self.io.stop.wait if check is not None else time.sleep
         checked_time_ns = check or time.monotonic_ns
 
@@ -82,6 +91,7 @@ class XArm7Controller:
             self.read_feedback()
             if (observed_ns := checked_time_ns()) >= deadline_ns:
                 break
+
             sample_ns = self.require_feedback(observed_ns, f"{stage}: current arm feedback unavailable/stale")
             if target is not None:
                 self.check_measured_workspace()
@@ -94,7 +104,11 @@ class XArm7Controller:
 
     def home(self, message):
         def guarded():
-            now_ns = self.check_lifecycle(deadline_ns=message.deadline_ns, stage="HOME", timeout_error=HomeTimeout)
+            now_ns = self.check_lifecycle(
+                deadline_ns=message.deadline_ns,
+                stage="HOME",
+                timeout_error=HomeTimeout,
+            )
             if (max_age_s := message.hand_max_age_s) is not None:
                 require(
                     sample_is_fresh(self.io.home_hand_stamp.value, max_age_s, now_ns),
@@ -105,7 +119,10 @@ class XArm7Controller:
 
         guarded()
         samples = message.samples
-        reject_if(samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2, "invalid HOME reference array")
+        reject_if(
+            samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2,
+            "invalid HOME reference array",
+        )
         require(
             ((self.cfg.joint_limit_lower <= samples) & (samples <= self.cfg.joint_limit_upper)).all(),
             "invalid HOME limits",
@@ -116,15 +133,16 @@ class XArm7Controller:
         self.driver.prepare_motion(check_abort=guarded, deadline_ns=message.deadline_ns)
         self.read_feedback()
         self.require_feedback(guarded(), "HOME start feedback stale")
-        tolerance_rad = min(self.cfg.standstill_position_tolerance_rad, protocol.HOME_POSITION_TOLERANCE_RAD)
+        tolerance_rad = min(self.cfg.standstill_position_tolerance_rad, HOME_POSITION_TOLERANCE_RAD)
         start_error_rad = np.max(np.abs(self.status["qpos"] - samples[0]))
-        if start_error_rad > tolerance_rad or not self.cfg.within_standstill_speed(self.status["qvel"]):
+        if start_error_rad > tolerance_rad or not within_standstill_speed(self.cfg, self.status["qvel"]):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
         self.check_measured_workspace()
 
         self._stream_home(samples, guarded)
         self.wait_settled(
-            guarded, stage="arm HOME",
+            guarded,
+            stage="arm HOME",
             deadline_ns=message.deadline_ns,
             target=np.asarray(self.cfg.home_qpos),
         )
@@ -132,7 +150,8 @@ class XArm7Controller:
     def _stream_home(self, samples: np.ndarray, guarded: Callable[[], int]) -> None:
         """按绝对时刻逐点发送，单点迟到或整段超时均终止。"""
         start_ns = time.monotonic_ns()
-        feedback_due_ns, max_lag_ns = start_ns + self.feedback_period_ns, self.servo_period_ns * 4 // 5
+        feedback_due_ns = start_ns + self.feedback_period_ns
+        max_lag_ns = self.servo_period_ns * 4 // 5
 
         def check_point() -> int:
             now_ns = guarded()
@@ -171,9 +190,11 @@ class XArm7Controller:
         self.io.closing.set()
 
     def operation(self, message: protocol.ArmRequest):
-        io, deadline_ns = self.io, message.deadline_ns
+        io = self.io
+        deadline_ns = message.deadline_ns
         io.stop_reason.value, io.stop_observed_ns.value = b"", 0
         io.sdk_stop_handled.clear()
+
         try:
             if message.samples is not None:
                 self.home(message)
@@ -183,7 +204,11 @@ class XArm7Controller:
                 self.driver.prepare_motion(check_abort=check, deadline_ns=deadline_ns)
 
                 settle_by_ns = min(deadline_ns, time.monotonic_ns() + int(protocol.READY_TIMEOUT_S * 1e9))
-                check_settling = partial(self.check_lifecycle, deadline_ns=settle_by_ns, stage="prepare standstill")
+                check_settling = partial(
+                    self.check_lifecycle,
+                    deadline_ns=settle_by_ns,
+                    stage="prepare standstill",
+                )
                 self.wait_settled(check_settling, stage="arm standstill", deadline_ns=settle_by_ns)
                 check()
                 self.reference = ArmTrajectory(self.cfg, self.status["qpos"], self.status["qvel"])
@@ -197,14 +222,16 @@ class XArm7Controller:
         """首拍以最新实测为起点。工作空间约束只作用于运动目标，不能拦截制动。"""
         if self.active is None:
             qpos, qvel = self.status["qpos"], self.status["qvel"]
-            require(self.cfg.within_standstill_speed(qvel), "arm moved after standstill preparation", RuntimeError)
+            require(within_standstill_speed(self.cfg, qvel), "arm moved after standstill preparation", RuntimeError)
             reference.set_start(qpos, qvel)
+
         if goal["hold"]:
             return reference.propose(None)
-        qpos = reference.propose(goal["q_goal"])
+
+        q_ref = reference.propose(goal["q_goal"])
         self.check_measured_workspace()
-        require(self.fk.in_workspace(qpos, self.eef_bounds_m), "servo_outside_workspace", FeedbackUnavailable)
-        return qpos
+        require(self.fk.in_workspace(q_ref, self.eef_bounds_m), "servo_outside_workspace", FeedbackUnavailable)
+        return q_ref
 
     def tick(self) -> int | None:
         if self.cancelled():
@@ -226,7 +253,7 @@ class XArm7Controller:
             admitted_ns = self.io.admit_servo(goal["command_id"])
             return check_goal(admitted_ns) if admitted_ns is not None else None
 
-        # 同一目标跨多个伺服周期，只记录首次消费的回执。
+        # 准入锁忙时可重试，目标生效后不再重复记回执。
         receipt = None if new_goal is None else {
             "command_id": goal["command_id"],
             "arm_taken_ns": goal["taken_ns"],
@@ -239,7 +266,8 @@ class XArm7Controller:
             check_goal(time.monotonic_ns())
             reference = require_value(self.reference, "arm streaming has not been prepared", RuntimeError)
             q_ref = self._propose_servo(reference, goal)
-            if (sent_ns := self.driver.servo(q_ref, check_submission=admit, receipt=receipt)) is not None:
+            sent_ns = self.driver.servo(q_ref, check_submission=admit, receipt=receipt)
+            if sent_ns is not None:
                 reference.commit(q_ref)
                 self.active = goal
             return sent_ns
@@ -255,11 +283,10 @@ class XArm7Controller:
                 self.io.results.write(**receipt)
 
     def _serve(self):
-        servo_due_ns, feedback_due_ns = (
-            time.monotonic_ns() + self.servo_period_ns,
-            time.monotonic_ns() + self.feedback_period_ns,
-        )
-        while not self.io.closing.is_set() and not self.io.fault.value:
+        servo_due_ns = time.monotonic_ns() + self.servo_period_ns
+        feedback_due_ns = time.monotonic_ns() + self.feedback_period_ns
+
+        while not self.io.closing.is_set():
             if self.io.stop.is_set() and not self.io.sdk_stop_handled.is_set():
                 self.stop()
                 continue
@@ -271,7 +298,8 @@ class XArm7Controller:
                     self.io.closing.set()
                     break
                 self.operation(message)
-                servo_due_ns, feedback_due_ns = time.monotonic_ns() + self.servo_period_ns, time.monotonic_ns()
+                servo_due_ns = time.monotonic_ns() + self.servo_period_ns
+                feedback_due_ns = time.monotonic_ns()
                 continue
 
             # 两个周期同时到期时，伺服准入需要最新实测。
@@ -303,6 +331,7 @@ class XArm7Controller:
             self.read_feedback()
             check_startup()
             self.io.ready.set()
+
             self._serve()
         except OperationCancelled as exc:
             self.io.stop.set()
@@ -314,6 +343,7 @@ class XArm7Controller:
             if self.io.device_claimed.is_set():
                 if not self.io.sdk_stop_handled.is_set():
                     self.stop()
+
                 if not self.io.stop_error.value and not self.io.standstill_confirmed(self.cfg):
                     try:
                         deadline_ns = time.monotonic_ns() + int(protocol.EXECUTOR_TIMEOUT_S * 1e9)
@@ -328,11 +358,12 @@ class XArm7Controller:
                     if isinstance(exc, KeyboardInterrupt):
                         self.io.emergency.set()
                     self.io.disconnect_error.value = f"{type(exc).__name__}: {exc}".encode()[:1023]
+
             self.pipe.close()
 
 def run_arm(cfg, io, eef_bounds_m, startup_deadline_ns, pipe):
     configure_logging()
-    controller = XArm7Controller(cfg, io, pipe, XArm7(cfg), eef_bounds_m)
+    controller = XArm7Controller(XArm7(cfg), io, pipe, eef_bounds_m)
     try:
         uid = os.getuid()
         lock_dir = Path(f"/tmp/dexmani_real-xarm7-{uid}")

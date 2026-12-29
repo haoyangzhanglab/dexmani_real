@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 from pydantic import StrictFloat, TypeAdapter
 from dexmani_real.configs import RULES
+from dexmani_real.configs.real import RealConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.utils import reject_if, require
@@ -31,10 +32,14 @@ def load_camera_transforms(path: Path, *, serial=None, optional=False):
     reject_if(not cameras and not optional, f"No camera calibrations in {path}")
     return lookup
 
-def load_table_plane(plane_path: Path) -> tuple[float, float, float, float]:
-    data = json.loads(plane_path.read_text(encoding="utf-8"))
+def load_pointcloud_plane(runtime: RealConfig) -> tuple[float, float, float, float] | None:
+    if not runtime.pointcloud.remove_table:
+        return None
+
+    path = runtime.environment.calibration_root / "table_plane.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("depth_geometry") != NATIVE_RGBD:
-        raise ValueError(f"{plane_path}: native depth required, rerun scripts/calibrate_table_plane.py")
+        raise ValueError(f"{path}: native depth required, rerun scripts/calibrate_table_plane.py")
     return normalize_table_plane([data.get(k) for k in "abcd"])
 
 _PLANE = TypeAdapter(tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat], config=RULES)
@@ -43,9 +48,11 @@ def normalize_table_plane(abcd: object) -> tuple[float, float, float, float]:
     a, b, c, d = _PLANE.validate_python(abcd)
     norm = math.hypot(a, b, c)
     require(1e-9 < norm < math.inf and c > 0, "expected an upward, nonzero table normal")
+
     # 重读单位平面时保留原系数，避免归档和检查点间的舍入漂移。
     if abs(norm - 1.0) <= 4 * math.ulp(1.0):
         return a, b, c, d
+
     offset = d / norm
     require(math.isfinite(offset), "invalid table offset")
     return a / norm, b / norm, c / norm, offset

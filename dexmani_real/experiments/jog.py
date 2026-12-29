@@ -1,10 +1,11 @@
 import time
 import numpy as np
 from scipy.spatial.transform import Rotation
+from dexmani_real.experiments.interactive import KeyboardSession, standby_operation
 from dexmani_real.geometry.pose import Pose
-from dexmani_real.robots.commands import ARM_HOLD, OperationCancelled, RobotCommand
-from dexmani_real.ui.keyboard import KeyboardSession, standby_operation
-from dexmani_real.utils import SERVICE_POLL_S, next_tick_ns, require, sampling_period_ns
+from dexmani_real.robots.commands import ARM_HOLD, RobotCommand
+from dexmani_real.robots.errors import OperationCancelled
+from dexmani_real.utils import SERVICE_POLL_S, next_tick_ns, reject_if, require, sampling_period_ns
 
 JOG_KEY_PAIRS = (("w", "s"), ("d", "a"), ("up", "down"), ("left", "right"), ("i", "k"), ("j", "l"))
 JOG_MOTION_KEYS = frozenset(key for pair in JOG_KEY_PAIRS for key in pair)
@@ -15,22 +16,22 @@ class KeyboardTeleoperator(KeyboardSession):
     operation_keys = frozenset({"r"})
 
     def __init__(self, runtime):
-        from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference
+        # 标定脚本的配置预览不依赖 IK 求解器。
+        from dexmani_real.kinematics.differential_ik import DifferentialIK
 
-        self.runtime, config = runtime, runtime.jog
-        self.target_max_age_ns, self.period_ns = (
-            int(config.target_max_age_s * 1e9),
-            sampling_period_ns(config.control_hz),
-        )
+        self.runtime = runtime
+        config = runtime.jog
+        self.target_max_age_ns = int(config.target_max_age_s * 1e9)
+        self.period_ns = sampling_period_ns(config.control_hz)
         require(self.period_ns < self.target_max_age_ns, "short jog target lifetime")
+
         self.solver = DifferentialIK(runtime)
-        self.ik_reference: IKReference | None = None
 
     def start(self):
         self.robot.connect()
-        self.robot.check_health()
-        require(self.motion.operation_current(self.epoch), "startup cancelled", OperationCancelled)
+        reject_if(self.robot.operation_cancelled(self.epoch), "startup cancelled", OperationCancelled)
         self.prepare_jog(self.epoch)
+
         home = "手、臂依次回位" if self.runtime.hand.enabled else "机械臂回位"
         print(f"点动就绪。WASD、方向键和 IJKL 点动，R {home}，Q 退出，Esc 急停。")
         print("松键时减速保持。拒解结束点动会话。")
@@ -71,7 +72,11 @@ class KeyboardTeleoperator(KeyboardSession):
 
     def send_target(self, target: np.ndarray | None, state=None):
         command = ARM_HOLD if target is None else RobotCommand(target)
-        return self.robot.send_action(command, state=state, arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns)
+        return self.robot.send_action(
+            command,
+            state=state,
+            arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns,
+        )
 
     def step(self) -> None:
         robot, keys, runtime = self.robot, self.keys, self.runtime
@@ -79,7 +84,8 @@ class KeyboardTeleoperator(KeyboardSession):
         with robot.motion.lock:
             if not robot.motion.accepts_operations or robot.motion.stop_signal.is_set():
                 raise OperationCancelled("jog authority revoked")
-        row = robot.require_feedback(stage="jog feedback rejected")
+        state = robot.require_feedback(stage="jog feedback rejected")
+
         # 新的纯臂目标会覆盖邮箱，先让伺服取走制动指令，期间不续期。
         if robot.arm_hold_pending:
             return
@@ -87,16 +93,19 @@ class KeyboardTeleoperator(KeyboardSession):
         directions = np.array([(pos in pressed_keys) - (neg in pressed_keys) for pos, neg in JOG_KEY_PAIRS])
         if directions.any() and not pressed_keys & JOG_OVERRIDE_KEYS:
             step = self.solver.prepare_step(
-                self.ik_reference, row.arm["qpos"],
-                control_ns=time.monotonic_ns(), period_s=self.period_ns * 1e-9,
+                self.ik_reference,
+                state.arm["qpos"],
+                control_ns=time.monotonic_ns(),
+                period_s=self.period_ns * 1e-9,
             )
             qpos = self.solver.solve(
                 jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace),
                 step,
             )
+
             # 求解期间可能已经松键，只有实际提交后才推进参考。
             if keys.snapshot() & JOG_CONTROL_KEYS == pressed_keys:
-                self.ik_reference = step.commit(self.send_target(qpos, row))
+                self.ik_reference = step.commit(self.send_target(qpos, state))
                 return
 
         self.send_target(None)
@@ -110,7 +119,9 @@ def jog_pose(command_pose: Pose, directions, config, workspace: np.ndarray) -> P
     # 从内缩范围外逐步退回时，无平移输入的轴保持原位。
     p = command_pose.p
     lo, hi = workspace.T
-    position, quaternion = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p)), command_pose.q
+    position = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p))
+
+    quaternion = command_pose.q
     if drpy.any():
         rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion, scalar_first=True)
         quaternion = rotation.as_quat(scalar_first=True)

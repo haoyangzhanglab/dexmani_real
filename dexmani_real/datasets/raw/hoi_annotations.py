@@ -4,11 +4,11 @@ from typing import NamedTuple
 from uuid import uuid4
 import h5py
 import numpy as np
-from dexmani_real.datasets.raw.rgbd import camera_metadata
+from dexmani_real.cameras.metadata import camera_metadata
 from dexmani_real.datasets.raw.schema import RawDataError
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
-from dexmani_real.object_tracking.task import validate_task_template
+from dexmani_real.observations.object_template import validate_task_template
 from dexmani_real.utils import reject_if, require
 from dexmani_real.utils.io import atomic_file
 
@@ -39,17 +39,18 @@ def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, n
     return poses, valid
 
 def write_hoi(reader, task, poses, object_valid, *, overwrite):
-    """只保存当前帧实际跟踪到的位姿，缺失物体保持空值。"""
-    path, timing = reader.path / "hoi.h5", reader.stream("camera")
+    path = reader.path / "hoi.h5"
+    timing = reader.stream("camera")
     template = task.template
     _pose_arrays(poses, object_valid, len(timing), len(template["object_names"]))
 
     with atomic_file(path, "w+b", overwrite=overwrite) as stream, h5py.File(stream, "w") as data:
-        # 重复导出同一份标注时需要复用 ID。
+        # 重新标注生成新 ID，重复导出时沿用文件中的 ID。
         data.attrs["annotation_id"] = uuid4().hex
         data.attrs["tracking_config"] = json.dumps(task.tracking_config)
         data["camera_timing"] = timing
-        data["object_pose_camera"], data["object_valid"] = poses, object_valid
+        data["object_pose_camera"] = poses
+        data["object_valid"] = object_valid
         data.create_group("camera").attrs.update(camera_metadata(reader.calibrated_camera))
 
         saved_template = data.create_group("template")
@@ -59,7 +60,7 @@ def write_hoi(reader, task, poses, object_valid, *, overwrite):
             saved_template[key] = value
 
 def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIAnnotations:
-    """标定或相机帧发生变化后不能复用旧位姿。"""
+    """只复用与 Raw 相机标定和帧时序一致的位姿。"""
     with h5py.File(path, "r") as data:
         try:
             annotation_id = data.attrs["annotation_id"]
@@ -68,6 +69,7 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
             saved_camera = data["camera"].attrs
             for key, value in camera_metadata(camera).items():
                 require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
+
             saved_timing = data["camera_timing"]
             require(
                 saved_timing.dtype == raw_timing.dtype and np.array_equal(saved_timing[()], raw_timing),
@@ -86,8 +88,10 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
             validate_task_template(template)
 
             poses, object_valid = _pose_arrays(
-                data["object_pose_camera"], data["object_valid"],
-                len(raw_timing), len(template["object_names"]),
+                data["object_pose_camera"],
+                data["object_valid"],
+                len(raw_timing),
+                len(template["object_names"]),
             )
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc

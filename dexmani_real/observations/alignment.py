@@ -33,17 +33,23 @@ class AlignedObservation(NamedTuple):
     expires_ns: int
     expiry_reason: str
 
+def _at_or_before(stamps, ref):
+    # 同一来源时间可能发布多次，取冻结窗口中最后一条。
+    return stamps.searchsorted(np.uint64(ref), "right") - 1
+
 def interpolate_joint(rows, ref, name, runtime, check_joint):
-    stamps_ns = rows["timestamp_ns"]
-    right = stamps_ns.searchsorted(np.uint64(ref))
-    if right < len(rows) and int(stamps_ns[right]) == ref:
-        samples = rows[right:right + 1]
+    stamps = rows["timestamp_ns"]
+    left = _at_or_before(stamps, ref)
+    reject_if(left < 0, f"alignment_{name}_unbracketed", ObservationUnavailable)
+    left_ns = int(stamps[left])
+    if left_ns == ref:
+        samples = rows[left:left + 1]
     else:
-        reject_if(not right or right == len(rows), f"alignment_{name}_unbracketed", ObservationUnavailable)
-        left_ns, right_ns = int(stamps_ns[right - 1]), int(stamps_ns[right])
+        right_ns = int(stamps[left + 1])
         hz = runtime.arm.feedback_hz if name == "arm" else FEEDBACK_HZ
         reject_if(right_ns - left_ns > round(2e9 / hz), f"alignment_{name}_gap", ObservationUnavailable)
-        samples = rows[right - 1:right + 1]
+        right = _at_or_before(stamps, right_ns)
+        samples = rows[left:left + 2] if right == left + 1 else rows[[left, right]]
 
     if check_joint is not None:
         check_joint(name, samples)
@@ -52,17 +58,19 @@ def interpolate_joint(rows, ref, name, runtime, check_joint):
 
     # 插值依赖两个端点，按较早样本检查时效。
     q0, q1 = samples["qpos"]
-    return q0 + (q1 - q0) * ((ref - left_ns) / (right_ns - left_ns)), left_ns
+    q_ref = q0 + (q1 - q0) * ((ref - left_ns) / (right_ns - left_ns))
+    return q_ref, left_ns
 
 def _nearest(stamps, ref):
-    # 等距时取较新帧，重复时间戳取最后发布的帧。
+    # 等距时取较新帧。
     right = stamps.searchsorted(np.uint64(ref))
     if right and (right == len(stamps) or ref - int(stamps[right - 1]) < int(stamps[right]) - ref):
         return right - 1
-    return stamps.searchsorted(stamps[right], "right") - 1
+    return _at_or_before(stamps, stamps[right])
 
 def rgbd_in_sync(camera, period_ns):
-    return np.maximum(camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"]) - camera["timestamp_ns"] <= period_ns
+    latest_ns = np.maximum(camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"])
+    return latest_ns - camera["timestamp_ns"] <= period_ns
 
 def _camera_sample(camera, spec, ref, period, floor, anchor):
     stamps_ns = camera[spec.camera_clock]
@@ -76,6 +84,7 @@ def _camera_sample(camera, spec, ref, period, floor, anchor):
         ref = min(ref, int(stamps_ns[frame_idx]))
         latest_ns = max(camera["rgb_timestamp_ns"][frame_idx], camera["depth_timestamp_ns"][frame_idx])
         reject_if(latest_ns > ref + period, "alignment_camera_gap", ObservationUnavailable)
+
     elif spec.camera_clock == "timestamp_ns":
         # 同一彩色帧可能配到多张深度图，先排除任一通道超前一拍以上的组合。
         valid = rgbd_in_sync(camera, period)
@@ -85,6 +94,7 @@ def _camera_sample(camera, spec, ref, period, floor, anchor):
 
         ref = min(ref, int(stamps_ns[candidates[-1]]))
         frame_idx = candidates[_nearest(stamps_ns[candidates], ref)]
+
     else:
         ref = min(ref, int(stamps_ns[-1]))
         frame_idx = _nearest(stamps_ns, ref)
@@ -93,7 +103,7 @@ def _camera_sample(camera, spec, ref, period, floor, anchor):
     reject_if(abs(stamp_ns - ref) > period, "alignment_camera_gap", ObservationUnavailable)
     return ref, int(camera["sequence"][frame_idx]), stamp_ns
 
-def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None):
+def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None, tactile_values=True):
     """按冻结序号读取 [start, stop) 窗口。插值右端可以晚于参考时间，必须已发布。"""
     runtime = spec.runtime
     cutoff_ns = ref_ns = int(tick["cutoff_ns"])
@@ -102,7 +112,8 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None)
     # 参考时刻不能晚于任一关节流的最新样本，否则需要外推。
     for name, length in spec.history_lengths.items():
         stop_seq = int(tick[name + "_sequence"]) + 1
-        rows = history[name] = read_range(name, max(1, stop_seq - length), stop_seq)
+        rows = read_range(name, max(1, stop_seq - length), stop_seq)
+        history[name] = rows
         if not len(rows) or rows["available_ns"][-1] > cutoff_ns:
             raise ObservationUnavailable(f"alignment_{name}_unavailable")
         if name != "camera":
@@ -113,8 +124,9 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None)
     if "camera" in history:
         period_ns = round(1e9 / runtime.camera.fps)
         ref_ns, image_sequence, sample_ns = _camera_sample(
-            history["camera"], spec, ref_ns, period_ns, tick["camera_floor"], hoi_sequence
+            history["camera"], spec, ref_ns, period_ns, tick["camera_floor"], hoi_sequence,
         )
+
         max_age_s = runtime.execution.hoi_max_age_s if spec.hoi else runtime.camera.max_frame_age_s
         if spec.hoi and spec.needs_images:
             max_age_s = min(max_age_s, runtime.camera.max_frame_age_s)
@@ -127,16 +139,19 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None)
         sources.append((sample_ns, getattr(runtime, name).feedback_max_age_s, f"alignment_{name}_stale"))
 
     if spec.tactile_fields:
-        hand = history["hand"]
         # 触觉保留实测值，只能取参考时刻及之前的反馈。
-        hand_idx = hand["timestamp_ns"].searchsorted(np.uint64(ref_ns), "right") - 1
+        hand = history["hand"]
+        hand_idx = _at_or_before(hand["timestamp_ns"], ref_ns)
         for key, channel in spec.tactile_fields.items():
             expiry_reason = f"hand_tactile_{channel}_stale"
             reject_if(hand_idx < 0, expiry_reason, ObservationUnavailable)
+
             finger_ns = hand[f"tactile_{channel}_timestamp_ns"][hand_idx]
             oldest_ns = int(finger_ns.min())
             reject_if(not oldest_ns or finger_ns.max() > ref_ns, expiry_reason, ObservationUnavailable)
-            values[key] = hand[f"tactile_{channel}"][hand_idx]
+
+            if tactile_values:
+                values[key] = hand[f"tactile_{channel}"][hand_idx]
             sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
 
     # 各模态有效期不同，最早采样的来源未必最先过期。

@@ -39,11 +39,7 @@ visualization = [
     "pyarrow==19.0.1",
 ]
 
-[tool.setuptools]
-include-package-data = true
-
 [tool.setuptools.packages.find]
-where = ["."]
 # Keep the same relative model paths in editable installs and wheels.
 include = ["dexmani_real*", "assets.robots.*", "assets.pointcloud_template.hand", "assets.audio"]
 

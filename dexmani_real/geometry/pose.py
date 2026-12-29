@@ -4,9 +4,11 @@ from scipy.spatial.transform import Rotation
 from dexmani_real.utils import require
 
 EEF_POSE_DIM = 9  # XYZ 和旋转矩阵的前两列。
-ROT6D_MIN_BASIS_NORM, ROT6D_MIN_ORTHOGONAL_RATIO = 1e-4, 1e-4
+ROT6D_MIN_BASIS_NORM = 1e-4
+ROT6D_MIN_ORTHOGONAL_RATIO = 1e-4
 
-ROTATION_ATOL, HOMOGENEOUS_ATOL = 1e-6, 1e-9
+ROTATION_ATOL = 1e-6
+HOMOGENEOUS_ATOL = 1e-9
 QUAT_NORM_EPS = 1e-12
 
 class DegenerateRotationError(ValueError):
@@ -29,7 +31,7 @@ def validate_rigid_transform(value, *, label):
 
 def normalize_quat_wxyz(value):
     quat = np.asarray(value, dtype=np.float64)
-    require(quat.shape == (4, ), "expected a (4,) WXYZ quaternion")
+    require(quat.shape == (4,), "expected a (4,) WXYZ quaternion")
     norm = float(np.linalg.norm(quat))
     require(QUAT_NORM_EPS < norm < np.inf, "quaternion norm must be finite and nonzero")
     return quat / norm
@@ -45,20 +47,21 @@ class Pose:
         self.p, self.q = np.asarray(self.p, dtype=np.float64).reshape(3), normalize_quat_wxyz(self.q)
         require(np.isfinite(self.p).all(), "Pose position must be finite")
 
-def encode_eef_pose(transform: np.ndarray) -> np.ndarray:
-    """将内部 SE(3) 编码为外部 XYZ+列序 rot6d，支持 (...,4,4)。"""
-    return np.concatenate((transform[..., :3, 3], transform[..., :3, 0], transform[..., :3, 1]), axis=-1)
+def eef_pose_columns(transform: np.ndarray) -> tuple[np.ndarray, ...]:
+    """观测和动作共用 XYZ、旋转矩阵前两列的顺序。"""
+    return transform[..., :3, 3], transform[..., :3, 0], transform[..., :3, 1]
 
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     """对当前策略动作的两列做 Gram-Schmidt 正交化，返回 WXYZ。"""
     values = np.asarray(r6, dtype=np.float64)
-    require(values.shape == (6, ) and np.isfinite(values).all(), "expected six finite rot6d values")
+    require(values.shape == (6,) and np.isfinite(values).all(), "expected six finite rot6d values")
 
     basis = values.reshape(2, 3)
     norms = np.linalg.norm(basis, axis=1)
     require(
         np.isfinite(norms).all() and norms.min() >= ROT6D_MIN_BASIS_NORM,
-        "invalid rot6d basis", DegenerateRotationError,
+        "invalid rot6d basis",
+        DegenerateRotationError,
     )
 
     x, y = basis[0] / norms[0], basis[1]
@@ -66,7 +69,9 @@ def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
     y_norm = np.linalg.norm(y, axis=0)
     require(
         np.isfinite(y_norm) and y_norm / norms[1] >= ROT6D_MIN_ORTHOGONAL_RATIO,
-        "collinear rot6d basis", DegenerateRotationError,
+        "collinear rot6d basis",
+        DegenerateRotationError,
     )
     y /= y_norm
-    return Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y)))).as_quat(scalar_first=True)
+    rotation = Rotation.from_matrix(np.column_stack((x, y, np.cross(x, y))))
+    return rotation.as_quat(scalar_first=True)

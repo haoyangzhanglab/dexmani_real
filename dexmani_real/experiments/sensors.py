@@ -3,24 +3,27 @@ from collections.abc import Callable
 from dataclasses import replace
 from multiprocessing.process import BaseProcess
 from dexmani_real.cameras.realsense import run_camera
-from dexmani_real.robots.commands import RobotError
+from dexmani_real.robots.errors import RobotError
 from dexmani_real.utils import raise_cleanup_errors, reject_if
-from dexmani_real.utils.shared_memory import SPAWN, join_worker, start_worker
+from dexmani_real.utils.processes import SPAWN, join_worker, start_worker
 
 class SensorWorkers:
     def __init__(self, channels, check_startup: Callable[[], None]):
-        self.channels, self.check_startup = channels, check_startup
+        self.channels = channels
+        self.check_startup = check_startup
         self.processes: list[BaseProcess] = []
 
     def start_camera(self, config, extrinsics):
         frames = self.channels.camera
         assert frames is not None
+
+        # 父进程先关闭写端，子进程意外退出时 recv 才能收到 EOF。
         reader, writer = SPAWN.Pipe(duplex=False)
         with reader:
             with writer:
                 self.start("camera", run_camera, lambda: frames.latest_sequence, 15, config, writer)
             camera = reader.recv()
-        return replace(camera, T_xarm_base_from_color=extrinsics(camera.serial) if extrinsics else None)
+        return replace(camera, T_xarm_base_from_color=extrinsics(camera.serial)) if extrinsics else camera
 
     def start(self, name, target, ready, timeout, *args):
         self.check_startup()
@@ -44,11 +47,13 @@ class SensorWorkers:
     def shutdown(self, motion):
         errors: list[tuple[str, BaseException]] = []
         self.channels.is_running.value = False
-        deadline_s = time.monotonic() + 5  # L515 RGB-only 的 SDK stop 实测可达 3.2 秒。
+
+        # L515 仅采 RGB 时，SDK stop 实测可达 3.2 秒。
+        deadline_s = time.monotonic() + 5
 
         def close(worker):
-            code = join_worker(worker, max(0, deadline_s - time.monotonic()), kill_after=1)
-            reject_if(code, f"{worker.name} exit={code}", RobotError)
+            exitcode = join_worker(worker, max(0, deadline_s - time.monotonic()), kill_after=1)
+            reject_if(exitcode, f"{worker.name} exit={exitcode}", RobotError)
 
         for process in self.processes:
             motion.cleanup(errors, process.name, close, process)

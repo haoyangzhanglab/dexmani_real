@@ -4,11 +4,11 @@ from dexmani_real.configs.real import LandmarkConfig
 from dexmani_real.kinematics.robot_model import HandTargetRejected
 from dexmani_real.utils import reject_if
 
-# 每指从手腕 0 开始，按指根到指尖排列四个关键点。
+# 五指共用腕点 0，沿每行做差可同时得到四段骨向量。
 FINGER_CHAINS = np.column_stack((np.zeros(5, dtype=int), np.arange(1, 21).reshape(5, 4)))
 
 class HandShape:
-    """每帧校验掌系几何。仅接管窗口需要比较关节角和末节朝向。"""
+    """仅接管时需要比较关节角和末节朝向，因此按需计算。"""
 
     def __init__(self, points: np.ndarray, config: LandmarkConfig):
         bones = np.diff(points[FINGER_CHAINS], axis=1)
@@ -20,17 +20,23 @@ class HandShape:
         palm_z = bones[2, 0] / lengths[2, 0]  # 腕到中指根
         palm_y = points[5] - points[17]  # 小指根到食指根
         palm_y -= np.dot(palm_y, palm_z) * palm_z
-        span = np.linalg.norm(palm_y)
-        reject_if(span < config.min_palm_span_m, "degenerate palm", HandTargetRejected)
-        palm_y /= span
+        span_m = np.linalg.norm(palm_y)
+        reject_if(span_m < config.min_palm_span_m, "degenerate palm", HandTargetRejected)
+        palm_y /= span_m
 
         bones = bones @ np.column_stack((np.cross(palm_y, palm_z), palm_y, palm_z))
-        # 每指四段相加得到腕到指尖的向量，重定向只需这五个掌系向量。
-        self.vectors, self.bones, self.lengths = bones.sum(axis=1), bones, lengths
+        self.vectors = bones.sum(axis=1)
+        self.bones = bones
+        self.lengths = lengths
 
+        # 四根长指共用屈伸模型，拇指单独计算。
         self.proximal, self.distal = bones[1:, 1], bones[1:, 2] + bones[1:, 3]
         x, _, z = np.vstack((self.proximal, self.distal)).T
-        reject_if(np.hypot(x, z).min() < config.min_flexion_projection_m, "degenerate flexion plane", HandTargetRejected)
+        reject_if(
+            np.hypot(x, z).min() < config.min_flexion_projection_m,
+            "degenerate flexion plane",
+            HandTargetRejected,
+        )
 
     @cached_property
     def posture(self):

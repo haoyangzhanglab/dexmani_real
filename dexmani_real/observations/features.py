@@ -1,95 +1,31 @@
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 import numpy as np
-from dexmani_real.configs.real import FEEDBACK_HZ, HOI_NUM_POINTS, HOI_POINT_SHAPE, PointCloudConfig
-from dexmani_real.geometry.camera import NATIVE_RGBD, DepthProjector, init_undistort_maps, pinhole_rgb
-from dexmani_real.geometry.pose import EEF_POSE_DIM, encode_eef_pose
+from dexmani_real.configs.real import HOI_NUM_POINTS, PointCloudConfig
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot
+from dexmani_real.geometry.pose import eef_pose_columns
+from dexmani_real.geometry.projection import DepthProjector, init_undistort_maps, rectify_color
 from dexmani_real.geometry.sampling import transform_point_segments
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
-from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF, XHAND_FINGERTIP_LINK_NAMES
-from dexmani_real.observations.alignment import history_lengths
-from dexmani_real.observations.point_cloud import PointCloudProcessor, load_hand_template
-from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, TACTILE_SCALE_DIVISOR
+from dexmani_real.observations.hand_template import load_hand_template
+from dexmani_real.observations.point_cloud import PointCloudProcessor
+from dexmani_real.observations.spec import ObservationSpec
+from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.utils import require, require_value
 
-JOINT_INPUTS = ("arm_qpos", "hand_qpos")
-HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud")
-TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
+def camera_features(fields, camera: CameraSnapshot) -> dict[str, np.ndarray]:
+    values = {}
+    if "camera_intrinsic" in fields:
+        values["camera_intrinsic"] = camera.color.matrix().astype(np.float32).ravel()
+    if "camera_extrinsic" in fields:
+        base_from_color = require_value(camera.T_xarm_base_from_color, "missing camera extrinsics")
+        # Raw 保存 color → base，策略使用逆变换 base → color 的 [R | t]。
+        rotation = base_from_color[:3, :3].T
+        translation = -rotation @ base_from_color[:3, 3]
+        values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
 
-# 原生深度可单独导出，用于检查投影。在线策略通过场景云消费深度。
-VISUAL_FIELDS = ("rgb", "depth", "camera_intrinsic", "camera_extrinsic", "point_cloud", "object_pointcloud")
-OBSERVATION_FIELDS = ("joint_state", "eef_pose", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
-POLICY_OBSERVATIONS = set(OBSERVATION_FIELDS) - {"depth"}
-
-FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
-    "joint_state": (ARM_DOF + HAND_DOF, ),
-    "camera_intrinsic": (9, ),
-    "camera_extrinsic": (12, ),
-    "eef_pose": (EEF_POSE_DIM, ),
-    "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
-    "object_pointcloud": HOI_POINT_SHAPE,
-    **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
-}
-
-class ObservationSpec:
-    def __init__(self, fields: Collection[str], runtime):
-        selected = set(fields)
-        if unknown := selected.difference(OBSERVATION_FIELDS):
-            raise ValueError(f"unknown observation fields: {sorted(unknown)}")
-        self.fields, self.runtime = tuple(fields), runtime
-
-        clouds = selected & {"point_cloud", "object_pointcloud"}
-        require(len(clouds) <= 1, "场景点云和物体点云使用不同的配图时间，请分别导出")
-        self.cloud_field = next(iter(clouds), None)
-        self.scene, self.hoi = self.cloud_field == "point_cloud", self.cloud_field == "object_pointcloud"
-        self.rgb, self.depth = "rgb" in selected, "depth" in selected
-        self.needs_camera = not selected.isdisjoint(VISUAL_FIELDS)
-        self.needs_extrinsics = self.cloud_field is not None or "camera_extrinsic" in selected
-        self.needs_rgb = self.rgb or self.scene
-        self.needs_depth = self.depth or self.cloud_field is not None
-        self.needs_images = self.needs_rgb or self.depth
-
-        # 点云和成对图像使用较早的来源时间，单通道只看本通道。
-        self.camera_clock: str | None = None
-        if self.cloud_field or (self.rgb and self.depth):
-            self.camera_clock = "timestamp_ns"
-        elif self.rgb:
-            self.camera_clock = "rgb_timestamp_ns"
-        elif self.depth:
-            self.camera_clock = "depth_timestamp_ns"
-
-        self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected}
-
-        # 基座系手部几何依赖臂和手，末端位姿只需臂。
-        eef_inputs = ("arm_qpos", ) if "eef_pose" in selected else ()
-        self.fk_inputs = JOINT_INPUTS if selected.intersection(HAND_FK_FIELDS) else eef_inputs
-        self.joint_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
-
-        # 多路同时缺帧时，按臂、手、相机的顺序报告首个缺失源。
-        streams = {
-            "arm": self.joint_inputs,
-            "hand": "hand_qpos" in self.joint_inputs or self.tactile_fields,
-            "camera": self.camera_clock,
-        }
-        lengths = history_lengths(runtime.arm.feedback_hz, runtime.arm.feedback_max_age_s, runtime.hand.feedback_max_age_s)
-        self.history_lengths = {name: lengths[name] for name, used in streams.items() if used}
-
-    def alignment_metadata(self) -> dict:
-        """新增一种模态可能改变整组观测的参考时间，所有字段都要保留完整的对齐条件。"""
-        runtime = self.runtime
-        alignment: dict = {
-            "reference": "min_latest_visible",
-            "joint_interpolation": "linear_bracket_2_periods",
-            "tactile_sampling": "last_valid_per_finger",
-            "joints": list(self.joint_inputs),
-            "tactile": list(self.tactile_fields.values()),
-        }
-        for name, hz in (("arm", runtime.arm.feedback_hz), ("hand", FEEDBACK_HZ)):
-            if name in self.history_lengths:
-                alignment[f"{name}_hz"], alignment[f"{name}_max_age_s"] = hz, getattr(runtime, name).feedback_max_age_s
-        if self.camera_clock:
-            alignment.update(camera_clock=self.camera_clock, camera_hz=runtime.camera.fps, max_offset_periods=1)
-            alignment["image"] = "tracked_source" if self.hoi else "nearest"
-        return alignment
+    for name, vector in values.items():
+        require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
+    return values
 
 def scene_metadata(scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None) -> dict:
     exclude = {"filter"} if scene.remove_table else {"filter", "table_margin_m"}
@@ -126,15 +62,17 @@ class ObservationFeatures:
         self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
 
     def image(self, frame, *, keep_empty=False):
-        spec, image = self.spec, {}
+        spec = self.spec
+        image = {}
         if spec.needs_rgb:
-            rgb = pinhole_rgb(frame["rgb"], self.maps)
+            rgb = rectify_color(frame["rgb"], self.maps)
             if spec.rgb:
                 image["rgb"] = rgb
+
         if self.projector is None:
             return image
 
-        projection = self.projector.project(frame["depth"])
+        projection = self.projector.project(frame["depth"], for_cloud=spec.scene)
         if spec.depth:
             image["depth"] = projection.color_counts()
         if self.processor:
@@ -170,14 +108,19 @@ class ObservationFeatures:
         return {field: dict(metadata.get(field, {}), alignment=alignment) for field in spec.fields}
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-        spec, result = self.spec, {}
+        spec = self.spec
+        result = {}
         if "joint_state" in spec.fields:
-            result["joint_state"] = np.concatenate((joints["arm_qpos"], joints["hand_qpos"]), axis=1, dtype=np.float32)
+            result["joint_state"] = np.concatenate(
+                (joints["arm_qpos"], joints["hand_qpos"]),
+                axis=1,
+                dtype=np.float32,
+            )
 
         if self.arm_fk is not None:
             base_from_eef = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in spec.fields:
-                result["eef_pose"] = encode_eef_pose(base_from_eef).astype(np.float32)
+                result["eef_pose"] = np.concatenate(eef_pose_columns(base_from_eef), axis=1, dtype=np.float32)
             if "hand_qpos" in spec.fk_inputs:
                 result.update(self.hand_geometry(base_from_eef, joints["hand_qpos"]))
         return result

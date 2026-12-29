@@ -8,9 +8,8 @@ import numpy as np
 
 logger = logging.getLogger("dexmani_real")
 
-def fields(names, dtype, *shape):
-    # Raw 与共享内存按字段顺序共享布局。
-    return [(name, dtype, *shape) for name in names.split()]
+def fields(names, dtype):
+    return [(name, dtype) for name in names.split()]
 
 T = TypeVar("T")
 
@@ -52,15 +51,17 @@ def positive_number(name: str, value: float | None) -> float:
     return float(value)
 
 # 等待键盘、推理或写盘时，控制线程仍需定期检查反馈与取消。
-SERVICE_POLL_S, INITIAL_STATE_TIMEOUT_S = 0.005, 1.0
+SERVICE_POLL_S = 0.005
+INITIAL_STATE_TIMEOUT_S = 1.0
 CONTINUITY_FACTOR = 1.5
 
 def tick_gap(planned_delta, control_delta, period_ns):
     return (planned_delta != period_ns) | (control_delta > CONTINUITY_FACTOR * period_ns)
 
 def next_tick_ns(planned_ns: int, period_ns: int, now_ns: int) -> int:
-    # 补发已错过的控制拍会压缩指令间隔。
-    return planned_ns + max(1, (now_ns - planned_ns) // period_ns + 1) * period_ns
+    # 调用时本拍已到期，跳过错过的周期以免压缩指令间隔。
+    periods = (now_ns - planned_ns) // period_ns + 1
+    return planned_ns + periods * period_ns
 
 def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
     period_ns = 1e9 / positive_number(name, hz)
@@ -69,6 +70,11 @@ def sampling_period_ns(hz: float, *, name: str = "control_hz") -> int:
     return rounded
 
 def sample_is_fresh(timestamp_ns, max_age_s, now_ns):
-    """采集和导出共用同一时效边界。设备时钟可为 uint64，比较前转成有符号整数。"""
-    stamp_ns = timestamp_ns.astype(np.int64, copy=False) if isinstance(timestamp_ns, np.ndarray) else int(timestamp_ns)
+    """采集与导出共用时效区间 (now - max_age, now]，零时间戳无效。"""
+    # 设备时钟可能是 uint64，先转成有符号整数再与主机时钟比较。
+    stamp_ns = (
+        timestamp_ns.astype(np.int64, copy=False)
+        if isinstance(timestamp_ns, np.ndarray)
+        else int(timestamp_ns)
+    )
     return (stamp_ns > 0) & (stamp_ns <= now_ns) & (stamp_ns > now_ns - int(max_age_s * 1e9))

@@ -19,12 +19,15 @@ def sample_object_template(sampling, task_dir, overwrite):
 
     names = [obj["name"] for obj in task_files.task_objects(task)]
     max_objects = HOI_NUM_POINTS // MIN_POINTS
-    require(len(names) <= max_objects, f"{HOI_NUM_POINTS} 点、每物体至少 {MIN_POINTS} 点，最多支持 {max_objects} 个物体")
+    require(
+        len(names) <= max_objects,
+        f"{HOI_NUM_POINTS} 点、每物体至少 {MIN_POINTS} 点，最多支持 {max_objects} 个物体",
+    )
 
-    # 复用已有模板时无需网格依赖。
     from cordvip_geometry.mesh import load_mesh
 
     meshes = [load_mesh(task_files.tracking_mesh_path(task, name)) for name in names]
+
     # 每个物体重置种子，避免前一个物体的采样量影响后续候选点。
     seeds = [sampling.seed] * len(meshes)
     points_local, offsets = sample_mesh_surfaces(meshes, HOI_NUM_POINTS, seeds, sampling, minimum=MIN_POINTS)

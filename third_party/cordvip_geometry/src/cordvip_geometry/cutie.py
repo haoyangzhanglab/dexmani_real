@@ -1,19 +1,8 @@
-"""FoundationPose++ Cutie：共享网络和图像特征，逐物体独立记忆。"""
+"""Cutie 共享图像特征，每个物体独立维护跟踪记忆。"""
 
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-
-import numpy as np
-
-
-def mask_to_xyxy(mask):
-    columns = np.flatnonzero(mask.any(axis=0))
-    if not columns.size:
-        return None
-    rows = np.flatnonzero(mask.any(axis=1))
-    return int(columns[0]), int(rows[0]), int(columns[-1]) + 1, int(rows[-1]) + 1
-
 
 class CutieAdapter:
     def __init__(self, root, checkpoint):
@@ -40,7 +29,6 @@ class CutieAdapter:
         self.network.load_state_dict(
             torch.load(checkpoint, map_location="cpu", weights_only=True)
         )
-        self.cfg = cfg
         self.core_type = InferenceCore
         self.features = ImageFeatureStore(self.network)
         self.objects = {}
@@ -65,9 +53,8 @@ class CutieAdapter:
     def initialize(self, name, mask):
         import torch
 
-        core = self.core_type(self.network, self.cfg, image_feature_store=self.features)
+        core = self.core_type(self.network, self.network.cfg, image_feature_store=self.features)
         core.curr_ti = self.frame_index - 1
-        core.last_mem_ti = self.frame_index
         with torch.inference_mode():
             core.step(
                 self.image,
@@ -87,9 +74,9 @@ class CutieAdapter:
             for name in names:
                 core = self.objects[name]
                 core.curr_ti = self.frame_index - 1
-                probabilities = core.step(self.image, delete_buffer=False)
-                # 阈值函数原地修改输入，保留下一帧需要的概率。
-                labels = core.output_prob_to_mask(probabilities.clone(), segment_threshold=0.1)
-                masks.append(labels.eq(1))
+                # 每个 core 只跟踪物体 1。输出可能与下一帧记忆共享存储，阈值只作用于副本。
+                scores = core.step(self.image, delete_buffer=False).clone()
+                scores[1].sub_(0.1)
+                masks.append(scores.argmax(dim=0).eq(1))
             host_masks = torch.stack(masks).cpu().numpy()
-        return {name: (mask, mask_to_xyxy(mask)) for name, mask in zip(names, host_masks, strict=True)}
+        return dict(zip(names, host_masks, strict=True))

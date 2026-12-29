@@ -13,22 +13,25 @@ class SampleRejected(ValueError):
 
 class ArucoSampler:
     def __init__(self, intrinsics, config: HandEyeConfig):
-        self.config, self.intrinsics = config, intrinsics.matrix()
+        self.config = config
+        self.intrinsics = intrinsics.matrix()
         self.distortion = np.asarray(intrinsics.distortion_coeffs) if intrinsics.has_distortion else np.zeros(5)
 
         # IPPE_SQUARE 要求左上、右上、右下、左下的标记局部坐标。
-        half = self.config.marker_size_m / 2
-        self.corners: np.ndarray = np.array(
-            [[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]],
-            dtype=np.float32,
-        )
+        half_m = self.config.marker_size_m / 2
+        self.corners: np.ndarray = np.array([
+            [-half_m, half_m, 0],
+            [half_m, half_m, 0],
+            [half_m, -half_m, 0],
+            [-half_m, -half_m, 0],
+        ], dtype=np.float32)
 
         parameters = cv2.aruco.DetectorParameters()
         parameters.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         self.detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(ARUCO_DICT), parameters)
 
-    def detect(self, rgb: np.ndarray) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray] | None]:
-        corners, ids, _ = self.detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
+    def detect(self, bgr: np.ndarray) -> tuple[np.ndarray | None, tuple[np.ndarray, np.ndarray] | None]:
+        corners, ids, _ = self.detector.detectMarkers(bgr)
         if ids is not None:
             for corner, marker_id in zip(corners, ids.ravel(), strict=True):
                 if marker_id == self.config.marker_id:
@@ -43,12 +46,14 @@ class ArucoSampler:
         )
         if not ok or not np.isfinite(rvec).all() or not np.isfinite(tvec).all():
             return None
+
         corners_camera = self.corners @ cv2.Rodrigues(rvec)[0].T + tvec.ravel()
         if np.any(corners_camera[:, 2] <= 0):
             return None
 
         projected = cv2.projectPoints(self.corners, rvec, tvec, self.intrinsics, self.distortion)[0]
-        rms_px = np.sqrt(np.mean(np.sum((projected.reshape(4, 2) - corners)**2, axis=1)))
+        residual_px = projected.reshape(4, 2) - corners
+        rms_px = np.sqrt(np.mean(np.sum(residual_px**2, axis=1)))
         return (rvec.ravel(), tvec.ravel()) if rms_px <= self.config.max_reprojection_rms_px else None
 
     def average_marker_pose(self, poses: list[tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
@@ -64,10 +69,8 @@ class ArucoSampler:
             raise SampleRejected(f"inconsistent marker poses: {spread_m * 1000:.3f} mm / {spread_deg:.3f} deg")
 
         camera_from_marker = np.eye(4)
-        camera_from_marker[:3, :3], camera_from_marker[:3, 3] = (
-            rotations.mean().as_matrix(),
-            np.median(translations, axis=0),
-        )
+        camera_from_marker[:3, :3] = rotations.mean().as_matrix()
+        camera_from_marker[:3, 3] = np.median(translations, axis=0)
         return camera_from_marker
 
 @dataclass(frozen=True)
@@ -95,18 +98,23 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
         try:
             rotation, translation = cv2.calibrateHandEye(*gripper, *marker, method=method)
             base_from_camera = np.eye(4)
-            base_from_camera[:3, :3], base_from_camera[:3, 3] = rotation, translation.ravel()
+            base_from_camera[:3, :3] = rotation
+            base_from_camera[:3, 3] = translation.ravel()
             base_from_camera = validate_rigid_transform(base_from_camera, label=f"{name} hand-eye result")
 
             errors_mm, errors_deg = closed_loop_errors(base_from_camera, eef_from_base, marker_poses)
-            rms_mm, rms_deg = float(np.sqrt(np.mean(errors_mm**2))), float(np.sqrt(np.mean(errors_deg**2)))
+            rms_mm = float(np.sqrt(np.mean(errors_mm**2)))
+            rms_deg = float(np.sqrt(np.mean(errors_deg**2)))
             require(np.isfinite((rms_mm, rms_deg)).all(), "nonfinite hand-eye residuals")
         except (cv2.error, ValueError) as exc:
             logger.warning("%s: %s", name, exc)
             continue
 
         # 用各自的验收阈值归一化，才能跨单位定位最差样本。
-        normalized = np.maximum(errors_mm / config.max_position_rms_mm, errors_deg / config.max_rotation_rms_deg)
+        normalized = np.maximum(
+            errors_mm / config.max_position_rms_mm,
+            errors_deg / config.max_rotation_rms_deg,
+        )
         quality_ok = rms_mm <= config.max_position_rms_mm and rms_deg <= config.max_rotation_rms_deg
         candidates.append(
             HandEyeResult(base_from_camera, name, rms_mm, rms_deg, int(np.argmax(normalized)), quality_ok)
@@ -117,10 +125,10 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
 
 def check_excitation(rotations: np.ndarray, config: HandEyeConfig) -> None:
     first, second = np.triu_indices(len(rotations), k=1)
-    vectors = Rotation.from_matrix(rotations[second] @ rotations[first].transpose(0, 2, 1)).as_rotvec()
-    angles = np.linalg.norm(vectors, axis=1)
-    valid = np.rad2deg(angles) >= config.min_rotation_deg
-    axes = vectors[valid] / angles[valid, None]
+    rotvecs = Rotation.from_matrix(rotations[second] @ rotations[first].transpose(0, 2, 1)).as_rotvec()
+    angles_rad = np.linalg.norm(rotvecs, axis=1)
+    valid = np.rad2deg(angles_rad) >= config.min_rotation_deg
+    axes = rotvecs[valid] / angles_rad[valid, None]
 
     # 同轴正反旋转无法提供独立约束。
     cosines = np.abs(axes @ axes.T)
@@ -133,5 +141,7 @@ def closed_loop_errors(transform, eef_from_base, marker_poses):
     eef_from_marker = eef_from_base @ transform @ marker_poses
     positions = eef_from_marker[:, :3, 3]
     errors_mm = np.linalg.norm(positions - positions.mean(axis=0), axis=1) * 1000
+
     rotations = Rotation.from_matrix(eef_from_marker[:, :3, :3])
-    return errors_mm, np.rad2deg((rotations.mean().inv() * rotations).magnitude())
+    errors_deg = np.rad2deg((rotations.mean().inv() * rotations).magnitude())
+    return errors_mm, errors_deg

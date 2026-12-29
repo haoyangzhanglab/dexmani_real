@@ -3,11 +3,8 @@
 import sys
 import unicodedata
 from pathlib import Path
-
 import numpy as np
-
 from .weights import GROUNDING_WEIGHTS_DIR
-
 
 def normalize_prompt(text):
     """统一检测与跟踪的描述格式，拒绝空白或纯标点输入。"""
@@ -41,8 +38,6 @@ class SAM2Segmenter:
         self.image_predictor = SAM2ImagePredictor(model)
 
         from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
-
-        # timm 会在此尝试导入训练日志库 wandb，推理环境省去该包可缩短冷启动时间。
         from transformers.models.grounding_dino import modeling_grounding_dino
 
         directory = str((Path(models_dir).expanduser() / GROUNDING_WEIGHTS_DIR).resolve())
@@ -53,17 +48,13 @@ class SAM2Segmenter:
         loader = modeling_grounding_dino.load_cuda_kernels
         try:
             modeling_grounding_dino.load_cuda_kernels = lambda: None
-            self.detector = (
-                AutoModelForZeroShotObjectDetection.from_pretrained(
-                    directory,
-                    local_files_only=True,
-                    trust_remote_code=False,
-                    use_safetensors=True,
-                    disable_custom_kernels=True,
-                )
-                .to(self.device)
-                .eval()
-            )
+            self.detector = AutoModelForZeroShotObjectDetection.from_pretrained(
+                directory,
+                local_files_only=True,
+                trust_remote_code=False,
+                use_safetensors=True,
+                disable_custom_kernels=True,
+            ).to(self.device)
         finally:
             modeling_grounding_dino.load_cuda_kernels = loader
 
@@ -88,22 +79,22 @@ class SAM2Segmenter:
                 target_sizes=[(height, width)],
             )[0]
 
-        boxes = detections["boxes"].detach().float().cpu()
-        scores = detections["scores"].detach().float().cpu()
+        boxes = detections["boxes"].float().cpu()
+        scores = detections["scores"].float().cpu()
         boxes[:, 0::2].clamp_(0, width)
         boxes[:, 1::2].clamp_(0, height)
         valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
         boxes = boxes[valid]
         scores = scores[valid]
-        labels = [
-            label for label, keep in zip(detections["labels"], valid.tolist()) if keep
-        ]
-
-        normalized = [label.strip().lower().rstrip(". ") for label in labels]
-        label_ids = {label: i for i, label in enumerate(dict.fromkeys(normalized))}
-        class_ids = torch.tensor(
-            [label_ids[label] for label in normalized], dtype=torch.int64
-        )
+        # NMS 按规范化标签分组，候选展示保留检测器的原文。
+        labels, groups = [], []
+        label_ids: dict[str, int] = {}
+        for label, keep in zip(detections["labels"], valid.tolist()):
+            if keep:
+                labels.append(label)
+                key = label.strip().lower().rstrip(". ")
+                groups.append(label_ids.setdefault(key, len(label_ids)))
+        class_ids = torch.tensor(groups, dtype=torch.int64)
         indices = batched_nms(boxes, scores, class_ids, iou_threshold=0.8)
         return [
             {
@@ -115,10 +106,7 @@ class SAM2Segmenter:
         ]
 
     def predict(self, rgb, text, box_threshold=0.3, text_threshold=0.25):
-        """单图分割，在检测候选中加入 mask 并过滤空 mask。"""
         candidates = self.detect(rgb, text, box_threshold, text_threshold)
-        if not candidates:
-            return []
         masks = self.segment_boxes(
             rgb, {i: item["box_xyxy"] for i, item in enumerate(candidates)}
         )
@@ -129,7 +117,9 @@ class SAM2Segmenter:
         ]
 
     def segment_boxes(self, rgb, boxes):
-        """计算当前图像的分割特征，按对象名返回 mask。"""
+        if not boxes:
+            return {}
+
         import torch
 
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):

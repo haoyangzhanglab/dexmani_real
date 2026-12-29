@@ -10,9 +10,11 @@ def sample_mesh_surfaces(meshes, num_points, seeds, sampling, *, minimum=0):
     counts = np.floor(quota).astype(np.int64)
     remainder_order = np.argsort(-(quota - counts), kind="stable")
     counts += minimum
-    counts[remainder_order[:num_points - int(counts.sum())]] += 1
+    remaining = num_points - int(counts.sum())
+    counts[remainder_order[:remaining]] += 1
     reject_if(np.any(counts <= 0), "Point budget leaves a surface without samples; increase num_points")
 
+    # 只有生成模板需要 trimesh，在线点云采样无需加载网格依赖。
     from trimesh.sample import sample_surface
 
     clouds = []
@@ -32,7 +34,7 @@ def validate_point_segments(points, names, offsets, *, num_points, label):
         points.shape == (num_points, 3) and points.dtype == np.float32 and np.isfinite(points).all(),
         f"{label}: invalid XYZ",
     )
-    require(offsets.dtype.kind in "iu" and offsets.shape == (len(names) + 1, ), f"{label}: invalid offsets")
+    require(offsets.dtype.kind in "iu" and offsets.shape == (len(names) + 1,), f"{label}: invalid offsets")
 
     # 相邻比较避免无符号差分下溢。
     ordered = offsets[0] == 0 and offsets[-1] == num_points and (offsets[1:] > offsets[:-1]).all()
@@ -61,4 +63,6 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
 
     # 重合点耗尽非零距离时，QuickFPS 可能重复返回同一源索引。
     _, first_hits = np.unique(indices, return_index=True)
-    return np.concatenate((indices[np.sort(first_hits)], np.flatnonzero(~used)[:count - first_hits.size]))
+    unique = indices[np.sort(first_hits)]
+    extras = np.flatnonzero(~used)[:count - first_hits.size]
+    return np.concatenate((unique, extras))

@@ -2,12 +2,12 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partialmethod
-from dexmani_real.robots import commands
-from dexmani_real.utils.shared_memory import SPAWN
+from dexmani_real.robots.errors import FeedbackUnavailable
+from dexmani_real.utils.processes import SPAWN
 
 class HandSafety:
     def __init__(self):
-        # 仅示教和策略控制允许过流告警。已锁存的故障不能靠切换模式或清除 stop 恢复。
+        # 示教和策略控制可仅告警，但切换模式或清除 stop 不能解除已锁存的故障。
         self.warn_only, self.overcurrent, self.hold_failed = (SPAWN.RawValue("b", False) for _ in range(3))
 
     @property
@@ -18,13 +18,18 @@ class HandSafety:
 
     def require_ready(self) -> None:
         if fault := self.fault:
-            raise commands.FeedbackUnavailable(f"{fault}，检查 XHand 并重启会话")
+            raise FeedbackUnavailable(f"{fault}，检查 XHand 并重启会话")
 
 class MotionAuthority:
     def __init__(self, *, termination_requested: Callable[[], bool] | None = None):
-        self.termination_requested, self.quit_requested = termination_requested, False
-        self.lock, self.cancel_epoch = threading.RLock(), 1  # 取消计数和流程锁仅供父进程线程使用。
-        self.stop_signal, self.emergency_signal = SPAWN.Event(), SPAWN.Event()
+        self.termination_requested = termination_requested
+        self.quit_requested = False
+
+        # 父进程用 epoch 拒绝取消前的请求，设备进程只观察共享信号。
+        self.lock = threading.RLock()
+        self.cancel_epoch = 1
+        self.stop_signal = SPAWN.Event()
+        self.emergency_signal = SPAWN.Event()
         self.hand_safety = HandSafety()
 
     @property

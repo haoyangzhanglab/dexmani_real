@@ -1,10 +1,13 @@
 """物体分割、重建与尺度调整命令；解析不加载模型。"""
 
 import argparse
+import gc
 from pathlib import Path
-from .mesh import scale_parameters
-from .reconstruction import RECONSTRUCTION_MINIMUMS, reconstruction_parameters
-from .weights import DEFAULT_MODELS_DIR, DEFAULT_SAM_VARIANT, SAM_MODELS, resolve_sam_model
+from .mesh import load_mesh, scale_mesh, scale_parameters
+from .reconstruction import RECONSTRUCTION_MINIMUMS, load_shape_model, reconstruct_mesh, reconstruction_parameters
+from .segmentation import SAM2Segmenter
+from .visualization import choose, load_candidates, load_rgb_image, preview_mesh, save_candidates, save_selection
+from .weights import DEFAULT_MODELS_DIR, DEFAULT_SAM_VARIANT, SAM_MODELS, download_models, resolve_sam_model
 
 def probability(value):
     number = float(value)
@@ -22,7 +25,7 @@ def add_segment_arguments(parser):
     parser.add_argument("--prompt", required=True, help="英文物体描述")
     parser.add_argument("--instance", type=int, help="分割后按检测置信度降序排列的零起始候选索引")
     parser.add_argument("--headless", action="store_true")
-    parser.add_argument("--sam-variant", choices=SAM_MODELS, help="官方 SAM2.1 型号，默认 small")
+    parser.add_argument("--sam-variant", choices=SAM_MODELS, help=f"官方 SAM2.1 型号，默认 {DEFAULT_SAM_VARIANT}")
     parser.add_argument("--sam-checkpoint", type=Path, help="自训权重，须与 --sam-config 配对")
     parser.add_argument("--sam-config", help="自训模型在 SAM2 包内的配置")
     parser.add_argument("--box-threshold", type=probability, default=0.3)
@@ -120,41 +123,19 @@ def main(argv=None):
     args = parse_args(argv)
     command = args.command
     if command == "download":
-        from .weights import download_models
-
         download_models(args.models, args.models_dir, args.sam_variant)
         return 0
-    from .mesh import load_mesh, scale_mesh
-    from .visualization import choose, load_rgb_image, preview_mesh, save_candidates, save_selection
 
     if command == "preview":
         preview_mesh(args.mesh, units=args.units)
         return 0
+
     output = args.output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
-    if command == "scale":
-        mesh = scale_mesh(load_mesh(args.mesh), **args.scaling)
-        mesh.export(output / "mesh_m.obj")
-        if args.preview:
-            preview_mesh(output / "mesh_m.obj", units="m")
-        return 0
-    import numpy as np
-    from PIL import Image
 
     if command == "select":
-        with Image.open(args.segmentation_dir / "rgb.png") as image:
-            rgb = np.asarray(image.convert("RGB")).copy()
-        with np.load(args.segmentation_dir / "candidates.npz", allow_pickle=False) as saved:
-            masks, boxes, scores, labels = (saved[key] for key in ("masks", "boxes", "scores", "labels"))
-        if masks.dtype != bool or masks.ndim != 3 or masks.shape[1:] != rgb.shape[:2]:
-            raise ValueError("保存的候选 mask 与 rgb.png 尺寸或类型不匹配")
-        candidates = [
-            {"mask": mask, "box_xyxy": box, "score": float(score), "label": str(label)}
-            for mask, box, score, label in zip(masks, boxes, scores, labels, strict=True)
-        ]
+        rgb, candidates = load_candidates(args.segmentation_dir)
     elif command in {"segment", "reconstruct"}:
-        from .segmentation import SAM2Segmenter
-
         rgb = load_rgb_image(args.image)
         segmenter = SAM2Segmenter(args.workspace, args.sam_checkpoint, args.sam_config, args.models_dir)
         candidates = segmenter.predict(rgb, args.prompt, args.box_threshold, args.text_threshold)
@@ -170,21 +151,26 @@ def main(argv=None):
         if command != "reconstruct":
             return 0
         del segmenter
-        import gc
         import torch
 
         gc.collect()
         torch.cuda.empty_cache()
-    from .reconstruction import load_shape_model, reconstruct_mesh
 
-    model = load_shape_model(args.workspace, args.models_dir)
-    with (Image.open(args.image) if command == "generate" else rgba) as image:
-        mesh = reconstruct_mesh(model, image, **args.parameters)
-    mesh.export(output / "mesh_unscaled.obj")
-    if command == "reconstruct" and args.scaling:
-        scale_mesh(mesh, **args.scaling).export(output / "mesh_m.obj")
+    if command == "scale":
+        mesh = load_mesh(args.mesh)
+    else:
+        from PIL import Image
+
+        model = load_shape_model(args.workspace, args.models_dir)
+        with (Image.open(args.image) if command == "generate" else rgba) as image:
+            mesh = reconstruct_mesh(model, image, **args.parameters)
+        mesh.export(output / "mesh_unscaled.obj")
+
+    if command in {"scale", "reconstruct"} and args.scaling:
+        path = output / "mesh_m.obj"
+        scale_mesh(mesh, **args.scaling).export(path)
         if args.preview:
-            preview_mesh(output / "mesh_m.obj", units="m")
+            preview_mesh(path, units="m")
     elif args.preview:
         preview_mesh(output / "mesh_unscaled.obj")
     return 0

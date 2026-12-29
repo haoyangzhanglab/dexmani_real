@@ -1,9 +1,10 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dexmani_real.robots.commands import OperationCancelled
+from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
-POLICY_STARTUP_TIMEOUT_S, MODEL_SHUTDOWN_TIMEOUT_S = 120.0, 5.0
+POLICY_STARTUP_TIMEOUT_S = 120.0
+MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
 def load_checkpoint(path, runtime):
     from dexmani_policy.deployment import load_policy
@@ -23,19 +24,24 @@ def wait_for_task(task, service, deadline_ns):
         done = task.done()
         if service is not None and service() is False:
             return "interrupted"
-        if (remaining_ns := deadline_ns - time.monotonic_ns()) <= 0:
+
+        remaining_ns = deadline_ns - time.monotonic_ns()
+        if remaining_ns <= 0:
             return "timeout"
         if done:
             return "done"
-        wait((task, ), timeout=min(SERVICE_POLL_S, remaining_ns / 1e9))
+        wait((task,), timeout=min(SERVICE_POLL_S, remaining_ns / 1e9))
 
 class PolicyInference:
     def __init__(self):
-        self.warmed_up, self.model = False, None
+        self.warmed_up = False
+        self.model = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="policy-model")
         self._task: Future | None = None
         self.close_future: Future | None = None
-        self.request = self.prediction_started_ns = self.prediction_finished_ns = None
+
+        self.request = None
+        self.prediction_started_ns = self.prediction_finished_ns = None
 
     def _submit(self, work, *, request=None, service=None, stage="prediction"):
         require(self._task is None, "uncollected policy task", RuntimeError)
@@ -44,7 +50,7 @@ class PolicyInference:
             try:
                 from dexmani_policy.common.runtime import torch_precision
 
-                # 与 Policy 评测一致。RTC 的卷积梯度也需要确定性设置。
+                # 与离线评测对齐，RTC 的卷积梯度也需要确定性设置。
                 with torch_precision(enabled=True, benchmark=False, deterministic=True, allow_tf32=True):
                     return work()
             finally:
@@ -53,7 +59,8 @@ class PolicyInference:
 
         if request is not None:
             self.prediction_started_ns = time.monotonic_ns()
-        self._task, self.request = self.executor.submit(run), request
+        self._task = self.executor.submit(run)
+        self.request = request
         self._stage = stage
 
         if service:
@@ -62,48 +69,66 @@ class PolicyInference:
             return result
 
     def collect(self, service=None, *, timeout_s=MODEL_SHUTDOWN_TIMEOUT_S):
-        if (task := self._task) is None or (not service and not task.done()):
+        task = self._task
+        if task is None or (not service and not task.done()):
             return None
 
         if service:
             # 中断等待时保留任务，收尾阶段仍要回收结果。
-            if (status := wait_for_task(task, service, time.monotonic_ns() + round(timeout_s * 1e9))) == "interrupted":
+            deadline_ns = time.monotonic_ns() + round(timeout_s * 1e9)
+            status = wait_for_task(task, service, deadline_ns)
+            if status == "interrupted":
                 return None
             reject_if(status == "timeout", f"{self._stage} timed out", TimeoutError)
 
-        self._task = self.request = self.prediction_started_ns = self.prediction_finished_ns = None
+        self._task = self.request = None
+        self.prediction_started_ns = self.prediction_finished_ns = None
         return task.result()
 
     def load(self, policy, runtime, *, service):
-        self.execution = runtime.execution
-        self.model = self._submit(lambda: load_checkpoint(policy, runtime), service=service, stage="policy model load")
+        self.model = self._submit(
+            lambda: load_checkpoint(policy, runtime),
+            service=service,
+            stage="policy model load",
+        )
         return self.model
 
     def prepare_episode(self, inputs, aligned, *, service):
         def prepare():
             assert self.model is not None
             if not self.warmed_up:
-                execution, history = self.execution, inputs.stack_history((aligned, ))
+                execution = inputs.spec.runtime.execution
+                history = inputs.stack_history((aligned,))
                 delay_steps = execution.prefetch_steps if execution.mode == "rtc" else 0
-                self.model.warmup(history, rtc_delay=delay_steps, rtc_guidance_cap=execution.rtc_guidance_cap)
+                self.model.warmup(
+                    history,
+                    rtc_delay=delay_steps,
+                    rtc_guidance_cap=execution.rtc_guidance_cap,
+                )
                 self.warmed_up = True
+
             self.model.reset_episode()
 
         self._submit(prepare, service=service, stage="policy preparation")
 
-    def predict(self, inputs, rows: tuple, request):
+    def predict(self, inputs, rows: tuple, request, *, reset_state: bool):
         def predict_window():
-            assert self.model is not None
+            policy = self.model
+            assert policy is not None
+            if reset_state:
+                # 在旧推理结束后清除递推状态。reset_episode 还会重置本轮的随机序列。
+                policy.model.episode_state = None
+
             options: dict[str, object] = {}
             if request.prefix is not None:
                 options.update(
                     rtc_prefix=request.prefix,
                     delay_steps=request.handoff_slot - request.slot,
-                    rtc_guidance_cap=self.execution.rtc_guidance_cap,
+                    rtc_guidance_cap=inputs.spec.runtime.execution.rtc_guidance_cap,
                 )
 
             # 模型可能复用输出缓冲，控制和 RTC 仍需读取当前窗口。
-            return self.model.predict(inputs.stack_history(rows), **options).copy()
+            return policy.predict(inputs.stack_history(rows), **options).copy()
 
         self._submit(predict_window, request=request)
 

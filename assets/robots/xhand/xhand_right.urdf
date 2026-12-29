@@ -94,11 +94,6 @@
       link="right_hand_link" />
     <child
       link="right_hand_ee_link" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -152,11 +147,6 @@
       link="right_hand_link" />
     <child
       link="right_hand_back_link" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -336,11 +326,6 @@
       link="right_hand_thumb_rota_link1" />
     <child
       link="right_hand_thumb_rotaback_link1" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -457,11 +442,6 @@
       link="right_hand_thumb_rota_link2" />
     <child
       link="right_hand_thumb_rotaback_link2" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -515,11 +495,6 @@
       link="right_hand_thumb_rota_link2" />
     <child
       link="right_hand_thumb_rota_tip" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -699,11 +674,6 @@
       link="right_hand_index_rota_link1" />
     <child
       link="right_hand_index_rotaback_link1" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -791,7 +761,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="meshes/right_hand_index_rotaback_link2.STL" />
+          filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material
         name="RAL_9003_Signal_White">
@@ -820,11 +790,6 @@
       link="right_hand_index_rota_link2" />
     <child
       link="right_hand_index_rotaback_link2" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -878,11 +843,6 @@
       link="right_hand_index_rota_link2" />
     <child
       link="right_hand_index_rota_tip" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -999,11 +959,6 @@
       link="right_hand_mid_link1" />
     <child
       link="right_hand_midback_link1" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1091,7 +1046,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="meshes/right_hand_midback_link2.STL" />
+          filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material
         name="RAL_9003_Signal_White">
@@ -1120,11 +1075,6 @@
       link="right_hand_mid_link2" />
     <child
       link="right_hand_midback_link2" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1178,11 +1128,6 @@
       link="right_hand_mid_link2" />
     <child
       link="right_hand_mid_tip" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1299,11 +1244,6 @@
       link="right_hand_ring_link1" />
     <child
       link="right_hand_ringback_link1" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1391,7 +1331,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="meshes/right_hand_ringback_link2.STL" />
+          filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material
         name="RAL_9003_Signal_White">
@@ -1420,11 +1360,6 @@
       link="right_hand_ring_link2" />
     <child
       link="right_hand_ringback_link2" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1478,11 +1413,6 @@
       link="right_hand_ring_link2" />
     <child
       link="right_hand_ring_tip" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1599,11 +1529,6 @@
       link="right_hand_pinky_link1" />
     <child
       link="right_hand_pinkyback_link1" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1691,7 +1616,7 @@
         rpy="0 0 0" />
       <geometry>
         <mesh
-          filename="meshes/right_hand_pinkyback_link2.STL" />
+          filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material
         name="RAL_9003_Signal_White">
@@ -1720,11 +1645,6 @@
       link="right_hand_pinky_link2" />
     <child
       link="right_hand_pinkyback_link2" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
 
   <link
@@ -1778,30 +1698,6 @@
       link="right_hand_pinky_link2" />
     <child
       link="right_hand_pinky_tip" />
-    <axis
-      xyz="0 0 0" />
-    <dynamics
-      damping="0"
-      friction="0" />
   </joint>
-
-
-  <!-- <link name="bounding_box">
-    <visual>
-      <geometry>
-        <box size="0.18 0.22 0.25" />
-      </geometry>
-      <material name="blue_transparent">
-        <color rgba="0.0 0.0 1.0 0.25" />
-      </material>
-    </visual>
-  </link>
-
-  <joint name="bounding_box_joint" type="fixed">
-    <origin xyz="0.06 0.05 0.085" rpy="0 0 0" />
-    <parent link="right_hand_link" />
-    <child link="bounding_box" />
-    <axis xyz="0 0 0" />
-  </joint> -->
 
 </robot>

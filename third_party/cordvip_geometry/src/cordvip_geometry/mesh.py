@@ -8,6 +8,7 @@ MAX_MESH_FACES = 20_000
 
 
 def simplify_mesh(mesh):
+    """面数未超限时返回原对象，便于直接复用网格文件。"""
     if len(mesh.faces) <= MAX_MESH_FACES:
         return mesh
     import open3d as o3d

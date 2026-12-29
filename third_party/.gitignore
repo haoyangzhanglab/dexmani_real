@@ -1,4 +1,4 @@
-# 本地跟踪依赖，安装见 cordvip_geometry/README.md。
+# 本地跟踪依赖，安装见 cordvip_geometry/scripts/install_perception.sh。
 /FoundationPose-plus-plus/
 /Grounded-SAM-2/
 /nvdiffrast/

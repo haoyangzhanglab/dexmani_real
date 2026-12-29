@@ -20,23 +20,24 @@ class ImageReconstruction:
     parameters: dict
 
 def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
-    tracking_path, axis = mesh_path.with_name(task_files.TRACKING_MESH_NAME), scaling.get("size_axis")
+    from cordvip_geometry import mesh
 
-    from cordvip_geometry.mesh import MAX_MESH_FACES, load_mesh, simplify_mesh
-
-    mesh = load_mesh(mesh_path)
+    tracking_path = mesh_path.with_name(task_files.TRACKING_MESH_NAME)
+    axis = scaling.get("size_axis")
+    metric_mesh = mesh.load_mesh(mesh_path)
     if axis is not None:
         size_m = scaling["size_meters"]
-        if not np.isclose(mesh.extents["xyz".index(axis)], size_m, rtol=1e-4, atol=1e-6):
+        extent_m = metric_mesh.extents["xyz".index(axis)]
+        if not np.isclose(extent_m, size_m, rtol=1e-4, atol=1e-6):
             raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size_m} m 不一致")
 
     with atomic_file(tracking_path, "wb", overwrite=True) as stream:
-        if len(mesh.faces) <= MAX_MESH_FACES:
+        reduced = mesh.simplify_mesh(metric_mesh)
+        if reduced is metric_mesh:
             # 原样复制可保留 OBJ 顶点顺序和同目录材质引用。
             with mesh_path.open("rb") as source:
                 shutil.copyfileobj(source, stream)
         else:
-            reduced = simplify_mesh(mesh)
             rgb = reduced.visual.vertex_colors[:, :3] / 255.0
             vertices_rgb = np.column_stack((reduced.vertices, rgb))
             # 17 位有效数字保证 float64 坐标可往返读取。
@@ -45,66 +46,73 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     print(f"已准备跟踪网格：{tracking_path}")
 
 def prepare_task(task: Path):
-    from cordvip_geometry.mesh import scale_parameters
-    from cordvip_geometry.reconstruction import reconstruction_parameters
+    from cordvip_geometry import mesh, reconstruction
 
     jobs = []
     for obj in task_files.task_objects(task):
         directory = task / obj["name"]
         metric_path = directory / task_files.METRIC_MESH_PATH
         has_mesh = metric_path.exists()
-        scaling = scale_parameters(obj, required=not has_mesh)
+        scaling = mesh.scale_parameters(obj, required=not has_mesh)
         if has_mesh:
             prepare_tracking_mesh(metric_path, scaling)
             continue
 
-        image_name, instance = obj.get("image", "reference.jpg"), obj.get("instance")
+        image_name = obj.get("image", "reference.jpg")
+        instance = obj.get("instance")
         require(isinstance(image_name, str) and image_name, f"{directory}: image 必须为非空路径字符串")
         reference = directory / image_name
         require(reference.is_file(), f"参考图不存在或不是文件：{reference}", FileNotFoundError)
-        require(instance is None or type(instance) is int and instance >= 0, f"{directory}: instance 必须为非负整数")
+        require(
+            instance is None or (type(instance) is int and instance >= 0),
+            f"{directory}: instance 必须为非负整数",
+        )
 
-        output = directory / "reconstruction"
-        params = reconstruction_parameters(obj)
-        jobs.append(ImageReconstruction(reference, obj["prompt"], instance, output, metric_path, scaling, params))
+        jobs.append(ImageReconstruction(
+            image=reference,
+            prompt=obj["prompt"],
+            instance=instance,
+            output=directory / "reconstruction",
+            metric_mesh=metric_path,
+            scaling=scaling,
+            parameters=reconstruction.reconstruction_parameters(obj),
+        ))
 
     if jobs:
         reconstruct(jobs)
 
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
-    from cordvip_geometry.segmentation import SAM2Segmenter
-    from cordvip_geometry.visualization import choose, load_rgb_image, save_selection
-    from cordvip_geometry.weights import resolve_sam_model
+    from cordvip_geometry import segmentation, visualization, weights
 
-    checkpoint, config = resolve_sam_model(models_dir)
-    segmenter = SAM2Segmenter(PROJECT_DIR, checkpoint, config, models_dir)
+    checkpoint, config = weights.resolve_sam_model(models_dir)
+    segmenter = segmentation.SAM2Segmenter(PROJECT_DIR, checkpoint, config, models_dir)
     for job in jobs:
-        rgb = load_rgb_image(job.image)
+        rgb = visualization.load_rgb_image(job.image)
         candidates = segmenter.predict(rgb, job.prompt)
-        index = choose(rgb, candidates, job.instance, headless=True)
+        index = visualization.choose(rgb, candidates, job.instance, headless=True)
+
         job.output.mkdir(parents=True, exist_ok=True)
-        save_selection(job.output, rgb, candidates, index)
+        visualization.save_selection(job.output, rgb, candidates, index)
 
 def reconstruct(jobs: list[ImageReconstruction]):
     # 已有米制网格的任务无需加载 Torch 和重建模型。
     import torch
-    from cordvip_geometry.mesh import scale_mesh
-    from cordvip_geometry.reconstruction import load_shape_model, reconstruct_mesh
-    from cordvip_geometry.weights import DEFAULT_MODELS_DIR
+    from cordvip_geometry import mesh, reconstruction, weights
     from PIL import Image
 
-    models_dir = PROJECT_DIR / DEFAULT_MODELS_DIR
+    models_dir = PROJECT_DIR / weights.DEFAULT_MODELS_DIR
     _segment_images(jobs, models_dir)
 
     # 分割器已离开作用域，在加载重建模型前释放显存。
     gc.collect()
     torch.cuda.empty_cache()
 
-    model = load_shape_model(PROJECT_DIR, models_dir)
+    model = reconstruction.load_shape_model(PROJECT_DIR, models_dir)
     for job in jobs:
         with Image.open(job.output / "foreground_rgba.png") as image:
-            mesh = reconstruct_mesh(model, image, **job.parameters)
-        metric_mesh = scale_mesh(mesh, **job.scaling)
+            raw_mesh = reconstruction.reconstruct_mesh(model, image, **job.parameters)
+
+        metric_mesh = mesh.scale_mesh(raw_mesh, **job.scaling)
         job.metric_mesh.parent.mkdir(exist_ok=True)
         with atomic_file(job.metric_mesh, "wb", overwrite=False) as stream:
             metric_mesh.export(stream, file_type="obj")

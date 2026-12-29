@@ -2,15 +2,14 @@
 
 import os
 import sys
-
+import numpy as np
 
 def load_rgb_image(path):
     """读取参考照片并按 EXIF 朝向得到独立的 RGB 数组。"""
-    import numpy as np
     from PIL import Image, ImageOps
 
     with Image.open(path) as image:
-        return np.asarray(ImageOps.exif_transpose(image).convert("RGB")).copy()
+        return np.array(ImageOps.exif_transpose(image).convert("RGB"))
 
 
 def require_display():
@@ -47,7 +46,6 @@ def preview_mesh(mesh_path, *, units="unscaled"):
 
 
 def overlay(rgb, candidate, index):
-    import numpy as np
     from PIL import Image, ImageDraw
 
     canvas = rgb.copy()
@@ -67,7 +65,6 @@ def overlay(rgb, candidate, index):
 
 
 def save_candidates(output, rgb, candidates):
-    import numpy as np
     from PIL import Image
 
     Image.fromarray(rgb).save(output / "rgb.png")
@@ -94,22 +91,36 @@ def save_candidates(output, rgb, candidates):
     sheet.save(output / "candidates.jpg", quality=95)
 
 
+def load_candidates(directory):
+    from PIL import Image
+
+    with Image.open(directory / "rgb.png") as image:
+        rgb = np.array(image.convert("RGB"))
+    with np.load(directory / "candidates.npz", allow_pickle=False) as saved:
+        masks, boxes, scores, labels = (saved[key] for key in ("masks", "boxes", "scores", "labels"))
+    if masks.dtype != bool or masks.shape[1:] != rgb.shape[:2]:
+        raise ValueError("保存的候选 mask 与 rgb.png 尺寸或类型不匹配")
+    candidates = [
+        {"mask": mask, "box_xyxy": box, "score": float(score), "label": str(label)}
+        for mask, box, score, label in zip(masks, boxes, scores, labels, strict=True)
+    ]
+    return rgb, candidates
+
+
 def choose(rgb, candidates, instance, *, headless):
     if not candidates:
         raise RuntimeError("没有检测到目标，请调整 prompt 后重试")
     if instance is not None and not 0 <= instance < len(candidates):
-        raise ValueError(f"--instance 必须位于 0..{len(candidates) - 1}")
+        raise ValueError(f"候选索引 instance 必须位于 0..{len(candidates) - 1}")
+    index = 0 if instance is None else instance
     if headless:
-        if instance is not None:
-            return instance
-        if len(candidates) == 1:
-            return 0
-        raise ValueError(f"多个候选需要明确 --instance（0..{len(candidates) - 1}）")
+        if instance is None and len(candidates) > 1:
+            raise ValueError(f"检测到多个候选，请指定 instance（0..{len(candidates) - 1}）")
+        return index
+
     require_display()
     import cv2
-    import numpy as np
 
-    index = 0 if instance is None else instance
     title = "Select object: n/p, 1-9 or click; Enter confirm; Esc cancel"
 
     def mouse(event, x, y, flags, param):
@@ -152,7 +163,6 @@ def choose(rgb, candidates, instance, *, headless):
 
 
 def save_selection(output, rgb, candidates, index):
-    import numpy as np
     from PIL import Image
 
     candidate = candidates[index]

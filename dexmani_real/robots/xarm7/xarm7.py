@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from typing import Any
 import numpy as np
 from dexmani_real.configs.real import XArm7Config
-from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE, validate_arm_feedback
+from dexmani_real.kinematics.robot_model import ARM_JOINT_SHAPE, validate_feedback
 from dexmani_real.utils import reject_if
 
 # set_state 内还会查询状态，低频命令的超时仍须给 3 s 停止等待留余量。
@@ -18,12 +18,14 @@ def check_sdk_return_code(code: Any, operation: str) -> None:
 
 class XArm7:
     def __init__(self, cfg: XArm7Config) -> None:
-        self.cfg, self._motion_configured = cfg, False
+        self.cfg = cfg
+        self._motion_configured = False
         self.api: Any = None
 
     def connect(self, *, check_abort) -> None:
         check_abort()
 
+        # SDK 会配置日志，延迟到设备子进程连接时再加载。
         from xarm.wrapper import XArmAPI
 
         # 抑制 SDK 启停提示时，也会过滤同一通道的 INFO 级伺服诊断。
@@ -57,26 +59,34 @@ class XArm7:
             # real 上报没有错误码，SDK 读取关节也可能掩盖控制器故障。
             self.check_controller_error()
             code, states = self.api.get_joint_states(is_radian=True, num=2)
+
         check_sdk_return_code(code, "get_joint_states")
         qpos, qvel = (np.array(value, dtype=np.float64, copy=True) for value in states)
         reject_if(
             qvel.shape != ARM_JOINT_SHAPE or not np.isfinite(qvel).all(),
-            "invalid joint velocities", RuntimeError,
+            "invalid joint velocities",
+            RuntimeError,
         )
-        return validate_arm_feedback(qpos), qvel
+        return validate_feedback("arm", qpos), qvel
 
-    def servo(self, qpos: np.ndarray, *, check_submission: Callable[[], int | None], receipt=None) -> int | None:
+    def servo(
+        self, qpos: np.ndarray,
+        *, check_submission: Callable[[], int | None], receipt=None,
+    ) -> int | None:
         angles = qpos.tolist()
         with self._stream_timeout():
             state, mode = self.api.state, self.api.mode
             reject_if(state not in STREAMING_STATES or mode != 1, f"servo {state=} {mode=}", RuntimeError)
-            if (admitted_ns := check_submission()) is None:  # 最后一次准入和回执使用同一时刻。
+
+            admitted_ns = check_submission()
+            if admitted_ns is None:
                 return None
             if receipt is not None:
                 receipt["servo_started_ns"] = admitted_ns
             code = self.api.set_servo_angle_j(angles=angles, is_radian=True)
             if receipt is not None:
                 receipt["servo_returned_ns"], receipt["servo_ok"] = time.monotonic_ns(), code == 0
+
         check_sdk_return_code(code, "set_servo_angle_j")
         return admitted_ns
 
@@ -87,6 +97,7 @@ class XArm7:
 
         check_abort()
         self.check_controller_error()
+
         api = self.api
         for command, value in ((api.motion_enable, True), (api.set_mode, 1), (api.set_state, 0)):
             configure(command, value)
@@ -107,6 +118,7 @@ class XArm7:
                 check_abort()
                 self.check_controller_error()
                 check_abort()
+
                 if time.monotonic_ns() >= deadline_ns:
                     break
                 if state in STREAMING_STATES and api.state in STREAMING_STATES and api.mode == 1:
@@ -116,7 +128,7 @@ class XArm7:
         raise TimeoutError(f"xArm prepare timeout, state={api.state}, mode={api.mode}")
 
     def check_controller_error(self) -> None:
-        code, codes = self.api.get_err_warn_code()
-        check_sdk_return_code(code, "get_err_warn_code")
-        error, warn = codes
+        sdk_code, controller_codes = self.api.get_err_warn_code()
+        check_sdk_return_code(sdk_code, "get_err_warn_code")
+        error, warn = controller_codes
         reject_if(error != 0, f"xArm controller error C{error} (warn={warn})", RuntimeError)

@@ -318,8 +318,6 @@
     <origin xyz="0 0 0.065" rpy="0 0 0" />
     <parent link="right_hand_link" />
     <child link="right_hand_ee_link" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_back_link">
     <inertial>
@@ -347,8 +345,6 @@
     <origin xyz="0 0 0.065" rpy="0 0 0" />
     <parent link="right_hand_link" />
     <child link="right_hand_back_link" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_thumb_bend_link">
     <inertial>
@@ -436,8 +432,6 @@
     <origin xyz="0 0.0553000000000007 0" rpy="0 0 0" />
     <parent link="right_hand_thumb_rota_link1" />
     <child link="right_hand_thumb_rotaback_link1" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_thumb_rota_link2">
     <inertial>
@@ -495,8 +489,6 @@
     <origin xyz="0 0.0502276499414863 0" rpy="0 0 0" />
     <parent link="right_hand_thumb_rota_link2" />
     <child link="right_hand_thumb_rotaback_link2" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_thumb_rota_tip">
     <inertial>
@@ -524,8 +516,6 @@
     <origin xyz="0 0.0502276499414863 0" rpy="0 0 0" />
     <parent link="right_hand_thumb_rota_link2" />
     <child link="right_hand_thumb_rota_tip" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_index_bend_link">
     <inertial>
@@ -613,8 +603,6 @@
     <origin xyz="0 0 0.0557999999999955" rpy="0 0 0" />
     <parent link="right_hand_index_rota_link1" />
     <child link="right_hand_index_rotaback_link1" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_index_rota_link2">
     <inertial>
@@ -655,7 +643,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_index_rotaback_link2.STL" />
+        <mesh filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material name="RAL_9003_Signal_White">
         <color rgba="0.941 0.941 0.941 1" />
@@ -672,8 +660,6 @@
     <origin xyz="0 0 0.0422482924089424" rpy="0 0 0" />
     <parent link="right_hand_index_rota_link2" />
     <child link="right_hand_index_rotaback_link2" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_index_rota_tip">
     <inertial>
@@ -701,8 +687,6 @@
     <origin xyz="0 0 0.0422482924089424" rpy="0 0 0" />
     <parent link="right_hand_index_rota_link2" />
     <child link="right_hand_index_rota_tip" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_mid_link1">
     <inertial>
@@ -760,8 +744,6 @@
     <origin xyz="0 0 0.0558" rpy="0 0 0" />
     <parent link="right_hand_mid_link1" />
     <child link="right_hand_midback_link1" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_mid_link2">
     <inertial>
@@ -802,7 +784,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_midback_link2.STL" />
+        <mesh filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material name="RAL_9003_Signal_White">
         <color rgba="0.941 0.941 0.941 1" />
@@ -819,8 +801,6 @@
     <origin xyz="0 0 0.0422482924089416" rpy="0 0 0" />
     <parent link="right_hand_mid_link2" />
     <child link="right_hand_midback_link2" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_mid_tip">
     <inertial>
@@ -848,8 +828,6 @@
     <origin xyz="0 0 0.042248" rpy="0 0 0" />
     <parent link="right_hand_mid_link2" />
     <child link="right_hand_mid_tip" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_ring_link1">
     <inertial>
@@ -907,8 +885,6 @@
     <origin xyz="0 0 0.0558" rpy="0 0 0" />
     <parent link="right_hand_ring_link1" />
     <child link="right_hand_ringback_link1" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_ring_link2">
     <inertial>
@@ -949,7 +925,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_ringback_link2.STL" />
+        <mesh filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material name="RAL_9003_Signal_White">
         <color rgba="0.941 0.941 0.941 1" />
@@ -966,8 +942,6 @@
     <origin xyz="0 0 0.0422482924089404" rpy="0 0 0" />
     <parent link="right_hand_ring_link2" />
     <child link="right_hand_ringback_link2" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_ring_tip">
     <inertial>
@@ -995,8 +969,6 @@
     <origin xyz="0 0 0.0422482924089404" rpy="0 0 0" />
     <parent link="right_hand_ring_link2" />
     <child link="right_hand_ring_tip" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_pinky_link1">
     <inertial>
@@ -1054,8 +1026,6 @@
     <origin xyz="0 0 0.0558000000000001" rpy="0 0 0" />
     <parent link="right_hand_pinky_link1" />
     <child link="right_hand_pinkyback_link1" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_pinky_link2">
     <inertial>
@@ -1096,7 +1066,7 @@
     <visual>
       <origin xyz="0 0 0" rpy="0 0 0" />
       <geometry>
-        <mesh filename="meshes/right_hand_pinkyback_link2.STL" />
+        <mesh filename="meshes/right_hand_finger_back_link2.STL" />
       </geometry>
       <material name="RAL_9003_Signal_White">
         <color rgba="0.941 0.941 0.941 1" />
@@ -1113,8 +1083,6 @@
     <origin xyz="0 0 0.0422482924089405" rpy="0 0 0" />
     <parent link="right_hand_pinky_link2" />
     <child link="right_hand_pinkyback_link2" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
   <link name="right_hand_pinky_tip">
     <inertial>
@@ -1142,7 +1110,5 @@
     <origin xyz="0 0 0.0422482924089405" rpy="0 0 0" />
     <parent link="right_hand_pinky_link2" />
     <child link="right_hand_pinky_tip" />
-    <axis xyz="0 0 0" />
-    <dynamics damping="0" friction="0" />
   </joint>
 </robot>

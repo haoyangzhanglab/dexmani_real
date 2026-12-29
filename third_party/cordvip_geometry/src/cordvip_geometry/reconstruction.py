@@ -73,15 +73,14 @@ def reconstruct_mesh(
 
     import torch
 
-    with torch.inference_mode():
-        meshes = pipeline(
-            image=image,
-            generator=torch.Generator(device="cuda:0").manual_seed(seed),
-            num_inference_steps=steps,
-            octree_resolution=octree_resolution,
-            num_chunks=num_chunks,
-            output_type="trimesh",
-        )
+    meshes = pipeline(
+        image=image,
+        generator=torch.Generator(device="cuda:0").manual_seed(seed),
+        num_inference_steps=steps,
+        octree_resolution=octree_resolution,
+        num_chunks=num_chunks,
+        output_type="trimesh",
+    )
     if not isinstance(meshes, list) or len(meshes) != 1 or meshes[0] is None:
         raise RuntimeError("Hunyuan did not return exactly one valid mesh")
     mesh = meshes[0]

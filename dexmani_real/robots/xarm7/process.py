@@ -1,10 +1,10 @@
 import time
 from collections.abc import Callable
 from dexmani_real.robots.authority import MotionAuthority
-from dexmani_real.robots.commands import OperationCancelled, RobotError
+from dexmani_real.robots.errors import OperationCancelled, RobotError
 from dexmani_real.robots.xarm7 import protocol
 from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
-from dexmani_real.utils.shared_memory import DeviceProcess, join_worker, wait_owner
+from dexmani_real.utils.processes import DeviceProcess, join_worker, wait_owner
 
 PREPARE_TIMEOUT_NS = round((protocol.READY_TIMEOUT_S + protocol.EXECUTOR_TIMEOUT_S) * 1e9)
 EXECUTOR_TIMEOUT_NS = round(protocol.EXECUTOR_TIMEOUT_S * 1e9)
@@ -12,10 +12,12 @@ EXECUTOR_TIMEOUT_NS = round(protocol.EXECUTOR_TIMEOUT_S * 1e9)
 class XArm7Process(DeviceProcess):
     def __init__(self, cfg, eef_bounds_m, *, motion: MotionAuthority):
         super().__init__(cfg)
-        self.motion, self.eef_bounds_m = motion, eef_bounds_m
-        self.io = protocol.ArmChannels(stop_signal=motion.stop_signal, emergency_signal=motion.emergency_signal)
+        self.motion = motion
+        self.eef_bounds_m = eef_bounds_m
+        self.io = protocol.ArmChannels(motion)
 
     def connect(self, *, check_abort: Callable[[], None]):
+        # 控制器依赖 Ruckig，离线读取设备记录时无需加载。
         from dexmani_real.robots.xarm7.controller import run_arm
 
         deadline_ns = time.monotonic_ns() + PREPARE_TIMEOUT_NS
@@ -31,7 +33,11 @@ class XArm7Process(DeviceProcess):
             if error := field.value:
                 raise RobotError(error.decode(errors="replace"))
         if self.process and self.process.exitcode is not None:
-            reject_if(self.process.exitcode or not io.closing.is_set(), f"arm exit {self.process.exitcode}", RobotError)
+            reject_if(
+                self.process.exitcode or not io.closing.is_set(),
+                f"arm exit {self.process.exitcode}",
+                RobotError,
+            )
             reject_if(
                 io.device_claimed.is_set() and not io.sdk_stop_handled.is_set(),
                 "owner exited without SDK stop",
@@ -53,7 +59,8 @@ class XArm7Process(DeviceProcess):
 
     def prepare(self, cancel_epoch, *, service, home: protocol.ArmRequest | None = None):
         request = home or protocol.ArmRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS)
-        io, motion, deadline_ns = self.io, self.motion, request.deadline_ns
+        io, motion = self.io, self.motion
+        deadline_ns = request.deadline_ns
         allowed = motion.operation_current if request.samples is not None else motion.streaming_allowed
 
         def check():
@@ -68,6 +75,7 @@ class XArm7Process(DeviceProcess):
         wait_owner(io.sdk_stop_handled.wait, stop_by_ns, self._require_connected, "arm SDK stop")
         io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
 
+        # 与 request_stop 互斥，不能清掉新一轮取消信号。
         with motion.lock:
             self._require_connected()
             require(motion.operation_current(cancel_epoch), "cancelled before preparation", OperationCancelled)
@@ -88,6 +96,7 @@ class XArm7Process(DeviceProcess):
                 if isinstance(exc, OperationCancelled):
                     raise RobotError("in-flight arm request cancelled, reconnect before reuse") from exc
                 raise
+
             self.check_error()
             if error is not None:
                 raise error
@@ -104,6 +113,7 @@ class XArm7Process(DeviceProcess):
 
         require(io.stop.is_set(), "stop not requested", OperationCancelled)
         wait_owner(io.sdk_stop_handled.wait, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS, check, "SDK stop")
+
         deadline_ns = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
         while not io.standstill_confirmed(self.cfg):
             check()

@@ -1,24 +1,31 @@
 import json
-from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 import numpy as np
-from dexmani_real.configs.real import HOI_NUM_POINTS, RealConfig
-from dexmani_real.geometry.camera import DepthProjector, pinhole_rgb
-from dexmani_real.geometry.sampling import transform_point_segments, validate_point_segments
+from dexmani_real.configs.real import RealConfig
+from dexmani_real.geometry.projection import DepthProjector, rectify_color
+from dexmani_real.observations.object_template import load_object_template
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.utils import require
 
-METRIC_MESH_PATH, TRACKING_MESH_NAME = Path("mesh/mesh_m.obj"), "mesh_tracking.obj"
+METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
+TRACKING_MESH_NAME = "mesh_tracking.obj"
+
+def _load_geometry():
+    # 仅读模板时无需跟踪依赖，跨进程传递的任务实例也不能持有模块对象。
+    import cordvip_geometry.tracking
+
+    return cordvip_geometry
 
 def tracking_mesh_path(task: Path, name: str) -> Path:
     path = task / name / METRIC_MESH_PATH.with_name(TRACKING_MESH_NAME)
     require(path.is_file(), f"缺少跟踪网格 {path}，请先运行 scripts/hoi/prepare_task.py", FileNotFoundError)
     return path
 
-def task_objects(task):
-    objects = json.loads((Path(task) / "task.json").read_text())["objects"]
+def task_objects(task: Path):
+    objects = json.loads((task / "task.json").read_text())["objects"]
     require(objects and len({obj["name"] for obj in objects}) == len(objects), "任务必须包含非空且不重复的对象")
+
     for obj in objects:
         name = obj["name"]
         if not isinstance(name, str) or name in ("", ".", "..") or "\0" in name or Path(name).name != name:
@@ -27,11 +34,8 @@ def task_objects(task):
     return objects
 
 def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
-    """网格和提示词一律按模板顺序排列，不依赖 task.json 的顺序。"""
-    with np.load(task / "hoi/template.npz", allow_pickle=False) as saved:
-        template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
-    validate_task_template(template)
-
+    """物体位姿与点云分段按模板顺序对应，task.json 的顺序可能不同。"""
+    template = load_object_template(task / "hoi/template.npz")
     names = template["object_names"].tolist()
     prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
     require(set(names) == prompts.keys(), "模板对象与任务对象不对应")
@@ -42,45 +46,25 @@ class HOITrackingTask:
     """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
 
     def __init__(self, directory: str | Path, runtime: RealConfig):
-        # 只读模板的离线导出无需安装跟踪依赖。
-        from cordvip_geometry import TrackingConfig
-        from cordvip_geometry.tracking import normalized_prompts
+        tracking = _load_geometry().tracking
+        task_dir = Path(directory).expanduser().resolve()
+        self.template, self.mesh_paths, self.prompts = load_hoi_task(task_dir)
 
-        self.template, self.mesh_paths, self.prompts = load_hoi_task(Path(directory).expanduser().resolve())
-        self.config = runtime.hoi_tracking or TrackingConfig()
-        self.tracking_config = asdict(self.config) | {"prompts": normalized_prompts(self.prompts)}
+        self.config = runtime.hoi_tracking or tracking.DEFAULT_TRACKING_CONFIG
+        self.tracking_config = asdict(self.config) | {"prompts": tracking.normalized_prompts(self.prompts)}
 
     def check_resources(self) -> None:
-        from cordvip_geometry.tracking import check_tracking_resources
-
-        check_tracking_resources(PROJECT_DIR, self.config)
+        _load_geometry().tracking.check_tracking_resources(PROJECT_DIR, self.config)
 
     def create_tracker(self):
-        from cordvip_geometry import SceneTracker
+        return _load_geometry().SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
 
-        return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
-
-    def track_frame(self, tracker, projector: DepthProjector, row, *, source_sequence: int, initialize: bool):
-        from cordvip_geometry import RGBDFrame
-
-        rgb = np.require(pinhole_rgb(row["rgb"], projector.maps), requirements=["W"])
-        depth_m = projector.project(row["depth"]).color_z_m
-        intrinsics = projector.color.matrix()
-        frame = RGBDFrame(
-            rgb, depth_m, intrinsics,
-            "distortion.none", (0.0, ) * 5,
-            source_sequence, row["timestamp_ns"],
-        )
+    def track_frame(
+        self, tracker, projector: DepthProjector, row,
+        *, source_sequence: int, initialize: bool,
+    ) -> dict[str, np.ndarray]:
+        geometry = _load_geometry()
+        rgb = np.require(rectify_color(row["rgb"], projector.maps), requirements=["W"])
+        depth_m = projector.project(row["depth"], for_cloud=False).color_z_m
+        frame = geometry.RGBDFrame(rgb, depth_m, projector.K, source_sequence, row["timestamp_ns"])
         return tracker.initialize(frame, self.prompts) if initialize else tracker.track(frame)
-
-def validate_task_template(template: Mapping[str, np.ndarray]) -> None:
-    points, names, offsets = template["points_local"], template["object_names"], template["offsets"]
-    validate_point_segments(points, names, offsets, num_points=HOI_NUM_POINTS, label="HOI template")
-
-def transform_task_points(template, poses_camera, base_from_camera):
-    """将 [..., objects, 4, 4] 位姿变换为 [..., 1024, 3] 基座系点云。"""
-    # 在线与离线采用相同位姿精度。
-    base_from_objects = np.asarray(base_from_camera)[..., None, :, :] @ np.asarray(poses_camera, dtype=np.float32)
-    points = transform_point_segments(template["points_local"], template["offsets"], base_from_objects)
-    require(np.isfinite(points).all(), "HOI 变换产生非有限坐标")
-    return points

@@ -1,4 +1,4 @@
-# 指定 RTC 的实验可以直接使用此文件，或在自己的 YAML 中只覆盖其中一项。
+# 自定义配置设 execution.mode 为 rtc 后，未指定的 RTC 参数沿用此处默认值。
 execution:
   mode: rtc
   prefetch_steps: 1

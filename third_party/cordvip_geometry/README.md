@@ -1,26 +1,41 @@
 # cordvip_geometry
 
-`cordvip_geometry` 根据物体网格和 RGB-D 序列，逐帧估计多个刚体相对于彩色相机的位置和朝向。DexMani Real 将这些位姿与固定的表面点模板结合，生成机器人基座坐标系下的物体点云。
+`cordvip_geometry` 结合物体网格和 RGB-D 图像，跟踪多个刚体相对于相机的位姿。Grounding DINO 和 SAM 2 负责检测与分割，Cutie 跟踪物体掩码，FoundationPose++ 估计位姿。
 
-## 从物体模型到位姿
+DexMani Real 用物体位姿和相机外参，将固定的表面点模板变换到机器人基座坐标系。即使视角变化，同一编号的点仍对应物体表面的同一位置。
 
-**准备网格。** 跟踪可以直接使用已有的米制网格。缺少网格时，先从参考图中分割出物体，再用 [Hunyuan3D](src/cordvip_geometry/reconstruction.py) 重建形状，按实测尺寸[缩放网格](src/cordvip_geometry/mesh.py)。网格确定物体的形状和尺度，后续每帧只需估计它的刚体运动。
+## 首次使用
 
-**逐帧跟踪。** [SceneTracker](src/cordvip_geometry/tracking.py) 接收对齐到同一像素网格的彩色图像与深度图，为每个物体独立维护跟踪状态。
+在 DexMani Real 仓库根目录运行[安装脚本](scripts/install_perception.sh)，再用 `python -m cordvip_geometry download` 下载跟踪模型。FoundationPose 权重需单独准备。
 
-| 阶段 | 核心机制 |
-| --- | --- |
-| 首次定位 | [Grounding DINO 与 SAM 2](src/cordvip_geometry/segmentation.py) 根据文字提示检测并分割物体。[FoundationPose++](src/cordvip_geometry/foundationpose.py) 将网格与 RGB-D 观测配准，估计初始位姿。 |
-| 连续跟踪 | [Cutie](src/cordvip_geometry/cutie.py) 将掩码传播到后续帧。[卡尔曼滤波器](src/cordvip_geometry/kalman.py) 结合历史运动和当前掩码位置预测初值，FoundationPose++ 再细化位姿。 |
-| 遮挡与恢复 | 跟踪器对照网格渲染结果、实测深度和前景轮廓。可见证据不足时保留历史状态，跳过该物体本帧的输出。位姿或中心检查失败后，默认从后续帧尝试重新配准。 |
+若要从照片重建网格，用 `reconstruction` 参数再次运行安装脚本，再执行 `python -m cordvip_geometry download --models shape`。
 
-首次定位和恢复都要求深度与轮廓支持候选位姿。连续跟踪的默认条件较宽松，候选通过刚体和中心检查后，即使深度或轮廓出现冲突，仍可能被接受。一个物体暂时丢失时，其余物体可以继续更新。
+## 准备网格与模板
 
-## 从位姿到物体点云
+在 [task.json](../../assets/pointcloud_template/object/pnp_apple_banana/task.json) 中列出物体，为每个物体建立与 `name` 同名的子目录。默认用物体名检测目标，也可用 `prompt` 指定能区分各物体的英文描述。
 
-DexMani Real 为每个物体采样一次表面点，保存在物体局部坐标系中。每帧先用跟踪位姿把模板点变换到彩色相机坐标系，再用相机外参变换到机器人基座坐标系。这样，同一个点在不同帧始终对应网格上的同一位置。
+- **已有米制网格**时，将文件放在 `<物体名>/mesh/mesh_m.obj`。
+- **从照片重建**时，提供 `<物体名>/reference.jpg`。在该物体的配置中填写缩放因子 `scale_to_meters`，或用 `size_axis` 和 `size_meters` 指定网格某一轴的实测长度。
 
-[在线部署](../../dexmani_real/object_tracking/online.py)与[离线标注](../../scripts/hoi/annotate_episodes.py)共用[帧转换和跟踪逻辑](../../dexmani_real/object_tracking/task.py)。跟踪器可以只返回部分物体的位姿，策略输入则需要同一帧中所有任务物体的位姿。
+```bash
+task=assets/pointcloud_template/object/pnp_apple_banana
+python scripts/hoi/prepare_task.py "$task"
+python scripts/hoi/sample_template.py "$task"
+```
 
-- **在线部署**处理最新的同步 RGB-D 帧。位姿齐全时才发布新的物体点云，点云沿用原始相机帧的采样时间。
-- **离线标注**按录制顺序处理同步帧，逐物体保存位姿和有效标记。[导出训练集](../../dexmani_real/datasets/training/samples.py)时，从该控制周期可见的相机帧中选取最近的完整标注，按原始帧时间检查时效，再生成点云。
+第一步为每个物体生成跟踪网格，第二步生成或复用 `hoi/template.npz`。示例已附参考图和物体模板，网格需在本地准备。训练和部署应复用同一套手部与物体模板。
+
+## 离线标注与导出
+
+离线标注需要录制中包含 RGB-D 和相机外参。以下示例为 VR 示教补充物体位姿，并导出手部和物体点云。每轮的 `hoi.h5` 保存各物体的位姿和有效标记。
+
+```bash
+python scripts/hoi/annotate_episodes.py episodes/pnp_apple_banana "$task"
+python scripts/export_zarr.py episodes/pnp_apple_banana --preset cordvip --output datasets/cordvip.zarr
+```
+
+导出时优先使用录制中的在线物体点云。缺少该数据流时，才用离线标注和物体模板生成点云。手部点云由实测关节角和[手部模板](../../scripts/hoi/generate_hand_template.py)生成。
+
+## 在线部署
+
+在[策略部署或 DAgger 接管](../../scripts/README.md)命令中加上 `--task-dir "$task"`。跟踪器只在所有物体的位姿都有效时发布新点云。物体暂时丢失时，上一帧完整点云保留原时间戳。

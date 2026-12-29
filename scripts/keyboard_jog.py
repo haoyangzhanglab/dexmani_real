@@ -1,4 +1,4 @@
-from dexmani_real.teleoperators.keyboard import KeyboardTeleoperator
+from dexmani_real.experiments.jog import KeyboardTeleoperator
 from dexmani_real.ui.cli import ConfigParser, run_session_cli
 
 if __name__ == "__main__":

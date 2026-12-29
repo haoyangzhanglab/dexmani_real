@@ -1,14 +1,9 @@
 """共享模型权重的 FoundationPose 注册与位姿 refinement。"""
 
-import importlib
 import sys
 from pathlib import Path
 import numpy as np
-from .mesh import load_mesh
-
-class TrackingFailure(RuntimeError):
-    """当前观测的匹配、深度或位姿证据不足，允许后续帧重试；后端异常直接传播。"""
-
+from .mesh import MeshRaycaster, load_mesh
 
 def prepare_tracking_frame(rgb, depth_m, intrinsics, render_size, cache):
     """共享同帧预处理；缓存限于相机参数和图像尺寸固定的当前段。"""
@@ -47,44 +42,38 @@ def prepare_tracking_frame(rgb, depth_m, intrinsics, render_size, cache):
     return cache["rgb"], xyz_map
 
 
-class FoundationPoseTracker:
-    def __init__(self, root, mesh_path, *, shared_with=None):
-        self.mesh = load_mesh(mesh_path)
-
-        if shared_with is None:
-            import torch
-
-            if not torch.cuda.is_available():
-                raise RuntimeError("FoundationPose requires CUDA")
+def load_trackers(root, mesh_paths):
+    trackers = {}
+    scorer = refiner = None
+    for name, path in mesh_paths.items():
+        mesh = load_mesh(path)
+        if not trackers:
             sys.path.insert(0, str(Path(root).expanduser().resolve()))
-            estimator_module = importlib.import_module("estimater")
             import nvdiffrast.torch as dr
+            from estimater import FoundationPose
 
-            estimator_type = estimator_module.FoundationPose
             context = dr.RasterizeCudaContext()
-            scorer = refiner = None
-        else:
-            shared = shared_with.estimator
-            estimator_type = type(shared)
-            context, scorer, refiner = shared.glctx, shared.scorer, shared.refiner
 
-        self.estimator = estimator_type(
-            mesh=self.mesh,
-            glctx=context,
-            scorer=scorer,
-            refiner=refiner,
-        )
-        # 连续性检查在 CPU 上执行；静态几何只复制一次。
-        self.object_from_center = np.linalg.inv(
-            self.estimator.tf_to_centered_mesh.detach().cpu().numpy()
-        )
+        estimator = FoundationPose(mesh=mesh, glctx=context, scorer=scorer, refiner=refiner)
+        # 首个估计器加载权重，其余物体只需各自的网格和位姿。
+        scorer, refiner = estimator.scorer, estimator.refiner
+        trackers[name] = FoundationPoseTracker(estimator, mesh)
+    return trackers, refiner
+
+
+class FoundationPoseTracker:
+    def __init__(self, estimator, mesh):
+        self.estimator = estimator
+        # 网格中心固定，跟踪时可直接复用两个方向的变换。
+        self.center_from_object = self.estimator.tf_to_centered_mesh.detach().cpu().numpy()
+        self.object_from_center = np.linalg.inv(self.center_from_object)
+        self.renderer = MeshRaycaster(mesh)
 
     def register(self, rgb, depth_m, intrinsics, mask, *, hypothesis_count, iteration):
         """返回按 scorer 降序排列的物体系到相机系候选，交由场景验证。"""
         import torch
 
         estimator = self.estimator
-        estimator.pose_last = None
         rotations = estimator.rot_grid
         if hypothesis_count is not None:
             indices = torch.linspace(
@@ -104,15 +93,12 @@ class FoundationPoseTracker:
                     iteration=iteration,
                     return_candidates=True,
                 )
+            # 深度不足时后端只返回平移猜测，不能当作已评分的候选位姿。
+            return poses if estimator.pose_last is not None else ()
         finally:
             estimator.rot_grid = rotations
-        if estimator.pose_last is None:
-            raise TrackingFailure(
-                "FoundationPose registration did not initialize tracking"
-            )
-        # 原生 pose_last 只用于判断注册是否成功；SceneTracker 持有已验证位姿。
-        estimator.pose_last = None
-        return poses
+            # 只有 SceneTracker 验证后的位姿才能作为跟踪初值。
+            estimator.pose_last = None
 
 
 def track_objects(

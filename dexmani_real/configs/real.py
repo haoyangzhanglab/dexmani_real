@@ -29,9 +29,11 @@ def read_yaml(path: Path) -> dict:
 ArmPose = Annotated[tuple[StrictFloat, ...], Field(min_length=7, max_length=7)]
 HandPose = Annotated[tuple[StrictFloat, ...], Field(min_length=12, max_length=12)]
 
-MAX_COMMAND_HZ, FEEDBACK_HZ = 83, 30
+MAX_COMMAND_HZ = 83
+FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
-FEEDBACK_CAPACITY = 64  # 臂、手各自的反馈环，最多一半用于回看，其余留给并发采样和录制。
+# 回看最多占用半个反馈环，给并发采样和录制留出余量。
+FEEDBACK_CAPACITY = 64
 
 XYZRGB_DIM = 6
 HOI_NUM_POINTS = 1024
@@ -41,7 +43,6 @@ class Config(BaseModel):
     model_config = {**RULES, "frozen": True}
 
     def updated(self, **changes):
-        """更新运行参数时重新执行所有设备约束。"""
         return type(self)(**(vars(self) | changes))
 
 class XArm7Config(Config):
@@ -50,8 +51,8 @@ class XArm7Config(Config):
     tcp_load_cog_mm: tuple[StrictFloat, StrictFloat, StrictFloat]
 
     home_qpos: ArmPose
-    joint_limit_lower: ArmPose = robot_model.XARM7_HARD_LOWER
-    joint_limit_upper: ArmPose = robot_model.XARM7_HARD_UPPER
+    joint_limit_lower: ArmPose = robot_model.RATED_LIMITS["arm"][0]
+    joint_limit_upper: ArmPose = robot_model.RATED_LIMITS["arm"][1]
     max_tracking_error_deg: Positive | None
     max_joint_velocity_deg_per_s: Annotated[StrictFloat, Field(ge=degrees(0.0001), le=180)]
     max_joint_acceleration_deg_per_s2: Annotated[StrictFloat, Field(ge=degrees(0.01), le=degrees(20))]
@@ -68,15 +69,16 @@ class XArm7Config(Config):
     def max_joint_velocity_rad_per_s(self) -> float:
         return radians(self.max_joint_velocity_deg_per_s)
 
-    def within_standstill_speed(self, qvel: np.ndarray) -> bool:
-        return bool(np.max(np.abs(qvel)) <= self.standstill_velocity_tolerance_rad_s)
-
     def model_post_init(self, context):
         limits = self.joint_limit_lower, self.joint_limit_upper
-        robot_model.validate_joint_limits("arm", limits, robot_model.XARM7_RATED_LIMITS)
+        robot_model.validate_joint_limits("arm", limits)
         robot_model.validate_arm_target(self.home_qpos, *limits)
+
         sampling_period_ns(self.servo_hz)
-        reject_if(sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9), "arm feedback too slow")
+        reject_if(
+            sampling_period_ns(self.feedback_hz) >= int(self.feedback_max_age_s * 1e9),
+            "arm feedback too slow",
+        )
 
 class XHandConfig(Config):
     enabled: StrictBool
@@ -87,7 +89,7 @@ class XHandConfig(Config):
 
     home_qpos_deg: HandPose
     qpos_min_rad: HandPose
-    qpos_max_rad: HandPose = robot_model.XHAND_RATED_QPOS_MAX_RAD
+    qpos_max_rad: HandPose = robot_model.RATED_LIMITS["hand"][1]
 
     kp: Annotated[tuple[Count, ...], Field(min_length=12, max_length=12)]
     ki: Index
@@ -110,15 +112,16 @@ class XHandConfig(Config):
     def model_post_init(self, context):
         require(self.comm_type != "ethercat" or "/" not in (self.device_name or ""), "invalid EtherCAT interface")
         limits = self.qpos_min_rad, self.qpos_max_rad
-        robot_model.validate_joint_limits("hand", limits, robot_model.XHAND_RATED_LIMITS)
+        robot_model.validate_joint_limits("hand", limits)
         robot_model.validate_hand_target(self.home_qpos_rad, *limits)
         require(self.feedback_max_age_ns > FEEDBACK_PERIOD_NS, "invalid hand feedback age")
 
         # 上一次写入后若没有新反馈，保持动作需要先读再写。
         if self.enabled:
+            hold_ns = self.hold_max_age_ns
             require(
-                2 * self.submission_budget_ns < self.hold_max_age_ns,
-                f"XHand hold requires 2 * hand.submission_budget_s < {self.hold_max_age_ns / 1e9} s",
+                2 * self.submission_budget_ns < hold_ns,
+                f"XHand hold requires 2 * hand.submission_budget_s < {hold_ns / 1e9} s",
             )
 
         required_ns = (self.tactile_calibration_samples + 1) * round(self.tactile_calibration_interval_s * 1e9)
@@ -164,7 +167,11 @@ def _ordered_workspace(bounds):
     reject_if(np.any(lower >= upper), "workspace bounds must be ordered")
     return bounds
 
-Workspace = Annotated[tuple[StrictFloat, ...], Field(min_length=6, max_length=6), AfterValidator(_ordered_workspace)]
+Workspace = Annotated[
+    tuple[StrictFloat, ...],
+    Field(min_length=6, max_length=6),
+    AfterValidator(_ordered_workspace),
+]
 
 class IKConfig(Config):
     target_speed_deg_s: Positive
@@ -337,7 +344,10 @@ class TablePlaneConfig(Config):
     seed: Index
 
     def model_post_init(self, context):
-        if self.min_inlier_points > min(self.max_evaluated_points, self.capture_frames * self.max_points_per_frame):
+        if self.min_inlier_points > min(
+            self.max_evaluated_points,
+            self.capture_frames * self.max_points_per_frame,
+        ):
             raise ValueError("not enough points for plane")
 
 class VRHeadingConfig(Config):
@@ -395,20 +405,13 @@ class RealConfig(Config):
             require(period_ns >= sampling_period_ns(self.arm.servo_hz), "arm.servo_hz below joint control frequency")
         return period_ns
 
-    def load_pointcloud_plane(self) -> tuple[float, float, float, float] | None:
-        if not self.pointcloud.remove_table:
-            return None
-
-        # 单独读取配置无需加载 OpenCV 和 Numba。
-        from dexmani_real.geometry.calibration import load_table_plane
-
-        return load_table_plane(self.environment.calibration_root / "table_plane.json")
-
 def load_config(path: str | Path | None = None) -> RealConfig:
     settings = read_yaml(PRESET_DIR / "defaults.yaml") | read_yaml(PRESET_DIR / "devices.yaml")
     if path is not None:
         overrides = read_yaml(Path(path).expanduser())
-        if isinstance((execution := overrides.get("execution")), dict) and execution.get("mode") == "rtc":
+        execution = overrides.get("execution")
+        if isinstance(execution, dict) and execution.get("mode") == "rtc":
+            # 先补齐 RTC 默认值，再让本次实验的显式参数覆盖它们。
             merge(settings, read_yaml(PRESET_DIR / "rtc.yaml"))
         merge(settings, overrides)
 
@@ -416,4 +419,5 @@ def load_config(path: str | Path | None = None) -> RealConfig:
         from cordvip_geometry import TrackingConfig
 
         settings["hoi_tracking"] = TrackingConfig(**settings["hoi_tracking"])
+
     return RealConfig(**settings)

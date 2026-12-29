@@ -6,6 +6,7 @@ from typing import Any
 DEFAULT_MODELS_DIR = Path("third_party/weights")
 DEFAULT_SAM_VARIANT = "small"
 CUTIE_RELEASE = "v1.0"
+CUTIE_CHECKPOINT = Path("cutie/cutie-base-mega.pth")
 FOUNDATIONPOSE_VERSIONS = ("2023-10-28-18-33-37", "2024-01-11-20-02-45")
 GROUNDING_WEIGHTS_DIR = "grounding-dino-base"
 SHAPE_WEIGHTS_DIR = "Hunyuan3D-2.1"
@@ -57,28 +58,31 @@ def resolve_sam_model(models_dir, variant=None, checkpoint=None, config=None):
 
 
 def download_models(models, models_dir, sam_variant=DEFAULT_SAM_VARIANT):
-    from huggingface_hub import snapshot_download
-
+    models_dir = Path(models_dir)
     for name in models:
         if name == "cutie":
-            import torch
-            destination = Path(models_dir) / "cutie/cutie-base-mega.pth"
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination = models_dir / CUTIE_CHECKPOINT
             if not destination.is_file():
-                torch.hub.download_url_to_file(
-                    f"https://github.com/hkchengrex/Cutie/releases/download/{CUTIE_RELEASE}/cutie-base-mega.pth",
+                from torch.hub import download_url_to_file
+
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                download_url_to_file(
+                    f"https://github.com/hkchengrex/Cutie/releases/download/{CUTIE_RELEASE}/{destination.name}",
                     str(destination),
                 )
             continue
-        spec: dict[str, Any]
+
+        from huggingface_hub import snapshot_download
+
         if name == "sam":
             model = SAM_MODELS[sam_variant]
-            spec = dict(model, directory=".", patterns=[model["weight"]])
+            directory, patterns = models_dir, [model["weight"]]
         else:
-            spec = {"grounding": GROUNDING_MODEL, "shape": SHAPE_MODEL}[name]
+            model = {"grounding": GROUNDING_MODEL, "shape": SHAPE_MODEL}[name]
+            directory, patterns = models_dir / model["directory"], model["patterns"]
         snapshot_download(
-            repo_id=spec["repo_id"],
-            revision=spec["revision"],
-            allow_patterns=spec["patterns"],
-            local_dir=Path(models_dir) / spec["directory"],
+            repo_id=model["repo_id"],
+            revision=model["revision"],
+            allow_patterns=patterns,
+            local_dir=directory,
         )

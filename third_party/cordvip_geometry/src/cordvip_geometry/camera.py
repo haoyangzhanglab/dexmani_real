@@ -1,19 +1,15 @@
-"""米制 RGB-D、去畸变与相机射线。"""
+"""彩色针孔网格上的 RGB-D 与相机射线。"""
 
 from dataclasses import dataclass
-
 import numpy as np
-
 
 @dataclass(frozen=True)
 class RGBDFrame:
-    """彩色相机像素网格上的米制 RGB-D，携带真实来源序列和纳秒时间。"""
+    """RGB 和米制光轴深度共用针孔内参 K，序号与时间戳来自原始帧。"""
 
     rgb: np.ndarray
     depth_m: np.ndarray
     K: np.ndarray
-    distortion_model: str
-    distortion_coeffs: tuple[float, float, float, float, float]
     source_sequence: int
     timestamp_ns: int
 
@@ -29,41 +25,3 @@ def camera_rays(shape, intrinsics, pixel_stride):
         ),
         axis=-1,
     )
-
-
-class RGBDRectifier:
-    """固定相机的去畸变映射，初始化一次。"""
-
-    def __init__(self, shape, intrinsics, distortion_model, distortion_coeffs):
-        if distortion_model not in {"distortion.none", "distortion.brown_conrady"}:
-            raise ValueError(f"Unsupported distortion model: {distortion_model}")
-        height, width = shape
-        self.shape = (height, width)
-        self.maps = None
-        if distortion_model == "distortion.brown_conrady" and np.any(distortion_coeffs):
-            import cv2
-
-            self.maps = cv2.initUndistortRectifyMap(
-                intrinsics,
-                np.asarray(distortion_coeffs),
-                np.eye(3),
-                intrinsics,
-                (width, height),
-                cv2.CV_32FC1,
-            )
-
-    def apply(self, rgb, depth_m):
-        if depth_m.shape != self.shape or rgb.shape != (*self.shape, 3):
-            raise ValueError("RGB-D frame must match the rectifier grid")
-        if self.maps is None:
-            return rgb, depth_m
-        import cv2
-
-        map_x, map_y = self.maps
-        rgb = cv2.remap(
-            rgb, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT
-        )
-        depth_m = cv2.remap(
-            depth_m, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT
-        )
-        return rgb, depth_m

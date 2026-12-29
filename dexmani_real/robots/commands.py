@@ -3,12 +3,12 @@ from __future__ import annotations
 from dataclasses import KW_ONLY, asdict, dataclass
 import numpy as np
 from dexmani_real.kinematics.robot_model import ARM_DOF, ARM_HAND_JOINT_NAMES, HAND_DOF
+from dexmani_real.robots.errors import FeedbackUnavailable
 from dexmani_real.robots.xhand.feedback import OVERCURRENT_WARNING_CODE
-from dexmani_real.utils import error_detail, fields, require, require_value
+from dexmani_real.utils import error_detail, require, require_value
 
 # 臂控制进程在伺服下发前检查租期，停稳时间以实测为准。
 COMMAND_LEASE_NS = 2_000_000_000
-ARM_RECEIPT_FIELDS = fields("arm_taken_ns servo_started_ns servo_returned_ns", "i8") + [("servo_ok", "?")]
 
 @dataclass(slots=True)
 class CommandStream:
@@ -39,6 +39,8 @@ class RobotCommand:
     def __post_init__(self):
         require(self.arm_hold == (self.arm_qpos is None), "expected either a position target or explicit arm hold")
         require(not self.arm_hold or self.hand_qpos is None, "arm hold cannot carry a hand target")
+
+        # 冻结 dataclass 不会阻止调用方改写原数组。
         for name in ("arm_qpos", "hand_qpos"):
             if (value := getattr(self, name)) is not None:
                 value = np.array(value, dtype=np.float64, copy=True)
@@ -55,8 +57,10 @@ def target_speeds(arm, hand) -> np.ndarray:
     return np.repeat([arm.max_joint_velocity_rad_per_s, hand.max_joint_speed_rad_s], [ARM_DOF, HAND_DOF])
 
 def check_target_steps(delta, speeds, *, dt_s, first_row=None):
-    limits, steps = speeds * dt_s, np.abs(delta)
-    outside = ~np.isfinite(steps) | (steps > limits + 1e-9)  # 只为关节角减法和时钟换算留浮点余量。
+    limits = speeds * dt_s
+    steps = np.abs(delta)
+    # 只为关节角减法和时钟换算留浮点余量。
+    outside = ~np.isfinite(steps) | (steps > limits + 1e-9)
     if outside.any():
         index = outside.argmax()
         row, joint = divmod(index, len(speeds))
@@ -101,11 +105,11 @@ class HandHold(Submission):
 class CommandSubmission(Submission):
     command: RobotCommand
     arm_expires_ns: int
-    command_id: int = 0
+    command_id: int
     stage: str = "validation"
     arm_published_ns: int | None = None
     feedback_overcurrent: bool = False
-    arm_feedback: np.void | None = None
+    arm_feedback: tuple[int, int] | None = None  # 只保留来源时间和序号，避免录制期间持有整帧。
 
     @property
     def hand_target(self):
@@ -147,20 +151,18 @@ class CommandSubmission(Submission):
 
         if arm_status is None or hand_unknown:
             outcome = "submission_unknown"
-        elif published and hand_status in ("sdk_reply_received", "not_requested"):
+        elif not published:
+            outcome = "rejected_before_any_submission"
+        elif hand_status in ("sdk_reply_received", "not_requested"):
             outcome = "rejected_after_submission"
         else:
-            outcome = (
-                "partial_submission"
-                if published or self.hand_confirmed_ns is not None
-                else "rejected_before_any_submission"
-            )
+            outcome = "partial_submission"
 
         keys = (
             "command_id", "attempt_ns", "submit_by_ns", "arm_published_ns",
             "hand_request_id", "hand_confirmed_ns", "overcurrent",
         )
-        event = error_detail(self.stage, error) | {k: getattr(self, k) for k in keys}
+        event = error_detail(self.stage, error) | {key: getattr(self, key) for key in keys}
         return dict(
             event,
             outcome=outcome,
@@ -173,28 +175,9 @@ class CommandSubmission(Submission):
         )
 
 def target_values(q):
-    return [float(v) if np.isfinite(v) else None for v in q.flat] if q is not None else None
-
-class OperationCancelled(RuntimeError):
-    """本次操作未完成；确认停止且无硬故障时可保留设备会话。"""
-
-class FeedbackUnavailable(OperationCancelled):
-    """可信反馈暂不可用，由调用方按当前流程决定等待或停止。"""
-
-class HomePathRejected(ValueError):
-    """机械臂回位轨迹超出运动约束。"""
-
-class HomeTimeout(OperationCancelled):
-    """HOME 主动判定本次预算耗尽；操作未完成，仍须确认停止。"""
-
-class CommandExpired(OperationCancelled):
-    """命令未能在租约内提交；不代表设备 SDK 故障。"""
-
-class HandCommandUnconfirmed(OperationCancelled):
-    """XHand 写入未在期限内确认，或进程返回值与本次 SDK 回执不符。"""
-
-class RobotError(RuntimeError):
-    """设备或执行器失败，调用方须终止本次运行。"""
+    if q is None:
+        return None
+    return [float(value) if np.isfinite(value) else None for value in q.flat]
 
 @dataclass(frozen=True, slots=True)
 class RobotState:

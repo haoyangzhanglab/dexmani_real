@@ -1,43 +1,67 @@
-# 真机实验流程
+# 真机实验指南
 
-一次实验通常从工位标定和 VR 示教开始。录制完成后，可以直接检查或回放轨迹，也可以构建训练集、部署策略，再通过人工接管采集纠正示范。
+在仓库根目录运行以下命令。先核对[设备参数](../dexmani_real/configs/presets/devices.yaml)和[实验配置](../dexmani_real/configs/presets/defaults.yaml)。用 `--config` 指定自定义配置，`--print-config` 可在连接设备前查看生效值。
 
-## 准备工位
+> 真机操作前请清空机械臂活动空间，确认硬件急停可用。[键盘点动](keyboard_jog.py)和相机外参标定都会驱动机械臂。关闭录制仍会控制真机。
 
-| 实验需要 | 脚本与作用 |
+## 采集前
+
+- 用 [XHand 检查工具](tools/check_xhand.py)查看关节和触觉反馈，用[相机预览](tools/view_realsense.py)检查视野。
+- VR 示教和人工接管前，先[标定 VR 朝向](calibrate_vr_heading.py)。
+- 使用场景或物体点云时，采集前先[标定相机外参](calibrate_camera.py)。场景点云默认去除桌面，还需[标定桌面平面](calibrate_table_plane.py)。导出时使用录制中保存的标定。
+
+## 录制示教
+
+```bash
+python scripts/collect_teleop.py pnp_apple_banana
+```
+
+默认录制 RGB-D，单轮数据保存在 `episodes/pnp_apple_banana/episode_<时间戳>/`。`--record state` 不保存图像，`--record none` 关闭录制。
+
+按 **B** 开始，**S** 或 **C** 停止并保存，**D** 丢弃本轮，**Q** 退出，**Esc** 触发软件急停。
+
+按空格可暂停跟随，保持稳定后按 **V** 恢复。纯 VR 示教一旦使用空格离合，整轮数据就无法用于训练。
+
+## 查看与回放
+
+将 `EPISODE` 设为单轮目录。先查看候选片段，再预检选中的片段，编号从 0 开始。
+
+```bash
+python scripts/visualize_episode.py "$EPISODE" --info
+python scripts/replay_episode.py "$EPISODE" --segment 0
+```
+
+去掉 `--info` 可用 Rerun 查看带 RGB-D 和 XHand 反馈的录制。轨迹回放需要 XHand。若只回放片段中的部分动作，将 `--segment 0` 换成 `--rows START STOP`，包含起点、不含终点。
+
+**回放默认只做离线预检。** 加上 `--execute` 后会连接真机，起始姿态检查通过后直接回放，无需按 **B**。
+
+## 导出训练集
+
+```bash
+python scripts/export_zarr.py episodes/pnp_apple_banana --output datasets/pnp_apple_banana.zarr
+```
+
+输入为单轮目录或直接包含多轮录制的目录，输出须为新目录。验收报告与输出目录同级，文件名为 `<输出名>.export_report.json`。
+
+| 所需特征 | 导出选项 |
 | --- | --- |
-| 检查设备 | 查看[关节角与指尖触觉](tools/check_xhand.py)，预览[相机图像与点云](tools/view_realsense.py)，通过[键盘点动](keyboard_jog.py)检查机械臂运动。 |
-| VR 示教或接管 | [标定 VR 朝向](calibrate_vr_heading.py)，将操作者的运动方向映射到机器人基座坐标系。 |
-| 场景或物体点云 | [标定相机外参](calibrate_camera.py)，将相机观测变换到基座坐标系。需要从场景中去除桌面时，再[标定桌面平面](calibrate_table_plane.py)。 |
+| 场景点云 | `--preset dp3`（默认） |
+| RGB 图像 | `--preset dp` |
+| 场景点云、RGB 和相机内外参 | `--preset flowmatch` |
+| 手部和物体点云 | `--preset cordvip`，先[准备模板与物体位姿](../third_party/cordvip_geometry/README.md) |
+| 仅关节状态和动作 | `--fields joint_state action`，适用于 `state` 录制 |
 
-键盘点动和相机外参标定会驱动机械臂。真机操作前应确认活动空间和硬件急停可用。
+各预设均包含关节状态和动作，需要录制 XHand 数据。默认选取人工示教和 DAgger 的专家接管片段。导出自主执行的动作时加 `--supervision policy`。
 
-## 采集与回看
+## 部署与接管
 
-[VR 示教](collect_teleop.py)以机器人当前姿态为起点，让机械臂跟随腕部运动、灵巧手跟随手形。每轮示教默认保存一份 Raw 录制，包含机器人反馈、VR 输入、RGB-D 图像和控制记录。关闭录制后仍可控制真机。
+将 `POLICY` 设为可信的模型文件或训练目录。先用 `--check` 加载模型并预检，此时不连接设备、不执行推理。使用物体点云的策略还需指定 `--task-dir`。
 
-- [离线查看](visualize_episode.py)可对照观测、目标与实测轨迹，查看本轮结束原因和可回放片段。
-- [轨迹回放](replay_episode.py)从 Raw 中选择一个连续片段，默认离线检查当前工位的运动约束。真机执行时先核对起始姿态，再按录制的控制周期逐步提交臂手目标。
+```bash
+python scripts/run_policy.py "$POLICY" --check
+python scripts/run_policy_with_dagger.py "$POLICY" --check
+```
 
-## 构建训练集
+确认工位就绪后，选一条命令去掉 `--check` 运行，按 **B** 开始。自主执行默认不录制，可加 `--record rgbd`。DAgger 默认录制 RGB-D，按 **V** 接管，再按 **V** 交还策略。录制保存在 `rollouts/session_*/`。
 
-导出哪些观测取决于策略输入。RGB 图像来自相机录制，场景点云描述相机看到的表面，CordViP 则用两组点云分别表示手部和物体。
-
-| 点云 | 来源 |
-| --- | --- |
-| 场景 | 将相机深度投影到三维空间，保留工作区内的可见表面。 |
-| 手部 | 根据实测关节角计算各连杆位姿，变换手部表面模板。项目已提供模板，也可[重新采样](hoi/generate_hand_template.py)。 |
-| 物体 | 用跟踪得到的物体位姿变换固定模板。若 Raw 已录制在线物体点云，导出时直接使用该数据流，否则从离线标注生成。 |
-
-离线标注分三步。先[准备物体网格](hoi/prepare_task.py)，再[采样物体模板](hoi/sample_template.py)，最后[跟踪录制中的物体](hoi/annotate_episodes.py)。训练和部署应使用同一套手部与物体模板，保持点的顺序一致。详见[物体位姿跟踪](../third_party/cordvip_geometry/README.md)。
-
-[导出训练集](export_zarr.py)按整轮验收 Raw，将动作前的观测与通过回执检查的目标配对，写入 Zarr。导出动作时默认采用人工示教和 DAgger 中人工实际提交的动作。多次接管分别形成连续片段，避免把中间的策略动作当作人工示范。
-
-## 部署与纠正
-
-用 `dexmani_policy` 训练后，根据实验目的选择部署方式。
-
-- [自主执行](run_policy.py)根据模型所需的观测进行推理，按控制周期执行预测动作。
-- [DAgger 接管](run_policy_with_dagger.py)允许操作者在策略运行中切入 VR 控制，完成纠正后交还策略。切换时机器人先保持，旧预测失效，接手方从当前状态继续控制。录下的纠正片段可加入下一轮训练。
-
-示教、策略执行及 DAgger 单轮运行期间，XHand 过流仅触发告警和记录。真机回放时，过流会触发停止请求并锁存故障。
+> 示教、策略执行和 DAgger 单轮运行期间，XHand 过流仅告警并记录。真机回放时，过流会触发停止请求并锁存故障。
