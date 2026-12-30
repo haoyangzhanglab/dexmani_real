@@ -110,7 +110,11 @@ class XHandConfig(Config):
     home_tolerance_deg: Positive
 
     def model_post_init(self, context):
-        require(self.comm_type != "ethercat" or "/" not in (self.device_name or ""), "invalid EtherCAT interface")
+        require(
+            self.comm_type != "ethercat" or "/" not in (self.device_name or ""),
+            "invalid EtherCAT interface",
+        )
+
         limits = self.qpos_min_rad, self.qpos_max_rad
         robot_model.validate_joint_limits("hand", limits)
         robot_model.validate_hand_target(self.home_qpos_rad, *limits)
@@ -125,7 +129,10 @@ class XHandConfig(Config):
             )
 
         required_ns = (self.tactile_calibration_samples + 1) * round(self.tactile_calibration_interval_s * 1e9)
-        require(int(self.tactile_calibration_timeout_s * 1e9) > required_ns, "insufficient tactile calibration time")
+        require(
+            int(self.tactile_calibration_timeout_s * 1e9) > required_ns,
+            "insufficient tactile calibration time",
+        )
 
     @property
     def submission_budget_ns(self) -> int:
@@ -278,8 +285,14 @@ class ExecutionConfig(Config):
             (self.mode != "sync") == (self.prefetch_steps is not None),
             "prefetch_steps is required only for async and rtc",
         )
-        require((self.mode == "rtc") == (self.rtc_guidance_cap is not None), "only rtc requires rtc_guidance_cap")
-        require(self.policy_stall_timeout_s > self.max_prediction_age_s, "stall timeout must exceed prediction age")
+        require(
+            (self.mode == "rtc") == (self.rtc_guidance_cap is not None),
+            "only rtc requires rtc_guidance_cap",
+        )
+        require(
+            self.policy_stall_timeout_s > self.max_prediction_age_s,
+            "stall timeout must exceed prediction age",
+        )
 
 class TemplateSamplingConfig(Config):
     seed: Index
@@ -289,9 +302,7 @@ class TemplateSamplingConfig(Config):
 class PointCloudFilter(Config):
     depth_range_m: tuple[Positive, Positive]
     edge_jump_m: Positive
-    edge_surface_band_m: Positive
     depth_min_support: Annotated[Count, Field(le=8)]
-    edge_min_support: Annotated[Count, Field(le=8)]
 
     voxel_size_m: Positive
     outlier_radius_m: Positive
@@ -334,14 +345,14 @@ class HandEyeConfig(Config):
 class TablePlaneConfig(Config):
     capture_frames: Count
     inlier_distance_m: Positive
+    min_xy_std_m: Positive
     max_tilt_deg: Annotated[Positive, Field(lt=90)]
     min_inlier_points: Annotated[StrictInt, Field(ge=3)]
     min_inlier_ratio: Annotated[Positive, Field(le=1)]
     max_points_per_frame: Annotated[StrictInt, Field(ge=3)]
     max_evaluated_points: Annotated[StrictInt, Field(ge=3)]
     ransac_trials: Count
-    refinement_steps: Count
-    seed: Index
+    seed: Annotated[Index, Field(le=2**32 - 1)]
 
     def model_post_init(self, context):
         if self.min_inlier_points > min(
@@ -401,19 +412,20 @@ class RealConfig(Config):
         period_ns = sampling_period_ns(hz)
         if self.hand.enabled:
             require(hz <= MAX_COMMAND_HZ, f"XHand rate must be in (0,{MAX_COMMAND_HZ}] Hz")
-            require(period_ns > self.hand.submission_budget_ns, "hand submission budget must fit one control period")
-            require(period_ns >= sampling_period_ns(self.arm.servo_hz), "arm.servo_hz below joint control frequency")
+            require(
+                period_ns > self.hand.submission_budget_ns,
+                "hand submission budget must fit one control period",
+            )
+            require(
+                period_ns >= sampling_period_ns(self.arm.servo_hz),
+                "arm.servo_hz below joint control frequency",
+            )
         return period_ns
 
 def load_config(path: str | Path | None = None) -> RealConfig:
     settings = read_yaml(PRESET_DIR / "defaults.yaml") | read_yaml(PRESET_DIR / "devices.yaml")
     if path is not None:
-        overrides = read_yaml(Path(path).expanduser())
-        execution = overrides.get("execution")
-        if isinstance(execution, dict) and execution.get("mode") == "rtc":
-            # 先补齐 RTC 默认值，再让本次实验的显式参数覆盖它们。
-            merge(settings, read_yaml(PRESET_DIR / "rtc.yaml"))
-        merge(settings, overrides)
+        merge(settings, read_yaml(Path(path).expanduser()))
 
     if settings.get("hoi_tracking") is not None:
         from cordvip_geometry import TrackingConfig

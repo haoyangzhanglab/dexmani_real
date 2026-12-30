@@ -39,7 +39,11 @@ class KeyboardTeleoperator(KeyboardSession):
     def prepare_jog(self, cancel_epoch):
         self.ik_reference = None
         self.robot.prepare_streaming(cancel_epoch, period_ns=self.period_ns)
-        require(self.motion.streaming_allowed(cancel_epoch), "jog cancelled during preparation", OperationCancelled)
+        require(
+            self.motion.streaming_allowed(cancel_epoch),
+            "jog cancelled during preparation",
+            OperationCancelled,
+        )
         self.send_target(None)
         self.tick_due_ns = time.monotonic_ns() + self.period_ns
 
@@ -90,7 +94,9 @@ class KeyboardTeleoperator(KeyboardSession):
         if robot.arm_hold_pending:
             return
 
-        directions = np.array([(pos in pressed_keys) - (neg in pressed_keys) for pos, neg in JOG_KEY_PAIRS])
+        directions = np.array([
+            (pos in pressed_keys) - (neg in pressed_keys) for pos, neg in JOG_KEY_PAIRS
+        ])
         if directions.any() and not pressed_keys & JOG_OVERRIDE_KEYS:
             step = self.solver.prepare_step(
                 self.ik_reference,
@@ -114,15 +120,15 @@ class KeyboardTeleoperator(KeyboardSession):
 def jog_pose(command_pose: Pose, directions, config, workspace: np.ndarray) -> Pose:
     axes = directions.reshape(2, 3)
     scale = [config.delta_pos_m, config.delta_rpy_rad] / np.maximum(1, np.linalg.norm(axes, axis=1))
-    dx, drpy = axes * scale[:, None]
+    delta_m, delta_rpy_rad = axes * scale[:, None]
 
     # 从内缩范围外逐步退回时，无平移输入的轴保持原位。
     p = command_pose.p
     lo, hi = workspace.T
-    position = np.clip(p + dx, np.minimum(lo, p), np.maximum(hi, p))
+    position = np.clip(p + delta_m, np.minimum(lo, p), np.maximum(hi, p))
 
-    quaternion = command_pose.q
-    if drpy.any():
-        rotation = Rotation.from_euler("xyz", drpy) * Rotation.from_quat(quaternion, scalar_first=True)
-        quaternion = rotation.as_quat(scalar_first=True)
-    return Pose(p=position, q=quaternion)
+    quat_wxyz = command_pose.q
+    if delta_rpy_rad.any():
+        rotation = Rotation.from_euler("xyz", delta_rpy_rad) * Rotation.from_quat(quat_wxyz, scalar_first=True)
+        quat_wxyz = rotation.as_quat(scalar_first=True)
+    return Pose(p=position, q=quat_wxyz)

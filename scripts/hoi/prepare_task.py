@@ -1,13 +1,18 @@
-import argparse
 import gc
-import shutil
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 import numpy as np
+from dexmani_real.configs.real import HOI_NUM_POINTS, TemplateSamplingConfig
+from dexmani_real.geometry.sampling import sample_mesh_surfaces
 from dexmani_real.object_tracking import task as task_files
+from dexmani_real.observations.object_template import validate_task_template
 from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.utils import require
 from dexmani_real.utils.io import atomic_file
+
+MIN_POINTS = 64
 
 @dataclass(frozen=True)
 class ImageReconstruction:
@@ -31,25 +36,65 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
         if not np.isclose(extent_m, size_m, rtol=1e-4, atol=1e-6):
             raise ValueError(f"{mesh_path}: 米制网格的 {axis} 尺寸与实测 {size_m} m 不一致")
 
+    reduced = mesh.simplify_mesh(metric_mesh)
+    if reduced is metric_mesh:
+        # 原样复制可保留 OBJ 顶点顺序和同目录材质引用。
+        content = mesh_path.read_bytes()
+    else:
+        buffer = BytesIO()
+        rgb = reduced.visual.vertex_colors[:, :3] / 255.0
+        vertices_rgb = np.column_stack((reduced.vertices, rgb))
+        # 17 位有效数字保证 float64 坐标可往返读取。
+        np.savetxt(buffer, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
+        np.savetxt(buffer, reduced.faces + 1, fmt="f %d %d %d")
+        content = buffer.getvalue()
+
+    if tracking_path.exists() and tracking_path.read_bytes() == content:
+        return
     with atomic_file(tracking_path, "wb", overwrite=True) as stream:
-        reduced = mesh.simplify_mesh(metric_mesh)
-        if reduced is metric_mesh:
-            # 原样复制可保留 OBJ 顶点顺序和同目录材质引用。
-            with mesh_path.open("rb") as source:
-                shutil.copyfileobj(source, stream)
-        else:
-            rgb = reduced.visual.vertex_colors[:, :3] / 255.0
-            vertices_rgb = np.column_stack((reduced.vertices, rgb))
-            # 17 位有效数字保证 float64 坐标可往返读取。
-            np.savetxt(stream, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
-            np.savetxt(stream, reduced.faces + 1, fmt="f %d %d %d")
+        stream.write(content)
     print(f"已准备跟踪网格：{tracking_path}")
 
-def prepare_task(task: Path):
+def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingConfig) -> Path:
+    from cordvip_geometry import load_mesh
+
+    path = task / "hoi/template.npz"
+    meshes = [load_mesh(task_files.tracking_mesh_path(task, name)) for name in names]
+    inputs: dict[str, np.ndarray | int] = {
+        "object_names": np.asarray(names),
+        "mesh_sha256": np.asarray([task_files.mesh_sha256(mesh) for mesh in meshes]),
+        "seed": sampling.seed,
+        "candidates_per_point": sampling.candidates_per_point,
+        "num_points": HOI_NUM_POINTS,
+        "min_points": MIN_POINTS,
+    }
+    if path.exists():
+        with np.load(path, allow_pickle=False) as saved:
+            if all(key in saved and np.array_equal(saved[key], value) for key, value in inputs.items()):
+                validate_task_template(saved)
+                return path
+
+    # 每个物体重置种子，避免前一个物体的采样量影响后续候选点。
+    seeds = [sampling.seed] * len(meshes)
+    points, offsets = sample_mesh_surfaces(meshes, HOI_NUM_POINTS, seeds, sampling, minimum=MIN_POINTS)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with atomic_file(path, "wb", overwrite=True) as stream:
+        np.savez(stream, points_local=points, offsets=offsets, **inputs)
+    return path
+
+def prepare_task(task_dir: Path, sampling: TemplateSamplingConfig) -> Path:
     from cordvip_geometry import mesh, reconstruction
 
+    task = task_dir.expanduser().resolve()
+    objects = task_files.task_objects(task)
+    max_objects = HOI_NUM_POINTS // MIN_POINTS
+    require(
+        len(objects) <= max_objects,
+        f"{HOI_NUM_POINTS} 点、每物体至少 {MIN_POINTS} 点，最多支持 {max_objects} 个物体",
+    )
+
     jobs = []
-    for obj in task_files.task_objects(task):
+    for obj in objects:
         directory = task / obj["name"]
         metric_path = directory / task_files.METRIC_MESH_PATH
         has_mesh = metric_path.exists()
@@ -68,18 +113,21 @@ def prepare_task(task: Path):
             f"{directory}: instance 必须为非负整数",
         )
 
-        jobs.append(ImageReconstruction(
-            image=reference,
-            prompt=obj["prompt"],
-            instance=instance,
-            output=directory / "reconstruction",
-            metric_mesh=metric_path,
-            scaling=scaling,
-            parameters=reconstruction.reconstruction_parameters(obj),
-        ))
+        jobs.append(
+            ImageReconstruction(
+                image=reference,
+                prompt=obj["prompt"],
+                instance=instance,
+                output=directory / "reconstruction",
+                metric_mesh=metric_path,
+                scaling=scaling,
+                parameters=reconstruction.reconstruction_parameters(obj),
+            )
+        )
 
     if jobs:
         reconstruct(jobs)
+    return prepare_template(task, [obj["name"] for obj in objects], sampling)
 
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry import segmentation, visualization, weights
@@ -119,6 +167,7 @@ def reconstruct(jobs: list[ImageReconstruction]):
         prepare_tracking_mesh(job.metric_mesh, job.scaling)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="从 task.json 准备物体跟踪网格", allow_abbrev=False)
+    parser = ConfigParser("从 task.json 准备物体跟踪网格与点云模板")
     parser.add_argument("task_dir", type=Path, help="含 task.json 的任务目录")
-    prepare_task(parser.parse_args().task_dir.expanduser().resolve())
+    cfg, opts = parser.options()
+    print(prepare_task(**opts, sampling=cfg.template_sampling))

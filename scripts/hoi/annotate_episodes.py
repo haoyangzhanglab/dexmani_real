@@ -6,11 +6,13 @@ from dexmani_real.datasets.raw.schema import RawDataError
 from dexmani_real.geometry.projection import DepthProjector
 from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations.alignment import rgbd_in_sync
+from dexmani_real.observations.features import object_processing
 from dexmani_real.ui.cli import ConfigParser
 
 def annotate_episodes(runtime, input_root, task_dir, overwrite):
     episodes = discover_episode_dirs(input_root)
     task = HOITrackingTask(task_dir, runtime)
+    processing = object_processing(task)
     tracker = None
 
     for episode in episodes:
@@ -18,8 +20,10 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             output = reader.path / "hoi.h5"
             if output.exists() and not overwrite:
                 saved = reader.read_hoi()
-                if saved.tracking_config != task.tracking_config or not saved.matches_template(task.template):
-                    raise RawDataError(f"{output}: HOI 模板或跟踪设置不一致，确认重算后使用 --overwrite")
+                if object_processing(saved) != processing:
+                    raise RawDataError(
+                        f"{output}: HOI 网格、模板或跟踪设置不一致，确认重算后使用 --overwrite"
+                    )
                 print(f"跳过已有 HOI：{reader.path}")
                 continue
 
@@ -39,7 +43,9 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             frame_poses = None
 
             for frame_idx, frame in frames:
-                frame_poses = task.track_frame(tracker, projector, frame, initialize=frame_poses is None)
+                frame_poses = task.track_frame(
+                    tracker, projector, frame, initialize=frame_poses is None,
+                )
                 for obj_idx, name in enumerate(task.prompts):
                     if name in frame_poses:
                         poses[frame_idx, obj_idx] = frame_poses[name]

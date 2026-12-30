@@ -3,11 +3,13 @@ arm:
   ip: 192.168.1.111
   tcp_load_mass_kg: 1.1
   tcp_load_cog_mm: [16.3, 7.9, 109.5]
+
   home_qpos: [0.0, 0.041888, 0.001745, 0.417134, -3.138102, 1.195551, 0.0]
   max_tracking_error_deg: null
   max_joint_velocity_deg_per_s: 180.0
   max_joint_acceleration_deg_per_s2: 1100.0
   max_joint_jerk_deg_per_s3: 12000.0
+
   servo_hz: 100.0
   feedback_hz: 25.0
   feedback_max_age_s: 0.16
@@ -21,17 +23,33 @@ hand:
   device_name: /dev/ttyUSB0
   baudrate: 3000000
   device_id: 0
-  # SDK 顺序。HOME 在操作范围内预留到位容差。
-  home_qpos_deg: [30.0, 55.33, 20.0, 0.17, 10.0, 15.0, 10.0, 15.0, 10.0, 15.0, 10.0, 15.0]
-  qpos_min_rad: [0.0, -0.698, 0.17453292519943295, -0.174, 0.0, 0.08726646259971647, 0.0, 0.08726646259971647, 0.0, 0.08726646259971647, 0.0, 0.08726646259971647]
+
+  # 按 SDK 顺序从拇指到小指，每行一指。HOME 在操作范围内预留到位容差。
+  home_qpos_deg: [
+    30.0, 55.33, 20.0,
+    0.17, 10.0, 15.0,
+    10.0, 15.0,
+    10.0, 15.0,
+    10.0, 15.0
+  ]
+  qpos_min_rad: [
+    0.0, -0.698, 0.17453292519943295,
+    -0.174, 0.0, 0.08726646259971647,
+    0.0, 0.08726646259971647,
+    0.0, 0.08726646259971647,
+    0.0, 0.08726646259971647
+  ]
+
   kp: [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
   ki: 0
   kd: 0
   # SDK 输出上限，回位时另限为 150。
   tor_max: [300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300, 300]
+
   feedback_max_age_s: 0.20
   submission_budget_s: 0.015
   max_joint_speed_rad_s: 4.0
+
   tactile_max_age_s: 0.10
   tactile_calibration_samples: 5
   tactile_calibration_interval_s: 0.02
@@ -39,6 +57,7 @@ hand:
   # 按合力、分布力排列，均在 SDK 原始计数下检查三轴范数。
   tactile_contact_limits: [40.0, 40.0]
   tactile_residual_limits: [5.0, 5.0]
+
   home_tolerance_deg: 5.0
 
 camera:

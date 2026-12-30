@@ -56,9 +56,6 @@ class PointCloudProcessor:
             self.table_height_per_depth = rays @ plane_depth[:3]
             self.table_offset = plane_depth[3]
 
-        # 首帧受观测时效约束，在初始化时编译邻域统计。
-        filter_depth(np.zeros((1, 1), dtype=np.float32), config.filter)
-
     def process_projected(self, projection: DepthProjection, rectified_rgb: np.ndarray) -> np.ndarray:
         points, colors = self._workspace_points(projection, rectified_rgb)
         if not len(points):

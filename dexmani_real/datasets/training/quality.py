@@ -16,6 +16,7 @@ HOLD_REASONS = (
 )
 
 def sample_age_limits(runtime) -> dict[str, float]:
+    """导出观测和 VR 的时效配置。控制反馈按各轮 Raw 记录的设备参数验收。"""
     return {
         "arm": runtime.arm.feedback_max_age_s,
         "hand": runtime.hand.feedback_max_age_s,
@@ -25,34 +26,18 @@ def sample_age_limits(runtime) -> dict[str, float]:
         "tactile": runtime.hand.tactile_max_age_s,
     }
 
-def validate_feedback(reader, max_age, rows, expert):
-    """核对求解使用的反馈。它可以晚于冻结观测，但提交时必须已经可见。"""
-    attempts = reader.actions["attempt_ns"][rows]
-    devices = ("arm", "hand") if reader.hand_enabled else ("arm",)
-    for name in devices:
-        samples = reader.stream(name)
-        seq = reader.ticks[f"control_{name}_sequence"][rows]
-        reject_first(seq == 0, "missing_control_feedback", name, ticks=rows)
-        samples = schema.joint_samples(samples, seq, "available_ns")
-        available = samples["available_ns"]
-        reject_first(available > attempts, "feedback_after_submission", name, stamps=available, ticks=rows)
-        stamps = samples["timestamp_ns"]
-        stale = ~sample_is_fresh(stamps, max_age[name], attempts)
-        reject_first(stale, name + "_source_stale", name, stamps=stamps, ticks=rows)
-        schema.checked_joint_positions(name, samples, rows)
-
-    # 等待和自主控制期间没有使用 VR 数据。
-    if not len(expert):
-        return
+def validate_vr(reader, expert, max_age_s):
+    """仅人工动作依赖 VR，臂手反馈已由 Raw 和回放共用的验收检查。"""
     vr = reader.latest("vr", expert)
-    wrist = vr["wrist_recv_ts_ns"]
-    hand = vr["landmarks_recv_ts_ns"] if reader.hand_enabled else wrist
+    wrist_ns = vr["wrist_recv_ts_ns"]
+    hand_ns = vr["landmarks_recv_ts_ns"] if reader.hand_enabled else wrist_ns
     reject_first(
-        (np.minimum(wrist, hand) != vr["recv_ts_ns"]) | (np.maximum(wrist, hand) > vr["available_ns"]),
+        (np.minimum(wrist_ns, hand_ns) != vr["recv_ts_ns"])
+        | (np.maximum(wrist_ns, hand_ns) > vr["available_ns"]),
         "invalid_vr_clock", "vr", ticks=expert,
     )
     reject_first(
-        ~sample_is_fresh(vr["recv_ts_ns"], max_age["vr"], reader.ticks["cutoff_ns"][expert]),
+        ~sample_is_fresh(vr["recv_ts_ns"], max_age_s, reader.ticks["cutoff_ns"][expert]),
         "vr_source_stale", "vr", stamps=vr["recv_ts_ns"], ticks=expert,
     )
     for field in ("wrist_pos", "wrist_quat_wxyz", "landmarks"):
@@ -64,6 +49,7 @@ def validate_control(reader, collection) -> np.ndarray:
     """核对整轮控制记录，返回所有实际提交新目标的 Raw 拍号。"""
     ticks, actions = reader.ticks, reader.actions
     boundaries = reader.boundaries
+
     holds = boundaries.holds
     reject_first(holds["stage"] != b"complete", "incomplete_submission", "control", ticks=holds["tick"])
     arm_hold = holds["kind"] == b"arm_hold"
@@ -82,7 +68,10 @@ def validate_control(reader, collection) -> np.ndarray:
     if collection == "teleop":
         # 两个控制拍之间也可能按下离合，不能只查 HOLD 拍。
         events = reader.events
-        reject_first(events["name"] == b"clutch", "clutch", "vr", ticks=events["tick"], stamps=events["timestamp_ns"])
+        reject_first(
+            events["name"] == b"clutch", "clutch", "vr",
+            ticks=events["tick"], stamps=events["timestamp_ns"],
+        )
 
     phase = ticks["phase"]
     holding = (phase == b"HOLD") & ~active & (collection == "dagger_intervention")
@@ -92,18 +81,22 @@ def validate_control(reader, collection) -> np.ndarray:
     reject_first(~source_ok, "unexpected_control_source", "control")
 
     # 即使只导出专家动作，也要检查策略执行期间的断点。
-    later = range(1, len(ticks))
-    reject_first(boundaries.gaps, "control_gap", "control", ticks=later)
+    later_ticks = range(1, len(ticks))
+    reject_first(boundaries.gaps, "control_gap", "control", ticks=later_ticks)
     changed = phase[1:] != phase[:-1]
     generation = ticks["generation"]
-    reject_first(changed & (generation[1:] <= generation[:-1]), "unmarked_handoff", "control", ticks=later)
+    reject_first(
+        changed & (generation[1:] <= generation[:-1]),
+        "unmarked_handoff", "control", ticks=later_ticks,
+    )
     interrupted = active[1:] & active[:-1] & ~changed & boundaries.breaks
-    reject_first(interrupted, "unexpected_hold", "control", ticks=later)
+    reject_first(interrupted, "unexpected_hold", "control", ticks=later_ticks)
 
     # 只允许启动等待、正常交接和停止前尚未提交的末拍。
     skip = ticks["skip_reason"]
     waiting = holding & np.isin(skip, HOLD_REASONS)
     waiting[-1] |= skip[-1] == b"stopped_before_submit"
+
     rows = np.flatnonzero(active)
     first_action = rows[0] if len(rows) else len(ticks)
     startup = (b"vr_start", b"vr_pending") if collection == "teleop" else (b"prediction_pending",)
@@ -116,23 +109,27 @@ def validate_control(reader, collection) -> np.ndarray:
         raise RawDataError(reason, tick=tick, device="vr" if reason.startswith("vr_") else "control")
     return rows
 
-def training_rows(reader, max_age, supervision) -> np.ndarray | None:
+def training_rows(reader, supervision, *, vr_max_age_s: float) -> np.ndarray | None:
     """每轮只接受一个连续训练段，无专家动作的 DAgger 轮跳过。"""
     source = reader.source_metadata
     if issue := schema.interruption_reason(source):
         raise RawDataError(issue, tick=source["failure_tick"], device="control")
 
     collection = source["collection_source"]
-    require_raw(collection in SUPERVISION_SOURCES[supervision], f"{collection} outside --supervision {supervision}")
+    require_raw(
+        collection in SUPERVISION_SOURCES[supervision],
+        f"{collection} outside --supervision {supervision}",
+    )
 
-    rows = selected = validate_control(reader, collection)
+    rows = validate_control(reader, collection)
     if collection == "dagger_intervention":
-        selected = rows[reader.ticks["phase"][rows] == b"EXPERT"]
-    # 关节反馈覆盖整轮，VR 只核对人工动作。
-    validate_feedback(reader, max_age, rows, selected if supervision == "human" else rows[:0])
+        rows = rows[reader.ticks["phase"][rows] == b"EXPERT"]
+        if not len(rows):
+            return None
+    else:
+        require_raw(len(rows), "no_actions")
 
-    if collection == "dagger_intervention" and not len(selected):
-        return None
-    require_raw(len(selected), "no_actions")
-    reject_first(np.diff(selected) != 1, "multiple_training_segments", "control", ticks=selected[1:])
-    return selected
+    if supervision == "human":
+        validate_vr(reader, rows, vr_max_age_s)
+    reject_first(np.diff(rows) != 1, "multiple_training_segments", "control", ticks=rows[1:])
+    return rows

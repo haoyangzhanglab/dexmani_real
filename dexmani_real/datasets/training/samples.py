@@ -17,10 +17,12 @@ IMAGE_WORKERS = 2
 def _processed_images(reader, features, needed):
     # 物体点云可从跟踪结果恢复。只有生成深度图或场景点云才需读取原生深度。
     needs_depth = features.projector is not None
-    frames = reader.iter_camera_frames(needed=needed, needs_rgb=features.spec.needs_rgb, needs_depth=needs_depth)
+    frames = reader.iter_camera_frames(
+        needed=needed, needs_rgb=features.spec.needs_rgb, needs_depth=needs_depth,
+    )
     if not needs_depth:
-        for i, frame in frames:
-            yield i, features.image(frame)
+        for frame_row, frame in frames:
+            yield frame_row, features.image(frame)
         return
 
     # PyAV 和 HDF5 由主线程顺序读取。只并行处理独立帧，按提交顺序取回。
@@ -28,26 +30,30 @@ def _processed_images(reader, features, needed):
     with ThreadPoolExecutor(max_workers=IMAGE_WORKERS, thread_name_prefix="export-image") as pool:
         while True:
             try:
-                i, frame = next(frames)
+                frame_row, frame = next(frames)
             except (StopIteration, RawDataError) as end:
                 # 预读错误不能覆盖前面帧的错误及其 Raw 拍号。
-                for index, task in pending:
-                    yield index, task.result()
+                for pending_row, task in pending:
+                    yield pending_row, task.result()
                 if isinstance(end, StopIteration):
                     return
                 raise
 
-            pending.append((i, pool.submit(features.image, frame)))
+            pending.append((frame_row, pool.submit(features.image, frame)))
             if len(pending) == 2 * IMAGE_WORKERS:
-                index, task = pending.popleft()
-                yield index, task.result()
+                pending_row, task = pending.popleft()
+                yield pending_row, task.result()
 
 class AlignedRows:
     """只为入选的控制拍分配特征。rows 将训练行映射回 Raw，image_rows 指向原始相机帧。"""
 
     def __init__(
-        self, reader: RawEpisodeReader, features: ObservationFeatures,
-        rows: np.ndarray, hoi: HOIAnnotations | None, targets: np.ndarray | None,
+        self,
+        reader: RawEpisodeReader,
+        features: ObservationFeatures,
+        rows: np.ndarray,
+        hoi: HOIAnnotations | None,
+        targets: np.ndarray | None,
     ):
         self.reader = reader
         self.features = features
@@ -58,8 +64,11 @@ class AlignedRows:
         spec = features.spec
         ticks = reader.ticks
         if "arm" in spec.history_lengths:
-            hz = reader.parameter("arm", "feedback_hz")
-            require_raw(type(hz) in (int, float) and hz == spec.runtime.arm.feedback_hz, "arm feedback_hz mismatch")
+            arm_hz = reader.parameter("arm", "feedback_hz")
+            require_raw(
+                type(arm_hz) in (int, float) and arm_hz == spec.runtime.arm.feedback_hz,
+                "arm feedback_hz mismatch",
+            )
         if spec.camera_clock:
             require_raw(reader.camera_fps == spec.runtime.camera.fps, "camera fps mismatch")
 
@@ -74,20 +83,21 @@ class AlignedRows:
 
         def check_joint(name, samples):
             # 检查本拍实际使用的插值端点，包括录制首拍之前的历史。
-            checked_joint_positions(name, samples, tick)
+            checked_joint_positions(name, samples, raw_tick)
 
+        # 仅导出动作或固定标定时，无需读取逐拍观测历史。
         raw_ticks = rows if keys else ()
-        for train_row, tick in enumerate(raw_ticks):
-            hoi_seq = int(hoi_sequences[tick]) if hoi_sequences is not None else None
+        for train_row, raw_tick in enumerate(raw_ticks):
+            hoi_seq = int(hoi_sequences[raw_tick]) if hoi_sequences is not None else None
             try:
                 aligned = align_observation(
-                    ticks[tick], spec, reader.read_range,
+                    ticks[raw_tick], spec, reader.read_range,
                     hoi_sequence=hoi_seq,
                     check_joint=check_joint,
                     calibration=reader.calibration,
                 )
             except ObservationUnavailable as exc:
-                raise RawDataError(str(exc), tick=int(tick), device="observation") from exc
+                raise RawDataError(str(exc), tick=int(raw_tick), device="observation") from exc
 
             for key in keys:
                 self.timing[key][train_row] = getattr(aligned, key)
@@ -98,13 +108,14 @@ class AlignedRows:
 
         if spec.needs_images or hoi is not None:
             self.image_rows = self.timing["image_sequence"] - reader.stream("camera")["sequence"][0]
+
         if spec.tactile_fields:
             hand = reader.stream("hand")
-            selected = self.timing["hand_sample_sequence"] - hand["sequence"][0]
+            hand_rows = self.timing["hand_sample_sequence"] - hand["sequence"][0]
             for channel in spec.tactile_fields.values():
                 clock = f"tactile_{channel}_timestamp_ns"
                 # 逐指时钟不晚于已校验的手部反馈，先按有符号纳秒读取，再一次取出选中行。
-                self.timing[clock] = hand[clock].view(np.int64)[selected]
+                self.timing[clock] = hand[clock].view(np.int64)[hand_rows]
 
         if spec.needs_camera:
             with raw_input():
@@ -141,7 +152,11 @@ class AlignedRows:
                 frame_bytes = sum(array.nbytes for array in image.values())
                 self.image_batch_size = max(1, min(MAX_BATCH_FRAMES, PROCESSING_BYTES // frame_bytes))
                 capacity = min(self.image_batch_size, len(self.rows))
-                buffer = {key: np.empty((capacity, *value.shape), value.dtype) for key, value in image.items()}
+                buffer = {
+                    key: np.empty((capacity, *value.shape), value.dtype)
+                    for key, value in image.items()
+                }
+
             for key, column in buffer.items():
                 column[row - start] = image[key]
 
@@ -164,6 +179,7 @@ class AlignedRows:
             stop = min(len(self.rows), start + MAX_BATCH_FRAMES - (offset + start) % MAX_BATCH_FRAMES)
             batch = slice(start, stop)
             raw_ticks = self.rows[batch]
+
             block = {key: column[batch] for key, column in self.columns.items()}
             if spec.needs_hand_sample:
                 sequences = self.timing["hand_sample_sequence"][batch]

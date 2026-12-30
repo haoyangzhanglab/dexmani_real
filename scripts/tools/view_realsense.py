@@ -64,7 +64,10 @@ def preview(runtime):
 
             projection = projector.project(frame["depth"], for_cloud=show_cloud)
             bgr = rectify_color(frame["bgr"], projector.maps)
-            viewer.show(rgbd_panel(bgr, projection.color_z_m, depth_range_m=runtime.pointcloud.filter.depth_range_m))
+            viewer.show(rgbd_panel(
+                bgr, projection.color_z_m,
+                depth_range_m=runtime.pointcloud.filter.depth_range_m,
+            ))
             if not show_cloud:
                 continue
 
@@ -75,12 +78,17 @@ def preview(runtime):
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             if processed:
                 if processor is None:
-                    processor = PointCloudProcessor(snapshot, runtime.pointcloud, load_pointcloud_plane(runtime))
+                    processor = PointCloudProcessor(
+                        snapshot, runtime.pointcloud, load_pointcloud_plane(runtime),
+                    )
                 points = processor.process_projected(projection, rgb)
                 xyz_base, colors = points[:, :3], points[:, 3:6]
             else:
                 pixels, colors = projection.color_samples(rgb)
-                xyz_depth = projector.rays.reshape(-1, 3)[pixels] * projection.native_m.ravel()[pixels, None]
+                xyz_depth = (
+                    projector.rays.reshape(-1, 3)[pixels]
+                    * projection.native_m.ravel()[pixels, None]
+                )
                 xyz_base = xyz_depth @ base_from_depth[:3, :3].T + base_from_depth[:3, 3]
 
             rr.log("scene/cloud", rr.Points3D(xyz_base, colors=colors))

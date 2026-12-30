@@ -10,9 +10,13 @@ from dexmani_real.robots.errors import FeedbackUnavailable
 from dexmani_real.utils import SERVICE_POLL_S, reject_if
 
 def run_policy_tick(trial, skipped):
-    scheduler = trial.clock
+    scheduler = trial.scheduler
     generation = trial.generation
-    if trial.phase == "POLICY" and trial.targets.last and skipped * scheduler.dt_ns >= scheduler.max_age_ns:
+    if (
+        trial.phase == "POLICY"
+        and trial.targets.last
+        and skipped * trial.clock.dt_ns >= scheduler.max_age_ns
+    ):
         return trial.stop("prediction_expired")
 
     # 旧请求尚未回收时仍要检查观测，但本拍不会消费模型输入。
@@ -46,13 +50,11 @@ def run_policy_tick(trial, skipped):
         execute_prediction(trial, observation)
 
 def select_action(trial, source_ns, generation):
-    scheduler = trial.clock
+    scheduler = trial.scheduler
     now_ns = time.monotonic_ns()
     selected = scheduler.select_ready(now_ns)
     if request := scheduler.prefetch(now_ns, source_ns):
-        # 回交首个动作提交前可能已开始预取下一段，只有重建窗口的请求才清空记忆。
-        returning = trial.phase == "HOLD" and scheduler.current is None
-        trial.model.predict(trial.inputs, tuple(scheduler.history), request, reset_state=returning)
+        trial.model.predict(trial.inputs, tuple(scheduler.history), request)
 
     pending = scheduler.pending
     if scheduler.mode != "sync" or pending is None:
@@ -93,20 +95,20 @@ def execute_prediction(trial, row):
 
     # 只有完整提交的动作才能更新执行游标和下一次 IK 的参考。
     if submission is not None:
-        trial.clock.commit(selected)
+        trial.scheduler.commit(selected)
         trial.activate("POLICY")
         trial.ik_reference = ik_step.commit(submission) if ik_step is not None else None
 
 def send_policy_action(trial, row, command, selected, submit_by):
-    robot, scheduler = trial.robot, trial.clock
+    robot, scheduler = trial.robot, trial.scheduler
     latest_start_ns = submit_by - scheduler.submission_budget_ns
     generation = trial.generation
 
     # 推理耗时会压缩相邻指令的间隔。只在本拍内等待，不追发。
-    earliest_ns = robot.earliest_submission_ns(command)
-    while (now_ns := time.monotonic_ns()) < earliest_ns < latest_start_ns:
+    earliest_start_ns = robot.earliest_submission_ns(command)
+    while (now_ns := time.monotonic_ns()) < earliest_start_ns < latest_start_ns:
         if not trial.service_control(
-            min(SERVICE_POLL_S, (earliest_ns - now_ns) / 1e9),
+            min(SERVICE_POLL_S, (earliest_start_ns - now_ns) / 1e9),
             generation=generation,
         ):
             return trial.skip("control_changed")
@@ -135,7 +137,7 @@ def send_policy_action(trial, row, command, selected, submit_by):
 
     now_ns = time.monotonic_ns()
     scheduler.update_window(now_ns)
-    if max(now_ns, earliest_ns) >= latest_start_ns:
+    if max(now_ns, earliest_start_ns) >= latest_start_ns:
         return trial.skip("insufficient_budget")
 
     request = ActionRequest(
@@ -155,14 +157,16 @@ def collect_prediction(trial, service=None):
     request = trial.model.request
     if request is None:
         return None
+
     actions = trial.model.collect(service)
     if actions is not None:
-        return trial.clock.resolve(request, actions)
+        return trial.scheduler.resolve(request, actions)
 
 def check_inputs(trial, row) -> bool:
     trial.robot.require_feedback(row)
     check_tracking(trial)
     check_stall(trial)
+
     if issue := row.alignment_issue():
         trial.skip(issue)
         # 切段后要等跟踪器追上新段，不能沿用旧点云。
@@ -180,13 +184,14 @@ def check_stall(trial):
     # 切换控制权无法取消在途推理，推理耗时和策略等待时间须分别检查。
     now_ns = time.monotonic_ns()
     model = trial.model
+    stall_ns = trial.scheduler.stall_ns
     started_ns = model.prediction_started_ns
     waiting_since_ns = trial.waiting_since_ns
 
-    if started_ns is not None and (model.prediction_finished_ns or now_ns) - started_ns >= trial.clock.stall_ns:
+    if started_ns is not None and (model.prediction_finished_ns or now_ns) - started_ns >= stall_ns:
         raise TimeoutError("prediction_timeout")
     reject_if(
-        waiting_since_ns is not None and now_ns - waiting_since_ns >= trial.clock.stall_ns,
+        waiting_since_ns is not None and now_ns - waiting_since_ns >= stall_ns,
         "policy_no_progress",
         TimeoutError,
     )

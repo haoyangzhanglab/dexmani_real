@@ -47,7 +47,9 @@ class Keyboard:
     def accept_operation(self) -> int | None:
         with self.condition:
             # 已排队的停止或退出事件优先于新的操作。
-            if not self.accepting_starts or any(event in self.bindings or event == "esc" for event in self.events):
+            if not self.accepting_starts or any(
+                event in self.bindings or event == "esc" for event in self.events
+            ):
                 return None
 
             self.accepting_starts = False
@@ -79,7 +81,11 @@ class Keyboard:
                         owner.motion.request_emergency_stop()
                     ready.set()
 
-        require(keyboard.Listener.__module__ == "pynput.keyboard._xorg", "需要 Linux Xorg 全局按键监听", RuntimeError)
+        require(
+            keyboard.Listener.__module__ == "pynput.keyboard._xorg",
+            "需要 Linux Xorg 全局按键监听",
+            RuntimeError,
+        )
         owner = self
         ready = threading.Event()
         self.active = True

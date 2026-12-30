@@ -42,7 +42,10 @@ class XArm7Process(DeviceProcess):
 
     def _require_connected(self):
         self.check_error()
-        require(self.process and self.io.ready.is_set() and not self.io.closing.is_set(), "arm unavailable", RobotError)
+        require(
+            self.process and self.io.ready.is_set() and not self.io.closing.is_set(),
+            "arm unavailable", RobotError,
+        )
 
     def snapshot(self):
         self._require_connected()
@@ -56,18 +59,17 @@ class XArm7Process(DeviceProcess):
         request = home or protocol.ArmRequest(time.monotonic_ns() + PREPARE_TIMEOUT_NS)
         io, motion = self.io, self.motion
         deadline_ns = request.deadline_ns
-        allowed = motion.operation_current if request.samples is not None else motion.streaming_allowed
 
-        def check():
+        def check(*, stopping=False):
             service()
             self._require_connected()
             motion.hand_safety.require_ready()
+            allowed = motion.operation_current if stopping or home is not None else motion.streaming_allowed
             require(allowed(cancel_epoch), "arm operation cancelled", OperationCancelled)
 
         self._require_connected()
         io.stop.set()
-        stop_by_ns = min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS)
-        wait_owner(io.sdk_stop_handled.wait, stop_by_ns, self._require_connected, "arm SDK stop")
+        self.wait_physical_stop(service=lambda: check(stopping=True), deadline_ns=deadline_ns)
         io.clear_goal(deadline_ns=min(deadline_ns, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS))
 
         # 与 request_stop 互斥，不能清掉新一轮取消信号。
@@ -75,11 +77,18 @@ class XArm7Process(DeviceProcess):
             self._require_connected()
             require(motion.operation_current(cancel_epoch), "cancelled before preparation", OperationCancelled)
             motion.hand_safety.require_ready()
+            require(
+                io.standstill_confirmed(self.cfg),
+                "arm lost standstill before preparation", OperationCancelled,
+            )
             io.stop.clear()
 
         with motion.stop_on_error():
             check()
-            reject_if(time.monotonic_ns() >= deadline_ns, "arm operation expired before submission", TimeoutError)
+            reject_if(
+                time.monotonic_ns() >= deadline_ns,
+                "arm operation expired before submission", TimeoutError,
+            )
             self.pipe.send(request)
             try:
                 wait_owner(self.pipe.poll, deadline_ns, check, "arm operation")
@@ -97,22 +106,30 @@ class XArm7Process(DeviceProcess):
                 raise error
             check()
 
-    def wait_physical_stop(self, *, service):
+    def wait_physical_stop(self, *, service, deadline_ns=None):
         """SDK 停止成功后仍需连续实测确认。与正在关闭的 owner 共用同一份停稳结果。"""
         io = self.io
 
+        def stage_deadline():
+            end_ns = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
+            return end_ns if deadline_ns is None else min(end_ns, deadline_ns)
+
         def check():
             self.check_error()
+            self.motion.poll_termination()
             if service:
                 service()
 
         require(io.stop.is_set(), "stop not requested", OperationCancelled)
-        wait_owner(io.sdk_stop_handled.wait, time.monotonic_ns() + EXECUTOR_TIMEOUT_NS, check, "SDK stop")
+        stop_by_ns = stage_deadline()
+        wait_owner(io.sdk_stop_handled.wait, stop_by_ns, check, "SDK stop")
+        check()
+        reject_if(time.monotonic_ns() >= stop_by_ns, "arm SDK stop timed out", RobotError)
 
-        deadline_ns = time.monotonic_ns() + EXECUTOR_TIMEOUT_NS
+        settled_by_ns = stage_deadline()
         while not io.standstill_confirmed(self.cfg):
             check()
-            reject_if(time.monotonic_ns() >= deadline_ns, "arm standstill unconfirmed", RobotError)
+            reject_if(time.monotonic_ns() >= settled_by_ns, "arm standstill unconfirmed", RobotError)
             time.sleep(SERVICE_POLL_S)
 
     def close(self):

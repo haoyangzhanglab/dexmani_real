@@ -1,7 +1,8 @@
 import argparse
 import os
 import signal
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 import yaml
 from pydantic_core import to_jsonable_python
@@ -34,19 +35,28 @@ class ConfigParser(argparse.ArgumentParser):
 class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，CLI 可结束仍卡在收尾中的后台线程。"""
 
-def run_session_cli(run: Callable[[Callable[[], bool]], int | None]) -> int:
-    """SIGTERM 通知控制线程停机，Ctrl+C 由各会话处理中断。"""
-    exit_signal = 0
+@contextmanager
+def handle_sigterm(external: Callable[[], bool] | None = None) -> Iterator[Callable[[], bool]]:
+    """信号处理器只置位，控制线程轮询时统一处理退出请求。"""
+    received = False
 
-    def request_termination(signum, _frame):
-        nonlocal exit_signal
-        exit_signal = signum
+    def request_termination(_signum, _frame):
+        nonlocal received
+        received = True
+
+    def requested() -> bool:
+        return received or (external is not None and external())
 
     previous = signal.signal(signal.SIGTERM, request_termination)
     try:
-        result = run(lambda: bool(exit_signal))
-    except BackgroundShutdownTimeout:
-        os._exit(1)
+        yield requested
     finally:
         signal.signal(signal.SIGTERM, previous)
-    return result or (128 + exit_signal if exit_signal else 0)
+
+def run_session_cli(run: Callable[[Callable[[], bool]], int | None]) -> int:
+    with handle_sigterm() as requested:
+        try:
+            result = run(requested)
+        except BackgroundShutdownTimeout:
+            os._exit(1)
+    return result or (128 + signal.SIGTERM if requested() else 0)

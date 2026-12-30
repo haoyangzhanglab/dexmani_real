@@ -35,9 +35,13 @@ class XArm7:
         reject_if(self.api.axis != ARM_JOINT_SHAPE[0], f"unexpected axis count {self.api.axis}", RuntimeError)
 
     def stop(self) -> None:
-        if self.api is not None:
-            # SDK emergency_stop 会丢弃返回码，直接检查 set_state 的回执。
-            check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")
+        reject_if(self.api is None, "xArm stop unconfirmed: offline", RuntimeError)
+        check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")
+        # set_state 内部的查询结果未随返回码上报。显式短查询，避免再占用一个完整 SDK 超时。
+        with self._stream_timeout():
+            code, state = self.api.get_state()
+        check_sdk_return_code(code, "stop get_state")
+        reject_if(state != 4, f"xArm stop unconfirmed: state={state}", RuntimeError)
 
     def close(self) -> None:
         if self.api is not None:
@@ -106,7 +110,11 @@ class XArm7:
                 weight=self.cfg.tcp_load_mass_kg,
                 center_of_gravity=list(self.cfg.tcp_load_cog_mm),
             )
-        configure(api.set_joint_maxacc, np.deg2rad(self.cfg.max_joint_acceleration_deg_per_s2), is_radian=True)
+        configure(
+            api.set_joint_maxacc,
+            np.deg2rad(self.cfg.max_joint_acceleration_deg_per_s2),
+            is_radian=True,
+        )
 
         deadline_ns = min(deadline_ns, time.monotonic_ns() + MOTION_READY_TIMEOUT_NS)
         with self._stream_timeout():

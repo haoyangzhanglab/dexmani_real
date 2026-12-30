@@ -13,8 +13,8 @@ import av
 import h5py
 import numpy as np
 from dexmani_real.actions import ACTION_SEMANTICS, ActionRequest
-from dexmani_real.cameras.metadata import camera_metadata
 from dexmani_real.datasets.raw import command_log, rgbd, schema
+from dexmani_real.geometry.camera import CAMERA_SNAPSHOT, CameraSnapshot
 from dexmani_real.kinematics.robot_model import JOINT_NAMES
 from dexmani_real.observations.alignment import history_lengths
 from dexmani_real.observations.snapshot import TICK_DTYPE
@@ -63,7 +63,6 @@ class EpisodeRecorder:
         self.end: dict | None = None
         self.streams: dict = {}
         self.job: Future | None = None
-        self.hand = None
         self.staging = None
 
     @property
@@ -93,12 +92,15 @@ class EpisodeRecorder:
         if not self.ticks[-1]["skip_reason"]:
             self.ticks[-1]["skip_reason"] = "stopped_before_submit"
 
-    def start(self, streams, metadata, camera_snapshot, hand, *, calibration, episode_index):
+    def start(
+        self, streams, metadata, camera_snapshot: CameraSnapshot | None, hand,
+        *, calibration, episode_index,
+    ):
         require(self.job is None and not self.done.is_set(), "recorder is single-use", RuntimeError)
         self.source = metadata["collection_source"]
         metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=hand is not None)
-        if camera_snapshot:
-            metadata.update(camera_metadata(camera_snapshot))
+        if camera_snapshot is not None:
+            require("camera" in streams, "missing RGB-D stream")
 
         self.streams = {
             name: stream
@@ -117,18 +119,18 @@ class EpisodeRecorder:
             for name, stream in self.streams.items()
         }
 
+        channels = ()
         if hand:
-            self.streams["overcurrent"], self.cursor["overcurrent"] = (
-                hand.io.warnings,
-                hand.io.warnings.latest_sequence + 1,
-            )
+            warnings = hand.io.warnings
+            self.streams["overcurrent"] = warnings
+            self.cursor["overcurrent"] = warnings.latest_sequence + 1
             params = dict(params, hand_device_info=hand.device_info)
-            if hand.io.tactile_channels:
+            channels = hand.io.tactile_channels
+            if channels:
                 require(calibration is not None, "recording tactile signals requires calibration")
                 params["tactile_calibration"] = calibration.metadata
             metadata["effective_parameters"] = params
 
-        channels = hand.io.tactile_channels if hand else ()
         self.stream_dtypes = schema.stream_dtypes(channels)
         metadata["recorded_streams"] = json.dumps(sorted(self.streams))
         metadata["tactile_channels"] = json.dumps(channels)
@@ -137,7 +139,7 @@ class EpisodeRecorder:
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer")
         ready: Future = Future()
         try:
-            self.job = worker.submit(self._write, metadata, ready)
+            self.job = worker.submit(self._write, metadata, camera_snapshot, ready)
         except BaseException as exc:
             self.errors.append(("writer_start", exc))
             raise
@@ -150,31 +152,34 @@ class EpisodeRecorder:
             TimeoutError,
         )
         self.check_accepting()
-        if hand:
-            hand.on_hold, self.hand = self.add_command, hand
 
-    def _write(self, metadata, ready):
+    def _write(self, metadata, camera: CameraSnapshot | None, ready):
         """只在写线程持有 HDF5 和编码器，先关闭视频再关闭数据文件。"""
         assert self.staging
         with ExitStack() as stack:
             data = stack.enter_context(h5py.File(self.staging / "data.h5", "w"))
             attrs = data.create_group("meta").attrs
-            params = json.dumps(metadata["effective_parameters"], allow_nan=False)
+            params_json = json.dumps(metadata["effective_parameters"], allow_nan=False)
             names = {f"{device}_joint_names": json.dumps(joints) for device, joints in JOINT_NAMES.items()}
-            attrs.update({**metadata, **ACTION_SEMANTICS, **names, "effective_parameters": params})
+            attrs.update({**metadata, **ACTION_SEMANTICS, **names, "effective_parameters": params_json})
             attrs.update(
                 control_hz=self.control_hz,
                 joint_units="rad",
                 hand_current_unit="mA",
+                camera_snapshot=CAMERA_SNAPSHOT.dump_json(camera).decode(),
             )
             if "tactile_calibration" in metadata["effective_parameters"]:
-                attrs.update(hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER, hand_tactile_unit="sdk_count")
+                attrs.update(
+                    hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
+                    hand_tactile_unit="sdk_count",
+                )
 
             group = data.create_group("streams")
+            if camera is not None:
+                fps = metadata["effective_parameters"]["camera"]["fps"]
+                self._open_camera(stack, self.staging / "rgb.mp4", group, camera, fps)
             self.datasets = {}
             for name in self.streams:
-                if name == "camera":
-                    self._open_camera(stack, self.staging / "rgb.mp4", metadata, group)
                 self.datasets[name] = group.create_dataset(
                     name, (0,),
                     maxshape=(None,),
@@ -195,8 +200,9 @@ class EpisodeRecorder:
             control["commands"] = command_log.command_rows(self.commands, self.receipts)
             control["events"] = np.asarray(self.events, dtype=schema.EVENT_DTYPE)
 
-    def _open_camera(self, stack, video_path: Path, metadata, group):
-        shape = metadata["camera_depth_height"], metadata["camera_depth_width"]
+    def _open_camera(self, stack, video_path: Path, group, camera: CameraSnapshot, fps: int):
+        depth = camera.require_depth().intrinsics
+        shape = depth.height, depth.width
         self.depth = group.create_dataset(
             "depth", (0, *shape),
             maxshape=(None, *shape),
@@ -208,9 +214,8 @@ class EpisodeRecorder:
         )
 
         self.video = stack.enter_context(av.open(str(video_path), "w", format="mp4"))
-        fps = metadata["effective_parameters"]["camera"]["fps"]
         self.stream = cast(av.video.stream.VideoStream, self.video.add_stream("libx264rgb", rate=fps))
-        self.stream.width, self.stream.height = metadata["camera_color_width"], metadata["camera_color_height"]
+        self.stream.width, self.stream.height = camera.color.width, camera.color.height
         self.stream.pix_fmt = "rgb24"
         self.stream.options = {"crf": "0", "preset": "ultrafast"}
         self.stream.codec_context.thread_count = 1
@@ -223,14 +228,15 @@ class EpisodeRecorder:
 
     def _append(self, name, rows):
         dataset = self.datasets[name]
-        start = len(dataset)
-        stop = start + len(rows)
-        dataset.resize(stop, axis=0)
+        start_row = len(dataset)
+        stop_row = start_row + len(rows)
+        dataset.resize(stop_row, axis=0)
 
         if name == "camera":
-            self.depth.resize(stop, axis=0)
-            self.depth[start:] = rows["depth"]
+            self.depth.resize(stop_row, axis=0)
+            self.depth[start_row:] = rows["depth"]
 
+            # 深度逐行保存，同一彩色帧在视频中只编码一次。
             for row in rows:
                 if row["color_frame_number"] == self.last_color_number:
                     continue
@@ -242,7 +248,7 @@ class EpisodeRecorder:
                 self.video.mux(self.stream.encode(frame))
 
             rows = rows[list(dataset.dtype.names)].astype(dataset.dtype)
-        dataset[start:] = rows
+        dataset[start_row:] = rows
 
     def check_accepting(self):
         if self.job and self.job.done():
@@ -250,29 +256,29 @@ class EpisodeRecorder:
         reject_if(self.done.is_set(), "recording closed", RuntimeError)
 
     def seal(self, failures=()):
-        if self.hand:
-            self.hand.on_hold = None
         with self.lock:
             if self.end is None:
-                limits = self._latest_sequences()
+                last_sequences = self._latest_sequences()
                 self._collect_receipts()
                 for event in failures:
-                    event.update(self.receipts[event["command_id"]])
+                    # 独立的 XHand 保持仅有 hand_request_id。
+                    if "command_id" in event:
+                        event.update(self.receipts[event["command_id"]])
                 # 最后再封存，避免回执读取失败后仍被 finish 发布。
-                self.end = limits
+                self.end = last_sequences
 
     def _latest_sequences(self):
         return {name: stream.latest_sequence for name, stream in self.streams.items()}
 
     def _drain(self):
         with self.lock:
-            limits = self.end if self.end is not None else self._latest_sequences()
+            last_sequences = self.end if self.end is not None else self._latest_sequences()
 
-        for name, last_seq in limits.items():
-            while (start := self.cursor[name]) <= last_seq:
-                stop = min(last_seq + 1, start + 4) if name == "camera" else last_seq + 1
-                self._append(name, self.streams[name].read_range(start, stop))
-                self.cursor[name] = stop
+        for name, last_seq in last_sequences.items():
+            while (start_seq := self.cursor[name]) <= last_seq:
+                stop_seq = min(last_seq + 1, start_seq + 4) if name == "camera" else last_seq + 1
+                self._append(name, self.streams[name].read_range(start_seq, stop_seq))
+                self.cursor[name] = stop_seq
 
     @property
     def writer_timed_out(self):
@@ -318,7 +324,11 @@ class EpisodeRecorder:
                     publish(stage, self.target)
                 finally:
                     # 改名后可能立即收到中断，用目录身份确认是否发布成功。
-                    if not stage.exists() and self.target.exists() and os.path.samestat(original, self.target.stat()):
+                    if (
+                        not stage.exists()
+                        and self.target.exists()
+                        and os.path.samestat(original, self.target.stat())
+                    ):
                         published = self.target.name
             except BaseException as exc:  # noqa: BLE001
                 self.errors.append(("recording_disposition", exc))

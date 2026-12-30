@@ -20,10 +20,11 @@ DexMani Real 用物体位姿和相机外参，将固定的表面点模板变换�
 ```bash
 task=assets/pointcloud_template/object/pnp_apple_banana
 python scripts/hoi/prepare_task.py "$task"
-python scripts/hoi/sample_template.py "$task"
 ```
 
-第一步为每个物体生成跟踪网格，第二步生成或复用 `hoi/template.npz`。示例已附参考图和物体模板，网格需在本地准备。训练和部署应复用同一套手部与物体模板。
+一次准备会为每个物体生成 `mesh/mesh_tracking.obj`，再从这些网格采样 `hoi/template.npz`。示例附带参考图，首次使用也需在本地执行准备命令。已有 `mesh_m.obj` 时直接使用它，更新物体几何请替换该米制网格后重新准备。
+
+物体顺序、跟踪网格内容和采样设置相同时复用模板。网格摘要覆盖几何、顶点颜色或纹理与 UV。使用外置材质和纹理时，需一并保留 OBJ 引用的文件。调整采样参数可传入 `--config`。更换网格或采样设置后重新执行准备命令，训练与部署共用同一套模板。
 
 ## 离线标注与导出
 
@@ -35,6 +36,8 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --preset cordvip --outpu
 ```
 
 导出时优先使用录制中的在线物体点云。缺少该数据流时，才用离线标注和物体模板生成点云。手部点云由实测关节角和[手部模板](../../scripts/hoi/generate_hand_template.py)生成。
+
+只有网格、模板点序、提示词、跟踪配置、相机标定和帧时序都一致时才复用已有标注。更改提示词无需重建模板。确认需要替换旧标注后，给 `annotate_episodes.py` 加 `--overwrite` 重新标注，再导出并训练。
 
 ## 在线部署
 

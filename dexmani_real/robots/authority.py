@@ -48,7 +48,11 @@ class MotionAuthority:
         return self.operation_current(epoch) and not self.stop_signal.is_set()
 
     def poll_termination(self) -> bool:
-        if self.termination_requested is None or not self.termination_requested() or not self.accepts_operations:
+        if (
+            self.termination_requested is None
+            or not self.termination_requested()
+            or not self.accepts_operations
+        ):
             return False
         self.request_quit()
         return True

@@ -40,6 +40,9 @@ class Trial:
         self.errors: list[tuple[str, BaseException]] = []
         self.submission_failures: list[dict] = []
 
+        self._hold_attempts: list[tuple[int, commands.HandHold]] = []
+        self.hand_hold: commands.HandHold | None = None
+
         self.reason: str | None = None
         self.termination_details: str | None = None
         self.deadline_ns: int | None = None
@@ -60,19 +63,19 @@ class Trial:
 
         if self.teleoperator:
             self.teleoperator.clear()
-        self.hand_hold: commands.HandHold | None = None
         self.ik_reference = None
         self.waiting_since_ns: int | None = None
-        hand = self.robot.hand
-        self._warning_start = hand.io.warnings.latest_sequence if hand and (not self.demo or session.record) else None
 
-        self.phase: ControlPhase
-        if self.demo:
-            self.clock = ControlClock(session.period_ns)
-            self.phase = "EXPERT"
-        else:
-            self.clock = ActionChunkScheduler(session.period_ns, self.runtime, self.inputs.info, self.targets)
-            self.phase = "POLICY"
+        hand = self.robot.hand
+        self._warning_start = (
+            hand.io.warnings.latest_sequence if hand and (not self.demo or session.record) else None
+        )
+
+        self.clock = ControlClock(session.period_ns)
+        self.scheduler = None if self.demo else ActionChunkScheduler(
+            self.clock, self.runtime, self.inputs.info, self.targets,
+        )
+        self.phase: ControlPhase = "EXPERT" if self.demo else "POLICY"
 
         # 交接期间 phase 保持 HOLD，首条动作完整提交后才切换到 desired。
         self.desired: Owner | None = self.phase
@@ -103,7 +106,7 @@ class Trial:
         session, cfg = self.session, self.runtime
 
         self._poll_preparation()
-        self.robot.stop()
+        self.robot.stop(register=self.register_hand_hold)
 
         if self.hoi:
             self.hoi.request_hoi(active=True)
@@ -131,7 +134,11 @@ class Trial:
             )
             self.wait_for_observation(after_ns=time.monotonic_ns())
 
-        self.robot.prepare_streaming(self.epoch, period_ns=self.clock.dt_ns, service=self._poll_preparation)
+        self.robot.prepare_streaming(
+            self.epoch,
+            period_ns=self.clock.dt_ns,
+            service=self._poll_preparation,
+        )
         self.wait_for_observation()
 
         with self.motion.lock:
@@ -167,11 +174,18 @@ class Trial:
             self.robot.service_feedback(observation)
             issue = self.robot.feedback_issue(observation)
             if not issue and self.session.record == "rgbd":
-                seq = int(tick["camera_sequence"])
-                packet = self.streams["camera"].read_sequence(seq, fields=("timestamp_ns",)) if seq else None
+                camera_seq = int(tick["camera_sequence"])
+                packet = (
+                    self.streams["camera"].read_sequence(camera_seq, fields=("timestamp_ns",))
+                    if camera_seq else None
+                )
                 issue = obs.source_issue("camera_source", packet, self.runtime.camera.max_frame_age_s)
+
             if not issue:
-                issue = self.teleoperator.packet_issue(observation) if self.demo else observation.alignment_issue()
+                issue = (
+                    self.teleoperator.packet_issue(observation)
+                    if self.demo else observation.alignment_issue()
+                )
             if not issue and not observation.sampled_since(after_ns):
                 issue = "initial_joint_feedback_unavailable"
 
@@ -182,7 +196,9 @@ class Trial:
             )
             if not issue:
                 if not self.demo:
-                    arm_reference_from_feedback(observation.arm["qpos"], self.robot.arm_lower, self.robot.arm_upper)
+                    arm_reference_from_feedback(
+                        observation.arm["qpos"], self.robot.arm_lower, self.robot.arm_upper,
+                    )
                 return observation
             time.sleep(SERVICE_POLL_S)
 
@@ -232,6 +248,7 @@ class Trial:
 
             if self.phase == "POLICY":
                 self.start_policy_wait()
+
             last_submission = self.targets.last
             policy.run_policy_tick(self, skipped)
         except (StartPoseRejected, IKReferenceError, HandTargetRejected, WindowEnded) as exc:
@@ -256,9 +273,9 @@ class Trial:
         assert self.recovery is not None
         state = self.recovery.observe(row)
         if self.desired == "POLICY":
-            assert isinstance(self.clock, ActionChunkScheduler)
-            if state is None and self.clock.history:
-                self.clock.invalidate()
+            assert self.scheduler is not None
+            if state is None and self.scheduler.history:
+                self.scheduler.invalidate()
             elif state is not None and row is not None:
                 self.start_policy_wait()
         return state
@@ -278,8 +295,8 @@ class Trial:
             tick["camera_floor"] = prev_tick["camera_floor"]
 
         self.tick = tick
-        if skipped and isinstance(self.clock, ActionChunkScheduler):
-            self.clock.invalidate()
+        if skipped and self.scheduler:
+            self.scheduler.invalidate()
 
         if self.recorder:
             self.recorder.ticks.append(tick)
@@ -318,9 +335,17 @@ class Trial:
         if self.phase == "HOLD":
             self.tick["phase"], self.tick["generation"] = self.phase, self.generation
 
+    def _record_failure(self, event: dict) -> None:
+        self.submission_failures.append(event)
+        if not self.recorder:
+            logger.error("%s 提交故障：%s", self.session.source, event)
+
     def submit_target(
         self, command, arm_expires_ns, request=None,
-        *, submit_by_ns, origin=None, state=None,
+        *,
+        submit_by_ns,
+        origin=None,
+        state=None,
     ):
         recorder = self.recorder
 
@@ -336,9 +361,7 @@ class Trial:
                     action_index=request.action_index,
                     request=commands.target_values(request.values),
                 )
-            if not recorder:
-                logger.error("%s 提交故障：%s", self.session.source, event)
-            self.submission_failures.append(event)
+            self._record_failure(event)
 
         register = partial(recorder.add_command, request=request) if recorder else None
         submission = self.robot.send_action(
@@ -393,8 +416,8 @@ class Trial:
         self.ik_reference = None
         self.waiting_since_ns = None
         self.teleoperator.clear()
-        if isinstance(self.clock, ActionChunkScheduler):
-            self.clock.invalidate()
+        if self.scheduler:
+            self.scheduler.invalidate()
 
         self.generation += 1
         self.phase, self.desired = "HOLD", desired
@@ -408,6 +431,13 @@ class Trial:
         if self.recovery is None and self.clock.started_ns is not None:
             self.refresh_hold()
 
+    def register_hand_hold(self, hold: commands.HandHold) -> None:
+        # 在请求发出前登记同一对象，回执和实测保持目标会在请求结束时补全。
+        recorder = self.recorder
+        self._hold_attempts.append((recorder.tick_index if recorder else -1, hold))
+        if recorder:
+            recorder.add_command(hold)
+
     def refresh_hold(self):
         if self.recovery is not None and (
             time.monotonic_ns() < self.next_arm_hold_ns or self.robot.arm_hold_pending
@@ -417,8 +447,13 @@ class Trial:
         self.check_motion()
         self.robot.require_feedback()
 
-        lease_ns = int(self.teleoperator.config.target_max_age_s * 1e9) if self.demo else commands.COMMAND_LEASE_NS
-        submission = self.submit_target(commands.ARM_HOLD, time.monotonic_ns() + lease_ns, submit_by_ns=None)
+        lease_ns = (
+            int(self.teleoperator.config.target_max_age_s * 1e9) if self.demo else commands.COMMAND_LEASE_NS
+        )
+        submission = self.submit_target(
+            commands.ARM_HOLD, time.monotonic_ns() + lease_ns,
+            submit_by_ns=None,
+        )
         self.next_arm_hold_ns: int = submission.arm_published_ns + lease_ns // 2
 
         if self.recovery is None:
@@ -426,6 +461,7 @@ class Trial:
                 confirmed_ns = self.robot.hand.hold(
                     deadline_ns=submission.submit_by_ns,
                     check_abort=self.check_motion,
+                    register=self.register_hand_hold,
                 )
                 self.event("hand_hold", confirmed_ns)
             self.recovery = VRRecovery(self.robot, self.teleoperator)
@@ -447,8 +483,8 @@ class Trial:
         if self.recorder and self.reason in NORMAL_ENDINGS:
             self.recorder.mark_stop_before_submission()
         logger.info("第 %s 轮结束 %s (%s)", self.index, self.reason, detail)
-        if isinstance(self.clock, ActionChunkScheduler):
-            self.clock.invalidate()
+        if self.scheduler:
+            self.scheduler.invalidate()
         if self.hoi:
             self.hoi.request_hoi(active=False)
 
@@ -467,13 +503,25 @@ class Trial:
         # 停机回执属于本轮，停机失败也要冻结录制。
         cleanup = partial(self.motion.cleanup, self.errors)
 
-        cleanup("stop", self.robot.stop)
+        cleanup("stop", self.robot.stop, register=self.register_hand_hold)
+        for tick, hold in self._hold_attempts:
+            # 后续位置写入会作废此前的保持。摘要只引用停机时仍有效的本轮请求。
+            if hold is self.robot.hand.last_hold:
+                self.hand_hold = hold
+            if hold.hand_confirmed_ns is None:
+                event = dict(
+                    hold.hand_details(hold.hand_target),
+                    source="hold",
+                    stage="hand_hold",
+                    tick=tick,
+                )
+                self._record_failure(event)
+
         if self.recorder:
             cleanup("recording_seal", self.recorder.seal, self.submission_failures)
 
         if self._warning_start is not None:
             hand = self.robot.hand
-            self.hand_hold = hand.last_hold
             self.overcurrent_count = hand.io.warnings.latest_sequence - self._warning_start
 
     def service_between_episodes(self) -> bool:

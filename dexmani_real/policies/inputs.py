@@ -15,7 +15,9 @@ from dexmani_real.utils import reject_if, require, require_value
 class PolicyInputs:
     def __init__(self, info, runtime, *, task_dir: str | Path | None = None):
         self.info = info
-        self.spec = ObservationSpec(info.observation_shapes, runtime, alignment=info.data_processing["alignment"])
+        training = info.data_processing
+        alignment = None if training is None else training["alignment"]
+        self.spec = ObservationSpec(info.observation_shapes, runtime, alignment=alignment)
         self.features = ObservationFeatures(self.spec)
         self.table_plane = load_pointcloud_plane(runtime) if self.spec.scene else None
         self.processing = self.features.processing_metadata(
@@ -30,8 +32,9 @@ class PolicyInputs:
             self.hoi = HOITrackingTask(task_dir, runtime)
             self.processing["object_pointcloud"].update(object_processing(self.hoi))
 
-        for field, processing in self.processing.items():
-            require(info.data_processing[field] == processing, f"{field}: 训练与实际预处理不一致")
+        if training is not None:
+            for field, processing in self.processing.items():
+                require(training.get(field) == processing, f"{field}: 训练与实际预处理不一致")
         if self.hoi:
             self.hoi.check_resources()
 
@@ -78,7 +81,11 @@ class PolicyInputs:
 
     def get_observation(
         self, hoi, robot, streams,
-        *, tick, payload, service, deadline_ns=None,
+        *,
+        tick,
+        payload,
+        service,
+        deadline_ns=None,
     ):
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
@@ -98,21 +105,27 @@ class PolicyInputs:
             for name in ("reference_ns", "source_ns", "image_sequence"):
                 tick[name] = getattr(aligned, name)
 
-            if payload and self.spec.scene:
-                scene_key = int(tick["generation"]), aligned.image_sequence
-                scene_by_ns = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
-                aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))
-            elif payload and self.spec.rgb:
-                aligned.values.update(
-                    streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",))
-                )
-
-            if payload and cloud is not None:
-                aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
+            if payload:
+                if self.spec.scene:
+                    scene_key = int(tick["generation"]), aligned.image_sequence
+                    scene_by_ns = (
+                        aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
+                    )
+                    aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))
+                elif self.spec.rgb:
+                    aligned.values.update(
+                        streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",))
+                    )
+                if cloud is not None:
+                    aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
         except ObservationUnavailable as exc:
             missing = str(exc)
 
-        return Observation(control.arm, control.hand, int(tick["control_ns"]), aligned=aligned, missing=missing)
+        return Observation(
+            control.arm, control.hand, int(tick["control_ns"]),
+            aligned=aligned,
+            missing=missing,
+        )
 
     def stack_history(self, rows: tuple[AlignedObservation, ...]) -> dict[str, np.ndarray]:
         spec = self.spec

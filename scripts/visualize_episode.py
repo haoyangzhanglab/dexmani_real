@@ -26,8 +26,8 @@ FINGERS = TACTILE_FINGER_ORDER.split(",")
 
 def _print_age(label, age_ns):
     if len(age_ns):
-        p50, p95 = np.percentile(age_ns, (50, 95)) * 1e-6
-        print(f"{label} P50 {p50:.2f} ms，P95 {p95:.2f} ms")
+        p50_ms, p95_ms = np.percentile(age_ns, (50, 95)) * 1e-6
+        print(f"{label} P50 {p50_ms:.2f} ms，P95 {p95_ms:.2f} ms")
 
 def _print_reuse(label, ids):
     if len(ids) > 1:
@@ -48,9 +48,9 @@ def _print_stream_info(reader):
             print(f"{name} 采样数据异常，{exc}")
             continue
 
-        stamps = samples["recv_ts_ns" if name == "vr" else "timestamp_ns"]
-        if stamps[-1] > stamps[0]:
-            hz = (len(stamps) - 1) * 1e9 / (int(stamps[-1]) - int(stamps[0]))
+        stamps_ns = samples["recv_ts_ns" if name == "vr" else "timestamp_ns"]
+        if stamps_ns[-1] > stamps_ns[0]:
+            hz = (len(stamps_ns) - 1) * 1e9 / (int(stamps_ns[-1]) - int(stamps_ns[0]))
             print(f"{name} 采样 {hz:.2f} Hz")
         if name == "camera":
             _print_reuse("RGB", samples["color_frame_number"])
@@ -61,38 +61,44 @@ def _print_stream_info(reader):
 def _print_policy_timing(reader):
     ticks = reader.ticks
     aligned = ticks["reference_ns"] > 0
-    _print_alignment(ticks["cutoff_ns"][aligned], ticks["reference_ns"][aligned], ticks["source_ns"][aligned])
-    images = ticks["image_sequence"]
-    _print_reuse("策略相机帧", images[aligned & (images > 0)])
+    _print_alignment(
+        ticks["cutoff_ns"][aligned], ticks["reference_ns"][aligned], ticks["source_ns"][aligned],
+    )
+    image_sequences = ticks["image_sequence"]
+    _print_reuse("策略相机帧", image_sequences[aligned & (image_sequences > 0)])
 
-    latencies, windows = reader.policy_latencies_ns()
+    latencies_ns, windows = reader.policy_latencies_ns()
     if windows:
-        print(f"策略请求匹配 {len(latencies)}/{windows}")
-        _print_age("请求拍截止至首次确认", latencies)
+        print(f"策略请求匹配 {len(latencies_ns)}/{windows}")
+        _print_age("请求拍截止至首次确认", latencies_ns)
 
 def _print_tactile_info(hand, calibration):
     hand = hand[hand["timestamp_ns"].searchsorted(calibration.valid_from_ns):]
     if not len(hand):
         return
 
-    stamps = hand["timestamp_ns"].view(np.int64)
-    _print_age("XHand SDK 查询", np.subtract(hand["reply_ns"], stamps, dtype=np.int64))
+    hand_ns = hand["timestamp_ns"].view(np.int64)
+    _print_age("XHand SDK 查询", np.subtract(hand["reply_ns"], hand_ns, dtype=np.int64))
     for channel in TACTILE_CHANNELS:
         key = f"tactile_{channel}"
         print(f"{channel} 清零最大残差 {calibration.residual_max[channel]:.2f} SDK 计数")
         for i, label in enumerate(FINGERS):
-            sources = hand[f"{key}_timestamp_ns"][:, i]
-            fresh = sources == stamps
-            valid = sources >= calibration.valid_from_ns
+            source_ns = hand[f"{key}_timestamp_ns"][:, i]
+            fresh = source_ns == hand_ns
+            valid = source_ns >= calibration.valid_from_ns
             cached = valid & ~fresh
-            gap_ms = np.diff(stamps[fresh], prepend=stamps[0], append=stamps[-1]).max() * 1e-6
+            # 首次更新前和末次更新后的等待也计入最长间隔。
+            gap_ms = np.diff(hand_ns[fresh], prepend=hand_ns[0], append=hand_ns[-1]).max() * 1e-6
             counts = hand[key][fresh, i].reshape(-1, 3)
             # Z 的下限为 0，正常无接触时不计为饱和。
             xy = counts[:, :2]
             saturated = ((xy == -128) | (xy == 127)).any(axis=1) | (counts[:, 2] == 255)
             saturation = f"{saturated.mean():.2%}" if len(counts) else "—"
-            print(f"  {label} 更新 {fresh.mean():.1%}，复用 {cached.mean():.1%}，最长间隔 {gap_ms:.1f} ms，饱和 {saturation}")
-            _print_age(f"  {label} 触觉年龄", np.subtract(stamps, sources, dtype=np.int64)[valid])
+            print(
+                f"  {label} 更新 {fresh.mean():.1%}，复用 {cached.mean():.1%}，"
+                f"最长间隔 {gap_ms:.1f} ms，饱和 {saturation}"
+            )
+            _print_age(f"  {label} 触觉年龄", np.subtract(hand_ns, source_ns, dtype=np.int64)[valid])
 
 def _print_replay_info(reader):
     if issue := reader.replay_issue:
@@ -123,6 +129,7 @@ def print_episode_info(reader):
 
 @contextmanager
 def _viewer(name):
+    # 仅查看摘要时无需 Rerun，启动查看器前先设置原生日志级别。
     os.environ.setdefault("RUST_LOG", "error")
     import rerun as rr
 
@@ -196,10 +203,14 @@ def show_zarr(path: Path, *, index: int, max_frames: int | None, threshold: floa
                         _print_age(f"{channel} {finger} 触觉年龄", cutoff - stamps)
         return
 
-    require("taxel_xyz" in data and "taxel_tactile_force" in data, "请用 --preset tactile 导出触点坐标和分布力")
+    require(
+        "taxel_xyz" in data and "taxel_tactile_force" in data,
+        "请用 --preset tactile 导出触点坐标和分布力",
+    )
     processing = root.attrs["data_processing"]
     require(
-        processing["taxel_xyz"]["clock"] == "tactile_dense_per_finger" and processing["taxel_tactile_force"]["unit"] == "sdk_count",
+        processing["taxel_xyz"]["clock"] == "tactile_dense_per_finger"
+        and processing["taxel_tactile_force"]["unit"] == "sdk_count",
         "触点坐标与分布力的时间或单位不匹配",
     )
     print(episodes[index]["name"], episodes[index]["episode_id"])
@@ -259,7 +270,10 @@ def _log_camera_frames(rr, reader, ticks, geometry):
         rr.set_time_nanos("time", int(samples["rgb_timestamp_ns"][frame_idx]) - origin_ns)
         rr.log("camera/color/rgb", rr.Image(image["rgb"], color_model="RGB"))
         rr.set_time_nanos("time", int(samples["depth_timestamp_ns"][frame_idx]) - origin_ns)
-        rr.log("depth/image", rr.DepthImage(image["depth"], meter=1.0 / scale_m, depth_range=(0, 10000)))
+        rr.log(
+            "depth/image",
+            rr.DepthImage(image["depth"], meter=1.0 / scale_m, depth_range=(0, 10000)),
+        )
 
         rr.set_time_nanos("time", frame["timestamp_ns"] - origin_ns)
         if "point_cloud" in image:
@@ -316,16 +330,22 @@ def _log_channels(rr, reader, ticks, states):
     sample_steps = ticks["hand_sequence"].searchsorted(samples["sequence"])
     np.minimum(sample_steps, len(ticks) - 1, out=sample_steps)
     sample_ns = np.subtract(samples["timestamp_ns"], origin_ns, dtype=np.int64)
-    chart("state/hand_current_ma", samples["current_ma"], JOINT_NAMES["hand"], _time_columns(rr, sample_steps, sample_ns))
+    chart(
+        "state/hand_current_ma", samples["current_ma"], JOINT_NAMES["hand"],
+        _time_columns(rr, sample_steps, sample_ns),
+    )
     for event in reader.stream("overcurrent"):
-        stamp = int(event["timestamp_ns"])
+        event_ns = int(event["timestamp_ns"])
         step = ticks["cutoff_ns"].searchsorted(event["available_ns"])
         if preview and step >= len(ticks):
             break
         rr.set_time_sequence("step", int(min(step, len(ticks) - 1)))
-        rr.set_time_nanos("time", stamp - origin_ns)
+        rr.set_time_nanos("time", event_ns - origin_ns)
         joints = np.flatnonzero(event["joint_mask"]).tolist()
-        rr.log("overcurrent", rr.TextLog(f"{event['operation'].decode()} joints={joints or 'unknown'}", level="WARN"))
+        rr.log(
+            "overcurrent",
+            rr.TextLog(f"{event['operation'].decode()} joints={joints or 'unknown'}", level="WARN"),
+        )
 
     if not reader.calibration:
         return
@@ -336,9 +356,9 @@ def _log_channels(rr, reader, ticks, states):
         return
     steps, times_ns = sample_steps[start:], sample_ns[start:]
     indexes = _time_columns(rr, steps, times_ns)
-    stamps = hand["timestamp_ns"]
+    hand_ns = hand["timestamp_ns"]
     force = reader.calibration.force("aggregate", hand["tactile_aggregate"])
-    force[hand["tactile_aggregate_timestamp_ns"] != stamps[:, None]] = np.nan
+    force[hand["tactile_aggregate_timestamp_ns"] != hand_ns[:, None]] = np.nan
     labels = [f"{name} (N)" for name in FINGERS]
     for axis, values in zip("xyz", np.moveaxis(force, -1, 0), strict=True):
         chart(f"state/hand_force_{axis}", values, labels, indexes)
@@ -349,7 +369,7 @@ def _log_channels(rr, reader, ticks, states):
     peaks = np.empty((len(hand), len(FINGERS)), dtype=np.float32)
     for batch, _ in _geometry_batches(len(hand)):
         z = hand["tactile_dense"][batch, ..., 2] - bias_z
-        z[hand["tactile_dense_timestamp_ns"][batch] != stamps[batch, None]] = np.nan
+        z[hand["tactile_dense_timestamp_ns"][batch] != hand_ns[batch, None]] = np.nan
         peaks[batch] = z.max(axis=-1)
         _log_heatmap(rr, steps[batch], times_ns[batch], z)
     chart("state/hand_peak_z", peaks, FINGERS, indexes)
@@ -369,10 +389,14 @@ def _heatmap(z):
 
 def _log_heatmap(rr, steps, times_ns, z):
     images = _heatmap(z)
-    fmt = rr.components.ImageFormat(images.shape[2], images.shape[1], color_model="RGB", channel_datatype="U8")
+    fmt = rr.components.ImageFormat(
+        images.shape[2], images.shape[1], color_model="RGB", channel_datatype="U8",
+    )
     rr.send_columns(
         "tactile/z", indexes=_time_columns(rr, steps, times_ns),
-        columns=rr.Image.columns(buffer=[frame.tobytes() for frame in images], format=[fmt] * len(images)),
+        columns=rr.Image.columns(
+            buffer=[frame.tobytes() for frame in images], format=[fmt] * len(images),
+        ),
     )
 
 def _log_point_batch(rr, path, steps, times_ns, valid, points, *, colors, radius=0.003):
@@ -388,7 +412,10 @@ def _log_point_batch(rr, path, steps, times_ns, valid, points, *, colors, radius
         n = stop - start
         indexes = _time_columns(rr, steps[start:stop], times_ns[start:stop])
         if not valid[start]:
-            rr.send_columns(path, indexes=indexes, columns=rr.Clear.columns(is_recursive=np.zeros(n, dtype=bool)))
+            rr.send_columns(
+                path, indexes=indexes,
+                columns=rr.Clear.columns(is_recursive=np.zeros(n, dtype=bool)),
+            )
             continue
 
         xyz, points = points[:n], points[n:]
@@ -409,7 +436,7 @@ def _log_contacts(rr, steps, times_ns, valid, xyz, forces, threshold):
 
 def _log_taxels(rr, reader, ticks, spec, geometry, steps, times_ns, threshold):
     valid = np.zeros(len(ticks), dtype=bool)
-    poses, sequences = [], []
+    joint_rows, hand_sequences = [], []
     for i, tick in enumerate(ticks):
         try:
             aligned = align_observation(
@@ -420,12 +447,14 @@ def _log_taxels(rr, reader, ticks, spec, geometry, steps, times_ns, threshold):
         qpos = aligned.values["taxel_qpos"]
         if not np.isfinite(qpos).all():
             continue
-        poses.append(qpos)
-        sequences.append(aligned.hand_sample_sequence)
+        joint_rows.append(qpos)
+        hand_sequences.append(aligned.hand_sample_sequence)
         valid[i] = True
 
-    xyz = geometry.paired_taxel_xyz(np.stack(poses)) if poses else None
-    samples = geometry.hand_samples(reader.stream("hand"), np.asarray(sequences, dtype=np.int64), reader.calibration)
+    xyz = geometry.paired_taxel_xyz(np.stack(joint_rows)) if joint_rows else None
+    samples = geometry.hand_samples(
+        reader.stream("hand"), np.asarray(hand_sequences, dtype=np.int64), reader.calibration,
+    )
     forces = samples["taxel_tactile_force"]
     _log_contacts(rr, steps, times_ns, valid, xyz, forces, threshold)
 
@@ -438,21 +467,28 @@ def _log_geometry(rr, reader, ticks, states, geometry, threshold):
     for batch, steps in _geometry_batches(len(ticks)):
         cutoff_ns = ticks["cutoff_ns"][batch]
         times_ns = cutoff_ns - origin_ns
-        arm = states["arm"]["qpos"][batch]
-        arm_valid = np.isfinite(arm).all(axis=1)
-        poses = geometry.arm_fk.forward_batch(arm[arm_valid])
-        eef = poses[:, None, :3, 3]
-        _log_point_batch(rr, "eef", steps, times_ns, arm_valid, eef, colors=[255, 255, 255], radius=0.020)
+        arm_qpos = states["arm"]["qpos"][batch]
+        arm_valid = np.isfinite(arm_qpos).all(axis=1)
+        base_from_eef = geometry.arm_fk.forward_batch(arm_qpos[arm_valid])
+        eef = base_from_eef[:, None, :3, 3]
+        _log_point_batch(
+            rr, "eef", steps, times_ns, arm_valid, eef,
+            colors=[255, 255, 255], radius=0.020,
+        )
 
         if "hand" in states:
-            hand = states["hand"]["qpos"][batch]
-            hand_valid = arm_valid & np.isfinite(hand).all(axis=1)
-            values = geometry.hand_geometry(poses[hand_valid[arm_valid]], hand[hand_valid])
+            hand_qpos = states["hand"]["qpos"][batch]
+            hand_valid = arm_valid & np.isfinite(hand_qpos).all(axis=1)
+            # FK 只计算臂关节有效的行，手部掩码也要按相同行序筛选。
+            values = geometry.hand_geometry(base_from_eef[hand_valid[arm_valid]], hand_qpos[hand_valid])
             _log_point_batch(
                 rr, "fingertips", steps, times_ns, hand_valid, values["fingertip_xyz"],
                 colors=FINGERTIP_COLORS, radius=0.012,
             )
-            _log_point_batch(rr, "hand_pointcloud", steps, times_ns, hand_valid, values["hand_pointcloud"], colors=[100, 180, 255])
+            _log_point_batch(
+                rr, "hand_pointcloud", steps, times_ns, hand_valid, values["hand_pointcloud"],
+                colors=[100, 180, 255],
+            )
 
         if reader.calibration:
             _log_taxels(rr, reader, ticks[batch], taxels, geometry, steps, times_ns, threshold)
@@ -464,7 +500,10 @@ def _log_geometry(rr, reader, ticks, states, geometry, threshold):
             visible &= clouds["sequence_id"] >= ticks["camera_floor"][batch]
             cloud_times_ns = np.where(visible, clouds["timestamp_ns"], cutoff_ns) - origin_ns
             points = clouds["object_pointcloud"][visible]
-            _log_point_batch(rr, "object_pointcloud", steps, cloud_times_ns, visible, points, colors=[255, 170, 0])
+            _log_point_batch(
+                rr, "object_pointcloud", steps, cloud_times_ns, visible, points,
+                colors=[255, 170, 0],
+            )
 
 if __name__ == "__main__":
     parser = ConfigParser("离线查看 Raw 录制或 Zarr 触点，红色为 0 未接触，蓝色为 1 接触")

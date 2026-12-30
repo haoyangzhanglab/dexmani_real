@@ -7,6 +7,7 @@ from dexmani_real.observations.streams import CAMERA_TIMESTAMPS
 from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE
 from dexmani_real.utils import require
 
+FEEDBACK_CHECK = "publication_and_confirmation"
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
 HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud", "taxel_xyz")
 POINT_CLOUD_FIELDS = ("point_cloud", "hand_pointcloud", "object_pointcloud")
@@ -16,7 +17,10 @@ HAND_SAMPLE_FIELDS = ("hand_current_ma", *TACTILE_CHANNEL_BY_FIELD)
 CAMERA_PARAMETERS = ("camera_intrinsic", "camera_extrinsic")
 IMAGE_FIELDS = ("rgb", "depth", "point_cloud")
 VISUAL_FIELDS = ("rgb", "depth", *CAMERA_PARAMETERS, "point_cloud", "object_pointcloud")
-OBSERVATION_FIELDS = ("joint_state", "eef_pose", "hand_current_ma", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
+OBSERVATION_FIELDS = (
+    "joint_state", "eef_pose", "hand_current_ma",
+    *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS,
+)
 DYNAMIC_OBSERVATIONS = frozenset(OBSERVATION_FIELDS).difference(CAMERA_PARAMETERS)
 
 FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
@@ -79,49 +83,63 @@ class ObservationSpec:
         self.needs_camera = bool(self.camera_clock) or not selected.isdisjoint(CAMERA_PARAMETERS)
         self.needs_depth = self.camera_clock in ("timestamp_ns", "depth_timestamp_ns")
 
-        self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected}
-
+        self.tactile_fields = {
+            name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected
+        }
         self.hand_current = "hand_current_ma" in selected
         self.needs_hand_sample = self.hand_current or bool(self.tactile_fields)
         self.paired_taxels = "taxel_xyz" in selected and "taxel_tactile_force" in selected
+
         # 基座系手部几何依赖臂和手，末端位姿只需臂。
+        # 与触觉配对的触点另按逐指采样时间做 FK。
         eef_inputs = ("arm_qpos",) if "eef_pose" in selected else ()
-        reference = selected - {"taxel_xyz"} if self.paired_taxels else selected
-        self.fk_inputs = eef_inputs if reference.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
+        reference_fields = selected - {"taxel_xyz"} if self.paired_taxels else selected
+        self.fk_inputs = eef_inputs if reference_fields.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
+
         # 保留导出时要求的关节插值区间，即使模型不读取相应的状态列。
         alignment_joints = () if alignment is None else alignment["joints"]
         self.measured_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
-        self.joint_inputs = tuple(key for key in JOINT_INPUTS if key in self.measured_inputs or key in alignment_joints)
+        self.joint_inputs = tuple(
+            key for key in JOINT_INPUTS if key in self.measured_inputs or key in alignment_joints
+        )
 
         lengths = history_lengths(
             runtime.arm.feedback_hz,
             runtime.arm.feedback_max_age_s,
             runtime.hand.feedback_max_age_s,
         )
+
         # 冻结窗口只用于选样和插值。图像、电流和触觉计数按选中的序号另取。
         feedback = () if alignment is None else alignment["feedback"]
         self.history_fields: dict[str, tuple[str, ...]] = {}
         self.clock_only: set[str] = set()
         for name in ("arm", "hand"):
-            joints = f"{name}_qpos" in self.joint_inputs or self.paired_taxels
-            sample = name == "hand" and self.needs_hand_sample
-            if not (joints or sample):
+            needs_qpos = f"{name}_qpos" in self.joint_inputs or self.paired_taxels
+            needs_sample = name == "hand" and self.needs_hand_sample
+            if not (needs_qpos or needs_sample):
                 if name not in feedback:
                     continue
                 self.clock_only.add(name)
-            columns: tuple[str, ...] = ("timestamp_ns", "qpos") if joints else ("timestamp_ns",)
-            if sample:
+
+            columns: tuple[str, ...] = ("timestamp_ns", "qpos") if needs_qpos else ("timestamp_ns",)
+            if needs_sample:
                 columns += tuple(f"tactile_{channel}_timestamp_ns" for channel in self.tactile_fields.values())
             self.history_fields[name] = columns
+
         if self.camera_clock:
-            self.history_fields["camera"] = CAMERA_TIMESTAMPS if self.camera_clock == "timestamp_ns" else (self.camera_clock,)
-        self.history_lengths = {name: 1 if name in self.clock_only else lengths[name] for name in self.history_fields}
+            self.history_fields["camera"] = (
+                CAMERA_TIMESTAMPS if self.camera_clock == "timestamp_ns" else (self.camera_clock,)
+            )
+        self.history_lengths = {
+            name: 1 if name in self.clock_only else lengths[name] for name in self.history_fields
+        }
 
     def alignment_metadata(self) -> dict:
         """记录整组观测共享的参考时间和采样条件。"""
         runtime = self.runtime
         alignment: dict = {
             "reference": "min_latest_visible",
+            "feedback_check": FEEDBACK_CHECK,
             "joint_interpolation": "linear_bracket_2_periods",
             "joints": list(self.joint_inputs),
             "feedback": {

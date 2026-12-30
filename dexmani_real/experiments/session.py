@@ -6,15 +6,15 @@ from pathlib import Path
 import yaml
 from pydantic_core import to_jsonable_python
 from dexmani_real.calibration.io import load_camera_transforms, load_pointcloud_plane, load_vr_transform
-from dexmani_real.cameras.metadata import camera_metadata
 from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS, validate_task_label
 from dexmani_real.experiments.interactive import KeyboardSession, standby_operation
 from dexmani_real.experiments.rollout.episode import Trial
 from dexmani_real.experiments.sensors import SensorWorkers
+from dexmani_real.geometry.camera import CAMERA_SNAPSHOT
 from dexmani_real.object_tracking.online import run_hoi_worker
 from dexmani_real.observations.streams import SensorChannels
-from dexmani_real.policies.deployment import prepare_deployment
-from dexmani_real.policies.inference import PolicyInference, check_inference, load_checkpoint
+from dexmani_real.policies.deployment import FunctionPolicy, prepare_deployment
+from dexmani_real.policies.inference import PolicyInference, check_inference, load_session_policy
 from dexmani_real.policies.inputs import PolicyInputs
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
@@ -43,14 +43,23 @@ def run_experiment(description, *, source):
         default=modes[0],
         help="Raw 录制模式，state 不保存图像，默认 %(default)s",
     )
-    parser.add_argument("--no-tactile", action="store_true", help="跳过触觉清零与录制，仍保留 XHand 关节、电流和告警")
+    parser.add_argument(
+        "--no-tactile",
+        action="store_true",
+        help="跳过触觉清零与录制，仍保留 XHand 关节、电流和告警",
+    )
     parser.add_argument("--output", type=Path, help="录制或部署的根目录")
+
     if source == "teleop":
         parser.add_argument("task_name", help="任务名，用作录制目录名")
     else:
         parser.add_argument("policy", help="可信的模型文件或训练目录")
         parser.add_argument("--task-dir", type=Path, help="使用物体点云时的任务目录")
-        parser.mode.add_argument("--check", action="store_true", help="加载检查点，用合成观测预热推理，不连接设备")
+        parser.mode.add_argument(
+            "--check",
+            action="store_true",
+            help="加载检查点，用合成观测预热推理，不连接设备",
+        )
 
     runtime, options = parser.options()
     check = options.pop("check", False)
@@ -60,25 +69,32 @@ def run_experiment(description, *, source):
         parser.error(str(exc))
 
     if check:
-        policy = load_checkpoint(session.policy, runtime)
-        session.prepare(policy)
-        check_inference(policy, session.runtime)
-        print("策略预检通过，未连接设备或发送动作。")
-    else:
-        raise SystemExit(run_session_cli(session.run))
+        return session.check()
+    raise SystemExit(run_session_cli(session.run))
 
 class ExperimentSession(KeyboardSession):
     operation_keys = frozenset("bht")
 
     def __init__(
         self, runtime,
-        *, source, record, no_tactile=False, policy=None,
-        task_dir=None, task_name=None, output=None,
+        *,
+        source,
+        record,
+        no_tactile=False,
+        policy=None,
+        task_dir=None,
+        task_name=None,
+        output=None,
     ):
         self.runtime = runtime
         self.source = source
         self.demo = source == "teleop"
-        require(policy is None if self.demo else bool(policy), "示教无需模型，策略运行需要指定检查点")
+        require(policy is None if self.demo else bool(policy), "示教无需模型，策略运行需要指定策略")
+
+        modes = RECORD_MODES[source]
+        if record is None:
+            record = modes[0]
+        require(record in modes, f"{source} requires record in {modes}")
         self.record = None if record == "none" else record
 
         self.model = self.inputs = None
@@ -91,7 +107,10 @@ class ExperimentSession(KeyboardSession):
         self.policy = policy
         self.task_dir, self.task_name = task_dir, task_name
         self.output_root = Path(output or ("episodes" if self.demo else "rollouts")).expanduser().resolve()
-        self.tactile_channels = TACTILE_CHANNELS if self.record and runtime.hand.enabled and not no_tactile else ()
+
+        self.tactile_channels = (
+            TACTILE_CHANNELS if self.record and runtime.hand.enabled and not no_tactile else ()
+        )
         if not self.tactile_channels:
             self.operation_keys = frozenset("bh")
 
@@ -104,6 +123,15 @@ class ExperimentSession(KeyboardSession):
             reject_if(task_name in (".", "..") or "/" in task_name or "\\" in task_name, "expected a single task name")
             require(runtime.run.max_duration_s != "none", "recording requires a finite run.max_duration_s")
             self.recording_dir = self.output_root / task_name
+
+    def check(self) -> int:
+        """离线准入与预热。此路径不创建键盘监听或设备进程。"""
+        require(not self.demo, "离线策略预检需要策略")
+        policy = load_session_policy(self.policy, self.runtime)
+        self.prepare(policy)
+        check_inference(policy, self.runtime)
+        print("策略预检通过，未连接设备或发送动作。")
+        return 0
 
     def run(self, termination_requested=None):
         motion = self.setup(
@@ -134,8 +162,8 @@ class ExperimentSession(KeyboardSession):
         runtime = self.runtime
         camera = self.camera_snapshot
         inputs = self.inputs
-        omit = {"jog", "replay", "calibration", "template_sampling"}
-        params = runtime.model_dump(exclude=omit)
+        excluded_sections = {"jog", "replay", "calibration", "template_sampling"}
+        params = runtime.model_dump(exclude=excluded_sections)
 
         if teleop := self.teleoperator:
             params["vr_to_robot_rotation"] = teleop.rotation.as_matrix().tolist()
@@ -164,7 +192,7 @@ class ExperimentSession(KeyboardSession):
                 "recording_source": self.source if self.record else None,
                 "record_rgbd": self.record == "rgbd",
                 "task_dir": self.task_dir,
-                "effective_camera": camera_metadata(camera) if camera else None,
+                "effective_camera": CAMERA_SNAPSHOT.dump_python(camera, mode="json"),
             })
             with atomic_file(self.output_dir / "run_config.yaml", "w", overwrite=True) as stream:
                 yaml.safe_dump(report, stream, allow_unicode=True, sort_keys=False)
@@ -182,7 +210,7 @@ class ExperimentSession(KeyboardSession):
 
     def check_services(self) -> None:
         if self.motion.poll_termination() and self.episode is not None:
-            self.episode.stop("SIGTERM")
+            self.episode.stop("termination_requested")
         self.keys.check_health()
         if self.sensors:
             self.sensors.check()
@@ -210,8 +238,8 @@ class ExperimentSession(KeyboardSession):
 
     def wait_for_start(self, index: int):
         motion, keys = self.motion, self.keys
-        # T 仅为当前待机阶段紧接着的 B 准备偏置。
-        pending = None
+        # 触觉偏置只对本次待机中紧接着的启动操作有效。
+        pending_calibration = None
         while motion.accepts_operations:
             keys.allow_start()
             key_events = keys.poll(timeout=SERVICE_POLL_S)
@@ -221,15 +249,16 @@ class ExperimentSession(KeyboardSession):
 
             operation = next((key for key in key_events if key in keys.operation_keys), None)
             if not STOP_KEYS.isdisjoint(key_events):
-                pending = None
+                pending_calibration = None
                 continue
             if not operation:
                 continue
+
             epoch = keys.accept_operation()
             if epoch is None:
                 continue
             motion.hand_safety.require_ready()
-            calibration, pending = pending, None
+            calibration, pending_calibration = pending_calibration, None
 
             if operation == "h":
                 standby_operation(self.robot, epoch, audio=self.audio)
@@ -253,7 +282,7 @@ class ExperimentSession(KeyboardSession):
                     logger.warning("触觉清零未通过，请确认五指无接触后按 T 重试，或按 B 清零并开始")
                     continue
             if operation == "t":
-                pending = calibration
+                pending_calibration = calibration
                 continue
 
             trial = Trial(self, epoch, index, calibration=calibration)
@@ -274,17 +303,23 @@ class ExperimentSession(KeyboardSession):
             info = policy.info
             if self.source == "dagger_intervention":
                 # 人工接管与策略共用控制时钟，录制段才能按同一周期对齐。
-                self.runtime = self.runtime.updated(teleop=self.runtime.teleop.updated(control_hz=self.control_hz))
+                self.runtime = self.runtime.updated(
+                    teleop=self.runtime.teleop.updated(control_hz=self.control_hz),
+                )
 
             self.task_name = info.task_name
-            if self.record:
+            # 函数策略构造时已校验任务名。检查点的任务名来自训练元数据。
+            is_function = isinstance(policy, FunctionPolicy)
+            if self.record and not is_function:
                 validate_task_label(self.task_name)
             self.inputs = PolicyInputs(info, self.runtime, task_dir=self.task_dir)
 
+            name = info.policy_name if is_function else (
+                f"{info.checkpoint_path} | {info.weights} | inference_steps={info.inference_steps}"
+            )
             print(
-                f"{info.checkpoint_path} | {info.task_name} | {info.action_mode} | {info.weights} | "
-                f"{self.runtime.execution.mode} {self.control_hz:g} Hz | action_steps={info.n_action_steps} | "
-                f"inference_steps={info.inference_steps}"
+                f"{name} | {info.task_name} | {info.action_mode} | "
+                f"{self.runtime.execution.mode} {self.control_hz:g} Hz | action_steps={info.n_action_steps}"
             )
         else:
             self.control_hz = self.runtime.teleop.control_hz
@@ -386,7 +421,11 @@ class ExperimentSession(KeyboardSession):
                 )
 
         if vr_stream := channels.vr:
-            sensors.start("vr", run_vr, lambda: vr_stream.latest_sequence, 120, cfg.vr, cfg.hand.enabled)
+            sensors.start(
+                "vr", run_vr,
+                lambda: vr_stream.latest_sequence, 120,
+                cfg.vr, cfg.hand.enabled,
+            )
 
     def check_startup(self) -> None:
         service = self.robot.service_idle if self.robot.connected else self.check_services
@@ -422,7 +461,11 @@ class ExperimentSession(KeyboardSession):
     def finish_episode(self, trial, *, closing=False) -> bool:
         # 轮间等待允许被退出打断。关闭设备后继续同一次等待，写入结果只登记一次。
         if closing:
-            self.motion.cleanup(self.errors, "episode_finalize", trial.finalize, closing=True, retry_interrupt=True)
+            self.motion.cleanup(
+                self.errors, "episode_finalize", trial.finalize,
+                closing=True,
+                retry_interrupt=True,
+            )
         elif not trial.finalize():
             return False
 
@@ -433,10 +476,13 @@ class ExperimentSession(KeyboardSession):
             else:
                 report = trial.summary()
             report.update(
-                index=trial.index, started_utc=trial.started_utc, duration_s=trial.duration_s,
+                index=trial.index,
+                started_utc=trial.started_utc,
+                duration_s=trial.duration_s,
                 tactile_calibration=trial.calibration.summary if trial.calibration else None,
                 discard_requested=trial.save_recording is False,
-                raw=raw, errors=[error_detail(*error) for error in trial.errors],
+                raw=raw,
+                errors=[error_detail(*error) for error in trial.errors],
             )
             self.episodes[trial.index - 1:] = [report]
         elif self.audio and raw and trial.reason in NORMAL_ENDINGS and not self.motion.estop_request:
@@ -508,6 +554,8 @@ class ExperimentSession(KeyboardSession):
                 self.model and self.model.close_future,
                 self.inputs and self.inputs.scene_task,
             )
-            pending = (recorder and recorder.writer_timed_out) or any(job and not job.done() for job in jobs)
+            pending = (recorder and recorder.writer_timed_out) or any(
+                job and not job.done() for job in jobs
+            )
             reject_if(pending, "background work unresolved after device shutdown", BackgroundShutdownTimeout)
         return int(bool(all_errors or motion.estop_request))

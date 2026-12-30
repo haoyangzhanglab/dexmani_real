@@ -37,8 +37,14 @@ def calibrate_heading(runtime, ref):
     print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{instruction}机器人 +X 方向，启动追踪。")
 
     with closing(iter_vr_events(vr, source=ref, running=lambda: True)) as events:
-        require(_read_poses(islice(events, 1), config.tracking_timeout_s), f"等待 {ref} 姿态超时", TimeoutError)
-        print(f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。", flush=True)
+        require(
+            _read_poses(islice(events, 1), config.tracking_timeout_s),
+            f"等待 {ref} 姿态超时", TimeoutError,
+        )
+        print(
+            f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。",
+            flush=True,
+        )
 
         start_ns = time.monotonic_ns() + int(config.prepare_s * 1e9)
         stop_ns = start_ns + int(config.duration_s * 1e9)
@@ -62,7 +68,10 @@ def calibrate_heading(runtime, ref):
         "calibrated_at_utc": utc_now(),
     }
     path = write_json(stats, runtime.environment.calibration_root / "vr_transform.json")
-    print(f"VR 朝向 {theta_deg:.2f}°，σ={std_deg:.2f}°，采用 {inlier_count}/{len(stamps_ns)} 帧，已保存到 {path}")
+    print(
+        f"VR 朝向 {theta_deg:.2f}°，σ={std_deg:.2f}°，"
+        f"采用 {inlier_count}/{len(stamps_ns)} 帧，已保存到 {path}"
+    )
     play_wav("轴向已标定.wav")
 
 if __name__ == "__main__":

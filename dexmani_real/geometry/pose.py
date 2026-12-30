@@ -23,9 +23,16 @@ def validate_rigid_transform(value, *, label):
     matrix = np.asarray(value)
     require(matrix.dtype.kind in "fiu", f"{label} must contain real numeric coefficients")
     matrix = matrix.astype(np.float64)
-    require(matrix.shape == (4, 4) and np.isfinite(matrix).all(), f"{label} must be a finite (4, 4) transform")
+    require(
+        matrix.shape == (4, 4) and np.isfinite(matrix).all(),
+        f"{label} must be a finite (4, 4) transform",
+    )
     require(np.allclose(matrix[3], (0, 0, 0, 1), atol=HOMOGENEOUS_ATOL, rtol=0), "invalid final SE(3) row")
-    require(is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL), f"{label} must have a proper SO(3) rotation")
+    require(
+        is_proper_rotation(matrix[:3, :3], atol=ROTATION_ATOL),
+        f"{label} must have a proper SO(3) rotation",
+    )
+
     matrix.setflags(write=False)
     return matrix
 

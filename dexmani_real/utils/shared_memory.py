@@ -47,15 +47,16 @@ class SharedMemoryRingBuffer:
     def write(self, sample: np.void | None = None, /, **fields) -> None:
         seq = self.latest_sequence + 1
         rows = np.frombuffer(self.buffer, dtype=self.dtype)
-        index = seq % self.capacity
-        row = rows[index]
+        slot = seq % self.capacity
+        row = rows[slot]
+
         if sample is None:
             require(fields.keys() == self._keys, "incomplete shared sample")
             for name, value in fields.items():
                 row[name] = value
         else:
             require(not fields and sample.dtype == self.dtype, "incompatible shared sample")
-            rows[index] = sample
+            rows[slot] = sample
 
         # 设备复用本地帧，序号和可见时间始终由发布端填写。
         row["sequence"], row["available_ns"] = seq, time.monotonic_ns()
@@ -63,7 +64,11 @@ class SharedMemoryRingBuffer:
 
     def _check_retained(self, start: int, latest: int) -> None:
         # 下一个槽可能正在写入，发布序号尚未推进，不能把它当成可读的最老样本。
-        reject_if(latest - start >= self.capacity - 1, f"sample {start} overwritten (latest {latest})", BufferError)
+        reject_if(
+            latest - start >= self.capacity - 1,
+            f"sample {start} overwritten (latest {latest})",
+            BufferError,
+        )
 
     def read_range(self, start: int, stop: int, *, fields=None) -> np.ndarray:
         """读取 [start, stop) 的独立快照。可只取时钟，避免在控制线程复制整段图像。"""
@@ -94,9 +99,9 @@ class SharedMemoryRingBuffer:
 
     def latest_row(self) -> np.void:
         seq = self.latest_sequence  # 设备 connect 在发布首帧后才返回。
-        frame = self.read_range(seq, seq + 1)
-        frame.flags.writeable = False
-        return frame[0]
+        rows = self.read_range(seq, seq + 1)
+        rows.flags.writeable = False
+        return rows[0]
 
     def read_sequence(self, sequence: int, *, fields=None) -> dict:
         sample = self.read_range(sequence, sequence + 1, fields=fields)[0]

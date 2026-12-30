@@ -12,13 +12,18 @@ def _load_urdf(path):
 def xhand_joint_indices(model) -> np.ndarray:
     names = robot_model.XHAND_SDK_JOINT_NAMES
     require(
-        model.nq == model.nv == model.njoints - 1 == len(names) and set(model.names[1:]) == set(names),
+        model.nq == model.nv == model.njoints - 1 == len(names)
+        and set(model.names[1:]) == set(names),
         "XHand model mismatch",
     )
+
     # URDF 遍历顺序可能不同于 SDK，限位也要按相同索引重排。
     indices = np.array([model.joints[model.getJointId(name)].idx_q for name in names], dtype=np.intp)
     limits = np.array([model.lowerPositionLimit, model.upperPositionLimit])[:, indices]
-    require(np.array_equal(limits, robot_model.RATED_LIMITS["hand"]), "loaded XHand model limits differ from SDK limits")
+    require(
+        np.array_equal(limits, robot_model.RATED_LIMITS["hand"]),
+        "loaded XHand model limits differ from SDK limits",
+    )
     return indices
 
 class XArm7Kinematics:
@@ -29,17 +34,20 @@ class XArm7Kinematics:
         self.pin, robot = _load_urdf(robot_model.XARM7_XHAND_RIGHT_URDF_PATH)
         finger_ids = [i for i, name in enumerate(robot.names) if name in robot_model.XHAND_SDK_JOINT_NAMES]
         self.model = self.pin.buildReducedModel(robot, finger_ids, self.pin.neutral(robot))
-        if self.model.nq != robot_model.ARM_DOF or tuple(self.model.names[1:]) != robot_model.XARM7_JOINT_NAMES:
+        if (
+            self.model.nq != robot_model.ARM_DOF
+            or tuple(self.model.names[1:]) != robot_model.XARM7_JOINT_NAMES
+        ):
             raise ValueError("arm FK active q order must match xArm7 URDF joints")
 
         self.data = self.model.createData()
         self.eef_frame_id = self.model.getFrameId("custom_eef_link")
-        handbase_id = self.model.getFrameId("right_hand_link")
-        reject_if(max(self.eef_frame_id, handbase_id) >= self.model.nframes, "missing arm links")
+        hand_frame_id = self.model.getFrameId("right_hand_link")
+        reject_if(max(self.eef_frame_id, hand_frame_id) >= self.model.nframes, "missing arm links")
 
         self.pin.framesForwardKinematics(self.model, self.data, np.zeros(self.model.nq))
         self.eef_from_handbase = (
-            self.data.oMf[self.eef_frame_id].inverse() * self.data.oMf[handbase_id]
+            self.data.oMf[self.eef_frame_id].inverse() * self.data.oMf[hand_frame_id]
         ).homogeneous
 
     def forward(self, qpos: np.ndarray) -> np.ndarray:
@@ -65,9 +73,9 @@ class XHandKinematics:
         self.fingertip_frame_ids = tuple(map(self.frame_id, robot_model.XHAND_FINGERTIP_LINK_NAMES))
 
     def frame_id(self, name: str) -> int:
-        frame = self.model.getFrameId(name)
-        reject_if(frame >= self.model.nframes, f"missing XHand frame {name}")
-        return frame
+        frame_id = self.model.getFrameId(name)
+        reject_if(frame_id >= self.model.nframes, f"missing XHand frame {name}")
+        return frame_id
 
     def forward_batch(self, qpos: np.ndarray, frame_ids: Sequence[int]) -> np.ndarray:
         """按 SDK 关节顺序计算各帧的手基座系连杆变换。"""

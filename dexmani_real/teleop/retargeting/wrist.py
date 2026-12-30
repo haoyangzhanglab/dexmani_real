@@ -33,8 +33,7 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
     if previous is None:
         reject_if(
             ((command.p < lo - 1e-9) | (command.p > hi + 1e-9)).any(),
-            "实测末端超出允许的起点范围",
-            StartPoseRejected,
+            "实测末端超出允许的起点范围", StartPoseRejected,
         )
         # 在基座系固定初始偏移 R_wrist⁻¹ R_robot，建锚时无需对齐绝对姿态。
         return WristMapping(stamp_ns, wrist_pos, command.p.copy(), wrist_rot.inv() * command_rot, command)
@@ -57,7 +56,10 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
     p = last.p + smooth(target_p - last.p, config.wrist_position_beta_hz_per_m)
     rot = last_rot * Rotation.from_rotvec(smooth(delta_rotvec, config.wrist_rotation_beta_hz_per_rad))
 
-    reject_if(np.linalg.norm(p - command.p) > config.max_position_lead_m, "末端位置跟随偏差过大", WristTrackingLost)
+    reject_if(
+        np.linalg.norm(p - command.p) > config.max_position_lead_m,
+        "末端位置跟随偏差过大", WristTrackingLost,
+    )
     lead_rad = (command_rot.inv() * rot).magnitude()
     reject_if(lead_rad > radians(config.max_rotation_lead_deg), "末端旋转跟随偏差过大", WristTrackingLost)
 

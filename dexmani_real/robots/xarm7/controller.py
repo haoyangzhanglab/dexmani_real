@@ -169,7 +169,10 @@ class XArm7Controller:
                 feedback_due_ns = int(self.status["timestamp_ns"]) + self.feedback_period_ns
 
             self.driver.servo(q_ref, check_submission=check_point)
-            reject_if(guarded() - due_ns > max_lag_ns, "HOME servo call exceeded schedule budget", HomeTimeout)
+            reject_if(
+                guarded() - due_ns > max_lag_ns,
+                "HOME servo call exceeded schedule budget", HomeTimeout,
+            )
 
     def stop(self):
         self.io.stop.set()
@@ -222,7 +225,10 @@ class XArm7Controller:
         """首拍以最新实测为起点。工作空间约束只作用于运动目标，不能拦截制动。"""
         if self.active is None:
             qpos, qvel = self.status["qpos"], self.status["qvel"]
-            require(within_standstill_speed(self.cfg, qvel), "arm moved after standstill preparation", RuntimeError)
+            require(
+                within_standstill_speed(self.cfg, qvel),
+                "arm moved after standstill preparation", RuntimeError,
+            )
             reference.set_start(qpos, qvel)
 
         if goal["hold"]:
@@ -230,7 +236,10 @@ class XArm7Controller:
 
         q_ref = reference.propose(goal["q_goal"])
         self.check_measured_workspace()
-        require(self.fk.in_workspace(q_ref, self.eef_bounds_m), "servo_outside_workspace", FeedbackUnavailable)
+        require(
+            self.fk.in_workspace(q_ref, self.eef_bounds_m),
+            "servo_outside_workspace", FeedbackUnavailable,
+        )
         return q_ref
 
     def tick(self) -> int | None:
@@ -238,7 +247,7 @@ class XArm7Controller:
             return None
 
         # 先取新目标再判时效，避免旧目标到期误停。
-        new_goal = self.io.take_goal(self.active)
+        new_goal, first_take = self.io.take_goal(self.active)
         goal = new_goal if new_goal is not None else self.active
         if goal is None:
             return None
@@ -279,7 +288,8 @@ class XArm7Controller:
             self.io.stop.set()
             return None
         finally:
-            if receipt is not None:
+            # 锁忙只保留首次取走的证据。实际进入 SDK 后即使异常也要补写结果。
+            if receipt is not None and (first_take or receipt["servo_started_ns"]):
                 self.io.results.write(**receipt)
 
     def _serve(self):
@@ -316,6 +326,7 @@ class XArm7Controller:
 
             if time.monotonic_ns() >= servo_due_ns:
                 sent_ns = self.tick()
+                # 以本拍准入时刻为基准，不追赶已错过的计划拍次。
                 servo_due_ns = (sent_ns if sent_ns is not None else time.monotonic_ns()) + self.servo_period_ns
 
             # 停止可中断等待，目标仅在计划的伺服时刻生效。
@@ -370,7 +381,11 @@ def run_arm(cfg, io, eef_bounds_m, startup_deadline_ns, pipe):
         lock_dir.mkdir(mode=0o700, exist_ok=True)
         info = lock_dir.lstat()
         private = stat.S_ISDIR(info.st_mode) and info.st_uid == uid and not info.st_mode & 0o077
-        require(private, f"xArm requires a private lock directory owned by uid {uid}: {lock_dir}", RuntimeError)
+        require(
+            private,
+            f"xArm requires a private lock directory owned by uid {uid}: {lock_dir}",
+            RuntimeError,
+        )
 
         # 保留锁文件，让并发启动的进程锁定同一 inode。
         with (lock_dir / (quote(cfg.ip.strip(), safe="") + ".lock")).open("a") as lock:

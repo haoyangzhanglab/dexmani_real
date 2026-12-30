@@ -25,7 +25,9 @@ class VRRecovery:
         self.robot, self.after_ns = robot, time.monotonic_ns()
         self.arm = ArmStandstillTracker(robot.arm_config)
         self.config = teleoperator.config.anchor
-        self.hand = HandStandstillTracker(robot.hand_config, self.after_ns) if robot.hand_config.enabled else None
+        self.hand = (
+            HandStandstillTracker(robot.hand_config, self.after_ns) if robot.hand_config.enabled else None
+        )
         self.reset()
 
     def reset(self) -> Literal[False]:
@@ -55,6 +57,7 @@ class VRRecovery:
     def ready(self, row, motion: str, shape: HandShape | None) -> bool:
         if motion not in ("fresh", "pending"):
             return self.reset()
+
         settled_state = self.observe(row)
         vr = row.vr
         config = self.config
@@ -110,9 +113,7 @@ class VRRecovery:
             # 求解期间实测可能变化，接管前仍须确认可以原位保持抓握。
             assert state.hand is not None
             robot_model.hand_target_from_feedback(
-                state.hand["qpos"],
-                self.robot.hand_lower,
-                self.robot.hand_upper,
+                state.hand["qpos"], self.robot.hand_lower, self.robot.hand_upper,
                 max_step_rad=robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD,
             )
         return state
@@ -133,6 +134,7 @@ class VRTeleoperator:
 
         hand_budget_ns = runtime.hand.submission_budget_ns if runtime.hand.enabled else 0
         self.period_s = period_ns * 1e-9
+
         # 当前样本还要覆盖下一拍的控制周期和手部提交时间。
         self.renewal_ns = period_ns + hand_budget_ns
         self.vr_lifetime_ns = int(min(self.config.target_max_age_s, self.config.vr_stale_threshold_s) * 1e9)
@@ -210,26 +212,27 @@ class VRTeleoperator:
         return ("fresh", shape) if previous else ("start", None)
 
     def _track_wrist(self, row) -> bool:
-        prev_ns, prev = self._last_wrist
-        vr, cfg = row.vr, self.config
+        prev_control_ns, previous = self._last_wrist
+        vr, config = row.vr, self.config
 
         # 重复腕包不能缩短下一次测速间隔。
-        if prev and vr["wrist_sequence_id"] <= prev["wrist_sequence_id"]:
+        if previous and vr["wrist_sequence_id"] <= previous["wrist_sequence_id"]:
             return True
+
         self._last_wrist = (row.control_timestamp_ns, vr)
-        if prev is None:
+        if previous is None:
             return True
 
         # TCP 可成批到包，控制间隔和接收间隔共用同一单步上限。
         elapsed_ns = max(
-            row.control_timestamp_ns - prev_ns,
-            vr["wrist_recv_ts_ns"] - prev["wrist_recv_ts_ns"],
+            row.control_timestamp_ns - prev_control_ns,
+            vr["wrist_recv_ts_ns"] - previous["wrist_recv_ts_ns"],
         )
         dt_s = min(elapsed_ns, self.max_interval_ns) * 1e-9
-        distance_m, angle_deg = wrist_delta(prev, vr)
+        distance_m, angle_deg = wrist_delta(previous, vr)
         return (
-            distance_m <= cfg.vr_max_wrist_speed_m_s * dt_s
-            and angle_deg <= cfg.vr_max_wrist_angular_speed_deg_s * dt_s
+            distance_m <= config.vr_max_wrist_speed_m_s * dt_s
+            and angle_deg <= config.vr_max_wrist_angular_speed_deg_s * dt_s
         )
 
     def deadline(self, targets, row):
@@ -247,10 +250,8 @@ class VRTeleoperator:
     def get_action(self, row, shape: HandShape | None, *, reanchor: bool) -> TeleopAction:
         control_ns = time.monotonic_ns()
         step = self.solver.prepare_step(
-            self.ik_reference,
-            row.arm["qpos"],
-            control_ns=control_ns,
-            period_s=self.period_s,
+            self.ik_reference, row.arm["qpos"],
+            control_ns=control_ns, period_s=self.period_s,
         )
 
         # 建锚允许从名义工作区边缘起步，跟随时使用内缩范围。
@@ -268,8 +269,7 @@ class VRTeleoperator:
                 anchor = shape.vectors if reanchor else None
                 try:
                     hand_qpos, estimate = retarget.propose_start(
-                        row.hand["qpos"], landmarks_ns, self.period_s,
-                        anchor=anchor,
+                        row.hand["qpos"], landmarks_ns, self.period_s, anchor=anchor,
                     )
                 except ValueError as exc:
                     raise StartPoseRejected(str(exc)) from exc

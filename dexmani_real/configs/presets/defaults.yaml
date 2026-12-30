@@ -16,6 +16,7 @@ execution:
   mode: sync
   prefetch_steps: null
   rtc_guidance_cap: null
+
   max_prediction_age_s: 0.25
   policy_stall_timeout_s: 1.0
   hoi_max_age_s: 0.25
@@ -25,16 +26,19 @@ execution:
 teleop:
   control_hz: 16.0
   vr_pos_scale: 0.7
+
   wrist_min_cutoff_hz: 1.25
   wrist_position_beta_hz_per_m: 1500.0
   wrist_rotation_beta_hz_per_rad: 4.0
   max_position_lead_m: 0.06
   max_rotation_lead_deg: 60.0
+
   vr_max_pair_skew_s: 0.05
   vr_stale_threshold_s: 0.5
   target_max_age_s: 0.25
   vr_max_wrist_speed_m_s: 1.4
   vr_max_wrist_angular_speed_deg_s: 650.0
+
   # 停稳后还要确认操作者不再移动，防止恢复首拍跳变。
   anchor:
     wrist_stability_m: 0.005
@@ -53,9 +57,11 @@ hand_retargeting:
   eta1: 0.008
   low_pass_cutoff_hz: 3.0
   joint_margin_rad: 0.017453292519943295  # 1°，不改变设备操作限位。
+
   max_evaluations: 300
   max_solve_time_s: 0.025
   ftol_abs: 1.0e-8
+
   # 手掌坐标系和屈曲平面退化时，微小的关键点噪声会放大为关节跳变。
   landmarks:
     min_bone_m: 0.002
@@ -76,6 +82,7 @@ ik:
   workspace_margin_m: 0.005
   max_tracking_error_deg: 25.0
   max_rate_change_ratio: 1.3333333333333333
+
   # Pink 用 position_scale_m 归一化平移误差。
   position_scale_m: 0.25
   posture_cost: 0.1
@@ -83,6 +90,7 @@ ik:
   joint_margin_rad: 0.001
   goal_tolerance: 1.0e-6
   min_relative_progress_per_rad: 0.015
+
   joint_approach_s: 0.2
   workspace_approach_s: 0.1
   joint_normal_approach_s: 0.06
@@ -108,14 +116,13 @@ pointcloud:
   filter:
     depth_range_m: [0.30, 1.50]
     edge_jump_m: 0.030
-    edge_surface_band_m: 0.008
     depth_min_support: 2
-    edge_min_support: 5
     voxel_size_m: 0.005
     outlier_radius_m: 0.012
     outlier_min_neighbors: 6
 
 hand_num_points: 1024
+
 # 仅在生成模板时使用。导出和部署共用同一份模板文件。
 template_sampling:
   seed: 0
@@ -137,17 +144,19 @@ calibration:
     min_axis_separation_deg: 15.0
     max_position_rms_mm: 5.0
     max_rotation_rms_deg: 3.0
+
   table_plane:
     capture_frames: 30
     inlier_distance_m: 0.006
+    min_xy_std_m: 0.030  # 候选三点与最终内点沿 XY 短主轴的最小标准差
     max_tilt_deg: 20.0
     min_inlier_points: 1000
     min_inlier_ratio: 0.20
     max_points_per_frame: 30000
     max_evaluated_points: 60000
     ransac_trials: 500
-    refinement_steps: 3
     seed: 0
+
   vr_heading:
     prepare_s: 6.0
     tracking_timeout_s: 120.0

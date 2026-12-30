@@ -120,7 +120,9 @@ class XArm7XHand:
         if self.hand_config.enabled:
             if state.hand is None:
                 return "hand_feedback_unavailable"
-            if not utils.sample_is_fresh(state.hand["timestamp_ns"], self.hand_config.feedback_max_age_s, now_ns):
+            if not utils.sample_is_fresh(
+                state.hand["timestamp_ns"], self.hand_config.feedback_max_age_s, now_ns,
+            ):
                 return "hand_timestamp_ns_unavailable_or_stale"
         return None
 
@@ -158,8 +160,10 @@ class XArm7XHand:
         self.targets.period_ns, self.targets.last = period_ns, None
 
     def send_action(
-        self, command, arm_expires_ns, submit_by_ns=None,
-        *, state, failed=None, register=None, origin=None,
+        self, command,
+        arm_expires_ns, submit_by_ns=None,
+        *, state,
+        failed=None, register=None, origin=None,
     ):
         """在线预算不足且未发布时返回 None。只有臂已发布且手部已确认才推进连续限速参考。"""
         deadline_ns = self.targets.limit(
@@ -172,16 +176,15 @@ class XArm7XHand:
 
         self.command_id += 1
         attempt = commands.CommandSubmission(
-            time.monotonic_ns(), int(deadline_ns), command, int(arm_expires_ns), self.command_id
+            time.monotonic_ns(), int(deadline_ns),
+            command, int(arm_expires_ns), self.command_id,
         )
         if register is not None:
             register(attempt)
 
         try:
             with self.motion.stop_on_error():
-                if origin is not None and command.hand_qpos is not None:
-                    attempt.observe_hand(origin.hand)
-                if not self._submit_command(attempt, state):
+                if not self._submit_command(attempt, state, origin):
                     require(origin is not None, "insufficient joint submission time", CommandExpired)
                     return None
 
@@ -275,13 +278,15 @@ class XArm7XHand:
                 raise OperationCancelled(str(exc)) from exc
             reject_if(attempt.attempt_ns < due_ns, "target step too early", OperationCancelled)
 
-    def _submit_command(self, attempt, state):
+    def _submit_command(self, attempt, state, origin):
         command = attempt.command
         arm = self._connected_arm()
         hand = None
         if command.hand_qpos is not None:
             hand = self.hand
             require(hand and hand.is_connected, "hand device unavailable", RobotError)
+            if origin is not None:
+                attempt.observe_hand(origin.hand)
         if not command.arm_hold:
             self._check_position(attempt, state)
 
@@ -290,8 +295,22 @@ class XArm7XHand:
         if hand:
             attempt.stage = "hand_feedback"
             attempt.observe_hand(self.read_hand())
-            attempt.submit_by_ns = min(publish_by_ns, self.hand_feedback_deadline_ns(attempt.hand_feedback_ns))
+            attempt.submit_by_ns = min(
+                publish_by_ns, self.hand_feedback_deadline_ns(attempt.hand_feedback_ns),
+            )
             publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
+
+        if attempt.arm_feedback is not None:
+            # 求解与最后复核都依赖实测。时效只约束邮箱发布，不缩短手部回执期限或臂目标租期。
+            oldest_arm_ns = attempt.arm_feedback[0]
+            if origin is not None:
+                origin_arm_ns = int(origin.arm["timestamp_ns"])
+                require(
+                    0 < origin_arm_ns <= attempt.attempt_ns,
+                    "invalid arm feedback time", FeedbackUnavailable,
+                )
+                oldest_arm_ns = min(oldest_arm_ns, origin_arm_ns)
+            publish_by_ns = min(publish_by_ns, oldest_arm_ns + int(self.arm_config.feedback_max_age_s * 1e9))
 
         attempt.stage = "runtime_precheck"
         self.check_motion_allowed()
@@ -309,14 +328,17 @@ class XArm7XHand:
         self.check_motion_allowed()
         return True
 
-    def stop(self, *, mode: Literal["hold", "home", "close"] = "hold"):
+    def stop(
+        self, *, mode: Literal["hold", "home", "close"] = "hold",
+        register: Callable[[commands.HandHold], None] | None = None,
+    ):
         """先通知臂停止，再保持手。即使手部失败，也要等待臂的实测停稳回执。"""
         self.motion.stop_signal.set()
         errors: list[tuple[str, BaseException]] = []
         hand, arm = self.hand, self.arm
         closing = mode == "close"
         if mode != "home" and hand and (not closing or hand.is_connected):
-            self.motion.cleanup(errors, "hand_hold", self._stop_hand, hand)
+            self.motion.cleanup(errors, "hand_hold", self._stop_hand, hand, register)
 
         # 已进入关闭流程的臂由 arm.close() 核对最终停稳回执，不能再等实时反馈。
         if arm and (not closing or (arm.io.device_claimed.is_set() and not arm.io.closing.is_set())):
@@ -326,12 +348,12 @@ class XArm7XHand:
         errors.sort(key=lambda e: isinstance(e[1], OperationCancelled))
         utils.raise_cleanup_errors("robot", errors)
 
-    def _stop_hand(self, hand):
+    def _stop_hand(self, hand, register):
         if self.motion.estop_request or self.motion.hand_safety.fault:
             hand.check_error()
             self.motion.hand_safety.require_ready()
         else:
-            hand.hold()
+            hand.hold(register=register)
 
     def service_idle(self):
         if self.motion.stop_signal.is_set() or self.motion.estop_request:

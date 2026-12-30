@@ -1,12 +1,12 @@
 import json
+import re
 from pathlib import Path
 from typing import NamedTuple
 from uuid import uuid4
 import h5py
 import numpy as np
-from dexmani_real.cameras.metadata import camera_metadata
-from dexmani_real.datasets.raw.schema import RawDataError
-from dexmani_real.geometry.camera import CameraSnapshot
+from dexmani_real.datasets.raw.schema import RawDataError, require_raw
+from dexmani_real.geometry.camera import CAMERA_SNAPSHOT, CameraSnapshot
 from dexmani_real.geometry.pose import is_proper_rotation
 from dexmani_real.observations.object_template import validate_task_template
 from dexmani_real.utils import reject_if, require
@@ -19,8 +19,14 @@ class HOIAnnotations(NamedTuple):
     tracking_config: dict
     annotation_id: str
 
-    def matches_template(self, template) -> bool:
-        return all(np.array_equal(value, template[key]) for key, value in self.template.items())
+def require_mesh_digests(names, tracking_config) -> None:
+    digests = tracking_config.get("mesh_sha256") if isinstance(tracking_config, dict) else None
+    require_raw(
+        isinstance(digests, dict)
+        and digests.keys() == set(names)
+        and all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) for value in digests.values()),
+        "invalid HOI mesh_sha256",
+    )
 
 def _pose_arrays(poses, valid, frames: int, objects: int) -> tuple[np.ndarray, np.ndarray]:
     reject_if(poses.shape != (frames, objects, 4, 4) or poses.dtype != np.float32, "invalid HOI pose layout")
@@ -51,7 +57,7 @@ def write_hoi(reader, task, poses, object_valid, *, overwrite):
         data["camera_timing"] = timing
         data["object_pose_camera"] = poses
         data["object_valid"] = object_valid
-        data.create_group("camera").attrs.update(camera_metadata(reader.calibrated_camera))
+        data.attrs["camera_snapshot"] = CAMERA_SNAPSHOT.dump_json(reader.calibrated_camera).decode()
 
         saved_template = data.create_group("template")
         for key, value in template.items():
@@ -66,18 +72,17 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
             annotation_id = data.attrs["annotation_id"]
             require(isinstance(annotation_id, str) and annotation_id, "invalid HOI annotation_id")
 
-            saved_camera = data["camera"].attrs
-            for key, value in camera_metadata(camera).items():
-                require(np.array_equal(saved_camera[key], value), f"HOI {key} differs from Raw")
+            saved = CAMERA_SNAPSHOT.validate_json(data.attrs["camera_snapshot"])
+            require(
+                CAMERA_SNAPSHOT.dump_python(saved) == CAMERA_SNAPSHOT.dump_python(camera),
+                "HOI camera differs from Raw",
+            )
 
             saved_timing = data["camera_timing"]
             require(
                 saved_timing.dtype == raw_timing.dtype and np.array_equal(saved_timing[()], raw_timing),
                 "HOI camera timing differs from Raw",
             )
-
-            tracking_config = json.loads(data.attrs["tracking_config"])
-            require(isinstance(tracking_config, dict), "invalid HOI tracking config")
 
             group = data["template"]
             template = {
@@ -86,6 +91,8 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
                 "points_local": group["points_local"][()],
             }
             validate_task_template(template)
+            tracking_config = json.loads(data.attrs["tracking_config"])
+            require_mesh_digests(template["object_names"], tracking_config)
 
             poses, object_valid = _pose_arrays(
                 data["object_pose_camera"],

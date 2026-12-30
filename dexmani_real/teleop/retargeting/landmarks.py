@@ -14,7 +14,9 @@ class HandShape:
         bones = np.diff(points[FINGER_CHAINS], axis=1)
         lengths = np.linalg.norm(bones, axis=2)
         if not ((lengths >= config.min_bone_m) & (lengths <= config.max_bone_m)).all():
-            raise HandTargetRejected(f"hand bone lengths must be finite and in [{config.min_bone_m}, {config.max_bone_m}] m")
+            raise HandTargetRejected(
+                f"hand bone lengths must be finite and in [{config.min_bone_m}, {config.max_bone_m}] m"
+            )
 
         # 在掌系中比较手形，避免把手腕整体转动误判为手指运动。
         palm_z = bones[2, 0] / lengths[2, 0]  # 腕到中指根
@@ -34,26 +36,25 @@ class HandShape:
         x, _, z = np.vstack((self.proximal, self.distal)).T
         reject_if(
             np.hypot(x, z).min() < config.min_flexion_projection_m,
-            "degenerate flexion plane",
-            HandTargetRejected,
+            "degenerate flexion plane", HandTargetRejected,
         )
 
     @cached_property
     def posture(self):
         thumb_proximal, thumb_distal = self.bones[0, 2:]
-        angles = np.empty(10)
-        angles[0] = np.arctan2(
+        angles_rad = np.empty(10)
+        angles_rad[0] = np.arctan2(
             np.linalg.norm(np.cross(thumb_proximal, thumb_distal)),
             thumb_proximal @ thumb_distal,
         )
-        angles[1] = np.arcsin(np.clip(self.proximal[0, 1] / self.lengths[1, 1], -1, 1))
+        angles_rad[1] = np.arcsin(np.clip(self.proximal[0, 1] / self.lengths[1, 1], -1, 1))
 
         # 长指在掌系 XZ 平面屈伸。直接计算相对角，避免指尖转过 -Z 时跳变。
         x1, _, z1 = self.proximal.T
         x2, _, z2 = self.distal.T
-        angles[2::2] = np.arctan2(x1, z1)
-        angles[3::2] = np.arctan2(z1 * x2 - x1 * z2, x1 * x2 + z1 * z2)
-        return angles
+        angles_rad[2::2] = np.arctan2(x1, z1)
+        angles_rad[3::2] = np.arctan2(z1 * x2 - x1 * z2, x1 * x2 + z1 * z2)
+        return angles_rad
 
     @cached_property
     def directions(self):

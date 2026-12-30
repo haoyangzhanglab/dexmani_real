@@ -21,7 +21,6 @@ class XHandProcess(DeviceProcess):
         self.busy = False
         self._request_id = 0
 
-        self.on_hold: Callable[[commands.HandHold], None] | None = None
         self.last_hold: commands.HandHold | None = None
         self.device_info: dict
 
@@ -71,9 +70,15 @@ class XHandProcess(DeviceProcess):
         self._request("stream", attempt.submit_by_ns, check_abort, attempt=attempt)
 
     def send_home(self, stamp, deadline_ns, check_abort):
-        return self._request("home", min(deadline_ns, stamp + self.cfg.feedback_max_age_ns), check_abort, stamp)
+        return self._request(
+            "home", min(deadline_ns, stamp + self.cfg.feedback_max_age_ns),
+            check_abort, stamp,
+        )
 
-    def hold(self, *, deadline_ns: int | None = None, check_abort=None) -> int:
+    def hold(
+        self, *, deadline_ns: int | None = None, check_abort=None,
+        register: Callable[[commands.HandHold], None] | None = None,
+    ) -> int:
         """返回父进程确认时间。普通停机复用上次有效保持，流式保持独立确认。"""
         self.io.safety.require_ready()
         if deadline_ns is None and self.last_hold and self.last_hold.hand_confirmed_ns is not None:
@@ -87,7 +92,7 @@ class XHandProcess(DeviceProcess):
 
         op = "hold" if deadline_ns is None else "stream_hold"
         hold = commands.HandHold(time.monotonic_ns(), hold_by_ns)
-        self._request(op, hold_by_ns, check_abort, attempt=hold)
+        self._request(op, hold_by_ns, check_abort, attempt=hold, register=register)
         assert hold.hand_confirmed_ns is not None
         return hold.hand_confirmed_ns
 
@@ -148,6 +153,7 @@ class XHandProcess(DeviceProcess):
 
         confirmed_ns = time.monotonic_ns()
         write = self.io.write
+        # 写入记录跨请求复用，只有本次请求内的 SDK 回执才能确认这次写入。
         write_matches = (
             started_ns <= write.started_ns <= write.reply_ns <= confirmed_ns
             and write.return_code == result
@@ -163,10 +169,13 @@ class XHandProcess(DeviceProcess):
             attempt.stage, attempt.hand_confirmed_ns = "complete", confirmed_ns
         return result
 
-    def _request(self, op, deadline, check_abort, stamp=None, attempt=None):
+    def _request(self, op, deadline, check_abort, stamp=None, attempt=None, *, register=None):
         self.check_error()
         io = self.io
-        require(not self.busy and (op == "connect" or (self.process and io.ready.value)), "XHand unavailable", RobotError)
+        require(
+            not self.busy and (op == "connect" or (self.process and io.ready.value)),
+            "XHand unavailable", RobotError,
+        )
         if check_abort:
             check_abort()
         started_ns = time.monotonic_ns()
@@ -177,14 +186,17 @@ class XHandProcess(DeviceProcess):
             io.write.started_ns = io.write.reply_ns = 0
         if op in HOLD_COMMANDS:
             self.last_hold, io.hold_feedback_ns.value = attempt, 0
-            if self.on_hold:
-                self.on_hold(attempt)
+            if register is not None:
+                register(attempt)
         if attempt:
             attempt.hand_request_id, stamp = self._request_id, attempt.hand_feedback_ns
 
         self.busy, io.cancel.value = True, False
         try:
-            self.pipe.send((self._request_id, op, deadline, stamp, attempt.hand_target if attempt else None))
+            self.pipe.send((
+                self._request_id, op, deadline, stamp,
+                attempt.hand_target if attempt else None,
+            ))
             return self._await_reply(op, deadline, check_abort, attempt, started_ns)
         except BaseException as exc:
             self._abort_request(op, exc)

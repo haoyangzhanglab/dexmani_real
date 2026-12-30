@@ -2,7 +2,7 @@
 
 以下以 `pnp_apple_banana` 为例。除训练外，命令均在 `dexmani_real` 仓库根目录运行。
 
-[采集前](#采集前) · [录制示教](#录制示教) · [查看与回放](#查看与回放) · [导出训练集](#导出训练集) · [触觉数据](#按触点配对导出) · [训练策略](#真机数据训练) · [部署与接管](#部署与接管)
+[采集前](#采集前) · [录制示教](#录制示教) · [查看与回放](#查看与回放) · [导出训练集](#导出训练集) · [触觉数据](#按触点配对导出) · [训练策略](#真机数据训练) · [部署与接管](#部署与接管) · [Python 入口](#python-入口)
 
 ## 采集前
 
@@ -25,6 +25,10 @@ python scripts/collect_teleop.py pnp_apple_banana --print-config
 | 场景点云去桌面（默认） | 完成外参标定后，清空桌面再标定 | `python scripts/calibrate_table_plane.py` |
 
 **导出点云使用录制时保存的标定。** 如果计划用同一批示教比较 RGB 和点云策略，请在采集前完成点云所需的标定。
+
+拟合桌面前安装 `python -m pip install -e '.[calibration]'`。复用现有标定无需安装该依赖。标定和场景点云共用 3×3 深度过滤，按有效邻点数和邻域深度极差筛选。桌面用固定种子的 RANSAC 按高度残差拟合，再按正交距离验收。
+
+标定时让相机看到工作区内足够宽的空桌面。候选三点和最终内点的 XY 短主轴标准差都须达到 `calibration.table_plane.min_xy_std_m`，默认 0.030 m。该值衡量平面覆盖范围，重复拍摄同一窄条不能提高覆盖。写入前请根据工位检查终端输出的覆盖、残差和倾角。默认阈值仅经合成数据验证。
 
 ## 录制示教
 
@@ -49,6 +53,10 @@ python scripts/collect_teleop.py pnp_apple_banana
 | **H** | 待机时回到初始姿态 |
 | **Q** | 退出会话 |
 | **Esc** | 软件急停 |
+
+机械臂停止时会核对控制器 STOP 状态，重新使能前还要以连续反馈确认停稳。若停止未确认，请先检查设备状态、现场和通信。软件停止不能替代硬件急停。
+
+保存本轮时，提交故障写入 `episode.json` 的 `submission_failures`。丢弃已开始的录制时，若发生提交故障，会在录制目录旁保留 `episode_*.submission-failures.json`。独立的 XHand 保持按 `hand_request_id` 追溯。`hand_submission_unknown` 为真时，实际写入结果尚未确认，请检查设备状态，避免重复下发。
 
 **用于训练的纯 VR 示教应保持连续。** 中途按空格暂停跟随会导致整轮无法通过导出验收。
 
@@ -96,7 +104,11 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --preset cloud --output 
 
 ### 数据布局与时间对齐
 
-Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。新实验请从当前格式的 Raw 导出，重新生成标注、预处理产物和检查点。工具不迁移旧产物。
+Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。**旧数据和旧检查点不兼容。** 请重新采集 Raw，按需生成标注，重新导出并训练。
+
+- `data.h5` 的 `meta` 组属性 `camera_snapshot` 保存 JSON 相机快照，纯状态录制显式写入 `null`。`hoi.h5` 的同名根属性和相机帧时序须与对应 Raw 一致。
+- Zarr 的 `data_processing.alignment.feedback_check` 为 `publication_and_confirmation`。机械臂求解和提交复核所用的反馈须在目标发布时有效，手部反馈须在手部确认时仍有效。回放和训练导出共用这项验收。
+- 手部和物体点云的 `template_sha256` 标识模板内容与点序。运行 `python scripts/hoi/prepare_task.py "$TASK_DIR"` 一次生成跟踪网格和物体模板。`tracking_config.mesh_sha256` 按物体记录跟踪网格摘要。更换网格或外部纹理后重新准备任务，并按[标注说明](../third_party/cordvip_geometry/README.md#离线标注与导出)重算受影响的标注。
 
 每拍先冻结各设备的最新可见序号，再取截止时间。关节在可见样本之间插值，禁止外推。相机选择最近有效帧，HOI 使用产生跟踪结果的帧。电流和触觉取参考时刻及之前的最近手部反馈。逐指触觉可能沿用更早的采样。
 
@@ -166,11 +178,39 @@ python scripts/run_policy.py "$POLICY" --check
 python scripts/run_policy_with_dagger.py "$POLICY" --check
 ```
 
-`--check` 核对输入和预处理，用合成观测试跑推理。它不连接设备，也不评估任务成功率或真机控制时延。
+`--check` 核对输入和预处理，用合成观测试跑推理。对 `action_ee`，逐步解码整个预测窗口的 6D 旋转。RTC 同时检查普通和条件预测。预检不连接设备，不求解每步 IK，也不评估任务成功率或真机控制时延。
+
+默认同步执行。异步执行需在同一配置中指定 `execution.mode: async` 和 `execution.prefetch_steps`。RTC 还需指定 `execution.rtc_guidance_cap`。配置只覆盖一次，可显式使用 [RTC 预设](../dexmani_real/configs/presets/rtc.yaml)。
+
+```bash
+python scripts/run_policy.py "$POLICY" --config dexmani_real/configs/presets/rtc.yaml --check
+```
 
 确认工位就绪后，选一条命令去掉 `--check` 运行，按 **B** 开始。
 
 - **自主执行**默认不录制。需要保存数据时加 `--record rgbd`。
 - **DAgger** 默认录制 RGB-D。按 **V** 接管，人工跟随时再按 **V** 交还策略。若用于训练，每轮只做一次连续纠正。
 
-执行结果保存在 `rollouts/session_*/session_result.json`。排查单轮故障时查看 Raw 目录下的 `episode.json`。若录制未保存，提交失败记录可能单独保存在 `episode_*.submission-failures.json`。
+执行结果保存在 `rollouts/session_*/session_result.json`。保存 Raw 的轮次由会话结果指向 `episode.json`。未保存 Raw 时可直接在会话结果中查看提交故障。
+
+## Python 入口
+
+`run_session` 与命令行使用同一个会话。下面的函数只用来离线检查接口，返回最近一拍的臂手关节角。预检会实际调用传入的函数，请使用可信、无设备操作的代码。
+
+```python
+from dexmani_real import load_config, run_session
+
+def predict(history):
+    return history["joint_state"][-1]
+
+if __name__ == "__main__":
+    run_session(load_config(), policy=predict, task_name="pnp_apple_banana", control_hz=16, check=True)
+```
+
+- 函数策略使用同步模式，须提供任务名和控制频率。按需用 `observations` 选择 `joint_state`、`rgb`、`point_cloud`、`hand_pointcloud`、`object_pointcloud`、`camera_intrinsic` 和 `camera_extrinsic`。场景和物体点云不能同时选择。物体点云还需 `task_dir`。
+- 每个输入是按时间从早到晚排列的 NumPy 数组，形状为 `[n_obs_steps, ...]`，不足时重复首帧。返回有限实数绝对目标 `[future_steps, D]`，单步可返回 `[D]`。默认 `action` 的 D 为 19。`action_key="action_ee"` 的 D 为 21，6D 旋转依次取旋转矩阵的前两列。
+- 有递推状态时传入无参函数 `reset`。离线预热结束、每轮正式推理开始前，以及跳拍或接管导致历史中断后的首次推理前，会重置状态。
+- `policy` 也可以传检查点路径，此时任务名、控制频率和输入输出布局取自模型。设置 `dagger=True` 启用接管。不传 `policy` 时使用 VR 示教，录制需提供 `task_name`。
+- 主线程默认把 SIGTERM 转为退出请求，完成停机、封存和资源释放后恢复原处理器。宿主已有信号处理器或在工作线程调用时，须提供非阻塞的 `termination_requested=stop_event.is_set`，由宿主在退出时设置事件。预检不安装处理器。协作式退出依赖控制线程轮询，不能替代急停。
+
+**只有 `check=True` 才是离线策略预检。** 默认会启动交互式真机会话，录制默认值和按键与对应脚本相同。成功返回 0。

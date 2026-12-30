@@ -3,7 +3,15 @@ import numpy as np
 from dexmani_real.configs.real import TablePlaneConfig
 from dexmani_real.geometry.depth import filter_depth
 from dexmani_real.geometry.projection import depth_rays
-from dexmani_real.utils import reject_if, require, require_value
+from dexmani_real.utils import reject_if, require
+
+def require_calibration() -> type:
+    """采集前检查标定依赖，使用已有标定时无需加载 scikit-learn。"""
+    try:
+        from sklearn.linear_model import RANSACRegressor
+    except ImportError as exc:
+        raise RuntimeError("桌面标定需要 scikit-learn，请安装 dexmani_real[calibration]") from exc
+    return RANSACRegressor
 
 @dataclass(frozen=True)
 class TablePlaneFit:
@@ -11,6 +19,12 @@ class TablePlaneFit:
     inlier_ratio: float
     rms_residual_m: float
     tilt_deg: float
+    xy_std_m: float
+
+def _xy_std_m(xy: np.ndarray) -> float:
+    """沿 XY 短主轴的标准差。等比例重复采样不增加覆盖范围。"""
+    singular_values = np.linalg.svd(xy - xy.mean(axis=0), compute_uv=False)
+    return float(singular_values[-1] / np.sqrt(len(xy)))
 
 def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TablePlaneFit:
     points = np.asarray(points_base, dtype=np.float64)
@@ -18,68 +32,54 @@ def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TableP
     points = points[np.all(np.isfinite(points), axis=1)]
     reject_if(len(points) < config.min_inlier_points, "not enough finite points for table calibration")
 
-    rng = np.random.default_rng(config.seed)
     if len(points) > config.max_evaluated_points:
+        rng = np.random.default_rng(config.seed)
         points = points[rng.choice(len(points), size=config.max_evaluated_points, replace=False)]
 
-    inliers = _ransac_inliers(points, rng, config)
-    for _ in range(config.refinement_steps):
-        normal, offset_m = _least_squares_plane(points[inliers])
-        residual_m = np.abs(points @ normal + offset_m)
-        inliers = residual_m <= config.inlier_distance_m
-        inlier_count = int(np.count_nonzero(inliers))
-        reject_if(inlier_count < config.min_inlier_points, "refined table plane lost required support")
+    # z = ax + by + c。先检查三点的平面覆盖范围，再按倾角筛选候选模型。
+    max_slope = np.tan(np.deg2rad(config.max_tilt_deg))
 
+    def valid_plane(model, _xy, _z):
+        return np.linalg.norm(model.coef_) <= max_slope and np.isfinite(model.intercept_)
+
+    RANSACRegressor = require_calibration()
+    regressor = RANSACRegressor(
+        min_samples=3,
+        residual_threshold=config.inlier_distance_m,
+        max_trials=config.ransac_trials,
+        is_data_valid=lambda xy, z: _xy_std_m(xy) >= config.min_xy_std_m,
+        is_model_valid=valid_plane,
+        random_state=config.seed,
+    )
+    xy, z = points[:, :2], points[:, 2]
+    model = regressor.fit(xy, z).estimator_
+
+    # scikit-learn 最后用全部内点重拟合，不会再次调用 is_model_valid。
+    require(valid_plane(model, xy, z), "degenerate or excessively tilted table plane")
+    a, b = model.coef_
+    plane = np.array([-a, -b, 1.0, -model.intercept_])
+    plane /= np.linalg.norm(plane[:3])
+
+    # 去桌面按向上的单位法向测距，验收也用相同的正交距离。
+    residual_m = np.abs(points @ plane[:3] + plane[3])
+    inliers = residual_m <= config.inlier_distance_m
+    inlier_count = int(np.count_nonzero(inliers))
+    reject_if(inlier_count < config.min_inlier_points, "final table plane has too few inliers")
     inlier_ratio = inlier_count / len(points)
     reject_if(inlier_ratio < config.min_inlier_ratio, "final table plane has insufficient support")
 
-    tilt_deg = float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0))))
-    reject_if(tilt_deg > config.max_tilt_deg, "refined table plane exceeds maximum tilt")
-
+    xy_std_m = _xy_std_m(xy[inliers])
+    require(
+        xy_std_m >= config.min_xy_std_m,
+        f"table inlier XY spread {xy_std_m:.4f} m below {config.min_xy_std_m} m",
+    )
     return TablePlaneFit(
-        (*normal.tolist(), offset_m),
+        tuple(plane.tolist()),
         inlier_ratio,
         float(np.sqrt(np.mean(residual_m[inliers]**2))),
-        tilt_deg,
+        float(np.degrees(np.arccos(plane[2]))),
+        xy_std_m,
     )
-
-def _least_squares_plane(points):
-    # 最小方差方向给出法向，统一朝上才能按有符号距离去除桌面。
-    normal = np.linalg.eigh(np.cov(points.T))[1][:, 0]
-    normal = -normal if normal[2] < 0 else normal
-    return normal, -float(normal @ points.mean(axis=0))
-
-def _ransac_inliers(points: np.ndarray, rng: np.random.Generator, config: TablePlaneConfig) -> np.ndarray:
-    # 组内无放回，组间独立，保留固定种子的候选顺序。
-    triples = [rng.choice(len(points), 3, replace=False) for _ in range(config.ransac_trials)]
-    a, b, c = points[triples].transpose(1, 0, 2)
-    min_normal_z = np.cos(np.deg2rad(config.max_tilt_deg))
-
-    # 每次只保留最佳内点掩码，候选平面可以共用残差缓冲。
-    residual_m = np.empty(len(points), dtype=points.dtype)
-    best_mask: np.ndarray | None = None
-    best_score = (0, -np.inf)
-    for origin, normal in zip(a, np.cross(b - a, c - a), strict=True):
-        norm = np.linalg.norm(normal)
-        if norm <= 1e-12 or abs(normal[2]) / norm < min_normal_z:
-            continue
-
-        normal /= norm
-        np.matmul(points, normal, out=residual_m)
-        residual_m -= normal @ origin
-        np.abs(residual_m, out=residual_m)
-        inliers = residual_m <= config.inlier_distance_m
-
-        count = int(np.count_nonzero(inliers))
-        if count >= max(config.min_inlier_points, best_score[0]):
-            # 只在内点数相同时用平均残差决定优劣。
-            score = count, -float(np.mean(residual_m[inliers]))
-            if score > best_score:
-                best_score, best_mask = score, inliers
-
-    best_mask = require_value(best_mask, "no table plane met the minimum inlier count")
-    reject_if(best_score[0] / len(points) < config.min_inlier_ratio, "weak table plane support")
-    return best_mask
 
 def fit_table_from_depth(depth_frames, camera, xy_bounds, filters, config):
     base_from_depth = camera.T_xarm_base_from_depth

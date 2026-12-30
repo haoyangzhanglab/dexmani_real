@@ -18,7 +18,9 @@ _FINGER_JOINTS = tuple(f"{finger}_joint{i}" for finger in ("index", "mid", "ring
 XHAND_SDK_JOINT_NAMES = tuple(f"right_hand_{name}" for name in _THUMB_AND_INDEX + _FINGER_JOINTS)
 JOINT_NAMES = {"arm": XARM7_JOINT_NAMES, "hand": XHAND_SDK_JOINT_NAMES}
 ARM_HAND_JOINT_NAMES = XARM7_JOINT_NAMES + XHAND_SDK_JOINT_NAMES
-XHAND_FINGERTIP_LINK_NAMES = tuple(f"right_hand_{f}_tip" for f in ("thumb_rota", "index_rota", "mid", "ring", "pinky"))
+XHAND_FINGERTIP_LINK_NAMES = tuple(
+    f"right_hand_{finger}_tip" for finger in ("thumb_rota", "index_rota", "mid", "ring", "pinky")
+)
 
 XHAND_MODEL_DIR = ASSET_DIR / "robots" / "xhand"
 XHAND_RIGHT_URDF_PATH = XHAND_MODEL_DIR / "xhand_right.urdf"
@@ -52,6 +54,7 @@ def validate_joint_limits(name: str, bounds) -> None:
     lower, upper = map(np.asarray, bounds)
     for limit in (lower, upper):
         require(limit.shape == (len(rated[0]),) and limit.dtype.kind in "fiu", f"invalid {name} joint limits")
+
     require((lower < upper).all(), f"{name} must have lower < upper")
     reject_if(((lower < rated[0]) | (upper > rated[1])).any(), f"{name} exceed the rated device envelope")
 
@@ -66,7 +69,10 @@ def _positions(name: str, qpos) -> np.ndarray:
 def validate_arm_target(qpos, lower, upper) -> np.ndarray:
     target = _positions("arm", qpos)
     require(np.isfinite(target).all(), "nonfinite xArm joint position")
-    reject_if(((target < lower) | (target > upper)).any(), "arm target violates joint limits", PositionLimitError)
+    reject_if(
+        ((target < lower) | (target > upper)).any(),
+        "arm target violates joint limits", PositionLimitError,
+    )
     return target
 
 def _feedback_limits(name, tolerance):
@@ -111,6 +117,7 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
     """取离实测最近的合法位置。任一关节够不到边界时，本拍没有可行目标。"""
     measured = validate_feedback("hand", qpos)
     target = np.clip(measured, lower, upper)
+
     delta_rad = np.abs(target - measured)
     if (peak_rad := delta_rad.max()) > max_step_rad:
         name = XHAND_SDK_JOINT_NAMES[delta_rad.argmax()]

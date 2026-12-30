@@ -70,9 +70,7 @@ class IKLimits:
             # 每列对应一个关节，三个方向中最先触边的方向决定可用转角。
             clearance_m = np.where(sign * jac_xyz > 0, to_upper[:, None], to_lower[:, None])
             travel_rad = np.divide(
-                clearance_m, jac_abs,
-                out=np.full_like(jac_abs, np.inf),
-                where=jac_abs != 0,
+                clearance_m, jac_abs, out=np.full_like(jac_abs, np.inf), where=jac_abs != 0,
             ).min(axis=0)
 
             # 尚未跟上的同向位移也占用制动空间。
@@ -82,6 +80,7 @@ class IKLimits:
         q_min, q_max = _approach_bounds(q, self.approach_joints, dt, self.ik.joint_approach_s)
         lower = np.maximum(q - travel(-1), q_min)
         upper = np.minimum(q + travel(1), q_max)
+
         if step.previous is not None:
             lower = np.maximum(lower, q + dt * (step.previous.target_rate - self.max_rate_change))
             upper = np.minimum(upper, q + dt * (step.previous.target_rate + self.max_rate_change))
@@ -98,10 +97,11 @@ class IKLimits:
         return xyz_min, xyz_max, goal_min, goal_max
 
 def tracking_scale(delta: np.ndarray, error: np.ndarray, limit: float) -> float:
-    room = np.maximum(0, limit - np.sign(delta) * error)
+    # 只扣除沿运动方向的跟踪误差，反向回撤时可用行程更大。
+    headroom = np.maximum(0, limit - np.sign(delta) * error)
     travel = np.abs(delta)
-    outside = travel > room
-    return float(np.min(room[outside] / travel[outside], initial=1.0))
+    limited = travel > headroom
+    return float(np.min(headroom[limited] / travel[limited], initial=1.0))
 
 def _approach_bounds(position, limits, dt_s, approach_s):
     # 起点已越界时，仍允许原地保持或退回。
@@ -160,11 +160,10 @@ class DifferentialIK:
             np.asarray(config.arm.home_qpos, dtype=np.float64),
         )
 
-        frame = model.frames[self.fk.eef_frame_id].name
+        frame_name = model.frames[self.fk.eef_frame_id].name
         self.frame_task = pink.FrameTask(
-            frame,
-            position_cost=1 / self.ik.position_scale_m,
-            orientation_cost=1.0,
+            frame_name,
+            position_cost=1 / self.ik.position_scale_m, orientation_cost=1.0,
             lm_damping=self.ik.lm_damping,
         )
         self.posture_task = pink.PostureTask(cost=self.ik.posture_cost)
@@ -204,10 +203,8 @@ class DifferentialIK:
 
         configuration.update(q)
         jac = pin.getFrameJacobian(
-            configuration.model,
-            configuration.data,
-            self.fk.eef_frame_id,
-            pin.LOCAL_WORLD_ALIGNED,
+            configuration.model, configuration.data,
+            self.fk.eef_frame_id, pin.LOCAL_WORLD_ALIGNED,
         )
 
         q_min, q_max = limits.joint_bounds(step, jac)
@@ -229,18 +226,14 @@ class DifferentialIK:
             tasks = [self.frame_task, self.posture_task]
             dq = dt * pink.solve_ik(
                 configuration, tasks, dt,
-                solver="daqp",
-                damping=damping,
-                limits=[limit],
-                primal_tol=1e-10,
+                solver="daqp", damping=damping, limits=[limit], primal_tol=1e-10,
             )
         except (NoSolutionFound, NotWithinConfigurationLimits, QPError) as exc:
             raise IKReferenceError(f"Pink IK failed: {exc}") from exc
 
         require(
             dq.shape == q.shape and ((q_min - 1e-9 <= q + dq) & (q + dq <= q_max + 1e-9)).all(),
-            "IK step",
-            IKReferenceError,
+            "IK step", IKReferenceError,
         )
         scale = tracking_scale(dq, step.tracking_error, limits.max_tracking_error)
         return np.clip(q + scale * dq, q_min, q_max), scale, (xyz_min, xyz_max)
@@ -261,7 +254,9 @@ class DifferentialIK:
             q_next, scale, (xyz_min, xyz_max) = self._qp_step(step, target.p, rotation)
             pose = self.fk.forward(q_next)
 
-            min_progress = self.ik.min_relative_progress_per_rad * initial_error * np.linalg.norm(q_next - step.command)
+            min_progress = (
+                self.ik.min_relative_progress_per_rad * initial_error * np.linalg.norm(q_next - step.command)
+            )
             progress = initial_error - error(pose)
             if not (
                 progress > max(1e-10, min_progress)

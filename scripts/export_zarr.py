@@ -26,12 +26,12 @@ if __name__ == "__main__":
     parser = ExportParser("按完整 Episode 从 Raw 导出训练 Zarr")
     add = parser.add_argument
     add("input_root", type=Path, nargs="?")
-    add("--session", dest="sessions", action="append", nargs=2, default=[], metavar=("NAME", "DIR"))
     add(
-        "--output",
-        dest="output_path",
-        required=True,
-        type=Path,
+        "--session", dest="sessions", action="append",
+        nargs=2, default=[], metavar=("NAME", "DIR"),
+    )
+    add(
+        "--output", dest="output_path", required=True, type=Path,
         help="新的 Zarr 目录，验收报告在完整目录名后追加 .export_report.json",
     )
     add("--holdout", type=Path, help="按已有 Zarr 的 episode_id 排除留出集")
@@ -41,8 +41,14 @@ if __name__ == "__main__":
     )
 
     field = parser.add_mutually_exclusive_group().add_argument
-    field("--preset", choices=FIELD_PRESETS, default="cloud", help="默认 %(default)s。tactile 导出合力、触点坐标和分布力，无需图像")
-    field("--fields", choices=FEATURE_FIELDS, nargs="+", metavar="FIELD", help=", ".join(FEATURE_FIELDS))
+    field(
+        "--preset", choices=FIELD_PRESETS, default="cloud",
+        help="默认 %(default)s。tactile 导出合力、触点坐标和分布力，无需图像",
+    )
+    field(
+        "--fields", choices=FEATURE_FIELDS, nargs="+", metavar="FIELD",
+        help=", ".join(FEATURE_FIELDS),
+    )
     add("--with-tactile", action="store_true", help="为 rgb、cloud 或 hoi 追加合力和分布力")
     add("--include", action="append", metavar="ID", help="仅导出指定来源，可重复")
 

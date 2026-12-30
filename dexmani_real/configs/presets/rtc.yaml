@@ -1,4 +1,4 @@
-# 自定义配置设 execution.mode 为 rtc 后，未指定的 RTC 参数沿用此处默认值。
+# 通过 --config 显式加载，或将这三个参数一起写入实验配置。
 execution:
   mode: rtc
   prefetch_steps: 1

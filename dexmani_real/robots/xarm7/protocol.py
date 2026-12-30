@@ -37,6 +37,7 @@ class ArmChannels:
     def __init__(self, motion: MotionAuthority):
         self.stop = motion.stop_signal
         self.emergency = motion.emergency_signal
+
         # device_claimed 在连接前置位，SDK 启动失败也要确认停止。
         self.closing, self.sdk_stop_handled, self.ready, self.device_claimed = (SPAWN.Event() for _ in range(4))
 
@@ -52,7 +53,9 @@ class ArmChannels:
 
     def standstill_confirmed(self, cfg):
         stopped = self.stop.is_set() and self.sdk_stop_handled.is_set() and not self.stop_error.value
-        return stopped and sample_is_fresh(self.stop_observed_ns.value, cfg.feedback_max_age_s, time.monotonic_ns())
+        return stopped and sample_is_fresh(
+            self.stop_observed_ns.value, cfg.feedback_max_age_s, time.monotonic_ns(),
+        )
 
     def publish_goal(self, attempt, publish_by_ns):
         command, expires_ns = attempt.command, attempt.arm_expires_ns
@@ -92,16 +95,18 @@ class ArmChannels:
         result = self.results.latest_row()
         return result["command_id"] == command_id and bool(result["servo_ok"])
 
-    def take_goal(self, active):
+    def take_goal(self, active) -> tuple[np.void | None, bool]:
+        """返回尚未生效的目标和是否首次取走。准入锁忙时沿用首次时间。"""
         with try_lock(self.goal_lock) as acquired:
             if not acquired:
-                return None  # 父进程持锁时跳过本次读取，不阻塞伺服。
+                return None, False  # 父进程持锁时跳过本次读取，不阻塞伺服。
             slot = np.frombuffer(self.goal, dtype=GOAL_DTYPE)[0]
             if not slot["expires_ns"] or (active is not None and active["command_id"] == slot["command_id"]):
-                return None
-            if not slot["taken_ns"]:
+                return None, False
+            first_take = not slot["taken_ns"]
+            if first_take:
                 slot["taken_ns"] = time.monotonic_ns()
-            return slot.copy()
+            return slot.copy(), first_take
 
     def admit_servo(self, command_id):
         # 与发布共用锁，避免按已替换的目标准入。锁不跨 SDK 调用。

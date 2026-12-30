@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+from hashlib import sha256
 from pathlib import Path
 import numpy as np
 from dexmani_real.configs.real import RealConfig
@@ -27,26 +28,49 @@ def task_objects(task: Path):
         obj.setdefault("prompt", name)
     return objects
 
-def load_hoi_task(task: Path) -> tuple[dict[str, np.ndarray], dict[str, Path], dict[str, str]]:
-    """物体位姿与点云分段按模板顺序对应，task.json 的顺序可能不同。"""
-    template = load_object_template(task / "hoi/template.npz")
-    names = template["object_names"].tolist()
-    prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task)}
-    require(set(names) == prompts.keys(), "模板对象与任务对象不对应")
-    meshes = {name: tracking_mesh_path(task, name) for name in names}
-    return template, meshes, {name: prompts[name] for name in names}
+def mesh_sha256(mesh) -> str:
+    """按跟踪器实际读取的几何和颜色标识网格，含 OBJ 引用的外部纹理。"""
+    arrays = [mesh.vertices, mesh.faces, mesh.vertex_normals.astype(np.float32)]
+    visual = mesh.visual
+    if visual.kind == "texture":
+        require(visual.uv is not None and visual.material.image is not None, "跟踪网格缺少 UV 或纹理图像")
+        arrays.extend((visual.uv, np.asarray(visual.material.image.convert("RGB"))))
+    else:
+        arrays.append(visual.vertex_colors[:, :3])
+
+    digest = sha256()
+    for values in arrays:
+        digest.update(f"{values.shape}{values.dtype.str}".encode())
+        digest.update(np.ascontiguousarray(values).data)
+    return digest.hexdigest()
 
 class HOITrackingTask:
-    """部署和离线标注共用任务配置。仅在执行跟踪的进程中创建模型。"""
+    """部署与标注共用任务配置。任务会传给子进程，跟踪模型只在执行端创建。"""
 
     def __init__(self, directory: str | Path, runtime: RealConfig):
-        from cordvip_geometry import tracking
+        # 非 HOI 策略也会导入本模块，按需加载跟踪依赖。
+        from cordvip_geometry import load_mesh, tracking
 
         task_dir = Path(directory).expanduser().resolve()
-        self.template, self.mesh_paths, self.prompts = load_hoi_task(task_dir)
+        self.template, digests = load_object_template(task_dir / "hoi/template.npz")
+
+        # 位姿与点云分段以模板顺序为准，task.json 的顺序可能不同。
+        prompts = {obj["name"]: obj["prompt"] for obj in task_objects(task_dir)}
+        require(digests.keys() == prompts.keys(), "模板对象与任务对象不对应")
+        self.prompts = {name: prompts[name] for name in digests}
+
+        self.mesh_paths = {name: tracking_mesh_path(task_dir, name) for name in digests}
+        for name, path in self.mesh_paths.items():
+            require(
+                mesh_sha256(load_mesh(path)) == digests[name],
+                f"{name} 跟踪网格与模板不一致，请重新运行 scripts/hoi/prepare_task.py",
+            )
 
         self.config = runtime.hoi_tracking or tracking.DEFAULT_TRACKING_CONFIG
-        self.tracking_config = asdict(self.config) | {"prompts": tracking.normalized_prompts(self.prompts)}
+        self.tracking_config = asdict(self.config) | {
+            "prompts": tracking.normalized_prompts(self.prompts),
+            "mesh_sha256": digests,
+        }
 
     def check_resources(self) -> None:
         from cordvip_geometry.tracking import check_tracking_resources
@@ -58,7 +82,9 @@ class HOITrackingTask:
 
         return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
 
-    def track_frame(self, tracker, projector: DepthProjector, row, *, initialize: bool) -> dict[str, np.ndarray]:
+    def track_frame(
+        self, tracker, projector: DepthProjector, row, *, initialize: bool,
+    ) -> dict[str, np.ndarray]:
         from cordvip_geometry import RGBDFrame
 
         rgb = np.require(rectify_color(row["rgb"], projector.maps), requirements=["W"])

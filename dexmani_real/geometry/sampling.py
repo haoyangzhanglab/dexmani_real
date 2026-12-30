@@ -1,3 +1,5 @@
+import json
+from hashlib import sha256
 from itertools import pairwise
 import numpy as np
 from fpsample import bucket_fps_kdline_sampling
@@ -39,6 +41,13 @@ def validate_point_segments(points, names, offsets, *, num_points, label):
     # 相邻比较避免无符号差分下溢。
     ordered = offsets[0] == 0 and offsets[-1] == num_points and (offsets[1:] > offsets[:-1]).all()
     require(ordered, f"{label}: offsets must increase strictly from 0 to {num_points}")
+
+def template_sha256(points: np.ndarray, names: np.ndarray, offsets: np.ndarray) -> str:
+    """按实际点序标识模板，忽略 NPZ 和 HDF5 的字符串宽度、整数类型和存储顺序。"""
+    segments = json.dumps([names.tolist(), offsets.tolist()], separators=(",", ":"))
+    digest = sha256(segments.encode())
+    digest.update(points.astype("<f4", copy=False).tobytes())
+    return digest.hexdigest()
 
 def transform_point_segments(points: np.ndarray, offsets: np.ndarray, transforms: np.ndarray) -> np.ndarray:
     """每段使用一个刚体变换。[..., 段数, 4, 4] 转为固定点序的 [..., 点数, 3]。"""

@@ -9,7 +9,11 @@ OVERCURRENT_WARNING_CODE, COMMUNICATION_CRC_ERROR_CODE = 1_501_035, 1_501_070
 OVERCURRENT_BOARD_CODE, CRC_BOARD_CODE = 110, 307
 # 200 / 201 / 202 分别表示合力、分布力、温度不可用。板卡没有 204。
 CALIBRATION_FAILED = 203
-TACTILE_BOARD_CODES = dict(zip(range(1_501_018, 1_501_025), (200, 201, 202, CALIBRATION_FAILED, 205, 206, 207), strict=True))
+TACTILE_BOARD_CODES = dict(zip(
+    range(1_501_018, 1_501_025),
+    (200, 201, 202, CALIBRATION_FAILED, 205, 206, 207),
+    strict=True,
+))
 
 FINGER_COUNT = len(robot_model.XHAND_FINGER_DOFS)  # 指尖传感器接在各指末关节板上。
 TACTILE_CHANNELS = ("aggregate", "dense")
@@ -27,7 +31,10 @@ WARNING_DTYPE = np.dtype([
 HAND_STATE_DTYPE = np.dtype([
     ("qpos", "f8", robot_model.HAND_JOINT_SHAPE),
     ("current_ma", "i2", robot_model.HAND_JOINT_SHAPE),
-    *((key, "u2", robot_model.HAND_JOINT_SHAPE) for key in ("temperature_raw", "commboard_err", "jointboard_err", "tipboard_err")),
+    *(
+        (key, "u2", robot_model.HAND_JOINT_SHAPE)
+        for key in ("temperature_raw", "commboard_err", "jointboard_err", "tipboard_err")
+    ),
     # SDK 的 fx/fy 有符号，fz 无符号。按指缓存原始计数，时间 0 表示无有效样本。
     ("tactile_aggregate", "i2", (FINGER_COUNT, 3)),
     ("tactile_dense", "i2", (FINGER_COUNT, 120, 3)),
@@ -62,16 +69,17 @@ def parse_joint_boards(state, *, timed_out: bool):
     crc_error = False
     overcurrent_mask = np.empty(robot_model.HAND_DOF, dtype=bool)
     for joint in raw:
-        i = joint.id
-        if not 0 <= i < len(joints) or joints[i] is not None:
-            raise ValueError(f"invalid or duplicate XHand joint id {i}")
-        joints[i] = joint
+        joint_id = joint.id
+        if not 0 <= joint_id < len(joints) or joints[joint_id] is not None:
+            raise ValueError(f"invalid or duplicate XHand joint id {joint_id}")
+        joints[joint_id] = joint
+
         comm_code = joint.commboard_err
         joint_code = joint.jonitboard_err
         if comm_code not in (0, CRC_BOARD_CODE) or joint_code not in (0, OVERCURRENT_BOARD_CODE):
-            raise ValueError(f"XHand SDK id {i}: commboard_err={comm_code}, jointboard_err={joint_code}")
+            raise ValueError(f"XHand SDK id {joint_id}: commboard_err={comm_code}, jointboard_err={joint_code}")
         crc_error |= comm_code == CRC_BOARD_CODE
-        overcurrent_mask[i] = joint_code == OVERCURRENT_BOARD_CODE
+        overcurrent_mask[joint_id] = joint_code == OVERCURRENT_BOARD_CODE
 
     if crc_error:
         require(not overcurrent_mask.any(), "XHand board CRC and joint overcurrent in the same frame")
@@ -93,5 +101,7 @@ def update_tactile(frame, sensors, summary_code, channels):
         for finger, code in enumerate(tip_codes):
             if code in usable_codes:
                 sensor = sensors[finger]
-                forces[finger] = list(map(_force_xyz, sensor.raw_force)) if dense else _force_xyz(sensor.calc_force)
+                forces[finger] = (
+                    list(map(_force_xyz, sensor.raw_force)) if dense else _force_xyz(sensor.calc_force)
+                )
                 stamps[finger] = frame["timestamp_ns"]

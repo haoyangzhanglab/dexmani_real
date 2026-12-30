@@ -101,7 +101,10 @@ class XHand:
 
         if not self.io.read_only:
             side = str(info["hand_type"]).strip().lower()
-            require(side in ("r", "right", "right hand", "右手"), f"无法确认 XHand 为右手，hand_type={side!r}", RobotError)
+            require(
+                side in ("r", "right", "right hand", "右手"),
+                f"无法确认 XHand 为右手，hand_type={side!r}", RobotError,
+            )
         return info
 
     def disconnect(self):
@@ -138,6 +141,7 @@ class XHand:
         code = error.error_code
         timed_out = self._serial_reply_timed_out(start_ns, reply_ns)
         overcurrent = code == feedback.OVERCURRENT_WARNING_CODE
+
         # SDK 汇总码映射为指尖板码。通信 CRC 等故障直接拒绝整帧。
         board_code = feedback.TACTILE_BOARD_CODES.get(code, code)
         if code and not overcurrent and board_code not in feedback.TACTILE_BOARD_CODES.values():
@@ -242,7 +246,10 @@ class XHand:
         elif code:
             raise XHandError(operation, code, error.error_message)
 
-    def _report_overcurrent(self, operation, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
+    def _report_overcurrent(
+        self, operation, code=feedback.OVERCURRENT_WARNING_CODE, mask=None,
+        *, reply_ns=None,
+    ):
         safety = self.io.safety
         warn_only = safety.warn_only.value
         first_stop = not warn_only and not safety.overcurrent.value

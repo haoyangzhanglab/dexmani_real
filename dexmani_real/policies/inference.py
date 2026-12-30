@@ -2,30 +2,42 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 import numpy as np
 from dexmani_real.configs.real import XYZRGB_DIM
+from dexmani_real.datasets.training import CANONICAL_FORMAT
+from dexmani_real.geometry.pose import EEF_POSE_DIM, rot6d_to_quat_wxyz
 from dexmani_real.observations.spec import POINT_CLOUD_FIELDS
+from dexmani_real.policies.deployment import FunctionPolicy
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
-def load_checkpoint(path, runtime):
+def load_session_policy(policy, runtime):
+    if isinstance(policy, FunctionPolicy):
+        return policy
+
+    # 只有加载检查点时才需要训练端环境。
     from dexmani_policy.deployment import load_policy
 
     run = runtime.run
-    return load_policy(
-        path,
+    model = load_policy(
+        policy,
         device=run.device,
         seed=run.seed,
         inference_steps=run.inference_steps,
         action_steps=runtime.execution.action_steps,
     )
+    require(model.config["dataset"].get("format") == CANONICAL_FORMAT, "请选择使用真机数据训练的检查点")
+    return model
 
 def warmup(policy, history, execution):
     if execution.mode == "rtc":
-        policy.warmup(history, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap)
-    else:
-        policy.warmup(history)
+        return policy.warmup(
+            history,
+            rtc_delay=execution.prefetch_steps,
+            rtc_guidance_cap=execution.rtc_guidance_cap,
+        )
+    return policy.warmup(history)
 
 def check_inference(policy, runtime):
     """用部署端的输入布局试跑模型，合成数据不会进入控制流程。"""
@@ -43,9 +55,22 @@ def check_inference(policy, runtime):
         elif name == "camera_extrinsic":
             values[:] = np.eye(3, 4).ravel()
         history[name] = values
-    start = time.monotonic()
-    warmup(policy, history, runtime.execution)
-    print(f"预热耗时 {(time.monotonic() - start) * 1000:.1f} ms，动作序列 [{info.future_steps}, {info.control_action_dim}]")
+
+    start_s = time.monotonic()
+    try:
+        windows = warmup(policy, history, runtime.execution)
+        if info.action_key == "action_ee":
+            for actions in windows:
+                for rot6d in actions[:, 3:EEF_POSE_DIM]:
+                    rot6d_to_quat_wxyz(rot6d)
+    finally:
+        if isinstance(policy, FunctionPolicy):
+            policy.reset_state()
+
+    print(
+        f"预热耗时 {(time.monotonic() - start_s) * 1000:.1f} ms，"
+        f"动作序列 [{info.future_steps}, {info.control_action_dim}]"
+    )
 
 def wait_for_task(task, service, deadline_ns):
     while True:
@@ -75,16 +100,9 @@ class PolicyInference:
     def _submit(self, work, *, request=None, service=None, stage="prediction"):
         require(self._task is None, "uncollected policy task", RuntimeError)
 
-        def run():
-            try:
-                return work()
-            finally:
-                if request is not None:
-                    self.prediction_finished_ns = time.monotonic_ns()
-
         if request is not None:
             self.prediction_started_ns = time.monotonic_ns()
-        self._task = self.executor.submit(run)
+        self._task = self.executor.submit(work)
         self.request = request
         self._stage = stage
 
@@ -112,7 +130,7 @@ class PolicyInference:
 
     def load(self, policy, runtime, *, service):
         self.model = self._submit(
-            lambda: load_checkpoint(policy, runtime),
+            lambda: load_session_policy(policy, runtime),
             service=service,
             stage="policy model load",
         )
@@ -129,24 +147,27 @@ class PolicyInference:
 
         self._submit(prepare, service=service, stage="policy preparation")
 
-    def predict(self, inputs, rows: tuple, request, *, reset_state: bool):
+    def predict(self, inputs, rows: tuple, request):
         def predict_window():
-            policy = self.model
-            assert policy is not None
-            if reset_state:
-                # 在旧推理结束后清除递推状态。reset_episode 还会重置本轮的随机序列。
-                policy.reset_state()
+            try:
+                policy = self.model
+                assert policy is not None
+                if request.reset_state:
+                    # 在旧推理结束后清除递推状态。reset_episode 还会重置本轮的随机序列。
+                    policy.reset_state()
 
-            options: dict[str, object] = {}
-            if request.prefix is not None:
-                options.update(
-                    rtc_prefix=request.prefix,
-                    delay_steps=request.handoff_slot - request.slot,
-                    rtc_guidance_cap=inputs.spec.runtime.execution.rtc_guidance_cap,
-                )
+                options: dict[str, object] = {}
+                if request.prefix is not None:
+                    options.update(
+                        rtc_prefix=request.prefix,
+                        delay_steps=request.handoff_slot - request.slot,
+                        rtc_guidance_cap=inputs.spec.runtime.execution.rtc_guidance_cap,
+                    )
 
-            # 模型可能复用输出缓冲，控制和 RTC 仍需读取当前窗口。
-            return policy.predict(inputs.stack_history(rows), **options).copy()
+                # 模型可能复用输出缓冲，控制和 RTC 仍需读取当前窗口。
+                return policy.predict(inputs.stack_history(rows), **options).copy()
+            finally:
+                self.prediction_finished_ns = time.monotonic_ns()
 
         self._submit(predict_window, request=request)
 

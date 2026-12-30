@@ -124,7 +124,11 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
 
     if name == "hand":
         reply_ns = rows["reply_ns"]
-        require_raw(((rows["timestamp_ns"] <= reply_ns) & (reply_ns <= rows["available_ns"])).all(), "invalid hand reply time")
+        require_raw(
+            ((rows["timestamp_ns"] <= reply_ns) & (reply_ns <= rows["available_ns"])).all(),
+            "invalid hand reply time",
+        )
+
     if name == "overcurrent":
         # 独立采样的异步告警没有对应请求，编号为 0。
         require_raw((rows["request_id"] >= 0).all(), "invalid overcurrent event")
@@ -143,7 +147,10 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
 
 def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, metadata) -> None:
     names = json.loads(metadata[f"{name}_joint_names"])
-    require_raw(metadata["joint_units"] == "rad" and names == list(robot_model.JOINT_NAMES[name]), f"invalid {name} joint metadata")
+    require_raw(
+        metadata["joint_units"] == "rad" and names == list(robot_model.JOINT_NAMES[name]),
+        f"invalid {name} joint metadata",
+    )
 
     # 求解可使用冻结后的实测。未进入求解的等待拍允许序号为 0。
     control_seq = ticks[f"control_{name}_sequence"]
@@ -155,24 +162,26 @@ def validate_tactile_feedback(rows: np.ndarray, channels) -> None:
     for channel in channels:
         key = f"tactile_{channel}"
         clock = f"{key}_timestamp_ns"
-        stamps = rows[clock]
-        require_raw((stamps <= rows["timestamp_ns"][:, None]).all(), f"{clock} exceeds hand feedback time")
+        tactile_ns = rows[clock]
+        require_raw((tactile_ns <= rows["timestamp_ns"][:, None]).all(), f"{clock} exceeds hand feedback time")
+
         # 连续发布的反馈里，每指要么是本次读取，要么沿用上一条读数及其时间。
-        current = rows["timestamp_ns"][1:, None]
-        held = (stamps[1:] != current) & (stamps[1:] != 0)
-        require_raw((~held | (stamps[1:] == stamps[:-1])).all(), f"invalid {clock} history")
+        feedback_ns = rows["timestamp_ns"][1:, None]
+        held = (tactile_ns[1:] != feedback_ns) & (tactile_ns[1:] != 0)
+        require_raw((~held | (tactile_ns[1:] == tactile_ns[:-1])).all(), f"invalid {clock} history")
         if held.any():
             require_raw(np.array_equal(rows[key][1:][held], rows[key][:-1][held]), f"changed cached {key}")
+
         valid = valid_tactile_counts(rows[key])
         if channel == "dense":
             valid = valid.all(axis=-1)
-        invalid = (stamps != 0) & ~valid
+        invalid = (tactile_ns != 0) & ~valid
         if invalid.any():
-            row, finger = divmod(int(invalid.argmax()), stamps.shape[1])
+            row, finger = divmod(int(invalid.argmax()), tactile_ns.shape[1])
             finger_name = TACTILE_FINGER_ORDER.split(",")[finger]
             raise RawDataError(
                 f"{key} outside SDK range at hand sequence {rows['sequence'][row]}, {finger_name}",
-                device="hand", timestamp_ns=int(stamps[row, finger]),
+                device="hand", timestamp_ns=int(tactile_ns[row, finger]),
             )
 
 def joint_samples(stream: np.ndarray, sequences: np.ndarray, *extra_fields: str) -> dict[str, np.ndarray]:
@@ -180,7 +189,9 @@ def joint_samples(stream: np.ndarray, sequences: np.ndarray, *extra_fields: str)
     rows = sequences - stream["sequence"][0]
     return {key: stream[key][rows] for key in ("qpos", "timestamp_ns", *extra_fields)}
 
-def checked_joint_positions(name: str, samples: np.ndarray | dict[str, np.ndarray], ticks: int | np.ndarray) -> np.ndarray:
+def checked_joint_positions(
+    name: str, samples: np.ndarray | dict[str, np.ndarray], ticks: int | np.ndarray,
+) -> np.ndarray:
     """插值端点共用一个 Raw 拍号，批量反馈按行对应拍号。"""
     qpos = samples["qpos"]
     valid = robot_model.valid_feedback_positions(name, qpos)
@@ -188,7 +199,10 @@ def checked_joint_positions(name: str, samples: np.ndarray | dict[str, np.ndarra
         row, joint = divmod(int(valid.argmin()), valid.shape[1])
         tick = int(ticks[row] if isinstance(ticks, np.ndarray) else ticks)
         stamp_ns = int(samples["timestamp_ns"][row])
-        reason = f"invalid_joint_feedback: Raw row {tick}, {robot_model.JOINT_NAMES[name][joint]}={qpos[row, joint]} rad"
+        reason = (
+            f"invalid_joint_feedback: Raw row {tick}, "
+            f"{robot_model.JOINT_NAMES[name][joint]}={qpos[row, joint]} rad"
+        )
         raise RawDataError(reason, tick=tick, device=name, timestamp_ns=stamp_ns)
     return qpos
 

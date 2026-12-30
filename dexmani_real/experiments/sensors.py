@@ -21,7 +21,11 @@ class SensorWorkers:
         reader, writer = SPAWN.Pipe(duplex=False)
         with reader:
             with writer:
-                self.start("camera", run_camera, lambda: frames.latest_sequence, 15, config, writer)
+                self.start(
+                    "camera", run_camera,
+                    lambda: frames.latest_sequence, 15,
+                    config, writer,
+                )
             camera = reader.recv()
         return replace(camera, T_xarm_base_from_color=extrinsics(camera.serial)) if extrinsics else camera
 
@@ -42,7 +46,11 @@ class SensorWorkers:
     def check(self) -> None:
         for process in self.processes:
             exitcode = process.exitcode
-            reject_if(exitcode is not None, f"sensor worker {process.name} exited: exitcode={exitcode}", RobotError)
+            reject_if(
+                exitcode is not None,
+                f"sensor worker {process.name} exited: exitcode={exitcode}",
+                RobotError,
+            )
 
     def shutdown(self, motion):
         errors: list[tuple[str, BaseException]] = []

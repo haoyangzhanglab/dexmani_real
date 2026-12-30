@@ -4,7 +4,7 @@ from dexmani_real.configs.real import HOI_NUM_POINTS, PointCloudConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot
 from dexmani_real.geometry.pose import eef_pose_columns
 from dexmani_real.geometry.projection import DepthProjector, init_undistort_maps, rectify_color
-from dexmani_real.geometry.sampling import transform_point_segments
+from dexmani_real.geometry.sampling import template_sha256, transform_point_segments
 from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
 from dexmani_real.observations.hand_template import load_hand_template
@@ -27,7 +27,9 @@ def camera_features(fields, camera: CameraSnapshot) -> dict[str, np.ndarray]:
         require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
     return values
 
-def scene_metadata(scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None) -> dict:
+def scene_metadata(
+    scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None,
+) -> dict:
     exclude = {"filter"} if scene.remove_table else {"filter", "table_margin_m"}
     config = scene.model_dump(mode="json", exclude=exclude)
     metadata: dict = {
@@ -37,11 +39,19 @@ def scene_metadata(scene: PointCloudConfig, table_plane_abcd: tuple[float, float
         **scene.filter.model_dump(mode="json"),
     }
     if scene.remove_table:
-        metadata["table_plane_abcd"] = list(require_value(table_plane_abcd, "remove_table requires a table plane"))
+        metadata["table_plane_abcd"] = list(
+            require_value(table_plane_abcd, "remove_table requires a table plane")
+        )
     return metadata
 
 def object_processing(hoi) -> dict:
-    return {"object_names": hoi.template["object_names"].tolist(), "tracking_config": hoi.tracking_config}
+    template = hoi.template
+    names = template["object_names"]
+    return {
+        "object_names": names.tolist(),
+        "template_sha256": template_sha256(template["points_local"], names, template["offsets"]),
+        "tracking_config": hoi.tracking_config,
+    }
 
 class ObservationFeatures:
     def __init__(self, spec: ObservationSpec):
@@ -51,15 +61,21 @@ class ObservationFeatures:
             self.hand_fk = XHandKinematics()
             tip_ids = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in spec.fields else ()
             self.tip_count, self.frame_ids = len(tip_ids), tip_ids
+
             if "hand_pointcloud" in spec.fields:
-                self.points, self.offsets, link_ids = load_hand_template(self.hand_fk, spec.runtime)
-                self.frame_ids += link_ids
+                self.points, parts, self.offsets = load_hand_template(spec.runtime)
+                self.hand_template_sha256 = template_sha256(self.points, parts, self.offsets)
+                self.frame_ids += tuple(map(self.hand_fk.frame_id, parts.tolist()))
                 self.surface_end = len(self.frame_ids)
+
             if "taxel_xyz" in spec.fields:
                 names = robot_model.XHAND_FINGERTIP_LINK_NAMES
-                self.taxel_ids = tuple(self.hand_fk.frame_id(name.removesuffix("_tip") + "_link2") for name in names)
+                self.taxel_ids = tuple(
+                    self.hand_fk.frame_id(name.removesuffix("_tip") + "_link2") for name in names
+                )
                 if not spec.paired_taxels:
                     self.frame_ids += self.taxel_ids
+
                 # 官方右手 T30（拇指）及 T16 坐标，按 SDK 点序存为 link2 系米。
                 with np.load(robot_model.XHAND_MODEL_DIR / "xhand_taxels.npz") as points:
                     self.taxels = np.stack([points["T30"]] + [points["T16"]] * 4)
@@ -105,6 +121,7 @@ class ObservationFeatures:
             metadata["camera_intrinsic"] = {"geometry": "pinhole"}
         if "camera_extrinsic" in spec.fields:
             metadata["camera_extrinsic"] = {"geometry": "color_from_xarm_base"}
+
         for key, channel in spec.tactile_fields.items():
             metadata[key] = {
                 "sampling": "last_valid_per_finger",
@@ -131,7 +148,9 @@ class ObservationFeatures:
             metadata["point_cloud"] = scene_metadata(runtime.pointcloud, table_plane)
             metadata["point_cloud"]["max_age_s"] = image["max_age_s"]
         if "hand_pointcloud" in spec.fields:
-            metadata["hand_pointcloud"] = {"num_points": len(self.points)}
+            metadata["hand_pointcloud"] = {
+                "num_points": len(self.points), "template_sha256": self.hand_template_sha256,
+            }
         if spec.hoi:
             metadata["object_pointcloud"] = {
                 "depth_geometry": NATIVE_RGBD,
@@ -156,9 +175,7 @@ class ObservationFeatures:
         result = {}
         if "joint_state" in spec.fields:
             result["joint_state"] = np.concatenate(
-                (joints["arm_qpos"], joints["hand_qpos"]),
-                axis=1,
-                dtype=np.float32,
+                (joints["arm_qpos"], joints["hand_qpos"]), axis=1, dtype=np.float32,
             )
 
         if spec.fk_inputs:
@@ -168,6 +185,7 @@ class ObservationFeatures:
                 result["eef_pose"] = np.concatenate(eef_pose_columns(base_from_eef), axis=1, dtype=np.float32)
             if "hand_qpos" in spec.fk_inputs:
                 result.update(self.hand_geometry(base_from_eef, joints["hand_qpos"]))
+
         if spec.paired_taxels:
             result["taxel_xyz"] = self.paired_taxel_xyz(joints["taxel_qpos"])
         return result
@@ -180,10 +198,16 @@ class ObservationFeatures:
     def paired_taxel_xyz(self, qpos):
         """相同关节姿态只做一次 FK，再按各指的来源姿态取连杆变换。"""
         assert self.arm_fk is not None
-        joint_rows, indices = np.unique(qpos.reshape(-1, qpos.shape[-1]), axis=0, return_inverse=True)
-        poses = self.arm_fk.forward_batch(joint_rows[:, :robot_model.ARM_DOF])
-        links = self._base_from_links(poses, joint_rows[:, robot_model.ARM_DOF:], self.taxel_ids)
-        return self._taxel_xyz(links[indices.reshape(qpos.shape[:2]), np.arange(len(self.taxel_ids))])
+        unique_qpos, inverse = np.unique(qpos.reshape(-1, qpos.shape[-1]), axis=0, return_inverse=True)
+        base_from_eef = self.arm_fk.forward_batch(unique_qpos[:, :robot_model.ARM_DOF])
+        base_from_links = self._base_from_links(
+            base_from_eef, unique_qpos[:, robot_model.ARM_DOF:], self.taxel_ids,
+        )
+
+        # 恢复 [控制拍, 手指] 的姿态索引，每个手指只取自己的连杆。
+        return self._taxel_xyz(
+            base_from_links[inverse.reshape(qpos.shape[:2]), np.arange(len(self.taxel_ids))]
+        )
 
     def _taxel_xyz(self, links):
         xyz = self.taxels @ links[:, :, :3, :3].swapaxes(-1, -2)

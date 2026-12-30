@@ -45,7 +45,10 @@ class CameraCalibrator(KeyboardTeleoperator):
         return exit_code
 
     def start(self) -> None:
-        print(f"ArUco {ARUCO_DICT_NAME}, ID={self.hand_eye.marker_id}, {self.hand_eye.marker_size_m * 1000:g} mm")
+        print(
+            f"ArUco {ARUCO_DICT_NAME}, ID={self.hand_eye.marker_id}, "
+            f"{self.hand_eye.marker_size_m * 1000:g} mm"
+        )
         print("标记固定在末端。拆除 XHand 或固定在 HOME。空格采样，Enter 保存，Backspace 撤销，X 剔除最差。")
 
         self.resources.enter_context(self.camera.stream())
@@ -112,7 +115,7 @@ class CameraCalibrator(KeyboardTeleoperator):
         initial_qpos = stationary_qpos()
 
         # 以确认静止的时刻为下界，排除相机队列中积压的旧帧。
-        after_ns = time.monotonic_ns()
+        frame_after_ns = time.monotonic_ns()
         marker_poses = []
         for _ in range(self.hand_eye.capture_frames):
             deadline_s = time.monotonic() + self.hand_eye.frame_timeout_s
@@ -121,15 +124,17 @@ class CameraCalibrator(KeyboardTeleoperator):
                 frame = camera.read(timeout_s=0, images=("bgr",))
                 if (
                     frame
-                    and frame["timestamp_ns"] > after_ns
-                    and sample_is_fresh(frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns())
+                    and frame["timestamp_ns"] > frame_after_ns
+                    and sample_is_fresh(
+                        frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns(),
+                    )
                 ):
                     break
                 time.sleep(0.01)
             else:
                 raise SampleRejected("fresh calibration image unavailable")
 
-            after_ns = frame["timestamp_ns"]
+            frame_after_ns = frame["timestamp_ns"]
             _, marker_pose = self.sampler.detect(frame["bgr"])
             if marker_pose is not None:
                 marker_poses.append(marker_pose)

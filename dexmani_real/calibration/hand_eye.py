@@ -84,7 +84,10 @@ class HandEyeResult:
 
 def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: HandEyeConfig) -> HandEyeResult:
     """由 T_base_from_eef、T_camera_from_marker 求外参，比较五种候选算法。"""
-    reject_if(len(eef_poses) < config.min_samples, f"need at least {config.min_samples} samples, have {len(eef_poses)}")
+    reject_if(
+        len(eef_poses) < config.min_samples,
+        f"need at least {config.min_samples} samples, have {len(eef_poses)}",
+    )
     check_excitation(eef_poses[:, :3, :3], config)
 
     # 固定相机、标记随末端运动，OpenCV 的第一组输入需用 T_eef_from_base。
@@ -111,17 +114,20 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
             continue
 
         # 用各自的验收阈值归一化，才能跨单位定位最差样本。
-        normalized = np.maximum(
+        normalized_errors = np.maximum(
             errors_mm / config.max_position_rms_mm,
             errors_deg / config.max_rotation_rms_deg,
         )
         quality_ok = rms_mm <= config.max_position_rms_mm and rms_deg <= config.max_rotation_rms_deg
         candidates.append(
-            HandEyeResult(base_from_camera, name, rms_mm, rms_deg, int(np.argmax(normalized)), quality_ok)
+            HandEyeResult(base_from_camera, name, rms_mm, rms_deg, int(np.argmax(normalized_errors)), quality_ok)
         )
 
     require(candidates, "no hand-eye candidate produced a valid transform and residuals")
-    return min(candidates, key=lambda result: (not result.quality_ok, result.position_rms_mm, result.rotation_rms_deg))
+    return min(
+        candidates,
+        key=lambda result: (not result.quality_ok, result.position_rms_mm, result.rotation_rms_deg),
+    )
 
 def check_excitation(rotations: np.ndarray, config: HandEyeConfig) -> None:
     first, second = np.triu_indices(len(rotations), k=1)
@@ -139,8 +145,8 @@ def check_excitation(rotations: np.ndarray, config: HandEyeConfig) -> None:
 def closed_loop_errors(transform, eef_from_base, marker_poses):
     # 标记固定在末端，外参正确时它在末端系中的位姿应恒定。
     eef_from_marker = eef_from_base @ transform @ marker_poses
-    positions = eef_from_marker[:, :3, 3]
-    errors_mm = np.linalg.norm(positions - positions.mean(axis=0), axis=1) * 1000
+    positions_m = eef_from_marker[:, :3, 3]
+    errors_mm = np.linalg.norm(positions_m - positions_m.mean(axis=0), axis=1) * 1000
 
     rotations = Rotation.from_matrix(eef_from_marker[:, :3, :3])
     errors_deg = np.rad2deg((rotations.mean().inv() * rotations).magnitude())

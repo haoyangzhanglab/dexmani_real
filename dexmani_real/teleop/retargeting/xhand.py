@@ -6,6 +6,7 @@ from dex_retargeting.optimizer import DexPilotOptimizer
 from dex_retargeting.robot_wrapper import RobotWrapper
 from dexmani_real.configs.real import HandRetargetingConfig, XHandConfig
 from dexmani_real.kinematics import robot_model
+from dexmani_real.kinematics.forward import xhand_joint_indices
 from dexmani_real.utils import reject_if
 
 FINGER_STARTS = np.array(robot_model.XHAND_FINGER_OFFSETS[:-1])
@@ -47,14 +48,14 @@ class XHandRetargeter:
         tips = list(robot_model.XHAND_FINGERTIP_LINK_NAMES)
         params = config.model_dump(include={"scaling", "project_dist", "escape_dist", "eta1"})
         self.solver = DexPilotOptimizer(model, joints, tips, "right_hand_link", **params)
-        joint_ids = sorted(self.solver.idx_pin2target)
         reject_if(
-            joint_ids != list(range(robot_model.HAND_DOF)) or len(self.solver.idx_pin2fixed),
+            not np.array_equal(self.solver.idx_pin2target, xhand_joint_indices(model.model))
+            or len(self.solver.idx_pin2fixed),
             "XHand SDK/URDF joint mismatch",
         )
         self.solver.set_joint_limit(inner_limits, epsilon=0)
 
-        # DexPilot 的腕和指尖索引为 0、4、8、12、16、20，除以 4 对应压缩后的六点。
+        # DexPilot 使用 21 点手形的索引，腕点和五个指尖恰好每隔 4 点。
         self.vector_start, self.vector_end = self.solver.target_link_human_indices // 4
 
         opt = self.solver.opt

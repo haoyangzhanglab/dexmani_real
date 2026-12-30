@@ -26,8 +26,14 @@ class ArmTrajectory:
         self.set_start(q, v)
 
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
-        self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
-        reject_if(np.any(np.abs(v) > self.input.max_velocity[0] + 1e-08), "initial arm velocity exceeds limit")
+        self.input.current_position = robot_model.arm_reference_from_feedback(
+            q, self.lower, self.upper,
+        ).tolist()
+        reject_if(
+            np.any(np.abs(v) > self.input.max_velocity[0] + 1e-08),
+            "initial arm velocity exceeds limit",
+        )
+
         # 同位噪声可能导致 Ruckig 在近零时长下同步退化。
         self.input.current_velocity = np.where(np.abs(v) < 1e-12, 0.0, v).tolist()
         self.input.target_position = self.input.current_position
@@ -87,22 +93,27 @@ def validate_extrema(trajectory, start, lower, upper):
             min(positions) < lower[joint] - _POSITION_ROUNDOFF_RAD
             or max(positions) > upper[joint] + _POSITION_ROUNDOFF_RAD
         ):
-            raise robot_model.PositionLimitError(f"reference braking/position extremum outside joint {joint + 1} limits")
+            raise robot_model.PositionLimitError(
+                f"reference braking/position extremum outside joint {joint + 1} limits"
+            )
 
 def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarray:
     check()
-    home_speed = min(radians(cfg.home_speed_deg_s), cfg.max_joint_velocity_rad_per_s)
-    reject_if(np.any(np.abs(v) > home_speed), "HOME initial overspeed", HomePathRejected)
+    home_speed_rad_s = min(radians(cfg.home_speed_deg_s), cfg.max_joint_velocity_rad_per_s)
+    reject_if(np.any(np.abs(v) > home_speed_rad_s), "HOME initial overspeed", HomePathRejected)
 
     planner = ArmTrajectory(cfg, q, v)
     params = planner.input
-    params.target_position, params.max_velocity = list(cfg.home_qpos), [home_speed] * ARM_DOF
+    params.target_position, params.max_velocity = list(cfg.home_qpos), [home_speed_rad_s] * ARM_DOF
     params.max_jerk = [np.deg2rad(min(cfg.max_joint_jerk_deg_per_s3, 3000))] * ARM_DOF
     params.duration_discretization = ruckig.DurationDiscretization.Discrete
 
     trajectory = ruckig.Trajectory(ARM_DOF)
     result = planner.otg.calculate(params, trajectory)
-    reject_if(result not in (ruckig.Result.Working, ruckig.Result.Finished), f"Ruckig HOME {result}", RuntimeError)
+    reject_if(
+        result not in (ruckig.Result.Working, ruckig.Result.Finished),
+        f"Ruckig HOME {result}", RuntimeError,
+    )
     check()
 
     reject_if(trajectory.duration > ARM_HOME_TIMEOUT_S, "HOME trajectory exceeds motion budget", HomeTimeout)

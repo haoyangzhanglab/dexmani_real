@@ -25,7 +25,9 @@ class ArmStandstillTracker:
         sample_ns, previous_ns = int(sample["timestamp_ns"]), self._previous_ns
         qpos, qvel = sample["qpos"], sample["qvel"]
 
-        if previous_ns is not None and not sample_is_fresh(previous_ns, self.config.feedback_max_age_s, observed_ns):
+        if previous_ns is not None and not sample_is_fresh(
+            previous_ns, self.config.feedback_max_age_s, observed_ns,
+        ):
             # 断流后不能沿用先前的停稳时长。
             self._stable = None
             reject_if(
@@ -72,7 +74,11 @@ class HandStandstillTracker:
 
         if sample_ns > previous_ns:
             continuous = sample_is_fresh(previous_ns, self.max_age_s, sample_ns)
-            if not continuous or self.anchor is None or np.max(np.abs(qpos - self.anchor)) > HAND_HOLD_TOLERANCE_RAD:
+            if (
+                not continuous
+                or self.anchor is None
+                or np.max(np.abs(qpos - self.anchor)) > HAND_HOLD_TOLERANCE_RAD
+            ):
                 self.anchor = qpos.copy()
                 self._ready_ns = (observed_ns if dwell_from_receipt else sample_ns) + HAND_STANDSTILL_DWELL_NS
                 self.samples = 0

@@ -32,10 +32,11 @@ def load_replay_trajectory(
     with RawEpisodeReader(episode) as reader:
         if issue := reader.replay_issue:
             raise ValueError(f"{reader.path}: {issue}")
+
         control_hz = reader.control_hz
         period_ns = runtime.control_period_ns(control_hz)
-        segment, start, end = _select_replay_range(reader.replay_ranges, segment, rows)
-        ticks = np.arange(start, end)
+        segment, start_row, stop_row = _select_replay_range(reader.replay_ranges, segment, rows)
+        ticks = np.arange(start_row, stop_row)
         targets = reader.checked_targets(
             ticks,
             (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
@@ -47,26 +48,36 @@ def load_replay_trajectory(
 
     fk = XArm7Kinematics()
     bounds_m = runtime.environment.eef_bounds_m
-    for row, target in enumerate(targets):
-        require(fk.in_workspace(target[:ARM_DOF], bounds_m), f"Raw row {start + row}: arm target outside workspace")
-        require(fk.in_workspace(measured_arm[row], bounds_m), f"Raw row {start + row}: measured arm outside workspace")
+    for offset, target in enumerate(targets):
+        require(
+            fk.in_workspace(target[:ARM_DOF], bounds_m),
+            f"Raw row {start_row + offset}: arm target outside workspace",
+        )
+        require(
+            fk.in_workspace(measured_arm[offset], bounds_m),
+            f"Raw row {start_row + offset}: measured arm outside workspace",
+        )
 
-    speeds = commands.target_speeds(runtime.arm, runtime.hand)
-    commands.check_target_steps(np.diff(targets, axis=0), speeds, dt_s=period_ns * 1e-9, first_row=start + 1)
+    speeds_rad_s = commands.target_speeds(runtime.arm, runtime.hand)
+    commands.check_target_steps(
+        np.diff(targets, axis=0), speeds_rad_s,
+        dt_s=period_ns * 1e-9,
+        first_row=start_row + 1,
+    )
     targets.flags.writeable = False
     logger.info(
         "回放预检 段 %d [%d, %d) %.2f Hz · %.3f s",
-        segment, start, end, control_hz, (end - start - 1) / control_hz,
+        segment, start_row, stop_row, control_hz, (stop_row - start_row - 1) / control_hz,
     )
-    return ReplayTrajectory(period_ns, targets, start)
+    return ReplayTrajectory(period_ns, targets, start_row)
 
 def _select_replay_range(segments, segment, rows):
     if rows is not None:
         require(segment is None, "choose --segment or --rows")
-        start, end = rows
-        for index, (first, stop) in enumerate(segments):
-            if first <= start < end <= stop:
-                return index, start, end
+        start, stop = rows
+        for index, (segment_start, segment_stop) in enumerate(segments):
+            if segment_start <= start < stop <= segment_stop:
+                return index, start, stop
         raise ValueError(f"replay cannot cross gaps: {segments}")
 
     if segment is None and len(segments) == 1:
@@ -143,9 +154,12 @@ class ReplaySession(KeyboardSession):
             state = self.wait_for_feedback(max(next_step_ns, self.robot.earliest_submission_ns(command)))
             if row == 0:
                 assert state.hand is not None
-                delta = command.joint_delta(state.arm["qpos"], state.hand["qpos"])
+                delta_rad = command.joint_delta(state.arm["qpos"], state.hand["qpos"])
                 tolerance_deg = self.runtime.replay.max_start_error_deg
-                require(np.abs(delta).max() <= np.deg2rad(tolerance_deg), f"start error exceeds {tolerance_deg}°")
+                require(
+                    np.abs(delta_rad).max() <= np.deg2rad(tolerance_deg),
+                    f"start error exceeds {tolerance_deg}°",
+                )
 
             # 反馈新鲜度限制本次提交，臂目标的租期还要覆盖下一拍或末行驻留。
             last_row = row == len(trajectory.targets) - 1

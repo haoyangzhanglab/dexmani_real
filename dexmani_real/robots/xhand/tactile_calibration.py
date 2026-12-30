@@ -16,7 +16,11 @@ class TactileCalibration:
 
     @property
     def summary(self) -> dict:
-        return {"valid_from_ns": self.valid_from_ns, "bias_time_ns": self.bias_time_ns, "residual_max": self.residual_max}
+        return {
+            "valid_from_ns": self.valid_from_ns,
+            "bias_time_ns": self.bias_time_ns,
+            "residual_max": self.residual_max,
+        }
 
     @property
     def metadata(self) -> dict:
@@ -33,14 +37,20 @@ class TactileCalibration:
             contact = positive_number(f"{name} contact limit", contact)
             residual = positive_number(f"{name} residual limit", residual)
             peak = data["residual_max"][name]
-            require(type(peak) in (int, float) and 0 <= peak <= residual, f"invalid {name} calibration residual")
+            require(
+                type(peak) in (int, float) and 0 <= peak <= residual,
+                f"invalid {name} calibration residual",
+            )
 
             # 无接触样本的均值仍须落在三轴计数范围及录制时的接触阈值内。
             values = np.asarray(data["bias_sdk"][name])
             shape = HAND_STATE_DTYPE[f"tactile_{name}"].shape
             require(values.shape == shape and values.dtype.kind in "fiu", f"invalid {name} bias")
             require(valid_tactile_counts(values).all(), f"{name} bias outside SDK range")
-            require(np.linalg.norm(values, axis=-1).max() <= contact, f"{name} bias exceeds recorded contact limit")
+            require(
+                np.linalg.norm(values, axis=-1).max() <= contact,
+                f"{name} bias exceeds recorded contact limit",
+            )
             bias[name], peaks[name] = values.astype(np.float32), peak
         return cls(data["valid_from_ns"], data["bias_time_ns"], peaks, bias)
 
@@ -73,11 +83,11 @@ def calibrate_tactile(hand, *, cancel_requested) -> TactileCalibration | None:
                 return None
 
             # 任一新读数都能否决清零。预检、拟合和验证只接受五指同时更新的完整帧。
-            stamp = int(frame["timestamp_ns"])
-            complete = sample_is_fresh(stamp, cfg.tactile_max_age_s, now_ns)
+            sample_ns = int(frame["timestamp_ns"])
+            complete = sample_is_fresh(sample_ns, cfg.tactile_max_age_s, now_ns)
             for name in channels:
                 key = f"tactile_{name}"
-                updated = frame[f"{key}_timestamp_ns"] == stamp
+                updated = frame[f"{key}_timestamp_ns"] == sample_ns
                 counts = frame[key]
                 if not updated.all():
                     complete = False

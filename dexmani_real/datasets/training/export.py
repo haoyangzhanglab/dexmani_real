@@ -41,30 +41,34 @@ def select_episodes(source, *, sessions, include):
 
 def export_zarr(
     input_root, output_path, runtime,
-    *, fields, supervision=DEFAULT_SUPERVISION,
+    *,
+    fields, supervision=DEFAULT_SUPERVISION,
     holdout=None, sessions=(), include=None,
 ):
     target = Path(output_path).expanduser().absolute()
     reject_if(os.path.lexists(target), target, FileExistsError)
     selected, excluded = select_episodes(input_root, sessions=sessions, include=include)
+
     require(supervision in SUPERVISION_SOURCES, f"unknown supervision mode: {supervision!r}")
     requested = set(fields or ())
     require(requested and requested.issubset(FEATURE_FIELDS), "invalid export fields")
-
     held_out_ids = holdout_ids(holdout) if holdout is not None else set()
+
     # 按各自的定义顺序导出，避免命令行参数顺序影响数据清单。
     action_fields = tuple(key for key in ACTION_SPECS if key in requested)
     spec = ObservationSpec(tuple(key for key in OBSERVATION_FIELDS if key in requested), runtime)
+    max_age_s = sample_age_limits(runtime)
 
-    max_age = sample_age_limits(runtime)
     target.parent.mkdir(parents=True, exist_ok=True)
     report_path = target.with_name(target.name + ".export_report.json")
-    with TemporaryDirectory(prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True) as staging:
+    with TemporaryDirectory(
+        prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True,
+    ) as staging:
         writer = TrainingZarrWriter(staging, ObservationFeatures(spec), action_fields)
         decisions = _write_episodes(
             writer, selected, excluded, held_out_ids,
             supervision=supervision,
-            max_age=max_age,
+            vr_max_age_s=max_age_s["vr"],
             required=include is not None,
         )
 
@@ -76,10 +80,13 @@ def export_zarr(
             accepted_episodes=[row["name"] for row in writer.episodes],
             output=str(target),
             total_frames=writer.total_frames,
-            max_sample_age_s=max_age,
+            max_sample_age_s=max_age_s,
         )
         write_json(report, report_path)
-        logger.info("拒绝 %d 轮，跳过 %d 轮，报告 %s", len(rejected), len(decisions["skipped_episodes"]), report_path)
+        logger.info(
+            "拒绝 %d 轮，跳过 %d 轮，报告 %s",
+            len(rejected), len(decisions["skipped_episodes"]), report_path,
+        )
         if rejected and include is not None:
             first = rejected[0]
             raise RawDataError(f"required Raw rejected: {first['episode']}: {first['reason']}")
@@ -95,10 +102,12 @@ def export_zarr(
     logger.info("已发布 %s，共 %d 轮、%d 帧", target, len(segment_lengths), writer.total_frames)
     return dict(
         manifest, **decisions,
-        path=str(target), total_frames=writer.total_frames, segment_lengths=segment_lengths,
+        path=str(target),
+        total_frames=writer.total_frames,
+        segment_lengths=segment_lengths,
     )
 
-def _write_episodes(writer, selected, excluded, held, *, supervision, max_age, required):
+def _write_episodes(writer, selected, excluded, held, *, supervision, vr_max_age_s, required):
     """按发现顺序验收。只有写完的来源才占用 episode_id，显式指定的来源不能跳过。"""
     name_by_id: dict[str, str] = {}
     rejected = []
@@ -116,13 +125,17 @@ def _write_episodes(writer, selected, excluded, held, *, supervision, max_age, r
                 if previous := name_by_id.get(episode_id):
                     raise RawDataError(f"duplicate Raw episode identity: {previous} ({selected[previous]})")
 
-                rows = training_rows(reader, max_age, supervision)
-                if rows is None:
+                raw_ticks = training_rows(reader, supervision, vr_max_age_s=vr_max_age_s)
+                if raw_ticks is None:
                     require_raw(not required, "no_expert_intervention")
-                    skipped.append({"episode": name, "episode_id": episode_id, "reason": "no_expert_intervention"})
+                    skipped.append({
+                        "episode": name,
+                        "episode_id": episode_id,
+                        "reason": "no_expert_intervention",
+                    })
                     continue
 
-                writer.append(name, reader, rows)
+                writer.append(name, reader, raw_ticks)
                 name_by_id[episode_id] = name
 
         except RawDataError as exc:

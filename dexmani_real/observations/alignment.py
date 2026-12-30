@@ -39,19 +39,22 @@ def _at_or_before(stamps, ref):
     return stamps.searchsorted(np.uint64(ref), "right") - 1
 
 def interpolate_joint(rows, ref, name, runtime, check_joint):
-    stamps = rows["timestamp_ns"]
-    left = _at_or_before(stamps, ref)
-    reject_if(left < 0, f"alignment_{name}_unbracketed", ObservationUnavailable)
-    left_ns = int(stamps[left])
+    stamps_ns = rows["timestamp_ns"]
+    left_idx = _at_or_before(stamps_ns, ref)
+    reject_if(left_idx < 0, f"alignment_{name}_unbracketed", ObservationUnavailable)
+
+    left_ns = int(stamps_ns[left_idx])
     if left_ns == ref:
-        samples = rows[left:left + 1]
+        samples = rows[left_idx:left_idx + 1]
     else:
-        reject_if(left + 1 == len(stamps), f"alignment_{name}_unbracketed", ObservationUnavailable)
-        right_ns = int(stamps[left + 1])
+        reject_if(left_idx + 1 == len(stamps_ns), f"alignment_{name}_unbracketed", ObservationUnavailable)
+        right_ns = int(stamps_ns[left_idx + 1])
         hz = runtime.arm.feedback_hz if name == "arm" else FEEDBACK_HZ
         reject_if(right_ns - left_ns > round(2e9 / hz), f"alignment_{name}_gap", ObservationUnavailable)
-        right = _at_or_before(stamps, right_ns)
-        samples = rows[left:left + 2] if right == left + 1 else rows[[left, right]]
+
+        # 右端时间可能重复发布。取最后一条，相邻时直接切片。
+        right_idx = _at_or_before(stamps_ns, right_ns)
+        samples = rows[left_idx:left_idx + 2] if right_idx == left_idx + 1 else rows[[left_idx, right_idx]]
 
     if check_joint is not None:
         check_joint(name, samples)
@@ -64,11 +67,12 @@ def interpolate_joint(rows, ref, name, runtime, check_joint):
     return q_ref, left_ns
 
 def _nearest(stamps, ref):
-    # 等距时取较新帧。
+    # 参考时间不晚于候选末帧，因此右端点一定存在。等距时取较新帧。
+    ref = min(ref, int(stamps[-1]))
     right = stamps.searchsorted(np.uint64(ref))
-    if right and (right == len(stamps) or ref - int(stamps[right - 1]) < int(stamps[right]) - ref):
-        return right - 1
-    return _at_or_before(stamps, stamps[right])
+    if right and ref - int(stamps[right - 1]) < int(stamps[right]) - ref:
+        return ref, right - 1
+    return ref, _at_or_before(stamps, stamps[right])
 
 def rgbd_in_sync(camera, period_ns):
     latest_ns = np.maximum(camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"])
@@ -94,18 +98,19 @@ def _camera_sample(camera, spec, ref, period, floor, anchor):
         candidates = np.flatnonzero(valid)
         require(len(candidates), "alignment_camera_gap", ObservationUnavailable)
 
-        ref = min(ref, int(stamps_ns[candidates[-1]]))
-        frame_idx = candidates[_nearest(stamps_ns[candidates], ref)]
+        ref, candidate_idx = _nearest(stamps_ns[candidates], ref)
+        frame_idx = candidates[candidate_idx]
 
     else:
-        ref = min(ref, int(stamps_ns[-1]))
-        frame_idx = _nearest(stamps_ns, ref)
+        ref, frame_idx = _nearest(stamps_ns, ref)
 
     stamp_ns = int(stamps_ns[frame_idx])
     reject_if(abs(stamp_ns - ref) > period, "alignment_camera_gap", ObservationUnavailable)
     return ref, int(camera["sequence"][frame_idx]), stamp_ns
 
-def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None, calibration=None, payload=True):
+def align_observation(
+    tick, spec, read_range, *, hoi_sequence, check_joint=None, calibration=None, payload=True,
+):
     """按冻结序号读取 [start, stop) 窗口。插值右端可以晚于参考时间，必须已发布。"""
     runtime = spec.runtime
     cutoff_ns = ref_ns = int(tick["cutoff_ns"])
@@ -119,6 +124,7 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
         history[name] = rows
         if not len(rows) or rows["available_ns"][-1] > cutoff_ns:
             raise ObservationUnavailable(f"alignment_{name}_unavailable")
+
         if name != "camera":
             latest_ns = int(rows["timestamp_ns"][-1])
             ref_ns = min(ref_ns, latest_ns)
@@ -143,13 +149,14 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
         return positions
 
     values = {key: joint(key.removesuffix("_qpos"), ref_ns) for key in spec.joint_inputs}
+
     hand_sample_sequence = 0
     if spec.needs_hand_sample:
         # 电流和触觉只取参考时刻及之前的真实样本。
         hand = history["hand"]
-        idx = _at_or_before(hand["timestamp_ns"], ref_ns)
-        reject_if(idx < 0, "alignment_hand_unavailable", ObservationUnavailable)
-        row = hand[idx]
+        hand_idx = _at_or_before(hand["timestamp_ns"], ref_ns)
+        reject_if(hand_idx < 0, "alignment_hand_unavailable", ObservationUnavailable)
+        row = hand[hand_idx]
         hand_sample_sequence = int(row["sequence"])
         if spec.hand_current:
             sources.append((int(row["timestamp_ns"]), runtime.hand.feedback_max_age_s, "hand_current_stale"))
@@ -164,16 +171,17 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
 
         if spec.paired_taxels:
             # 多指可共用同一来源时刻，逐个时刻插值后按指序展开。
-            stamps = row["tactile_dense_timestamp_ns"].tolist()
-            poses = {}
-            for stamp in dict.fromkeys(stamps):
-                shared = values if stamp == ref_ns else {}
-                arm_qpos = shared["arm_qpos"] if "arm_qpos" in shared else joint("arm", stamp)
-                hand_qpos = shared["hand_qpos"] if "hand_qpos" in shared else joint("hand", stamp)
+            finger_stamps_ns = row["tactile_dense_timestamp_ns"].tolist()
+            qpos_by_time = {}
+            for finger_ns in dict.fromkeys(finger_stamps_ns):
+                shared = values if finger_ns == ref_ns else {}
+                arm_qpos = shared["arm_qpos"] if "arm_qpos" in shared else joint("arm", finger_ns)
+                hand_qpos = shared["hand_qpos"] if "hand_qpos" in shared else joint("hand", finger_ns)
                 if payload:
-                    poses[stamp] = np.concatenate((arm_qpos, hand_qpos))
+                    qpos_by_time[finger_ns] = np.concatenate((arm_qpos, hand_qpos))
+
             if payload:
-                values["taxel_qpos"] = np.stack([poses[stamp] for stamp in stamps])
+                values["taxel_qpos"] = np.stack([qpos_by_time[finger_ns] for finger_ns in finger_stamps_ns])
 
     # 各模态有效期不同，最早采样的来源未必最先过期。
     expires_ns, expiry_reason = min(
@@ -182,4 +190,6 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
     )
     reject_if(cutoff_ns >= expires_ns, expiry_reason, ObservationUnavailable)
     source_ns = min((stamp_ns for stamp_ns, _, _ in sources), default=ref_ns)
-    return AlignedObservation(values, ref_ns, source_ns, image_sequence, hand_sample_sequence, expires_ns, expiry_reason)
+    return AlignedObservation(
+        values, ref_ns, source_ns, image_sequence, hand_sample_sequence, expires_ns, expiry_reason,
+    )

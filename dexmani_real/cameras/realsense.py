@@ -81,7 +81,9 @@ class RealSenseCamera:
         return stream_config
 
     def snapshot(self, base_from_color: np.ndarray | None = None) -> CameraSnapshot:
-        return CameraSnapshot(self.active_serial, self.color_intrinsics, self.depth_calibration, base_from_color)
+        return CameraSnapshot(
+            self.active_serial, self.color_intrinsics, self.depth_calibration, base_from_color,
+        )
 
     def _intrinsics(self, stream) -> CameraIntrinsics:
         intr = stream.as_video_stream_profile().get_intrinsics()
@@ -105,15 +107,17 @@ class RealSenseCamera:
                 if depth_sensor.supports(option):
                     depth_sensor.set_option(option, value)
 
-        stream = profile.get_stream(rs.stream.depth)
-        intr = self._intrinsics(stream)
-        extr = stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
+        depth_stream = profile.get_stream(rs.stream.depth)
+        depth_intrinsics = self._intrinsics(depth_stream)
+        extrinsics = depth_stream.get_extrinsics_to(profile.get_stream(rs.stream.color))
 
         # librealsense 按列存储旋转矩阵，平移单位为米。
         color_from_depth = np.eye(4)
-        color_from_depth[:3, :3] = np.asarray(extr.rotation).reshape(3, 3, order="F")
-        color_from_depth[:3, 3] = extr.translation
-        self.depth_calibration = DepthCalibration(intr, float(depth_sensor.get_depth_scale()), color_from_depth)
+        color_from_depth[:3, :3] = np.asarray(extrinsics.rotation).reshape(3, 3, order="F")
+        color_from_depth[:3, 3] = extrinsics.translation
+        self.depth_calibration = DepthCalibration(
+            depth_intrinsics, float(depth_sensor.get_depth_scale()), color_from_depth,
+        )
 
     def receive_frame(self, queued):
         try:
@@ -157,6 +161,7 @@ class RealSenseCamera:
             if self.callback_error is not None:
                 raise self.callback_error
 
+            # 队列中还有旧帧时，也要检测是否有一路停止更新。
             oldest_ns = min(self.received_ns)
             if time.monotonic_ns() - oldest_ns >= SOURCE_STALL_TIMEOUT_NS:
                 channel = CHANNEL_NAMES[self.received_ns.index(oldest_ns)]
@@ -166,7 +171,11 @@ class RealSenseCamera:
             frames, frame_ids, stamps_ns = self.pending.popleft()
 
         # 时钟覆盖整个帧组，预热和单通道标定只读取所需缓冲。
-        sample: dict = {"timestamp_ns": min(stamps_ns), "color_frame_number": frame_ids[0], "rgb_timestamp_ns": stamps_ns[0]}
+        sample: dict = {
+            "timestamp_ns": min(stamps_ns),
+            "color_frame_number": frame_ids[0],
+            "rgb_timestamp_ns": stamps_ns[0],
+        }
         shape = self.config.image_shape
         if "rgb" in images or "bgr" in images:
             bgr = np.asarray(frames.get_color_frame().get_data())

@@ -21,13 +21,14 @@ def _pose_to_flu(pose, hts):
     return position, (w, x, y, z)
 
 def _preprocess_packets(packets, source: VRSource, hts):
-    basis = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
+    # 关键点按行存储，坐标变换在右侧乘转置。
+    basis_t = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
     wrist = None
 
     # 仅跟踪腕部时仍需匹配共享内存的固定手形布局。
     points = np.zeros((21, 3)) if source == "wrist" else None
-    wrist_id = points_id = 0
-    wrist_ns = points_ns = 0
+    wrist_id = landmarks_id = 0
+    wrist_ns = landmarks_ns = 0
 
     for packet, stamp_ns in packets:
         if source == "head":
@@ -45,11 +46,11 @@ def _preprocess_packets(packets, source: VRSource, hts):
             wrist = _pose_to_flu(packet.data, hts)
             wrist_ns = stamp_ns
             wrist_id += 1
-        elif source == "hand" and isinstance(packet, hts.LandmarksPacket) and stamp_ns >= points_ns:
-            points_ns = stamp_ns
-            points_id += 1
-            raw = np.asarray(packet.data.points)
-            points = raw @ basis if np.isfinite(raw).all() else None
+        elif source == "hand" and isinstance(packet, hts.LandmarksPacket) and stamp_ns >= landmarks_ns:
+            landmarks_ns = stamp_ns
+            landmarks_id += 1
+            points_unity = np.asarray(packet.data.points)
+            points = points_unity @ basis_t if np.isfinite(points_unity).all() else None
         else:
             continue
 
@@ -62,9 +63,9 @@ def _preprocess_packets(packets, source: VRSource, hts):
             "wrist_recv_ts_ns": wrist_ns,
             "wrist_sequence_id": wrist_id,
             "landmarks": points,
-            "landmarks_recv_ts_ns": points_ns,
-            "landmarks_sequence_id": points_id,
-            "recv_ts_ns": wrist_ns if source == "wrist" else min(wrist_ns, points_ns),
+            "landmarks_recv_ts_ns": landmarks_ns,
+            "landmarks_sequence_id": landmarks_id,
+            "recv_ts_ns": wrist_ns if source == "wrist" else min(wrist_ns, landmarks_ns),
         }
 
 def run_vr(shared, config, hand_enabled: bool) -> None:
