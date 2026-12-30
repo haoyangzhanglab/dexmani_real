@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 import numpy as np
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.geometry.projection import DepthProjector, rectify_color
+from dexmani_real.geometry.projection import DepthProjector
 from dexmani_real.observations.object_template import load_object_template
 from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.utils import require
@@ -87,7 +87,7 @@ class HOITrackingTask:
     ) -> dict[str, np.ndarray]:
         from cordvip_geometry import RGBDFrame
 
-        rgb = np.require(rectify_color(row["rgb"], projector.maps), requirements=["W"])
+        rgb = np.require(projector.color.apply(row["rgb"]), requirements=["W"])
         depth_m = projector.project(row["depth"], for_cloud=False).color_z_m
         frame = RGBDFrame(rgb, depth_m, projector.K, row["sequence_id"], row["timestamp_ns"])
         return tracker.initialize(frame, self.prompts) if initialize else tracker.track(frame)

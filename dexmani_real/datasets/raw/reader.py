@@ -379,14 +379,14 @@ class RawEpisodeReader(ExitStack):
         if needs_depth:
             depth = self.datasets["depth"]
             intrinsics = self.camera.require_depth().intrinsics
-            shape = (len(timing), intrinsics.height, intrinsics.width)
+            shape = (len(timing), *intrinsics.image_shape)
             require_raw(
                 isinstance(depth, h5py.Dataset) and depth.shape == shape and depth.dtype == np.uint16,
                 "invalid depth",
             )
 
         frames = rgbd.decode_frames(
-            self.path / "rgb.mp4", timing, (color.height, color.width),
+            self.path / "rgb.mp4", timing, color.image_shape,
             depth, needed, needs_rgb=needs_rgb,
         )
         self.callback(frames.close)

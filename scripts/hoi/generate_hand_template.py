@@ -45,7 +45,9 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
 
     require(meshes, f"No hand visual surfaces in {XHAND_RIGHT_URDF_PATH}")
     seeds = range(sampling.seed, sampling.seed + len(meshes))
-    points_local, offsets = sample_mesh_surfaces(meshes, runtime.hand_num_points, seeds, sampling)
+    points_local, offsets = sample_mesh_surfaces(
+        meshes, runtime.hand_num_points, seeds, candidates_per_point=sampling.candidates_per_point,
+    )
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=overwrite) as stream:

@@ -2,8 +2,8 @@ from collections.abc import Mapping
 import numpy as np
 from dexmani_real.configs.real import HOI_NUM_POINTS, PointCloudConfig
 from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot
-from dexmani_real.geometry.pose import eef_pose_columns
-from dexmani_real.geometry.projection import DepthProjector, init_undistort_maps, rectify_color
+from dexmani_real.geometry.pose import eef_pose_columns, transform_points
+from dexmani_real.geometry.projection import DepthProjector, color_rectification
 from dexmani_real.geometry.sampling import template_sha256, transform_point_segments
 from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
@@ -16,19 +16,21 @@ def camera_features(fields, camera: CameraSnapshot) -> dict[str, np.ndarray]:
     values = {}
     if "camera_intrinsic" in fields:
         values["camera_intrinsic"] = camera.color.matrix().astype(np.float32).ravel()
+
     if "camera_extrinsic" in fields:
         base_from_color = require_value(camera.T_xarm_base_from_color, "missing camera extrinsics")
         # Raw 保存 color → base，策略使用逆变换 base → color 的 [R | t]。
-        rotation = base_from_color[:3, :3].T
-        translation = -rotation @ base_from_color[:3, 3]
-        values["camera_extrinsic"] = np.column_stack((rotation, translation)).astype(np.float32).ravel()
+        R = base_from_color[:3, :3].T
+        t = -R @ base_from_color[:3, 3]
+        values["camera_extrinsic"] = np.column_stack((R, t)).astype(np.float32).ravel()
 
     for name, vector in values.items():
         require(np.isfinite(vector).all(), f"nonfinite camera parameter: {name}")
     return values
 
 def scene_metadata(
-    scene: PointCloudConfig, table_plane_abcd: tuple[float, float, float, float] | None,
+    scene: PointCloudConfig,
+    table_plane_abcd: tuple[float, float, float, float] | None,
 ) -> dict:
     exclude = {"filter"} if scene.remove_table else {"filter", "table_margin_m"}
     config = scene.model_dump(mode="json", exclude=exclude)
@@ -84,22 +86,25 @@ class ObservationFeatures:
         spec = self.spec
         self.processor = PointCloudProcessor(camera, spec.runtime.pointcloud, table_plane) if spec.scene else None
         self.projector = DepthProjector(camera) if spec.scene or spec.depth else None
-        self.maps = self.projector.maps if self.projector else init_undistort_maps(camera.color)
+        self.color = color_rectification(camera.color)
 
     def image(self, frame, *, keep_empty=False):
         spec = self.spec
         image = {}
+
         if spec.needs_rgb:
-            rgb = rectify_color(frame["rgb"], self.maps)
+            rgb = self.color.apply(frame["rgb"])
             if spec.rgb:
                 image["rgb"] = rgb
 
         if self.projector is None:
             return image
 
+        # 对齐深度与点云取色共用同一帧的遮挡结果。
         projection = self.projector.project(frame["depth"], for_cloud=spec.scene)
         if spec.depth:
             image["depth"] = projection.color_counts()
+
         if self.processor:
             image["point_cloud"] = self.processor.process_projected(projection, rgb)
             if not keep_empty and not len(image["point_cloud"]):
@@ -139,7 +144,7 @@ class ObservationFeatures:
             }
 
         source = "hoi_camera_sequence" if spec.hoi else "camera_sequence"
-        image = {"source": source, "max_age_s": runtime.camera.max_frame_age_s}
+        image = {"source": source, "max_age_s": spec.image_max_age_s}
         if spec.rgb:
             metadata["rgb"] = {"size": list(rgb_shape), "geometry": "pinhole", **image}
         if spec.depth:
@@ -182,7 +187,9 @@ class ObservationFeatures:
             assert self.arm_fk is not None
             base_from_eef = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in spec.fields:
-                result["eef_pose"] = np.concatenate(eef_pose_columns(base_from_eef), axis=1, dtype=np.float32)
+                result["eef_pose"] = np.concatenate(
+                    eef_pose_columns(base_from_eef), axis=1, dtype=np.float32,
+                )
             if "hand_qpos" in spec.fk_inputs:
                 result.update(self.hand_geometry(base_from_eef, joints["hand_qpos"]))
 
@@ -196,23 +203,23 @@ class ObservationFeatures:
         return base_from_hand[:, None] @ self.hand_fk.forward_batch(hand_qpos, frame_ids)
 
     def paired_taxel_xyz(self, qpos):
-        """相同关节姿态只做一次 FK，再按各指的来源姿态取连杆变换。"""
+        """同一关节姿态只做一次 FK，每指按各自的触觉采样时刻取位姿。"""
         assert self.arm_fk is not None
         unique_qpos, inverse = np.unique(qpos.reshape(-1, qpos.shape[-1]), axis=0, return_inverse=True)
+
         base_from_eef = self.arm_fk.forward_batch(unique_qpos[:, :robot_model.ARM_DOF])
         base_from_links = self._base_from_links(
-            base_from_eef, unique_qpos[:, robot_model.ARM_DOF:], self.taxel_ids,
+            base_from_eef,
+            unique_qpos[:, robot_model.ARM_DOF:],
+            self.taxel_ids,
         )
 
-        # 恢复 [控制拍, 手指] 的姿态索引，每个手指只取自己的连杆。
-        return self._taxel_xyz(
-            base_from_links[inverse.reshape(qpos.shape[:2]), np.arange(len(self.taxel_ids))]
-        )
+        pose_ids = inverse.reshape(qpos.shape[:2])  # [控制拍, 手指]
+        finger_ids = np.arange(len(self.taxel_ids))
+        return self._taxel_xyz(base_from_links[pose_ids, finger_ids])
 
     def _taxel_xyz(self, links):
-        xyz = self.taxels @ links[:, :, :3, :3].swapaxes(-1, -2)
-        xyz += links[:, :, None, :3, 3]
-        return xyz.astype(np.float32)
+        return transform_points(self.taxels, links).astype(np.float32)
 
     def hand_geometry(self, poses: np.ndarray, hand_qpos: np.ndarray) -> dict[str, np.ndarray]:
         """指尖和表面点共享一次手部 FK，保持模板点序和 SDK 手指顺序。"""
@@ -222,9 +229,13 @@ class ObservationFeatures:
         result = {}
         if self.tip_count:
             result["fingertip_xyz"] = base_from_links[:, :self.tip_count, :3, 3].astype(np.float32)
+
         if "hand_pointcloud" in spec.fields:
-            transforms = base_from_links[:, self.tip_count:self.surface_end]
-            result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, transforms)
+            base_from_parts = base_from_links[:, self.tip_count:self.surface_end]
+            result["hand_pointcloud"] = transform_point_segments(
+                self.points, self.offsets, base_from_parts,
+            )
+
         if "taxel_xyz" in spec.fields and not spec.paired_taxels:
             result["taxel_xyz"] = self._taxel_xyz(base_from_links[:, -len(self.taxel_ids):])
         return result

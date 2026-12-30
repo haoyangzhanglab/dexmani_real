@@ -21,8 +21,14 @@ def _processed_images(reader, features, needed):
         needed=needed, needs_rgb=features.spec.needs_rgb, needs_depth=needs_depth,
     )
     if not needs_depth:
+        # 只有深度更新时，沿用上一次的彩色校正结果，仍逐行返回原帧组。
+        numbers = reader.stream("camera")["color_frame_number"]
+        last_number = None
         for frame_row, frame in frames:
-            yield frame_row, features.image(frame)
+            if numbers[frame_row] != last_number:
+                last_number = numbers[frame_row]
+                image = features.image(frame)
+            yield frame_row, image
         return
 
     # PyAV 和 HDF5 由主线程顺序读取。只并行处理独立帧，按提交顺序取回。

@@ -37,6 +37,28 @@ def _print_alignment(cutoff, reference, source):
     _print_age("参考时刻延迟", cutoff - reference)
     _print_age("最早来源年龄", cutoff - source)
 
+def _print_rate(label, stamps_ns):
+    elapsed_ns = int(stamps_ns[-1]) - int(stamps_ns[0])
+    if elapsed_ns > 0:
+        hz = (len(stamps_ns) - 1) * 1e9 / elapsed_ns
+        print(f"{label} {hz:.2f} Hz")
+
+def _print_camera_info(samples):
+    published_ns = samples["available_ns"]
+    rgb_ns = samples["rgb_timestamp_ns"].view(np.int64)
+    depth_ns = samples["depth_timestamp_ns"].view(np.int64)
+    _print_rate("相机帧组发布", published_ns)
+    for label, ids, stamps_ns in (
+        ("RGB", samples["color_frame_number"], rgb_ns),
+        ("深度", samples["depth_frame_number"], depth_ns),
+    ):
+        steps = np.diff(ids)
+        _print_rate(f"{label} 新帧", stamps_ns[np.r_[True, steps > 0]])
+        _print_reuse(label, ids)
+        print(f"{label} 帧号缺口 {np.maximum(steps - 1, 0).sum()}")
+    _print_age("RGB 与深度接收时间差", np.abs(rgb_ns - depth_ns))
+    _print_age("帧组收齐至发布", published_ns - np.maximum(rgb_ns, depth_ns))
+
 def _print_stream_info(reader):
     """逐路统计采样质量，单路数据异常只影响该路的报告。"""
     for name in reader.recorded_streams:
@@ -48,14 +70,11 @@ def _print_stream_info(reader):
             print(f"{name} 采样数据异常，{exc}")
             continue
 
-        stamps_ns = samples["recv_ts_ns" if name == "vr" else "timestamp_ns"]
-        if stamps_ns[-1] > stamps_ns[0]:
-            hz = (len(stamps_ns) - 1) * 1e9 / (int(stamps_ns[-1]) - int(stamps_ns[0]))
-            print(f"{name} 采样 {hz:.2f} Hz")
         if name == "camera":
-            _print_reuse("RGB", samples["color_frame_number"])
-            _print_reuse("深度", samples["depth_frame_number"])
-        elif name == "hand" and reader.calibration:
+            _print_camera_info(samples)
+            continue
+        _print_rate(f"{name} 采样", samples["recv_ts_ns" if name == "vr" else "timestamp_ns"])
+        if name == "hand" and reader.calibration:
             _print_tactile_info(samples, reader.calibration)
 
 def _print_policy_timing(reader):
@@ -65,7 +84,7 @@ def _print_policy_timing(reader):
         ticks["cutoff_ns"][aligned], ticks["reference_ns"][aligned], ticks["source_ns"][aligned],
     )
     image_sequences = ticks["image_sequence"]
-    _print_reuse("策略相机帧", image_sequences[aligned & (image_sequences > 0)])
+    _print_reuse("策略相机帧组", image_sequences[aligned & (image_sequences > 0)])
 
     latencies_ns, windows = reader.policy_latencies_ns()
     if windows:

@@ -1,6 +1,8 @@
 import time
+from dataclasses import dataclass
+from typing import Literal
 import numpy as np
-from dexmani_real.configs.real import HOI_POINT_SHAPE
+from dexmani_real.configs.real import HOI_POINT_SHAPE, CameraConfig
 from dexmani_real.observations.alignment import HISTORY_SAMPLES
 from dexmani_real.utils import fields
 from dexmani_real.utils.processes import SPAWN
@@ -27,20 +29,27 @@ RGBD_FRAME_FIELDS = np.dtype(
     + fields("color_frame_number depth_frame_number", "<i8")
 )
 
+@dataclass(frozen=True, slots=True)
+class CameraRequest:
+    output: Literal["snapshot", "clock", "images"]
+    depth: bool
+
+    def buffer(self, config: CameraConfig) -> SharedMemoryRingBuffer | None:
+        if self.output == "snapshot":
+            return None
+        clocks = CAMERA_TIMESTAMPS if self.depth else CAMERA_TIMESTAMPS[:2]
+        layout: list[tuple] = [(key, RGBD_FRAME_FIELDS[key]) for key in (*clocks, "color_frame_number")]
+        if self.output == "images":
+            layout.append(("rgb", "u1", (*config.image_shape, 3)))
+        if self.depth:
+            layout.append(("depth_frame_number", RGBD_FRAME_FIELDS["depth_frame_number"]))
+            if self.output == "images":
+                layout.append(("depth", "<u2", config.image_shape))
+        return SharedMemoryRingBuffer(np.dtype(layout), max(HISTORY_SAMPLES + 2, 2 * config.fps + 4))
+
 class SensorChannels:
-    def __init__(self, *, camera, vr: bool, hoi: bool, depth_enabled: bool):
-        self.camera = None
-        if camera is not None:
-            clocks = CAMERA_TIMESTAMPS if depth_enabled else CAMERA_TIMESTAMPS[:2]
-            shape = camera.image_shape
-            frame_fields: list[tuple] = [(key, RGBD_FRAME_FIELDS[key]) for key in (*clocks, "color_frame_number")]
-            frame_fields.append(("rgb", "u1", (*shape, 3)))
-            if depth_enabled:
-                frame_fields.extend([("depth_frame_number", "<i8"), ("depth", "<u2", shape)])
-            self.camera = SharedMemoryRingBuffer(
-                np.dtype(frame_fields),
-                max(HISTORY_SAMPLES + 2, 2 * camera.fps + 4),
-            )
+    def __init__(self, *, camera: SharedMemoryRingBuffer | None, vr: bool, hoi: bool):
+        self.camera = camera
 
         self.vr = SharedMemoryRingBuffer(VR_DTYPE, capacity=320) if vr else None
         self.is_running = SPAWN.RawValue("b", True)

@@ -24,6 +24,8 @@ class PolicyInputs:
             self.table_plane,
             rgb_shape=runtime.camera.image_shape,
         )
+        if self.spec.camera_clock:
+            self.processing["alignment"]["image_max_age_s"] = self.spec.image_max_age_s
 
         self.hoi = None
         if self.spec.hoi:
@@ -114,7 +116,7 @@ class PolicyInputs:
                     aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))
                 elif self.spec.rgb:
                     aligned.values.update(
-                        streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb",))
+                        streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb", "color_frame_number"))
                     )
                 if cloud is not None:
                     aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
@@ -142,14 +144,16 @@ class PolicyInputs:
             rows = (rows[0],) * padding + rows
 
         if spec.rgb and not spec.scene:
-            # 多个控制拍可能对齐到同一帧，只校正一次。
-            frames = {row.image_sequence: row.values for row in rows}
-            cached_rgb = self._rgb
-            self._rgb = {
-                seq: cached_rgb[seq] if seq in cached_rgb else self.features.image(frame)["rgb"]
-                for seq, frame in frames.items()
-            }
-            arrays["rgb"] = np.stack([self._rgb[row.image_sequence] for row in rows])
+            # 不同帧组可以复用同一张彩色图，只缓存当前窗口用到的校正结果。
+            rgb = {}
+            images = []
+            for row in rows:
+                number = int(row.values["color_frame_number"])
+                if number not in rgb:
+                    rgb[number] = self._rgb[number] if number in self._rgb else self.features.image(row.values)["rgb"]
+                images.append(rgb[number])
+            self._rgb = rgb
+            arrays["rgb"] = np.stack(images)
 
         for key, value in self.camera_parameters.items():
             arrays[key] = value[None].repeat(len(rows), axis=0)

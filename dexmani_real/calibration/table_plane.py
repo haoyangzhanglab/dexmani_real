@@ -2,7 +2,8 @@ from dataclasses import dataclass
 import numpy as np
 from dexmani_real.configs.real import TablePlaneConfig
 from dexmani_real.geometry.depth import filter_depth
-from dexmani_real.geometry.projection import depth_rays
+from dexmani_real.geometry.pose import transform_points
+from dexmani_real.geometry.projection import depth_rays, unproject_depth
 from dexmani_real.utils import reject_if, require
 
 def require_calibration() -> type:
@@ -83,18 +84,15 @@ def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TableP
 
 def fit_table_from_depth(depth_frames, camera, xy_bounds, filters, config):
     base_from_depth = camera.T_xarm_base_from_depth
-    calibration = camera.depth
+    calibration = camera.require_depth()
     rays = depth_rays(calibration.intrinsics)
     lower_xy, upper_xy = xy_bounds
 
     point_batches: list[np.ndarray] = []
     for depth_raw in depth_frames:
         depth_m = calibration.meters(depth_raw)
-        valid = filter_depth(depth_m, filters)
-        points_base = (
-            (rays[valid] * depth_m[valid, None]) @ base_from_depth[:3, :3].T
-            + base_from_depth[:3, 3]
-        )
+        pixels = np.flatnonzero(filter_depth(depth_m, filters))
+        points_base = transform_points(unproject_depth(rays, depth_m, pixels), base_from_depth)
 
         # Z 边界会单侧截断桌面噪声并偏移拟合高度。
         xy = points_base[:, :2]

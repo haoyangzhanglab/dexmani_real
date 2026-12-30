@@ -1,12 +1,14 @@
 import json
 import math
+from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 import numpy as np
 from pydantic import StrictFloat, TypeAdapter
 from dexmani_real.configs import RULES
 from dexmani_real.configs.real import RealConfig
-from dexmani_real.geometry.camera import NATIVE_RGBD
+from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot
 from dexmani_real.geometry.pose import validate_rigid_transform
 from dexmani_real.utils import reject_if, require
 
@@ -17,7 +19,7 @@ def read_camera_calibrations(path: Path, *, missing_ok: bool) -> dict:
     require(isinstance(cameras, dict), "camera calibration JSON must be an object keyed by serial", TypeError)
     return cameras
 
-def load_camera_transforms(path: Path, *, serial=None, optional=False):
+def load_camera_transforms(path: Path, *, serial=None, optional=False) -> Callable[[CameraSnapshot], CameraSnapshot]:
     """一次实验只读一份标定。指定相机时提前核对，自动选相机时等实际序列号。"""
     cameras = read_camera_calibrations(path, missing_ok=optional)
 
@@ -27,10 +29,13 @@ def load_camera_transforms(path: Path, *, serial=None, optional=False):
             return None
         return validate_rigid_transform(cameras[key]["T_base_from_camera"], label=f"camera {key} T_base_from_camera")
 
+    def apply(snapshot: CameraSnapshot) -> CameraSnapshot:
+        return replace(snapshot, T_xarm_base_from_color=lookup(snapshot.serial))
+
     if serial is not None:
         lookup(serial)
     reject_if(not cameras and not optional, f"No camera calibrations in {path}")
-    return lookup
+    return apply
 
 def load_pointcloud_plane(runtime: RealConfig) -> tuple[float, float, float, float] | None:
     if not runtime.pointcloud.remove_table:

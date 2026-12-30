@@ -26,7 +26,8 @@ class ObservationUnavailable(ValueError):
     """本拍所需来源缺失或过期。"""
 
 class AlignedObservation(NamedTuple):
-    values: dict[str, np.ndarray]
+    # 在线 RGB 观测还携带彩色帧号，帧组序号 image_sequence 单独保留。
+    values: dict[str, np.ndarray | int]
     reference_ns: int
     source_ns: int
     image_sequence: int
@@ -138,10 +139,7 @@ def align_observation(
             history["camera"], spec, ref_ns, period_ns, tick["camera_floor"], hoi_sequence,
         )
 
-        max_age_s = runtime.execution.hoi_max_age_s if spec.hoi else runtime.camera.max_frame_age_s
-        if spec.hoi and spec.needs_images:
-            max_age_s = min(max_age_s, runtime.camera.max_frame_age_s)
-        sources.append((sample_ns, max_age_s, "hoi_stale" if spec.hoi else "camera_source_stale"))
+        sources.append((sample_ns, spec.camera_max_age_s, "hoi_stale" if spec.hoi else "camera_source_stale"))
 
     def joint(name, stamp_ns):
         positions, sample_ns = interpolate_joint(history[name], stamp_ns, name, runtime, check_joint)

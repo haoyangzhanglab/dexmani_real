@@ -30,6 +30,22 @@ python scripts/collect_teleop.py pnp_apple_banana --print-config
 
 标定时让相机看到工作区内足够宽的空桌面。候选三点和最终内点的 XY 短主轴标准差都须达到 `calibration.table_plane.min_xy_std_m`，默认 0.030 m。该值衡量平面覆盖范围，重复拍摄同一窄条不能提高覆盖。写入前请根据工位检查终端输出的覆盖、残差和倾角。默认阈值仅经合成数据验证。
 
+### 相机采集
+
+单台 RealSense 按录制和策略的共同需求启动。`--record state` 和 `--record none` 只影响保存内容，策略仍可使用相机。多项需求同时存在时，按下表从上往下选第一项。
+
+| 需求 | `camera_output` | 相机行为 |
+| --- | --- | --- |
+| RGB-D 录制、场景点云或物体跟踪 | `images` | 采集 RGB 和原生 Z16 深度 |
+| RGB 策略 | `images` | 仅采彩色图像 |
+| 仅复现训练时的相机时钟 | `clock` | 按训练配置开 RGB 或 RGB-D 流，共享内存只存时间戳和帧号 |
+| 只用相机内外参 | `snapshot` | 查询彩色流参数后退出，不开流 |
+| 无以上需求 | `off` | 不连接相机 |
+
+`--check` 显示计划使用的输出模式和物理流。部署时，`run_config.yaml` 的 `effective_parameters.acquisition` 记录 `camera_output` 和实际启用的 `rgb`、`depth`。
+
+采集和标定取样按顺序读帧，队列满 3 组时淘汰最旧的一组。预览直接取最新帧。彩色或深度帧复用时保留该通道首次接收时间。相机进程启动限时 15 秒。首次读帧等待上限为 2 秒，之后任一启用通道连续 2 秒没有新帧会报错。
+
 ## 录制示教
 
 ```bash
@@ -72,6 +88,8 @@ python scripts/replay_episode.py "$EPISODE" --segment 0
 
 Raw 摘要先显示过流告警和候选回放片段，再逐路报告采样质量。相机、VR 或点云的时序异常会标明原因。需要该数据流的训练导出仍会校验原始数据。
 
+相机帧组发布频率按 `available_ns` 计算。RGB 和深度分别按去重后的帧号和首次接收时间计算新帧频率，并报告相邻复用率和缺失的帧号数。帧号缺口无法定位丢帧环节。接收时间差取两路主机接收时间之差的绝对值，发布延迟从较晚一路收到时算起，均报告 P50 和 P95。
+
 策略录制还会统计观测年龄和首次确认延迟。“策略请求匹配”的分母是至少有一次有效提交的预测窗口数。每个窗口按 `request_slot` 找到请求拍，从该拍的观测截止时刻计时，直到首次有效提交的臂、手回执都返回。
 
 交还策略时，预测可以在 `HOLD` 发起、在 `POLICY` 提交。每次重建观测历史时，Raw 在 `control/events` 记录首拍 `policy_history_start`。统计只匹配同一段历史内的请求和提交，允许异步执行从窗口中间开始。
@@ -108,7 +126,9 @@ Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一
 
 - `data.h5` 的 `meta` 组属性 `camera_snapshot` 保存 JSON 相机快照，纯状态录制显式写入 `null`。`hoi.h5` 的同名根属性和相机帧时序须与对应 Raw 一致。
 - Zarr 的 `data_processing.alignment.feedback_check` 为 `publication_and_confirmation`。机械臂求解和提交复核所用的反馈须在目标发布时有效，手部反馈须在手部确认时仍有效。回放和训练导出共用这项验收。
+- 使用相机时钟的训练会从原始 Zarr 的 `rgb`、`depth` 或 `point_cloud` 读取 `max_age_s`，将它保存到训练配置的 `data_processing.alignment.image_max_age_s`。模型省略图像列后仍沿用该限制。纯物体跟踪时此项为 `null`，只应用跟踪时限。跟踪与图像同时导出时取两者中更短的时限。
 - 手部和物体点云的 `template_sha256` 标识模板内容与点序。运行 `python scripts/hoi/prepare_task.py "$TASK_DIR"` 一次生成跟踪网格和物体模板。`tracking_config.mesh_sha256` 按物体记录跟踪网格摘要。更换网格或外部纹理后重新准备任务，并按[标注说明](../third_party/cordvip_geometry/README.md#离线标注与导出)重算受影响的标注。
+- 复现实验时保留训练使用的手部模板。随包的 `hand_1024.npz` 由早期采样器生成，当前 Trimesh 采样器即便使用相同种子和点数也会产生不同的点。生成新模板时，将 `environment.hand_template_dir` 设为独立目录，导出与部署使用同一份模板。
 
 每拍先冻结各设备的最新可见序号，再取截止时间。关节在可见样本之间插值，禁止外推。相机选择最近有效帧，HOI 使用产生跟踪结果的帧。电流和触觉取参考时刻及之前的最近手部反馈。逐指触觉可能沿用更早的采样。
 
@@ -168,6 +188,8 @@ python -m dexmani_policy.train --config-name dp3 platform=dexmani_real task_name
 当前策略不使用触觉或电流，可直接读取含这些额外字段的 Zarr。`dataset.val_episodes` 只预留数据，不计算验证指标。
 
 GAP、VO-DP 和 R3DP 可复用原分辨率 RGB 数据，训练前按 Policy 仓库的 `data/README.md` 提取视觉特征。
+
+原始 Raw 和导出的 Zarr 可继续使用。使用相机时钟但缺少 `image_max_age_s` 的旧检查点无法部署或续训。请从原始 Zarr 重新训练，使用旧视觉特征缓存或 CordViP 接触图的任务也需先重新生成相应数据。
 
 ## 部署与接管
 

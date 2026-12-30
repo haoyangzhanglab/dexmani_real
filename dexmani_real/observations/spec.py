@@ -83,6 +83,14 @@ class ObservationSpec:
         self.needs_camera = bool(self.camera_clock) or not selected.isdisjoint(CAMERA_PARAMETERS)
         self.needs_depth = self.camera_clock in ("timestamp_ns", "depth_timestamp_ns")
 
+        # 模型可以省略导出时的图像列，但同一帧组仍受原来的图像时效约束。
+        inherited_images = alignment is not None and "camera_clock" in alignment and alignment["image_max_age_s"] is not None
+        self.image_max_age_s = runtime.camera.max_frame_age_s if self.needs_images or inherited_images else None
+        self.camera_max_age_s = self.image_max_age_s
+        if self.hoi:
+            hoi_age_s = runtime.execution.hoi_max_age_s
+            self.camera_max_age_s = hoi_age_s if self.image_max_age_s is None else min(hoi_age_s, self.image_max_age_s)
+
         self.tactile_fields = {
             name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected
         }

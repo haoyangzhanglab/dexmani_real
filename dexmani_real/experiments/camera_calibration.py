@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from dexmani_real.calibration.hand_eye import ARUCO_DICT_NAME, ArucoSampler, SampleRejected, solve_hand_eye
 from dexmani_real.calibration.io import read_camera_calibrations
-from dexmani_real.cameras.realsense import RealSenseCamera
+from dexmani_real.cameras.realsense import open_realsense
 from dexmani_real.experiments.jog import JOG_MOTION_KEYS, KeyboardTeleoperator
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.robots.standstill import within_standstill_speed
@@ -21,7 +21,6 @@ class CameraCalibrator(KeyboardTeleoperator):
         super().__init__(runtime.updated(hand=runtime.hand.updated(enabled=False)))
         self.hand_eye = runtime.calibration.hand_eye
         self.output_path = runtime.environment.calibration_root / "cameras.json"
-        self.camera = RealSenseCamera(self.runtime.camera, depth_enabled=False, prioritize_fps=False)
 
         self.samples: list[tuple[np.ndarray, np.ndarray]] = []
         self.worst_sample: int | None = None
@@ -51,8 +50,8 @@ class CameraCalibrator(KeyboardTeleoperator):
         )
         print("标记固定在末端。拆除 XHand 或固定在 HOME。空格采样，Enter 保存，Backspace 撤销，X 剔除最差。")
 
-        self.resources.enter_context(self.camera.stream())
-        self.sampler = ArucoSampler(self.camera.color_intrinsics, self.hand_eye)
+        self.camera = self.resources.enter_context(open_realsense(self.runtime.camera, depth=False, prioritize_fps=False))
+        self.sampler = ArucoSampler(self.camera.snapshot.color, self.hand_eye)
         self.viewer = ImageViewer("ArUco Camera Calibration")
         self.resources.callback(self.viewer.close)
         self.show_preview()
@@ -68,11 +67,11 @@ class CameraCalibrator(KeyboardTeleoperator):
 
     def show_preview(self):
         # 点动期间只轮询，不为预览等待相机。
-        frame = self.camera.read(timeout_s=0, images=("bgr",))
-        if not frame:
+        frame = self.camera.read(timeout_s=0, latest=True)
+        if frame is None:
             return
 
-        preview_bgr = frame["bgr"]
+        preview_bgr = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
         corners_px, marker_pose = self.sampler.detect(preview_bgr)
         if corners_px is not None:
             cv2.polylines(preview_bgr, [np.rint(corners_px).astype(np.int32)], True, (0, 180, 255), 2)
@@ -121,21 +120,19 @@ class CameraCalibrator(KeyboardTeleoperator):
             deadline_s = time.monotonic() + self.hand_eye.frame_timeout_s
             while time.monotonic() < deadline_s:
                 stationary_qpos(initial_qpos)
-                frame = camera.read(timeout_s=0, images=("bgr",))
-                if (
-                    frame
-                    and frame["timestamp_ns"] > frame_after_ns
-                    and sample_is_fresh(
-                        frame["timestamp_ns"], camera.config.max_frame_age_s, time.monotonic_ns(),
-                    )
-                ):
-                    break
+                frame = camera.read(timeout_s=0)
+                if frame is not None:
+                    timestamp_ns = frame.timing["rgb_timestamp_ns"]
+                    if timestamp_ns > frame_after_ns and sample_is_fresh(
+                        timestamp_ns, self.runtime.camera.max_frame_age_s, time.monotonic_ns(),
+                    ):
+                        break
                 time.sleep(0.01)
             else:
                 raise SampleRejected("fresh calibration image unavailable")
 
-            frame_after_ns = frame["timestamp_ns"]
-            _, marker_pose = self.sampler.detect(frame["bgr"])
+            frame_after_ns = timestamp_ns
+            _, marker_pose = self.sampler.detect(cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
             if marker_pose is not None:
                 marker_poses.append(marker_pose)
 
@@ -200,7 +197,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             return
 
         cameras = read_camera_calibrations(self.output_path, missing_ok=True)
-        cameras[self.camera.active_serial] = {
+        cameras[self.camera.snapshot.serial] = {
             "T_base_from_camera": result.T_base_from_camera.tolist(),
             "calibration_capture": {
                 "method": result.method,
@@ -210,7 +207,7 @@ class CameraCalibrator(KeyboardTeleoperator):
                 "marker_dictionary": ARUCO_DICT_NAME,
                 "T_base_from_eef": base_from_eef.tolist(),
                 "T_camera_from_marker": camera_from_marker.tolist(),
-                "camera": asdict(self.camera.color_intrinsics),
+                "camera": asdict(self.camera.snapshot.color),
                 "calibrated_at_utc": utc_now(),
             },
         }

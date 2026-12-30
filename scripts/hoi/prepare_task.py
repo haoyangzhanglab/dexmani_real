@@ -76,7 +76,9 @@ def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingCon
 
     # 每个物体重置种子，避免前一个物体的采样量影响后续候选点。
     seeds = [sampling.seed] * len(meshes)
-    points, offsets = sample_mesh_surfaces(meshes, HOI_NUM_POINTS, seeds, sampling, minimum=MIN_POINTS)
+    points, offsets = sample_mesh_surfaces(
+        meshes, HOI_NUM_POINTS, seeds, candidates_per_point=sampling.candidates_per_point, minimum=MIN_POINTS,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=True) as stream:
         np.savez(stream, points_local=points, offsets=offsets, **inputs)

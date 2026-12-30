@@ -15,7 +15,7 @@ class ArucoSampler:
     def __init__(self, intrinsics, config: HandEyeConfig):
         self.config = config
         self.intrinsics = intrinsics.matrix()
-        self.distortion = np.asarray(intrinsics.distortion_coeffs) if intrinsics.has_distortion else np.zeros(5)
+        self.distortion = intrinsics.opencv_distortion()
 
         # IPPE_SQUARE 要求左上、右上、右下、左下的标记局部坐标。
         half_m = self.config.marker_size_m / 2

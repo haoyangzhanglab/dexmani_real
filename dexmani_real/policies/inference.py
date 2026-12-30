@@ -61,8 +61,7 @@ def check_inference(policy, runtime):
         windows = warmup(policy, history, runtime.execution)
         if info.action_key == "action_ee":
             for actions in windows:
-                for rot6d in actions[:, 3:EEF_POSE_DIM]:
-                    rot6d_to_quat_wxyz(rot6d)
+                rot6d_to_quat_wxyz(actions[:, 3:EEF_POSE_DIM])
     finally:
         if isinstance(policy, FunctionPolicy):
             policy.reset_state()

@@ -29,7 +29,7 @@ def check_episode_layout(root, arrays, reader, depth_scale):
 
     for name in arrays.keys() & {"rgb", "depth"}:
         require_raw(
-            arrays[name].shape[1:3] == (reader.camera.color.height, reader.camera.color.width),
+            arrays[name].shape[1:3] == reader.camera.color.image_shape,
             f"inconsistent {name} shape",
         )
 

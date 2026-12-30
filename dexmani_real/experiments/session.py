@@ -9,7 +9,7 @@ from dexmani_real.calibration.io import load_camera_transforms, load_pointcloud_
 from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS, validate_task_label
 from dexmani_real.experiments.interactive import KeyboardSession, standby_operation
 from dexmani_real.experiments.rollout.episode import Trial
-from dexmani_real.experiments.sensors import SensorWorkers
+from dexmani_real.experiments.sensors import SensorWorkers, camera_request
 from dexmani_real.geometry.camera import CAMERA_SNAPSHOT
 from dexmani_real.object_tracking.online import run_hoi_worker
 from dexmani_real.observations.streams import SensorChannels
@@ -178,7 +178,8 @@ class ExperimentSession(KeyboardSession):
         if policy:
             assert inputs and self.output_dir
             params["acquisition"] = {
-                "rgb": self.stream_camera,
+                "camera_output": self.camera_output,
+                "rgb": self.camera_output in ("clock", "images"),
                 "depth": camera is not None and camera.depth is not None,
                 "tactile_channels": self.tactile_channels,
                 "paired_visual_source": inputs.spec.cloud_field,
@@ -326,6 +327,12 @@ class ExperimentSession(KeyboardSession):
             self.period_ns = self.runtime.control_period_ns(self.control_hz)
 
         runtime, inputs = self.runtime, self.inputs
+        request = self.camera_request = camera_request(self.record, inputs.spec if inputs else None)
+        self.camera_output = request.output if request else "off"
+        streams = "none"
+        if request and request.output != "snapshot":
+            streams = "RGB-D" if request.depth else "RGB"
+        print(f"camera_output={self.camera_output} | streams={streams}")
         calibration_root = runtime.environment.calibration_root
         needs_extrinsics = bool(inputs and inputs.spec.needs_extrinsics)
         self.extrinsics = None
@@ -383,17 +390,13 @@ class ExperimentSession(KeyboardSession):
     def start_devices(self):
         cfg, inputs = self.runtime, self.inputs
         use_vr = self.teleoperator is not None
-        spec = inputs.spec if inputs else None
-        record_rgbd = self.record == "rgbd"
-        camera = cfg.camera if record_rgbd or (spec and spec.needs_camera) else None
-        self.stream_camera = record_rgbd or bool(spec and spec.camera_clock)
+        request = self.camera_request
 
-        if camera or use_vr:
+        if request or use_vr:
             channels = SensorChannels(
-                camera=camera,
+                camera=request.buffer(cfg.camera) if request else None,
                 vr=use_vr,
-                hoi=bool(spec and spec.hoi),
-                depth_enabled=record_rgbd or bool(spec and spec.needs_depth),
+                hoi=bool(inputs and inputs.hoi is not None),
             )
             self.sensors = SensorWorkers(channels, self.check_startup)
 
@@ -404,20 +407,15 @@ class ExperimentSession(KeyboardSession):
         if not (sensors := self.sensors):
             return
 
-        if camera:
-            self.camera_snapshot = sensors.start_camera(camera, self.extrinsics)
+        if request:
+            self.camera_snapshot = sensors.start_camera(cfg.camera, request, self.extrinsics)
             if inputs:
                 inputs.configure_camera(self.camera_snapshot)
-            # 只需固定标定参数时已取得相机快照。
-            if not self.stream_camera and not use_vr:
-                sensors.shutdown(self.motion)
-                self.sensors = None
-                return
             if inputs and inputs.hoi is not None:
                 sensors.start(
                     "hoi", run_hoi_worker,
                     lambda: channels.hoi_ready.value, 120,
-                    self.camera_snapshot, inputs.hoi, camera.fps,
+                    self.camera_snapshot, inputs.hoi, cfg.camera.fps,
                 )
 
         if vr_stream := channels.vr:

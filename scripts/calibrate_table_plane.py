@@ -2,7 +2,7 @@ from dataclasses import asdict
 import numpy as np
 from dexmani_real.calibration.io import load_camera_transforms
 from dexmani_real.calibration.table_plane import fit_table_from_depth, require_calibration
-from dexmani_real.cameras.realsense import RealSenseCamera
+from dexmani_real.cameras.realsense import open_realsense
 from dexmani_real.geometry.camera import CAMERA_SNAPSHOT, NATIVE_RGBD
 from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.utils import utc_now
@@ -18,22 +18,23 @@ def calibrate_table(runtime):
     extrinsics = load_camera_transforms(root / "cameras.json", serial=runtime.camera.serial)
 
     input("请清空桌面，按 Enter 采集深度。")
-    with RealSenseCamera(runtime.camera, prioritize_fps=False).stream() as camera:
-        serial = camera.active_serial
-        snapshot = camera.snapshot(extrinsics(serial))
+    with open_realsense(runtime.camera, depth=True, prioritize_fps=False) as camera:
+        snapshot = extrinsics(camera.snapshot)
 
         # RGB 更新时可能复用深度帧，重复计入会改变平面拟合的权重。
         depth_by_id: dict[int, np.ndarray] = {}
         while len(depth_by_id) < config.capture_frames:
-            frame = camera.wait_for_frame(images=("depth",))
-            depth_by_id.setdefault(frame["depth_frame_number"], frame["depth"])
+            frame = camera.read()
+            number = frame.timing["depth_frame_number"]
+            if number not in depth_by_id:
+                depth_by_id[number] = frame.depth.copy()
 
     fit = fit_table_from_depth(
         depth_by_id.values(), snapshot, xy_bounds,
         runtime.pointcloud.filter, config,
     )
     a, b, c, d = fit.plane_abcd
-    print(f"相机 {serial}  ·  {a:.6f}x {b:+.6f}y {c:+.6f}z {d:+.6f} = 0")
+    print(f"相机 {snapshot.serial}  ·  {a:.6f}x {b:+.6f}y {c:+.6f}z {d:+.6f} = 0")
     print(
         f"内点 {fit.inlier_ratio:.1%}，均方根残差 {fit.rms_residual_m * 1000:.2f} mm，"
         f"倾角 {fit.tilt_deg:.2f}°，XY 短主轴标准差 {fit.xy_std_m * 1000:.1f} mm"
