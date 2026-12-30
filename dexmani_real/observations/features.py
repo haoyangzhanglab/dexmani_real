@@ -141,6 +141,16 @@ class ObservationFeatures:
 
         return metadata
 
+    def hand_samples(self, hand: np.ndarray, sequences: np.ndarray, calibration) -> dict[str, np.ndarray]:
+        """按实际选中序号批量取值。先选列，避免拷贝未使用的触觉通道。"""
+        rows = sequences - hand["sequence"][0]
+        values = {}
+        if self.spec.hand_current:
+            values["hand_current_ma"] = hand["current_ma"][rows].astype(np.float32)
+        for key, channel in self.spec.tactile_fields.items():
+            values[key] = calibration.force(channel, hand[f"tactile_{channel}"][rows])
+        return values
+
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         spec = self.spec
         result = {}

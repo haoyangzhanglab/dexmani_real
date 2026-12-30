@@ -14,13 +14,11 @@ FIELD_PRESETS = {
 class ExportParser(ConfigParser):
     def parse_args(self, args=None, namespace=None):
         opts = super().parse_args(args, namespace)
-        preset = opts.preset or "cloud"
-        if opts.with_tactile and (opts.fields or preset == "tactile"):
+        if opts.with_tactile and (opts.fields or opts.preset == "tactile"):
             self.error("--with-tactile 仅用于 rgb、cloud 或 hoi 预设")
-        fields = opts.fields or FIELD_PRESETS[preset]
+        opts.fields = opts.fields or FIELD_PRESETS[opts.preset]
         if opts.with_tactile:
-            fields += tuple(TACTILE_CHANNEL_BY_FIELD)
-        opts.fields = fields
+            opts.fields += tuple(TACTILE_CHANNEL_BY_FIELD)
         del opts.preset, opts.with_tactile
         return opts
 
@@ -43,7 +41,7 @@ if __name__ == "__main__":
     )
 
     field = parser.add_mutually_exclusive_group().add_argument
-    field("--preset", choices=FIELD_PRESETS, help="默认 cloud。tactile 导出合力、触点坐标和分布力，无需图像")
+    field("--preset", choices=FIELD_PRESETS, default="cloud", help="默认 %(default)s。tactile 导出合力、触点坐标和分布力，无需图像")
     field("--fields", choices=FEATURE_FIELDS, nargs="+", metavar="FIELD", help=", ".join(FEATURE_FIELDS))
     add("--with-tactile", action="store_true", help="为 rgb、cloud 或 hoi 追加合力和分布力")
     add("--include", action="append", metavar="ID", help="仅导出指定来源，可重复")

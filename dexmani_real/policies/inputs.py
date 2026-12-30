@@ -9,7 +9,6 @@ from dexmani_real.observations.alignment import AlignedObservation, ObservationU
 from dexmani_real.observations.features import ObservationFeatures, camera_features, object_processing
 from dexmani_real.observations.snapshot import Observation, read_control_state
 from dexmani_real.observations.spec import ObservationSpec
-from dexmani_real.observations.streams import CAMERA_TIMESTAMPS
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.utils import reject_if, require, require_value
 
@@ -40,12 +39,6 @@ class PolicyInputs:
         self.scene_worker: ThreadPoolExecutor | None = None
         self.scene_task: Future | None = None
         self.scene_key: tuple[int, int] | None = None
-
-        hand_fields = ("timestamp_ns", "qpos") if "hand_qpos" in self.spec.joint_inputs else ("timestamp_ns",)
-        clock = self.spec.camera_clock
-        camera_fields = CAMERA_TIMESTAMPS if clock == "timestamp_ns" else (clock,)
-        arm_fields = ("timestamp_ns",) if "arm" in self.spec.clock_only else None
-        self.history_fields = {"arm": arm_fields, "hand": hand_fields, "camera": camera_fields}
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         if self.spec.needs_images:
@@ -90,7 +83,7 @@ class PolicyInputs:
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
         def read_range(name, start, stop):
-            return streams[name].read_range(start, stop, fields=self.history_fields[name])
+            return streams[name].read_range(start, stop, fields=self.spec.history_fields[name])
 
         control = read_control_state(robot, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
@@ -125,7 +118,7 @@ class PolicyInputs:
         spec = self.spec
         arrays = self.features.measured({
             key: np.stack([row.values[key] for row in rows])
-            for key in spec.joint_inputs
+            for key in spec.measured_inputs
         })
 
         # 只对真实观测做 FK。其余模态先补首帧引用，避免整段图像堆叠后再复制。

@@ -250,6 +250,28 @@ class RawEpisodeReader(ExitStack):
         schema.reject_first((reasons == b"") & ~finite, "nonfinite confirmed targets", "control")
         return reasons
 
+    def policy_latencies_ns(self) -> tuple[np.ndarray, int]:
+        """返回匹配窗口的首次确认延迟和有确认记录的窗口总数。"""
+        ticks, actions = self.ticks, self.actions
+        confirmed = np.flatnonzero((actions["source"] == b"policy") & (self.rejection == b""))
+        slots, first = np.unique(actions["request_slot"][confirmed], return_index=True)
+        submitted = confirmed[first]
+
+        # slot 在一轮内单调递增，异步窗口首次提交的 action_index 可以非零。
+        requested = ticks["slot"].searchsorted(slots)
+        causal = requested <= submitted
+        requested, submitted = requested[causal], submitted[causal]
+        matched = (ticks["slot"][requested] == slots[causal]) & (ticks["reference_ns"][requested] > 0)
+
+        # HOLD 发起的预测可在 POLICY 提交，请求和提交须属于同一段观测历史。
+        starts = self.events["tick"][self.events["name"] == b"policy_history_start"]
+        history = starts.searchsorted(requested, "right")
+        matched &= (history > 0) & (history == starts.searchsorted(submitted, "right"))
+
+        rows = submitted[matched]
+        ack_ns = np.maximum(actions["servo_returned_ns"][rows], actions["hand_confirmed_ns"][rows])
+        return ack_ns - ticks["cutoff_ns"][requested[matched]], len(slots)
+
     @cached_property
     def replay_issue(self) -> str | None:
         if issue := schema.interruption_reason(self.source_metadata):

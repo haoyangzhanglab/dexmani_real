@@ -1,6 +1,5 @@
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from itertools import islice
 import numpy as np
 from dexmani_real.actions import encode_actions
 from dexmani_real.datasets.raw.hoi_annotations import HOIAnnotations
@@ -9,8 +8,7 @@ from dexmani_real.datasets.raw.schema import RawDataError, checked_joint_positio
 from dexmani_real.observations.alignment import ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures, camera_features
 from dexmani_real.observations.object_template import transform_task_points
-from dexmani_real.observations.spec import POINT_CLOUD_FIELDS
-from dexmani_real.robots.xhand.feedback import FINGER_COUNT
+from dexmani_real.observations.spec import HAND_SAMPLE_FIELDS, IMAGE_FIELDS, POINT_CLOUD_FIELDS, aligned_columns
 
 PROCESSING_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FRAMES = 128
@@ -56,7 +54,6 @@ class AlignedRows:
         self.rows = rows
         self.hoi = hoi
         self.targets = targets
-        self.batch_size = MAX_BATCH_FRAMES
 
         spec = features.spec
         ticks = reader.ticks
@@ -67,25 +64,19 @@ class AlignedRows:
             require_raw(reader.camera_fps == spec.runtime.camera.fps, "camera fps mismatch")
 
         hoi_sequences = reader.hoi_camera_sequences(hoi) if spec.hoi else None
-        needs_image_rows = spec.needs_images or hoi is not None
-        if needs_image_rows:
-            self.image_rows = np.empty(len(rows), dtype=np.int64)
-            first_camera_seq = int(reader.stream("camera")["sequence"][0])
-
         columns: dict[str, np.ndarray] = {}
         self.timing: dict[str, np.ndarray] = {}
-        if spec.tactile_fields:
+        keys = aligned_columns(spec.fields)
+        if keys:
             self.timing["cutoff_ns"] = ticks["cutoff_ns"][rows]
-            self.timing["reference_ns"] = np.empty(len(rows), dtype=np.int64)
-            for channel in spec.tactile_fields.values():
-                self.timing[f"tactile_{channel}_timestamp_ns"] = np.empty((len(rows), FINGER_COUNT), dtype=np.int64)
+            for key in keys:
+                self.timing[key] = np.empty(len(rows), dtype=np.int64)
 
         def check_joint(name, samples):
             # 检查本拍实际使用的插值端点，包括录制首拍之前的历史。
             checked_joint_positions(name, samples, tick)
 
-        # 纯动作和固定标定字段无需逐拍对齐。
-        raw_ticks = rows if spec.history_lengths else ()
+        raw_ticks = rows if keys else ()
         for train_row, tick in enumerate(raw_ticks):
             hoi_seq = int(hoi_sequences[tick]) if hoi_sequences is not None else None
             try:
@@ -98,18 +89,22 @@ class AlignedRows:
             except ObservationUnavailable as exc:
                 raise RawDataError(str(exc), tick=int(tick), device="observation") from exc
 
-            if needs_image_rows:
-                self.image_rows[train_row] = aligned.image_sequence - first_camera_seq
-
-            if self.timing:
-                self.timing["reference_ns"][train_row] = aligned.reference_ns
-                for clock, stamps in aligned.tactile_ns.items():
-                    self.timing[clock][train_row] = stamps
-
+            for key in keys:
+                self.timing[key][train_row] = getattr(aligned, key)
             for key, value in aligned.values.items():
                 if key not in columns:
                     columns[key] = np.empty((len(rows), *value.shape), value.dtype)
                 columns[key][train_row] = value
+
+        if spec.needs_images or hoi is not None:
+            self.image_rows = self.timing["image_sequence"] - reader.stream("camera")["sequence"][0]
+        if spec.tactile_fields:
+            hand = reader.stream("hand")
+            selected = self.timing["hand_sample_sequence"] - hand["sequence"][0]
+            for channel in spec.tactile_fields.values():
+                clock = f"tactile_{channel}_timestamp_ns"
+                # 逐指时钟不晚于已校验的手部反馈，先按有符号纳秒读取，再一次取出选中行。
+                self.timing[clock] = hand[clock].view(np.int64)[selected]
 
         if spec.needs_camera:
             with raw_input():
@@ -138,34 +133,41 @@ class AlignedRows:
                 yield image
                 train_row += 1
 
-    def _frame_batches(self):
-        if not self.features.spec.needs_images:
-            for start in range(0, len(self.rows), self.batch_size):
-                yield slice(start, start + self.batch_size), {}
-            return
-
-        frames = self._aligned_images()
+    def image_batches(self):
+        """顺序解码到一个批次缓冲。写入方须在取下一批前同步消费当前视图。"""
         start = 0
-        for first in frames:
-            # 同轮图像和采样点云形状固定，首帧决定处理和写盘共用的批次上限。
-            if start == 0:
-                frame_bytes = sum(array.nbytes for array in first.values())
-                self.batch_size = max(1, min(MAX_BATCH_FRAMES, PROCESSING_BYTES // frame_bytes))
-            images = [first, *islice(frames, self.batch_size - 1)]
-            stop = start + len(images)
-            yield slice(start, stop), {key: np.stack([frame[key] for frame in images]) for key in first}
+        for row, image in enumerate(self._aligned_images()):
+            if row == 0:
+                frame_bytes = sum(array.nbytes for array in image.values())
+                self.image_batch_size = max(1, min(MAX_BATCH_FRAMES, PROCESSING_BYTES // frame_bytes))
+                capacity = min(self.image_batch_size, len(self.rows))
+                buffer = {key: np.empty((capacity, *value.shape), value.dtype) for key, value in image.items()}
+            for key, column in buffer.items():
+                column[row - start] = image[key]
+
+            stop = row + 1
+            if stop - start < capacity and stop < len(self.rows):
+                continue
+            block = {key: column[:stop - start] for key, column in buffer.items()}
+            self._validate(block, self.rows[start:stop])
+            yield stop - start, block
             start = stop
 
-    def batches(self, *, actions, arm_fk):
-        """按连续训练行切片，读取原始数据和报告错误时使用 Raw 拍号。"""
+    def batches(self, *, actions, arm_fk, offset):
+        """按全局块边界写入状态、动作和时间。报错时始终使用 Raw 拍号。"""
         spec = self.features.spec
         reader = self.reader
         hoi = self.hoi
-
-        for batch, block in self._frame_batches():
+        fields = [key for key in spec.fields if key not in IMAGE_FIELDS]
+        start = 0
+        while start < len(self.rows):
+            stop = min(len(self.rows), start + MAX_BATCH_FRAMES - (offset + start) % MAX_BATCH_FRAMES)
+            batch = slice(start, stop)
             raw_ticks = self.rows[batch]
-            for name, column in self.columns.items():
-                block[name] = column[batch]
+            block = {key: column[batch] for key, column in self.columns.items()}
+            if spec.needs_hand_sample:
+                sequences = self.timing["hand_sample_sequence"][batch]
+                block.update(self.features.hand_samples(reader.stream("hand"), sequences, reader.calibration))
 
             if hoi is not None:
                 poses = hoi.poses[self.image_rows[batch]]
@@ -176,20 +178,24 @@ class AlignedRows:
                 block["object_pointcloud"] = reader.latest("cloud", raw_ticks)["object_pointcloud"]
 
             block.update(self.features.measured(block))
-            output = {name: block[name] for name in spec.fields}
+            output = {name: block[name] for name in fields}
             if self.targets is not None:
                 output.update(encode_actions(self.targets[batch], actions, arm_fk=arm_fk))
 
-            # 原始列、关节和动作已在读取时校验。离线 HOI 变换会检查坐标，录制的点云仍需检查。
-            for name, values in output.items():
-                if name in self.columns or name in ("joint_state", "action"):
-                    continue
-                if values.dtype.kind == "f" and not (name == "object_pointcloud" and hoi is not None):
-                    valid = np.isfinite(values).reshape(len(raw_ticks), -1).all(axis=1)
-                    reject_first(~valid, f"nonfinite {name}", name, ticks=raw_ticks)
-                if name in POINT_CLOUD_FIELDS:
-                    has_xyz = values[..., :3].any(axis=(1, 2))
-                    reject_first(~has_xyz, "empty point cloud", name, ticks=raw_ticks)
-
+            self._validate(output, raw_ticks)
             output.update({name: column[batch] for name, column in self.timing.items()})
             yield len(raw_ticks), output
+            start = stop
+
+    def _validate(self, output, raw_ticks):
+        # 原始列、关节和动作已在读取时校验。电流和触觉来自整数计数，去偏前已核对偏置范围。
+        for name, values in output.items():
+            if name in self.columns or name in HAND_SAMPLE_FIELDS or name in ("joint_state", "action"):
+                continue
+            # 离线 HOI 变换会检查坐标，录制的点云仍需检查。
+            if values.dtype.kind == "f" and not (name == "object_pointcloud" and self.hoi is not None):
+                valid = np.isfinite(values).reshape(len(raw_ticks), -1).all(axis=1)
+                reject_first(~valid, f"nonfinite {name}", name, ticks=raw_ticks)
+            if name in POINT_CLOUD_FIELDS:
+                has_xyz = values[..., :3].any(axis=(1, 2))
+                reject_first(~has_xyz, "empty point cloud", name, ticks=raw_ticks)

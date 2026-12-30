@@ -24,24 +24,67 @@ DEFAULT_CONTACT_THRESHOLD = 5.0  # 去偏后的 SDK 计数，仅用于显示。
 GEOMETRY_BATCH_SIZE = 64
 FINGERS = TACTILE_FINGER_ORDER.split(",")
 
-def _print_tactile_info(reader):
-    hand = reader.stream("hand")
-    hand = hand[hand["timestamp_ns"].searchsorted(reader.calibration.valid_from_ns):]
+def _print_age(label, age_ns):
+    if len(age_ns):
+        p50, p95 = np.percentile(age_ns, (50, 95)) * 1e-6
+        print(f"{label} P50 {p50:.2f} ms，P95 {p95:.2f} ms")
+
+def _print_reuse(label, ids):
+    if len(ids) > 1:
+        print(f"{label} 相邻复用 {np.mean(ids[1:] == ids[:-1]):.1%}")
+
+def _print_alignment(cutoff, reference, source):
+    _print_age("参考时刻延迟", cutoff - reference)
+    _print_age("最早来源年龄", cutoff - source)
+
+def _print_stream_info(reader):
+    """逐路统计采样质量，单路数据异常只影响该路的报告。"""
+    for name in reader.recorded_streams:
+        if name == "overcurrent":
+            continue
+        try:
+            samples = reader.stream(name)
+        except RawDataError as exc:
+            print(f"{name} 采样数据异常，{exc}")
+            continue
+
+        stamps = samples["recv_ts_ns" if name == "vr" else "timestamp_ns"]
+        if stamps[-1] > stamps[0]:
+            hz = (len(stamps) - 1) * 1e9 / (int(stamps[-1]) - int(stamps[0]))
+            print(f"{name} 采样 {hz:.2f} Hz")
+        if name == "camera":
+            _print_reuse("RGB", samples["color_frame_number"])
+            _print_reuse("深度", samples["depth_frame_number"])
+        elif name == "hand" and reader.calibration:
+            _print_tactile_info(samples, reader.calibration)
+
+def _print_policy_timing(reader):
+    ticks = reader.ticks
+    aligned = ticks["reference_ns"] > 0
+    _print_alignment(ticks["cutoff_ns"][aligned], ticks["reference_ns"][aligned], ticks["source_ns"][aligned])
+    images = ticks["image_sequence"]
+    _print_reuse("策略相机帧", images[aligned & (images > 0)])
+
+    latencies, windows = reader.policy_latencies_ns()
+    if windows:
+        print(f"策略请求匹配 {len(latencies)}/{windows}")
+        _print_age("请求拍截止至首次确认", latencies)
+
+def _print_tactile_info(hand, calibration):
+    hand = hand[hand["timestamp_ns"].searchsorted(calibration.valid_from_ns):]
     if not len(hand):
         return
 
-    stamps = hand["timestamp_ns"].astype(np.int64)
-    duration_s = (stamps[-1] - stamps[0]) * 1e-9
-    hz = (len(stamps) - 1) / duration_s if duration_s else 0
-    latency = (hand["reply_ns"].astype(np.int64) - stamps) * 1e-6
-    print(f"XHand 反馈 {hz:.1f} Hz，SDK 查询 P95 {np.percentile(latency, 95):.2f} ms")
+    stamps = hand["timestamp_ns"].view(np.int64)
+    _print_age("XHand SDK 查询", np.subtract(hand["reply_ns"], stamps, dtype=np.int64))
     for channel in TACTILE_CHANNELS:
         key = f"tactile_{channel}"
-        print(f"{channel} 清零最大残差 {reader.calibration.residual_max[channel]:.2f} SDK 计数")
+        print(f"{channel} 清零最大残差 {calibration.residual_max[channel]:.2f} SDK 计数")
         for i, label in enumerate(FINGERS):
             sources = hand[f"{key}_timestamp_ns"][:, i]
             fresh = sources == stamps
-            cached = (sources >= reader.calibration.valid_from_ns) & ~fresh
+            valid = sources >= calibration.valid_from_ns
+            cached = valid & ~fresh
             gap_ms = np.diff(stamps[fresh], prepend=stamps[0], append=stamps[-1]).max() * 1e-6
             counts = hand[key][fresh, i].reshape(-1, 3)
             # Z 的下限为 0，正常无接触时不计为饱和。
@@ -49,6 +92,19 @@ def _print_tactile_info(reader):
             saturated = ((xy == -128) | (xy == 127)).any(axis=1) | (counts[:, 2] == 255)
             saturation = f"{saturated.mean():.2%}" if len(counts) else "—"
             print(f"  {label} 更新 {fresh.mean():.1%}，复用 {cached.mean():.1%}，最长间隔 {gap_ms:.1f} ms，饱和 {saturation}")
+            _print_age(f"  {label} 触觉年龄", np.subtract(stamps, sources, dtype=np.int64)[valid])
+
+def _print_replay_info(reader):
+    if issue := reader.replay_issue:
+        print("本轮不可回放", issue)
+        return
+
+    ranges = reader.replay_ranges
+    if not ranges:
+        print("没有满足回放条件的动作")
+    for index, (start, stop) in enumerate(ranges):
+        owner = reader.actions["source"][start].decode()
+        print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
 
 def print_episode_info(reader):
     source = reader.source_metadata
@@ -56,20 +112,14 @@ def print_episode_info(reader):
     print(source["collection_source"], source["termination_reason"])
     if reader.hand_enabled:
         print("XHand", reader.parameters["hand_device_info"])
-        if reader.calibration:
-            _print_tactile_info(reader)
         recorded = len(reader.stream("overcurrent"))
         if recorded or source["overcurrent_count"]:
             print(f"XHand 过流告警 {source['overcurrent_count']} 次，Raw 窗口内 {recorded} 次")
-    if issue := reader.replay_issue:
-        print("本轮不可回放", issue)
-        return
 
-    if not reader.replay_ranges:
-        print("没有满足回放条件的动作")
-    for index, (start, stop) in enumerate(reader.replay_ranges):
-        owner = reader.actions["source"][start].decode()
-        print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
+    _print_replay_info(reader)
+    if source["collection_source"] != "teleop":
+        _print_policy_timing(reader)
+    _print_stream_info(reader)
 
 @contextmanager
 def _viewer(name):
@@ -125,11 +175,27 @@ def show_zarr(path: Path, *, index: int, max_frames: int | None, threshold: floa
     root = zarr.open_group(str(path), mode="r")
     episodes, ends = read_episode_index(root)
     data = root["data"]
+    require(0 <= index < len(ends), f"--episode-index 应在 [0, {len(ends)}) 内")
+    first = int(ends[index - 1]) if index else 0
+    count = int(ends[index]) - first
     if info:
         print(path, len(ends), "episodes", int(ends[-1]), "frames", list(data))
+        print(episodes[index]["name"], episodes[index]["episode_id"], count, "frames")
+        meta = root["meta"]
+        rows = slice(first, first + count)
+        if "cutoff_ns" in meta:
+            cutoff = meta["cutoff_ns"][rows]
+            _print_alignment(cutoff, meta["reference_ns"][rows], meta["source_ns"][rows])
+            for key in ("image_sequence", "hand_sample_sequence"):
+                if key in meta:
+                    _print_reuse(key, meta[key][rows])
+            for channel in TACTILE_CHANNELS:
+                key = f"tactile_{channel}_timestamp_ns"
+                if key in meta:
+                    for finger, stamps in zip(FINGERS, meta[key][rows].T, strict=True):
+                        _print_age(f"{channel} {finger} 触觉年龄", cutoff - stamps)
         return
 
-    require(0 <= index < len(ends), f"--episode-index 应在 [0, {len(ends)}) 内")
     require("taxel_xyz" in data and "taxel_tactile_force" in data, "请用 --preset tactile 导出触点坐标和分布力")
     processing = root.attrs["data_processing"]
     require(
@@ -141,8 +207,6 @@ def show_zarr(path: Path, *, index: int, max_frames: int | None, threshold: floa
     shape = (int(ends[-1]), *FIXED_OBSERVATION_SHAPES["taxel_tactile_force"])
     require(xyz.shape == forces.shape == shape, f"expected paired taxel arrays of shape {shape}")
 
-    first = int(ends[index - 1]) if index else 0
-    count = int(ends[index]) - first
     if max_frames is not None:
         count = min(count, max_frames)
     reference_ns = root["meta/reference_ns"]
@@ -234,7 +298,7 @@ def _log_channels(rr, reader, ticks, states):
     actions = reader.actions
     for device, state in states.items():
         names = [name.removeprefix("right_hand_") for name in JOINT_NAMES[device]]
-        times_ns = state["timestamp_ns"].astype(np.int64) - origin_ns
+        times_ns = np.subtract(state["timestamp_ns"], origin_ns, dtype=np.int64)
         chart(f"state/{device}_qpos", state["qpos"], names, _time_columns(rr, steps, times_ns))
         if action_steps.size:
             target_ns = actions["arm_published_ns"] if device == "arm" else actions["sdk_reply_ns"]
@@ -251,7 +315,7 @@ def _log_channels(rr, reader, ticks, states):
         samples = samples[:samples["sequence"].searchsorted(ticks["hand_sequence"][-1], "right")]
     sample_steps = ticks["hand_sequence"].searchsorted(samples["sequence"])
     np.minimum(sample_steps, len(ticks) - 1, out=sample_steps)
-    sample_ns = samples["timestamp_ns"].astype(np.int64) - origin_ns
+    sample_ns = np.subtract(samples["timestamp_ns"], origin_ns, dtype=np.int64)
     chart("state/hand_current_ma", samples["current_ma"], JOINT_NAMES["hand"], _time_columns(rr, sample_steps, sample_ns))
     for event in reader.stream("overcurrent"):
         stamp = int(event["timestamp_ns"])
@@ -295,10 +359,12 @@ def _heatmap(z):
     grid = z.reshape(-1, 5, 10, 12).transpose(0, 3, 1, 2)[:, ::-1]
     valid = np.isfinite(grid)
     intensity = np.sqrt(np.clip(np.where(valid, grid, 0), 0, 255) / 255)
-    rgb = np.stack((np.minimum(2 * intensity, 1), intensity**2, np.zeros_like(intensity)), axis=-1)
-    rgb[~valid] = 0.4
     images = np.full((*grid.shape[:3], 11, 3), 32, dtype=np.uint8)
-    images[..., :10, :] = (rgb * 255).astype(np.uint8)
+    rgb = images[..., :10, :]
+    rgb[..., 0] = np.minimum(2 * intensity, 1) * 255
+    rgb[..., 1] = intensity**2 * 255
+    rgb[..., 2] = 0
+    rgb[~valid] = 102  # 无新读数的触点显示为 40% 灰。
     return images.reshape(len(z), 12, 55, 3)[:, :, :-1]
 
 def _log_heatmap(rr, steps, times_ns, z):
@@ -343,7 +409,7 @@ def _log_contacts(rr, steps, times_ns, valid, xyz, forces, threshold):
 
 def _log_taxels(rr, reader, ticks, spec, geometry, steps, times_ns, threshold):
     valid = np.zeros(len(ticks), dtype=bool)
-    poses, forces = [], []
+    poses, sequences = [], []
     for i, tick in enumerate(ticks):
         try:
             aligned = align_observation(
@@ -355,10 +421,12 @@ def _log_taxels(rr, reader, ticks, spec, geometry, steps, times_ns, threshold):
         if not np.isfinite(qpos).all():
             continue
         poses.append(qpos)
-        forces.append(aligned.values["taxel_tactile_force"])
+        sequences.append(aligned.hand_sample_sequence)
         valid[i] = True
 
     xyz = geometry.paired_taxel_xyz(np.stack(poses)) if poses else None
+    samples = geometry.hand_samples(reader.stream("hand"), np.asarray(sequences, dtype=np.int64), reader.calibration)
+    forces = samples["taxel_tactile_force"]
     _log_contacts(rr, steps, times_ns, valid, xyz, forces, threshold)
 
 def _log_geometry(rr, reader, ticks, states, geometry, threshold):

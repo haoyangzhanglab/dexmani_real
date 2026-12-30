@@ -4,14 +4,14 @@ import numpy as np
 import zarr
 from dexmani_real.actions import action_metadata
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
-from dexmani_real.datasets.training.samples import AlignedRows
+from dexmani_real.datasets.training.samples import MAX_BATCH_FRAMES, AlignedRows
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.observations.features import object_processing
-from dexmani_real.observations.spec import CAMERA_PARAMETERS, POINT_CLOUD_FIELDS
+from dexmani_real.observations.spec import DYNAMIC_OBSERVATIONS, TACTILE_CHANNEL_BY_FIELD, aligned_columns
+from dexmani_real.robots.xhand.feedback import FINGER_COUNT
 from dexmani_real.utils import require
 
 STORAGE_CHUNK_BYTES = 1024 * 1024
-STORAGE_CHUNK_MAX_ROWS = 128
 CANONICAL_FORMAT = "dexmani.real.canonical"
 
 def check_episode_layout(root, arrays, reader, depth_scale):
@@ -32,30 +32,29 @@ def check_episode_layout(root, arrays, reader, depth_scale):
             f"inconsistent {name} shape",
         )
 
-def create_store(staging, block, inputs, *, rows):
-    reader = inputs.reader
+def create_store(staging, reader):
     root = zarr.open_group(str(staging), mode="w")
     root.attrs.update(format=CANONICAL_FORMAT, dt=1 / reader.control_hz, task_name=reader.task_label)
+    root.create_group("data")
+    root.create_group("meta")
+    return root
 
-    data = root.create_group("data")
-    meta = root.create_group("meta")
-    arrays = {}
+def create_columns(root, block, inputs, *, rows):
     compressor = zarr.get_codec({"id": "zstd", "level": 3})
     for name, values in block.items():
         row_shape = values.shape[1:]
         row_bytes = values.nbytes // len(values)
-        chunk_rows = min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes)
-        if name in POINT_CLOUD_FIELDS:
-            chunk_rows = min(chunk_rows, inputs.batch_size)
-        group = meta if name in inputs.timing else data
-        arrays[name] = group.create_dataset(
+        chunk_rows = min(MAX_BATCH_FRAMES, STORAGE_CHUNK_BYTES // row_bytes)
+        if name == "point_cloud":
+            chunk_rows = min(chunk_rows, inputs.image_batch_size)
+        group = root["meta" if name in inputs.timing else "data"]
+        yield name, group.create_dataset(
             name,
             shape=(rows, *row_shape),
             chunks=(max(1, chunk_rows), *row_shape),
             dtype=values.dtype,
             compressor=compressor,
         )
-    return root, arrays
 
 def read_episode_index(root):
     require(root.attrs["format"] == CANONICAL_FORMAT, "expected a Real Zarr")
@@ -69,6 +68,14 @@ def read_episode_index(root):
         and (ranges[:, 1] > ranges[:, 0]).all() and np.array_equal(np.cumsum(ranges[:, 1] - ranges[:, 0]), ends),
         "Raw ranges disagree with episode boundaries",
     )
+    data, meta = root["data"], root["meta"]
+    if keys := aligned_columns(data):
+        for key in ("cutoff_ns", *keys):
+            require(key in meta and meta[key].shape == (ends[-1],), f"invalid meta/{key}")
+        for field, channel in TACTILE_CHANNEL_BY_FIELD.items():
+            if field in data:
+                key = f"tactile_{channel}_timestamp_ns"
+                require(key in meta and meta[key].shape == (ends[-1], FINGER_COUNT), f"invalid meta/{key}")
     return episodes, ends
 
 def holdout_ids(path) -> set[str]:
@@ -120,7 +127,7 @@ class TrainingZarrWriter:
                 raise RawDataError("inconsistent HOI template")
 
             # 标注帧只影响动态观测的时间对齐。
-            aligned_fields = set(spec.fields).difference(CAMERA_PARAMETERS)
+            aligned_fields = DYNAMIC_OBSERVATIONS.intersection(spec.fields)
             source["annotations"] = dict.fromkeys(sorted(aligned_fields), hoi.annotation_id)
 
         inputs = AlignedRows(reader, self.features, raw_ticks, hoi, targets)
@@ -140,27 +147,30 @@ class TrainingZarrWriter:
     def _write_batches(self, inputs):
         # 首轮失败时尚未接纳任何列，后续首个有效批次会重建暂存目录。
         root, arrays = self.root, self.arrays
-        start = self.total_frames
-        end = start + len(inputs.rows)
+        end = self.total_frames + len(inputs.rows)
+        groups = [inputs.batches(actions=self.actions, arm_fk=self.fk, offset=self.total_frames)]
+        if self.features.spec.needs_images:
+            groups.append(inputs.image_batches())
         try:
-            batches = inputs.batches(actions=self.actions, arm_fk=self.fk)
-            for index, (count, block) in enumerate(batches):
-                if root is None:
-                    root, arrays = create_store(self.staging, block, inputs, rows=end)
-                elif index == 0:
-                    for column in arrays.values():
-                        column.resize((end, *column.shape[1:]))
+            if root is None:
+                root, arrays = create_store(self.staging, inputs.reader), {}
+            else:
+                for column in arrays.values():
+                    column.resize((end, *column.shape[1:]))
 
-                stop = start + count
-                for key, column in arrays.items():
-                    column[start:stop] = block[key]
-                start = stop
-
-            require(start == end, "incomplete Zarr episode", RuntimeError)
+            for batches in groups:
+                start = self.total_frames
+                for count, block in batches:
+                    if start == 0:
+                        arrays.update(create_columns(root, block, inputs, rows=end))
+                    stop = start + count
+                    for key, values in block.items():
+                        arrays[key][start:stop] = values
+                    start = stop
+                require(start == end, "incomplete Zarr episode", RuntimeError)
         except RawDataError:
             for column in self.arrays.values():
-                if len(column) != self.total_frames:
-                    column.resize((self.total_frames, *column.shape[1:]))
+                column.resize((self.total_frames, *column.shape[1:]))
             raise
         return root, arrays
 

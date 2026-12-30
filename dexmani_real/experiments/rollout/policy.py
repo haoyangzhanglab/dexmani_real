@@ -37,6 +37,9 @@ def run_policy_tick(trial, skipped):
     if trial.phase == "HOLD" and trial.observe_recovery(observation) is None:
         return trial.skip("return_pending")
 
+    # 作废预测会清空历史。后续首次提交改变控制权，但仍沿用这段历史。
+    if not scheduler.history:
+        trial.event("policy_history_start")
     scheduler.history.append(observation.aligned)
     trial.check_motion()
     if not trial.should_end():

@@ -54,13 +54,19 @@ python scripts/collect_teleop.py pnp_apple_banana
 
 ## 查看与回放
 
-将 `EPISODE` 设为单轮 Raw 目录。用 `--info` 查看过流告警、触觉质量和候选回放片段，去掉该选项可打开可视化窗口。
+将 `EPISODE` 设为单轮 Raw 目录。用 `--info` 查看各设备采样频率、RGB 和深度帧复用率、过流告警、触觉质量和候选回放片段，去掉该选项可打开可视化窗口。
 
 ```bash
 python scripts/visualize_episode.py "$EPISODE" --info
 python scripts/visualize_episode.py "$EPISODE"
 python scripts/replay_episode.py "$EPISODE" --segment 0
 ```
+
+Raw 摘要先显示过流告警和候选回放片段，再逐路报告采样质量。相机、VR 或点云的时序异常会标明原因。需要该数据流的训练导出仍会校验原始数据。
+
+策略录制还会统计观测年龄和首次确认延迟。“策略请求匹配”的分母是至少有一次有效提交的预测窗口数。每个窗口按 `request_slot` 找到请求拍，从该拍的观测截止时刻计时，直到首次有效提交的臂、手回执都返回。
+
+交还策略时，预测可以在 `HOLD` 发起、在 `POLICY` 提交。每次重建观测历史时，Raw 在 `control/events` 记录首拍 `policy_history_start`。统计只匹配同一段历史内的请求和提交，允许异步执行从窗口中间开始。
 
 片段从 0 编号。也可用 `--rows START STOP` 选取同一片段内的连续区间，包含起点、不含终点。回放前请检查整段告警，尤其是保持目标期间发生的过流。
 
@@ -87,6 +93,30 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --preset cloud --output 
 前三种预设可加 `--with-tactile` 追加合力和分布力。需要自选字段时，用 `--fields` 替代预设，例如 `--fields joint_state hand_current_ma action`。
 
 动作标签取自通过回执检查的提交目标，是否到位以实测反馈为准。默认 `action` 是 19 维臂手关节角（rad）。也可选 `action_ee`，包含基座系末端位置（m）、6D 旋转和 12 维手部关节角（rad）。
+
+### 数据布局与时间对齐
+
+Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。新实验请从当前格式的 Raw 导出，重新生成标注、预处理产物和检查点。工具不迁移旧产物。
+
+每拍先冻结各设备的最新可见序号，再取截止时间。关节在可见样本之间插值，禁止外推。相机选择最近有效帧，HOI 使用产生跟踪结果的帧。电流和触觉取参考时刻及之前的最近手部反馈。逐指触觉可能沿用更早的采样。
+
+以 `dexmani_policy` 的 DP 和 DP3 为例，末帧观测与同拍动作在训练窗口中的索引都是 `n_obs_steps - 1`（从 0 开始）。当观测为 `[t-1, t]` 时，训练动作序列从 `t-1` 开始，部署接口返回的预测从 `t` 开始。轮首历史不足时重复本轮首帧。异步执行时由调度器处理推理延迟，导出时无需平移动作标签。
+
+| Zarr 路径 | 含义 |
+| --- | --- |
+| `meta/episode_ends` | 每轮结束位置，不含该行。根属性 `episodes` 中的 `episode_id` 和 `raw_range` 可定位原始片段 |
+| `meta/cutoff_ns` | 该拍可见性截止时间 |
+| `meta/reference_ns` | 参与对齐的各路最新可用来源时间的最小值 |
+| `meta/source_ns` | 实际使用的最早来源时间，含插值左端点和逐指采样 |
+| `meta/image_sequence` | 选中的相机样本序号 |
+| `meta/hand_sample_sequence` | 电流或触觉实际使用的手部反馈序号，可能早于该拍冻结序号 |
+| `meta/tactile_{aggregate,dense}_timestamp_ns` | 合力或分布力逐指采样时间，形状为 `[T, 5]` |
+
+时间使用主机单调时钟，单位为纳秒。仅导出动作和固定标定时跳过对齐。序号和触觉时间列随对应模态写入。用以下命令查看指定轮次的 P50、P95 及相邻控制拍复用比例。
+
+```bash
+python scripts/visualize_episode.py datasets/pnp_rgb.zarr --info --episode-index 0
+```
 
 ### 监督来源与验收
 

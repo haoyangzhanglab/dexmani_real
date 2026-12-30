@@ -1,71 +1,56 @@
 # DexMani Real 代码风格
 
-本规范适用于 `dexmani_real/` 和 `scripts/` 下的 Python 与 YAML。排版和静态检查以 [pyproject.toml](pyproject.toml) 为准，实验与安全原则见 [AGENTS.md](AGENTS.md)。
+适用于 `dexmani_real/` 和 `scripts/` 下的 Python 与 YAML。另见[协作与安全](AGENTS.md)、[实验指南](scripts/README.md)和[工具配置](pyproject.toml)。
 
-## 1. 按实验环节组织代码
+**运动安全、实验正确和结果可复现优先。** 让常用操作从调用处就能读懂，同一规则只维护一处。按实际需求扩展接口，按测量结果优化性能。
 
-| 要回答的问题 | 从哪里读起 |
+## 1. 按职责组织代码
+
+| 要改什么 | 代码放在哪里 |
 | --- | --- |
-| 一轮实验怎样开始、接管和结束？ | [实验会话](dexmani_real/experiments/session.py)与[单轮控制](dexmani_real/experiments/rollout/episode.py) |
-| VR 动作怎样映射到臂和手？ | [手腕映射](dexmani_real/teleop/retargeting/wrist.py)与[手形重定向](dexmani_real/teleop/retargeting/xhand.py) |
-| 策略需要哪些观测，怎样对齐和计算？ | [观测规格](dexmani_real/observations/spec.py)、[时间对齐](dexmani_real/observations/alignment.py)与[特征计算](dexmani_real/observations/features.py) |
-| 哪个预测动作可以在当前拍执行？ | [动作窗口](dexmani_real/policies/action_chunking.py)与[策略执行](dexmani_real/experiments/rollout/policy.py) |
-| 末端目标怎样变成关节指令，提交结果由谁记录？ | [微分逆运动学](dexmani_real/kinematics/differential_ik.py)、[臂手控制](dexmani_real/robots/xarm7_xhand.py)与[提交记录](dexmani_real/robots/commands.py) |
-| 哪些录制行可以成为训练样本？ | [Raw 指令记录](dexmani_real/datasets/raw/command_log.py)、[控制验收与监督行选择](dexmani_real/datasets/training/quality.py)与[样本构建](dexmani_real/datasets/training/samples.py) |
+| 实验流程 | 脚本解析参数。[会话](dexmani_real/experiments/session.py)管理资源，[单轮控制](dexmani_real/experiments/rollout/episode.py)决定何时采集、接管和停止。 |
+| 设备与遥操作 | 在[驱动](dexmani_real/robots/)中转换 SDK 单位和关节顺序，在[重定向](dexmani_real/teleop/retargeting/)中将腕部和手指运动映射为目标。 |
+| 新观测 | 在[规格](dexmani_real/observations/spec.py)中声明依赖。[对齐](dexmani_real/observations/alignment.py)负责选样，[特征](dexmani_real/observations/features.py)负责计算，在线与离线共用。 |
+| 策略与动作 | 策略生成候选动作，[调度器](dexmani_real/policies/action_chunking.py)选择本拍动作，[控制层](dexmani_real/robots/xarm7_xhand.py)统一检查约束、提交并跟踪回执。 |
+| 录制与导出 | [Raw](dexmani_real/datasets/raw/)保留原始样本、指令和回执。[导出](dexmani_real/datasets/training/)按监督来源选连续片段，训练时再切窗口。 |
 
-短小且只服务于当前计算的函数放在调用方附近。提取公共逻辑前，先核对输入、单位和时间语义。[在线推理](dexmani_real/policies/inputs.py)从共享内存读历史，[离线导出](dexmani_real/datasets/training/samples.py)从 Raw 读历史，两者共用 `align_observation` 决定取哪些样本。
+局部计算优先用函数，避免只转发参数的包装层。明确谁更新和重置跨拍状态，谁持有和释放资源。
 
-## 2. 命名体现物理含义
+共享实现前核对单位、时序和失败处理。例如手部电流和关节角共用反馈流，但电流取不晚于参考时刻的最近读数，关节角可插值。
 
-模块、函数和变量用 `snake_case`，类用 `PascalCase`，模块级常量用 `UPPER_SNAKE_CASE`。函数名优先表达动作，如 `capture_tick`、`decode_action`。前导 `_` 用于模块或类的内部实现。
+## 2. 写清物理量和时序
 
-| 场景 | 约定 | 项目示例 |
-| --- | --- | --- |
-| 局部计算 | 沿用公式中的短记号，跨函数时补足含义 | `q0`、`q1`、`dt_s` |
-| 物理量 | 容易混淆时标明单位，尤其注意度与弧度、秒与纳秒 | `distance_m`、`angle_deg`、`period_ns`、`control_hz` |
-| 坐标变换 | 用 `目标系_from_来源系` 表示方向 | `T_color_from_depth`、`base_from_color` |
-| 序号与索引 | 区分样本序号、控制拍和动作在预测窗口中的位置 | `sequence`、`slot`、`action_index` |
-| 动作与反馈 | 分开命名请求、目标、提交记录和实测状态 | `ActionRequest`、`RobotCommand`、`CommandSubmission`、`RobotState` |
+| 对象 | 写法 |
+| --- | --- |
+| 物理量 | 参考 [ROS REP-103](https://github.com/ros-infrastructure/rep/blob/master/rep-0103.rst)，几何计算优先用米、弧度和右手坐标系。易混淆时标明单位，如 `angle_deg`、`dt_s`、`period_ns`。 |
+| 坐标变换 | 用 `目标系_from_来源系` 表示方向，如 `T_color_from_depth`。Raw 保存彩色相机到基座的外参，策略使用逆变换。 |
+| 旋转 | 写明表示方法和分量顺序。[Pose](dexmani_real/geometry/pose.py) 的四元数用 WXYZ，`action_ee` 的 6D 旋转依次取旋转矩阵的前两列。 |
+| 数组 | 标明轴顺序、形状、类型和单位。例如 Zarr 的 [`action`](dexmani_real/actions.py) 为 `float32`，形状为 `[T, 19]`，每拍依次为 7 个臂关节角和 12 个手部关节角，单位为弧度。 |
+| 索引 | 区分设备样本序号 `sequence`、控制拍 `slot` 和预测窗口内的 `action_index`。区间统一写成 `[start, stop)`。 |
 
-数组跨模块或改变表示时，写清形状、单位和坐标系。以 xArm7 和 XHand 连续 `T` 拍的[动作标签](dexmani_real/actions.py)为例。
+**只用当拍可见的样本。** [冻结观测](dexmani_real/observations/snapshot.py)时先读各路最新序号，再记 `cutoff_ns`。插值右端可晚于参考时刻，但必须在冻结窗口内。用主机单调时钟计算时间差，区分采样或接收时间与发布时间 `available_ns`。复用旧帧时保留原时间戳。
 
-- `action` 的形状为 `[T, 19]`，依次为 7 个臂关节角和 12 个手指关节角，单位为弧度。
-- `action_ee` 的形状为 `[T, 21]`，依次为基座系末端位置（米）、旋转矩阵前两列和 12 个手指关节角（弧度）。从 [Pose](dexmani_real/geometry/pose.py) 转换时注意其四元数顺序为 WXYZ。
+**区分请求、目标、回执和反馈。** 训练标签取通过回执检查的提交目标，到位以实测反馈为准。完整提交后才推进动作游标和更新 IK 参考。部分提交时记录已下发项与未确认项，避免重复下发。
 
-[相机外参](dexmani_real/observations/features.py)要标明方向。Raw 保存从彩色相机到基座的变换，策略使用其逆变换。
+## 3. Python 写法与性能
 
-## 3. 让 Python 实现顺着数据流展开
+- **命名**遵循 [PEP 8](https://peps.python.org/pep-0008/#naming-conventions)。模块、函数和变量用 `snake_case`，类用 `PascalCase`，常量用 `UPPER_SNAKE_CASE`。公式内可用 `q0`、`q1` 等短名。
+- **排版**用 4 个空格缩进，目标行宽 132 列。导入顺序为标准库、第三方库、项目模块，组间不空行。项目内用绝对导入，可选依赖按需加载。
+- **接口**只接收用到的数据，易混参数用关键字。公共接口和共享状态优先标注类型，沿用 Python 3.10 写法，如 `np.ndarray | None`。用简短中文注释解释约束和取舍。
+- **校验**放在外部输入和设备边界。已验证且未变化的数据直接使用。耗时计算或等待结束后，在提交前复核反馈时效和控制权。接管或交还策略时作废旧预测。
+- **异常**只在能处理的层级捕获。报错带上设备、拍号或失败阶段，保留关键实验指标，避免逐拍打印。
+- **控制循环**只读本拍所需字段，避免重复解码和阻塞写盘。离线导出按批处理。跨线程传递数组时，若缓冲区可能在消费前被覆盖，先复制快照。
 
-### 排版、参数与类型
+## 4. 配置与实验复现
 
-- 使用 4 个空格缩进，目标行宽 132 列。顶层定义之间、类内方法之间各空一行。函数内部按计算阶段留空行，紧密相关的公式放在一起。
-- 函数只接收实际使用的数据。输入按位置传递，容易混淆的选项用关键字。长调用在括号内按含义换行，避免用整份配置或 `**kwargs` 隐藏依赖。
-- 模块接口、共享状态和容易误解的返回值优先标注类型。使用 Python 3.10 写法，如 `list[int]`、`np.ndarray | None`。返回值需要按名称访问时，可沿用项目中的 `NamedTuple` 或 `dataclass`。
-
-### 导入与注释
-
-- 导入默认集中在文件顶部，依次排列标准库、第三方库和项目模块，组间不空行。项目内使用从 `dexmani_real` 开始的绝对导入。
-- 仅供类型检查的依赖放在 `if TYPE_CHECKING:` 下。可选依赖或导入时会初始化设备、模型的库，在对应功能入口加载。例如[网格采样](dexmani_real/geometry/sampling.py)只在生成模板时导入 `trimesh`。
-- 注释和文档字符串沿用项目的简短中文写法。解释容易误改的原因，省略从代码就能看出的步骤。例如[手腕转角](dexmani_real/teleop/retargeting/wrist.py)取四元数内积的绝对值，因为 `q` 和 `-q` 表示同一姿态。
-
-### 时间、状态与异常
-
-- [冻结观测](dexmani_real/observations/snapshot.py)时，先记录各路最新可见的序号，再取 `cutoff_ns`。保留样本来源时间和发布时间 `available_ns`，重复读取同一帧时沿用原时间戳。
-- 在读取外部数据、提交设备目标等边界检查约束。已验证且未变化的内部数据可直接使用。耗时计算后，反馈可能过期、控制权可能切换，提交前仍需复核。
-- [策略执行](dexmani_real/experiments/rollout/policy.py)只有在动作完整提交后才能推进执行游标和更新下一次 IK 的参考。
-- 捕获当前层能够处理的异常。区分[操作取消、回执未确认和设备故障](dexmani_real/robots/errors.py)。臂已提交而手部写入未确认时，保留已发生的提交及失败阶段。
-
-## 4. 配置与脚本便于复现实验
-
-YAML 使用 2 个空格缩进，按实验环节分组。默认实验参数放在 [defaults.yaml](dexmani_real/configs/presets/defaults.yaml)，设备参数放在 [devices.yaml](dexmani_real/configs/presets/devices.yaml)。在 [real.py](dexmani_real/configs/real.py) 中定义类型和参数间的约束，脚本直接使用解析后的配置。
-
-单次实验用 `--config` 只覆盖需要改变的项。将 `execution.mode` 设为 `rtc` 时，加载器先补齐 [RTC 默认值](dexmani_real/configs/presets/rtc.yaml)，再应用显式设置。
-
-读取实验配置的脚本复用 [ConfigParser](dexmani_real/ui/cli.py)。让 `--help` 和 `--print-config` 在连接设备前返回。日常操作和完整命令示例放在[真机实验指南](scripts/README.md)。
+- YAML 用 2 个空格缩进。实验默认值放在 [defaults.yaml](dexmani_real/configs/presets/defaults.yaml)，设备参数放在 [devices.yaml](dexmani_real/configs/presets/devices.yaml)，类型和跨字段约束放在 [real.py](dexmani_real/configs/real.py)。
+- 只把实验需要调整的量做成配置。用 `--config` 覆盖差异。将 `execution.mode` 设为 `rtc` 时先加载 [RTC 默认值](dexmani_real/configs/presets/rtc.yaml)，再应用显式覆盖。
+- 脚本复用 [ConfigParser](dexmani_real/ui/cli.py)，让 `--help` 和 `--print-config` 在连接设备前返回。
+- 参考 [LeRobot](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3)，用元数据描述[字段和轮次边界](scripts/README.md#数据布局与时间对齐)。保留数据来源、生效配置、标定和预处理参数。随机采样时记录种子。
 
 ## 5. 按改动范围验证
 
-仅整理可读性时，保持配置值、字段名、数组布局、数值精度、采样顺序和动作时序不变。在仓库根目录按需检查导入、类型和配置。用 `yapf --diff` 加文件路径预览排版变化，只处理本次修改涉及的部分。
+重构时保持接口、数据布局、运算顺序和动作时序不变。用 `yapf --diff` 加文件路径预览排版，只处理本次改动。在仓库根目录按需运行以下命令。
 
 ```bash
 ruff check dexmani_real scripts
@@ -73,11 +58,12 @@ mypy
 python scripts/collect_teleop.py pnp_apple_banana --print-config
 ```
 
-| 改动范围 | 优先核对 |
+| 改动 | 用相同输入和配置核对 |
 | --- | --- |
-| 观测与几何 | 用同一组冻结观测对照在线输入和离线样本，检查来源帧、坐标方向、形状和数值 |
-| 录制与导出 | 核对请求、已提交目标、设备回执和实测关节角，确认专家片段没有混入策略动作 |
-| 推理与接管 | 核对动作窗口首尾、接管时的在途预测，以及交还策略后的第一步 |
-| 运动与设备 | 覆盖反馈过期、取消、部分提交和回执丢失，检查停止处置及记录是否一致 |
+| 观测与几何 | 比较在线和离线的来源帧、时间戳、坐标系、形状、精度和数值。 |
+| 录制与导出 | 对照提交回执与动作标签，确认窗口不跨轮，专家段未混入策略动作。 |
+| 推理与接管 | 核对窗口首尾、接管时的在途预测和交还后的首个动作。 |
+| 运动与设备 | 核对反馈过期、取消、部分提交和回执丢失时的停止与清理行为。 |
+| 性能优化 | 先对照输出。在线比较每拍耗时分布和超时次数，离线比较吞吐量和峰值内存。 |
 
-涉及真机运动的修改，按风险安排验证。报告时分开说明离线对照结果、真机观察和仍未验证的条件。
+策略离线预检用 `--check`，回放预检省略 `--execute`。**`--record none` 只关闭录制，仍会控制真机。** 交付时分开说明离线结果、真机观察和未验证条件。

@@ -30,9 +30,9 @@ class AlignedObservation(NamedTuple):
     reference_ns: int
     source_ns: int
     image_sequence: int
+    hand_sample_sequence: int
     expires_ns: int
     expiry_reason: str
-    tactile_ns: dict[str, np.ndarray]
 
 def _at_or_before(stamps, ref):
     # 同一来源时间可能发布多次，取冻结窗口中最后一条。
@@ -111,7 +111,6 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
     cutoff_ns = ref_ns = int(tick["cutoff_ns"])
     history = {}
     sources = []
-    tactile_ns = {}
 
     # 参与选帧的反馈流即使不提供模型输入，也必须在本拍可见且有效。
     for name, length in spec.history_lengths.items():
@@ -144,29 +143,24 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
         return positions
 
     values = {key: joint(key.removesuffix("_qpos"), ref_ns) for key in spec.joint_inputs}
-    if spec.tactile_fields or spec.hand_current:
+    hand_sample_sequence = 0
+    if spec.needs_hand_sample:
         # 电流和触觉只取参考时刻及之前的真实样本。
         hand = history["hand"]
         idx = _at_or_before(hand["timestamp_ns"], ref_ns)
         reject_if(idx < 0, "alignment_hand_unavailable", ObservationUnavailable)
         row = hand[idx]
+        hand_sample_sequence = int(row["sequence"])
         if spec.hand_current:
             sources.append((int(row["timestamp_ns"]), runtime.hand.feedback_max_age_s, "hand_current_stale"))
-            if payload:
-                values["hand_current_ma"] = row["current_ma"].astype(np.float32)
 
         if spec.tactile_fields and calibration is None:
             raise ObservationUnavailable("hand_tactile_uncalibrated")
-        for key, channel in spec.tactile_fields.items():
+        for channel in spec.tactile_fields.values():
             expiry_reason = f"hand_tactile_{channel}_stale"
-            clock = f"tactile_{channel}_timestamp_ns"
-            finger_ns = row[clock]
-            oldest_ns = int(finger_ns.min())
+            oldest_ns = int(row[f"tactile_{channel}_timestamp_ns"].min())
             reject_if(oldest_ns < calibration.valid_from_ns, expiry_reason, ObservationUnavailable)
             sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
-            if payload:
-                values[key] = calibration.force(channel, row[f"tactile_{channel}"])
-                tactile_ns[clock] = finger_ns
 
         if spec.paired_taxels:
             # 多指可共用同一来源时刻，逐个时刻插值后按指序展开。
@@ -188,4 +182,4 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
     )
     reject_if(cutoff_ns >= expires_ns, expiry_reason, ObservationUnavailable)
     source_ns = min((stamp_ns for stamp_ns, _, _ in sources), default=ref_ns)
-    return AlignedObservation(values, ref_ns, source_ns, image_sequence, expires_ns, expiry_reason, tactile_ns)
+    return AlignedObservation(values, ref_ns, source_ns, image_sequence, hand_sample_sequence, expires_ns, expiry_reason)
