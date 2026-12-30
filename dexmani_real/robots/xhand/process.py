@@ -5,26 +5,25 @@ from dexmani_real.robots import commands
 from dexmani_real.robots.errors import CommandExpired, HandCommandUnconfirmed, OperationCancelled, RobotError
 from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS, HandChannels
-from dexmani_real.robots.xhand.tactile_calibration import unconfirmed_calibration
+from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration
 from dexmani_real.robots.xhand.xhand import CONNECT_TIMEOUT_S, run_hand
 from dexmani_real.utils import reject_if, require
 from dexmani_real.utils.processes import DeviceProcess, join_worker, wait_owner
 
 STARTUP_TIMEOUT_S, SHUTDOWN_TIMEOUT_S = CONNECT_TIMEOUT_S + 3.0, 1.0
-# SDK 1.4.2 关闭串口时可能等读线程 1 秒，断开回执和退出还需要余量。
+# 串口关闭还需等待读线程退出。
 SERIAL_DISCONNECT_TIMEOUT_S = 2.0
 
 class XHandProcess(DeviceProcess):
-    def __init__(self, cfg, *, motion, tactile_channels=TACTILE_CHANNELS):
+    def __init__(self, cfg, *, motion, tactile_channels=TACTILE_CHANNELS, read_only=False):
         super().__init__(cfg)
-        self.channels = tactile_channels
-        self.io = HandChannels(motion)
-        self.busy = False  # 只有控制线程发请求，无需跨线程争抢。
+        self.io = HandChannels(motion, tactile_channels, read_only=read_only)
+        self.busy = False
         self._request_id = 0
 
         self.on_hold: Callable[[commands.HandHold], None] | None = None
         self.last_hold: commands.HandHold | None = None
-        self.tactile_metadata: dict[str, dict]
+        self.device_info: dict
 
     @property
     def is_connected(self) -> bool:
@@ -53,9 +52,9 @@ class XHandProcess(DeviceProcess):
 
     def connect(self, *, check_abort) -> np.void:
         deadline_ns = time.monotonic_ns() + round(STARTUP_TIMEOUT_S * 1e9)
-        self.launch("xhand-owner", run_hand, self.channels, self.io)
+        self.launch("xhand-owner", run_hand, self.io)
         try:
-            self._request("connect", deadline_ns, check_abort)
+            self.device_info = self._request("connect", deadline_ns, check_abort)
             # 先取首帧，再允许后台采样覆盖缓冲区。
             initial = self.latest_feedback()
             self.io.ready.value = True
@@ -92,20 +91,18 @@ class XHandProcess(DeviceProcess):
         assert hold.hand_confirmed_ns is not None
         return hold.hand_confirmed_ns
 
-    def calibrate_tactile(self, *, check_abort) -> None:
+    def calibrate_tactile(self, *, check_abort) -> TactileCalibration | None:
         # 复位前检查、复位和复位后验证各留一段时间。
         deadline_ns = time.monotonic_ns() + round(3 * self.cfg.tactile_calibration_timeout_s * 1e9)
-        self._request("calibrate", deadline_ns, check_abort)
+        return self._request("calibrate", deadline_ns, check_abort)
 
     def _receive(self, expected, attempt=None):
-        reply_id, result, error, metadata = self.pipe.recv()
+        reply_id, result, error = self.pipe.recv()
         require(
             reply_id == expected or (reply_id is None and error),
             "unexpected XHand reply id",
             HandCommandUnconfirmed,
         )
-        if metadata is not None:
-            self.tactile_metadata = metadata
         if error is not None:
             if attempt is not None:
                 attempt.hand_error_reply = reply_id == expected
@@ -128,8 +125,6 @@ class XHandProcess(DeviceProcess):
 
         if op in HOLD_COMMANDS:
             io.safety.hold_failed.value = True
-        if op == "calibrate":
-            self.tactile_metadata = unconfirmed_calibration(self.tactile_metadata)
         io.closing.value = True
         if writes_position and isinstance(exc, (OSError, EOFError)):
             raise HandCommandUnconfirmed(f"XHand {op} acknowledgement lost") from exc
@@ -170,10 +165,10 @@ class XHandProcess(DeviceProcess):
 
     def _request(self, op, deadline, check_abort, stamp=None, attempt=None):
         self.check_error()
-        require(not self.busy and (op == "connect" or self.is_connected), "XHand unavailable", RobotError)
+        io = self.io
+        require(not self.busy and (op == "connect" or (self.process and io.ready.value)), "XHand unavailable", RobotError)
         if check_abort:
             check_abort()
-        io = self.io
         started_ns = time.monotonic_ns()
         reject_if(started_ns >= deadline, f"XHand {op} expired", CommandExpired)
 
@@ -189,10 +184,7 @@ class XHandProcess(DeviceProcess):
 
         self.busy, io.cancel.value = True, False
         try:
-            self.pipe.send((
-                self._request_id, op, deadline, stamp,
-                attempt.hand_target if attempt else None,
-            ))
+            self.pipe.send((self._request_id, op, deadline, stamp, attempt.hand_target if attempt else None))
             return self._await_reply(op, deadline, check_abort, attempt, started_ns)
         except BaseException as exc:
             self._abort_request(op, exc)
@@ -219,7 +211,7 @@ class XHandProcess(DeviceProcess):
             if exit_code is None:
                 return
             while self.pipe.poll():
-                reply_id, result, error, _ = self.pipe.recv()
+                reply_id, result, error = self.pipe.recv()
                 if reply_id is not None:
                     continue
                 if error:

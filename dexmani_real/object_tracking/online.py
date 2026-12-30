@@ -37,11 +37,8 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: i
         if frame["timestamp_ns"] <= request["after_ns"] or not rgbd_in_sync(frame, period_ns):
             continue
 
-        poses = task.track_frame(
-            tracker, projector, frame,
-            source_sequence=last_frame_seq,
-            initialize=initialize,
-        )
+        frame["sequence_id"] = frame_seq
+        poses = task.track_frame(tracker, projector, frame, initialize=initialize)
         initialize = False
         if len(poses) != len(task.prompts):
             # 部分跟踪失败时保留上次完整结果，由读取端按原时间戳判断时效。
@@ -52,7 +49,7 @@ def run_hoi_worker(shared, camera: CameraSnapshot, task: HOITrackingTask, fps: i
 
         # 计算期间可能已切换轮次。保留原请求序号，供读取端剔除旧结果。
         shared.cloud.write(
-            sequence_id=last_frame_seq,
+            sequence_id=frame_seq,
             timestamp_ns=frame["timestamp_ns"],
             request_sequence=request_seq,
             object_pointcloud=points_base,

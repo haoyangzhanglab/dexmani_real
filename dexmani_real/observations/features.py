@@ -5,11 +5,11 @@ from dexmani_real.geometry.camera import NATIVE_RGBD, CameraSnapshot
 from dexmani_real.geometry.pose import eef_pose_columns
 from dexmani_real.geometry.projection import DepthProjector, init_undistort_maps, rectify_color
 from dexmani_real.geometry.sampling import transform_point_segments
+from dexmani_real.kinematics import robot_model
 from dexmani_real.kinematics.forward import XArm7Kinematics, XHandKinematics
 from dexmani_real.observations.hand_template import load_hand_template
 from dexmani_real.observations.point_cloud import PointCloudProcessor
 from dexmani_real.observations.spec import ObservationSpec
-from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.utils import require, require_value
 
 def camera_features(fields, camera: CameraSnapshot) -> dict[str, np.ndarray]:
@@ -46,14 +46,23 @@ def object_processing(hoi) -> dict:
 class ObservationFeatures:
     def __init__(self, spec: ObservationSpec):
         self.spec = spec
-        self.arm_fk = XArm7Kinematics() if spec.fk_inputs else None
-        if "hand_qpos" in spec.fk_inputs:
+        self.arm_fk = XArm7Kinematics() if spec.fk_inputs or spec.paired_taxels else None
+        if "hand_qpos" in spec.fk_inputs or spec.paired_taxels:
             self.hand_fk = XHandKinematics()
             tip_ids = self.hand_fk.fingertip_frame_ids if "fingertip_xyz" in spec.fields else ()
             self.tip_count, self.frame_ids = len(tip_ids), tip_ids
             if "hand_pointcloud" in spec.fields:
                 self.points, self.offsets, link_ids = load_hand_template(self.hand_fk, spec.runtime)
                 self.frame_ids += link_ids
+                self.surface_end = len(self.frame_ids)
+            if "taxel_xyz" in spec.fields:
+                names = robot_model.XHAND_FINGERTIP_LINK_NAMES
+                self.taxel_ids = tuple(self.hand_fk.frame_id(name.removesuffix("_tip") + "_link2") for name in names)
+                if not spec.paired_taxels:
+                    self.frame_ids += self.taxel_ids
+                # 官方右手 T30（拇指）及 T16 坐标，按 SDK 点序存为 link2 系米。
+                with np.load(robot_model.XHAND_MODEL_DIR / "xhand_taxels.npz") as points:
+                    self.taxels = np.stack([points["T30"]] + [points["T16"]] * 4)
 
     def configure_camera(self, camera, table_plane):
         spec = self.spec
@@ -83,8 +92,34 @@ class ObservationFeatures:
 
     def processing_metadata(self, table_plane, *, rgb_shape) -> dict[str, dict]:
         spec, runtime = self.spec, self.spec.runtime
-        tactile = {"max_age_s": runtime.hand.tactile_max_age_s, "scale_divisor": TACTILE_SCALE_DIVISOR}
-        metadata: dict[str, dict] = dict.fromkeys(spec.tactile_fields, tactile)
+        metadata = {"alignment": spec.alignment_metadata()}
+        if "joint_state" in spec.fields:
+            metadata["joint_state"] = {"unit": "rad"}
+        if "eef_pose" in spec.fields:
+            metadata["eef_pose"] = {"geometry": "base_xyz_m_rot6d"}
+        if "fingertip_xyz" in spec.fields:
+            metadata["fingertip_xyz"] = {
+                "unit": "m", "frame": "xarm_base", "links": list(robot_model.XHAND_FINGERTIP_LINK_NAMES),
+            }
+        if "camera_intrinsic" in spec.fields:
+            metadata["camera_intrinsic"] = {"geometry": "pinhole"}
+        if "camera_extrinsic" in spec.fields:
+            metadata["camera_extrinsic"] = {"geometry": "color_from_xarm_base"}
+        for key, channel in spec.tactile_fields.items():
+            metadata[key] = {
+                "sampling": "last_valid_per_finger",
+                "max_age_s": runtime.hand.tactile_max_age_s,
+                "calibration": "sensor_reset_then_subtract_bias",
+                "unit": "N" if channel == "aggregate" else "sdk_count",
+                "frame": "finger" if channel == "aggregate" else "taxel",
+            }
+        if spec.hand_current:
+            metadata["hand_current_ma"] = {"unit": "mA", "sampling": "last_at_or_before_reference"}
+        if "taxel_xyz" in spec.fields:
+            metadata["taxel_xyz"] = {
+                "unit": "m", "frame": "xarm_base",
+                "clock": "tactile_dense_per_finger" if spec.paired_taxels else "reference",
+            }
 
         source = "hoi_camera_sequence" if spec.hoi else "camera_sequence"
         image = {"source": source, "max_age_s": runtime.camera.max_frame_age_s}
@@ -104,8 +139,7 @@ class ObservationFeatures:
                 "max_age_s": runtime.execution.hoi_max_age_s,
             }
 
-        alignment = spec.alignment_metadata()
-        return {field: dict(metadata.get(field, {}), alignment=alignment) for field in spec.fields}
+        return metadata
 
     def measured(self, joints: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
         spec = self.spec
@@ -117,25 +151,46 @@ class ObservationFeatures:
                 dtype=np.float32,
             )
 
-        if self.arm_fk is not None:
+        if spec.fk_inputs:
+            assert self.arm_fk is not None
             base_from_eef = self.arm_fk.forward_batch(joints["arm_qpos"])
             if "eef_pose" in spec.fields:
                 result["eef_pose"] = np.concatenate(eef_pose_columns(base_from_eef), axis=1, dtype=np.float32)
             if "hand_qpos" in spec.fk_inputs:
                 result.update(self.hand_geometry(base_from_eef, joints["hand_qpos"]))
+        if spec.paired_taxels:
+            result["taxel_xyz"] = self.paired_taxel_xyz(joints["taxel_qpos"])
         return result
+
+    def _base_from_links(self, poses, hand_qpos, frame_ids):
+        assert self.arm_fk is not None
+        base_from_hand = poses @ self.arm_fk.eef_from_handbase
+        return base_from_hand[:, None] @ self.hand_fk.forward_batch(hand_qpos, frame_ids)
+
+    def paired_taxel_xyz(self, qpos):
+        """相同关节姿态只做一次 FK，再按各指的来源姿态取连杆变换。"""
+        assert self.arm_fk is not None
+        joint_rows, indices = np.unique(qpos.reshape(-1, qpos.shape[-1]), axis=0, return_inverse=True)
+        poses = self.arm_fk.forward_batch(joint_rows[:, :robot_model.ARM_DOF])
+        links = self._base_from_links(poses, joint_rows[:, robot_model.ARM_DOF:], self.taxel_ids)
+        return self._taxel_xyz(links[indices.reshape(qpos.shape[:2]), np.arange(len(self.taxel_ids))])
+
+    def _taxel_xyz(self, links):
+        xyz = self.taxels @ links[:, :, :3, :3].swapaxes(-1, -2)
+        xyz += links[:, :, None, :3, 3]
+        return xyz.astype(np.float32)
 
     def hand_geometry(self, poses: np.ndarray, hand_qpos: np.ndarray) -> dict[str, np.ndarray]:
         """指尖和表面点共享一次手部 FK，保持模板点序和 SDK 手指顺序。"""
         spec = self.spec
-        assert self.arm_fk is not None
-        base_from_hand = poses @ self.arm_fk.eef_from_handbase
-        base_from_links = base_from_hand[:, None] @ self.hand_fk.forward_batch(hand_qpos, self.frame_ids)
+        base_from_links = self._base_from_links(poses, hand_qpos, self.frame_ids)
 
         result = {}
         if self.tip_count:
             result["fingertip_xyz"] = base_from_links[:, :self.tip_count, :3, 3].astype(np.float32)
         if "hand_pointcloud" in spec.fields:
-            transforms = base_from_links[:, self.tip_count:]
+            transforms = base_from_links[:, self.tip_count:self.surface_end]
             result["hand_pointcloud"] = transform_point_segments(self.points, self.offsets, transforms)
+        if "taxel_xyz" in spec.fields and not spec.paired_taxels:
+            result["taxel_xyz"] = self._taxel_xyz(base_from_links[:, -len(self.taxel_ids):])
         return result

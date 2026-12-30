@@ -30,7 +30,7 @@ class XArm7Controller:
         # 流式控制、停稳和 HOME 共用整数周期，避免时钟换算不一致。
         self.servo_period_ns = round(1e9 / self.cfg.servo_hz)
         self.feedback_period_ns = round(1e9 / self.cfg.feedback_hz)
-        self.status = np.zeros(1, dtype=protocol.ARM_STATE_DTYPE)[0]
+        self.status = np.zeros(1, dtype=io.feedback.dtype)[0]
         self.stopped = ArmStandstillTracker(self.cfg)
         self.active = None
         self.reference: ArmTrajectory | None = None
@@ -68,7 +68,7 @@ class XArm7Controller:
         started_ns = time.monotonic_ns()
         qpos, qvel = self.driver.read()
         self.status["timestamp_ns"], self.status["qpos"], self.status["qvel"] = started_ns, qpos, qvel
-        self.io.feedback.write(timestamp_ns=started_ns, qpos=qpos, qvel=qvel)
+        self.io.feedback.write(self.status)
 
     def require_feedback(self, now_ns: int, reason: str) -> int:
         sample_ns = int(self.status["timestamp_ns"])

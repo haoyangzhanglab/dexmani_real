@@ -12,6 +12,7 @@ from dexmani_real.robots import commands
 from dexmani_real.robots.errors import CommandExpired, FeedbackUnavailable, OperationCancelled, RobotError
 from dexmani_real.robots.xarm7.process import XArm7Process
 from dexmani_real.robots.xhand.process import XHandProcess
+from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration
 from dexmani_real.utils import reject_if, require, require_value
 
 class XArm7XHand:
@@ -68,7 +69,7 @@ class XArm7XHand:
         arm.connect(check_abort=check)
         if self.hand_config.enabled:
             utils.logger.warning(
-                "XHand 过流在示教和策略控制期间仅告警，待命、回位、复校和回放时请求停止。请核对设备保护设置。"
+                "XHand 过流在示教和策略控制期间仅告警，待命、回位、清零和回放时请求停止。请核对设备保护设置。"
             )
             self.hand = XHandProcess(self.hand_config, tactile_channels=tactile_channels, motion=self.motion)
             self.hand.connect(check_abort=check)
@@ -83,7 +84,7 @@ class XArm7XHand:
                 return check()
             time.sleep(utils.SERVICE_POLL_S)
 
-    def calibrate_tactile(self, *, cancel_epoch: int) -> None:
+    def calibrate_tactile(self, *, cancel_epoch: int) -> TactileCalibration | None:
         hand = require_value(self.hand, "XHand unavailable for tactile calibration", RobotError)
 
         def check():
@@ -91,7 +92,7 @@ class XArm7XHand:
 
         check()
         self.stop()
-        hand.calibrate_tactile(check_abort=check)
+        return hand.calibrate_tactile(check_abort=check)
 
     def read_hand(self) -> np.void | None:
         return self.hand.latest_feedback() if self.hand is not None else None
@@ -277,12 +278,10 @@ class XArm7XHand:
     def _submit_command(self, attempt, state):
         command = attempt.command
         arm = self._connected_arm()
-        hand = self.hand if command.hand_qpos is not None else None
-        require(
-            command.hand_qpos is None or (hand and hand.is_connected),
-            "hand device unavailable",
-            RobotError,
-        )
+        hand = None
+        if command.hand_qpos is not None:
+            hand = self.hand
+            require(hand and hand.is_connected, "hand device unavailable", RobotError)
         if not command.arm_hold:
             self._check_position(attempt, state)
 

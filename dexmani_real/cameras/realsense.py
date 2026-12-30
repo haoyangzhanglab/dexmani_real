@@ -165,24 +165,21 @@ class RealSenseCamera:
                 return None
             frames, frame_ids, stamps_ns = self.pending.popleft()
 
-        bgr = np.asarray(frames.get_color_frame().get_data())
+        # 时钟覆盖整个帧组，预热和单通道标定只读取所需缓冲。
+        sample: dict = {"timestamp_ns": min(stamps_ns), "color_frame_number": frame_ids[0], "rgb_timestamp_ns": stamps_ns[0]}
         shape = self.config.image_shape
-        reject_if(bgr.dtype != np.uint8 or bgr.shape != (*shape, 3), "expected uint8 color [H,W,3]")
+        if "rgb" in images or "bgr" in images:
+            bgr = np.asarray(frames.get_color_frame().get_data())
+            reject_if(bgr.dtype != np.uint8 or bgr.shape != (*shape, 3), "expected uint8 color [H,W,3]")
+            if "rgb" in images:
+                sample["rgb"] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            if "bgr" in images:
+                sample["bgr"] = bgr.copy()  # 标定预览会原地画标记。
 
-        sample: dict = {}
-        if "rgb" in images:
-            sample["rgb"] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        if "bgr" in images:
-            # 标定预览会原地画标记，不能写入 SDK 的帧缓冲。
-            sample["bgr"] = bgr.copy()
-
-        # 即使只取深度，帧组时钟仍取较早一路。
-        sample.update(timestamp_ns=min(stamps_ns), color_frame_number=frame_ids[0], rgb_timestamp_ns=stamps_ns[0])
         if self.depth_enabled:
-            depth = np.asarray(frames.get_depth_frame().get_data())
-            reject_if(depth.dtype != np.uint16 or depth.shape != shape, "expected uint16 depth [H,W]")
             if "depth" in images:
-                # SDK 会复用深度缓冲，标定和录制需要独立副本。
+                depth = np.asarray(frames.get_depth_frame().get_data())
+                reject_if(depth.dtype != np.uint16 or depth.shape != shape, "expected uint16 depth [H,W]")
                 sample["depth"] = depth.copy()
             sample.update(depth_frame_number=frame_ids[1], depth_timestamp_ns=stamps_ns[1])
         return sample

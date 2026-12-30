@@ -13,7 +13,7 @@ from dexmani_real.observations.streams import sample_streams
 from dexmani_real.policies.action_chunking import ActionChunkScheduler, ControlClock, WindowEnded
 from dexmani_real.robots import commands
 from dexmani_real.robots.errors import FeedbackUnavailable, OperationCancelled
-from dexmani_real.robots.xhand.tactile_calibration import tactile_calibration_flags
+from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration
 from dexmani_real.teleop.retargeting.wrist import StartPoseRejected
 from dexmani_real.teleop.tracking import VRRecovery
 from dexmani_real.utils import INITIAL_STATE_TIMEOUT_S, SERVICE_POLL_S, logger, reject_if, require, utc_now
@@ -23,7 +23,7 @@ ControlPhase = Literal["HOLD", Owner]
 EndReason = Literal["cancelled", "operator", "quit", "estop", "failed", "duration_complete"]
 
 class Trial:
-    def __init__(self, session, epoch: int, index: int):
+    def __init__(self, session, epoch: int, index: int, *, calibration: TactileCalibration | None):
         self.session = session
         self.epoch, self.index = epoch, index
         self.demo = session.demo
@@ -47,7 +47,7 @@ class Trial:
         self.duration_s = 0.0
         self.play_start_sound = self.demo
         self.overcurrent_count = 0
-        self.tactile_calibration: dict | None = None
+        self.calibration = calibration
 
         channels = session.sensors.channels if session.sensors else None
         self.streams = sample_streams(self.robot, channels)
@@ -101,7 +101,6 @@ class Trial:
 
     def prepare(self):
         session, cfg = self.session, self.runtime
-        inputs = self.inputs
 
         self._poll_preparation()
         self.robot.stop()
@@ -112,16 +111,7 @@ class Trial:
         observation = self.wait_for_observation(timeout=timeout_s)
 
         if not self.demo:
-            if session.tactile_channels:
-                flags = tactile_calibration_flags(self.robot.hand.tactile_metadata)
-                self.tactile_calibration = flags
-                if any(
-                    not flags.items() <= inputs.info.data_processing[field].items()
-                    for field in inputs.spec.tactile_fields
-                ):
-                    logger.warning("请核对训练与当前触觉校准条件 %s", flags)
-
-            self.model.prepare_episode(inputs, observation.aligned, service=self._poll_preparation)
+            self.model.prepare_episode(self.inputs, observation.aligned, service=self._poll_preparation)
             self._poll_preparation()
 
         if session.recording_dir:
@@ -136,7 +126,8 @@ class Trial:
                 session.metadata,
                 camera,
                 self.robot.hand,
-                None if self.demo else self.index,
+                calibration=self.calibration,
+                episode_index=None if self.demo else self.index,
             )
             self.wait_for_observation(after_ns=time.monotonic_ns())
 
@@ -466,7 +457,8 @@ class Trial:
         if preparing and stage in ("control", "prediction"):
             stage = "preparation"
         self.motion.record_error(self.errors, stage, error)
-        self.motion.cleanup(self.errors, "episode_stop", self.stop, stage, reason="failed")
+        if self.reason is None:
+            self.motion.cleanup(self.errors, "episode_stop", self.stop, stage, reason="failed")
 
         # 收尾失败也要记为失败，保留首次停止的时间和操作原因。
         self.reason = "preparation_failed" if preparing and not self.demo else "failed"

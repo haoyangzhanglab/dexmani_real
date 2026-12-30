@@ -11,12 +11,6 @@ ACTION_SEMANTICS = {
     "arm_action_semantics": "q_goal_first_servo_accepted",
     "hand_action_semantics": "q_goal_sdk_write_acknowledged",
 }
-OBSERVATION_TIMING = "before_action"
-TRAINING_ACTION_SEMANTICS = dict(
-    ACTION_SEMANTICS,
-    observation_timing=OBSERVATION_TIMING,
-    action_semantics="submitted_joint_target",
-)
 
 class ActionSpec(NamedTuple):
     mode: str
@@ -46,7 +40,12 @@ class ActionRequest:
         object.__setattr__(self, "values", values)
 
 def action_metadata(name: str) -> dict:
-    return dict(ACTION_SEMANTICS, observation_timing=OBSERVATION_TIMING, geometry=ACTION_SPECS[name].geometry)
+    return dict(
+        ACTION_SEMANTICS,
+        observation_timing="before_action",
+        action_semantics="submitted_joint_target",
+        geometry=ACTION_SPECS[name].geometry,
+    )
 
 def encode_actions(targets, fields: Collection[str], *, arm_fk):
     labels = {}

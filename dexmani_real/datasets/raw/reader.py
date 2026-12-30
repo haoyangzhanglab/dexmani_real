@@ -15,8 +15,9 @@ from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.kinematics import robot_model
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.xhand import feedback
-from dexmani_real.robots.xhand.tactile_calibration import tactile_calibration_flags
+from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration
 from dexmani_real.utils import require, sampling_period_ns
+from dexmani_real.utils.shared_memory import sample_dtype
 
 def published_raw_path(requested: Path) -> Path:
     resolved = requested.resolve()
@@ -47,13 +48,9 @@ def _records(group: h5py.Group, name: str, dtype: np.dtype) -> h5py.Dataset:
     return data
 
 class RawEpisodeReader(ExitStack):
-    def __init__(self, episode_path: str | Path, *, tactile: Iterable[str] = ()):
+    def __init__(self, episode_path: str | Path, *, tactile: Iterable[str] | None = ()):
         super().__init__()
         self.path = published_raw_path(Path(episode_path).expanduser())
-
-        channels = tuple(tactile)
-        require(set(channels) <= set(feedback.TACTILE_CHANNELS), f"unknown tactile channels: {channels}")
-        self._tactile = feedback.tactile_columns(channels)
 
         with schema.raw_input(), ExitStack() as cleanup:
             data = cleanup.enter_context(h5py.File(self.path / "data.h5", "r"))
@@ -101,10 +98,34 @@ class RawEpisodeReader(ExitStack):
             )
             names = set(self.recorded_streams)
             require_raw("arm" in names and ("hand" in names) == self.hand_enabled, "invalid robot streams")
-            require_raw(
-                set(self.tactile_channels) <= set(feedback.TACTILE_CHANNELS) and (self.hand_enabled or not self.tactile_channels),
-                "invalid tactile channels",
-            )
+            recorded = tuple(self.tactile_channels)
+            require_raw(not recorded or (self.hand_enabled and recorded == feedback.TACTILE_CHANNELS), "invalid tactile channels")
+            self.stream_dtypes = schema.stream_dtypes(recorded)
+
+            # 打开时确认手部反馈和过流记录的布局，实际读取时复用已校验的数据集。
+            self._hand_datasets = {}
+            if self.hand_enabled:
+                require_raw("overcurrent" in names, "missing overcurrent stream")
+                for name in ("hand", "overcurrent"):
+                    self._hand_datasets[name] = _records(self.datasets, name, self.stream_dtypes[name])
+                require_raw(isinstance(self.parameters["hand_device_info"], dict), "invalid hand_device_info")
+                require_raw(self.meta["hand_current_unit"] == "mA", "hand current unit")
+
+            # 查看器选择全部已录制通道，导出和回放只校验所需列。
+            channels = set(recorded if tactile is None else tactile)
+            require_raw(channels.issubset(recorded), "requested tactile channel was not recorded")
+            if len(channels) < len(recorded):
+                columns = sample_dtype(feedback.hand_state_dtype(channels)).names
+                self._hand_datasets["hand"] = self._hand_datasets["hand"].fields(columns)
+            self.calibration = None
+            if channels:
+                require_raw(self.meta["hand_tactile_unit"] == "sdk_count", "tactile unit")
+                require_raw(self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER, "finger order")
+                self.calibration = TactileCalibration.from_metadata(
+                    self.parameters["tactile_calibration"], channels,
+                    contact_limits=self.parameter("hand", "tactile_contact_limits"),
+                    residual_limits=self.parameter("hand", "tactile_residual_limits"),
+                )
             self._streams: dict[str, np.ndarray] = {}
             self.callback(cleanup.pop_all().close)
 
@@ -155,49 +176,51 @@ class RawEpisodeReader(ExitStack):
         for event in failures:
             require_raw(type(event["tick"]) is int, "invalid submission failure tick")
 
-        source = {
-            key: value
-            for key, value in result.items()
-            if key in ("episode_id", "error_stages", "termination_details", "hand_hold", "overcurrent_count")
-        }
+        fields = ("episode_id", "termination_reason", "error_stages", "overcurrent_count", "hand_hold", "termination_details")
+        source = {key: result[key] for key in fields}
         source.update(
             raw_ticks=self.num_ticks,
             collection_source=collection,
-            termination_reason=result["termination_reason"],
             recorded_streams=self.recorded_streams,
             tactile_channels=self.tactile_channels,
+            failure_tick=min((max(0, failure["tick"]) for failure in failures), default=None),
         )
-        source["failure_tick"] = min((max(0, failure["tick"]) for failure in failures), default=None)
         return source
 
-    @schema.raw_input()
     def stream(self, name: str) -> np.ndarray:
         if name in self._streams:
             return self._streams[name]
 
-        require_raw(name in self.recorded_streams, f"missing recorded {name} stream")
-        dataset = _records(self.datasets, name, schema.STREAM_DTYPES[name])
-        if name == "hand" and self._tactile:
-            require_raw(self.meta["hand_tactile_scale_divisor"] == feedback.TACTILE_SCALE_DIVISOR, "tactile scale")
-            require_raw(self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER, "finger order")
+        with schema.raw_input():
+            require_raw(name in self.recorded_streams, f"missing recorded {name} stream")
+            dataset = self._hand_datasets.get(name)
+            if dataset is None:
+                dataset = _records(self.datasets, name, self.stream_dtypes[name])
+            if name == "cloud":
+                # 点云按需读取，不随帧表缓存。
+                dataset = dataset.fields([key for key in dataset.dtype.names if key != "object_pointcloud"])
 
-        # 点云载荷仅在取样时读取，不随帧表缓存。
-        columns = [
-            key
-            for key in dataset.dtype.names
-            if key != "object_pointcloud" and (not key.startswith("tactile_") or key in self._tactile)
-        ]
-        rows = dataset.fields(columns)[:]
-        schema.validate_timing(name, rows, self.ticks)
-        if name in robot_model.JOINT_NAMES:
-            schema.validate_joint_feedback(name, rows, self.ticks, self.meta)
-        elif name == "camera":
-            rgbd.validate_camera_clocks(rows)
-        elif name == "cloud":
-            schema.validate_cloud_source(rows, self.stream("camera"))
+            rows = dataset[:]
+            schema.validate_timing(name, rows, self.ticks)
+            if name in robot_model.JOINT_NAMES:
+                schema.validate_joint_feedback(name, rows, self.ticks, self.meta)
+                if name == "hand" and self.calibration:
+                    # 清零前的关节历史可用于插值，触觉缓存只在本轮偏置生效后连续。
+                    start = rows["timestamp_ns"].searchsorted(self.calibration.valid_from_ns)
+                    schema.validate_tactile_feedback(rows[start:], self.calibration.bias_sdk)
+            elif name == "camera":
+                rgbd.validate_camera_clocks(rows)
+            elif name == "cloud":
+                schema.validate_cloud_source(rows, self.stream("camera"))
 
         self._streams[name] = rows
         return rows
+
+    def read_range(self, name, start, stop):
+        """按冻结序号读取 [start, stop)，文件可能从环形缓冲中间开始。"""
+        data = self.stream(name)
+        offset = int(data["sequence"][0])
+        return data[max(0, start - offset):stop - offset]
 
     def latest(self, name, rows):
         """按控制拍冻结的序号取样。物体点云只从 HDF5 读取选中的行。"""
@@ -284,16 +307,6 @@ class RawEpisodeReader(ExitStack):
         path = self.path / "hoi.h5"
         require_raw(path.is_file(), f"missing HOI annotations: {path}")
         return load_hoi(path, self.stream("camera"), self.calibrated_camera)
-
-    @schema.raw_input()
-    def read_tactile_calibration(self):
-        flags = tactile_calibration_flags(self.parameters)
-        bias = flags["bias_applied"]
-        require_raw(
-            type(flags["calibrated"]) is bool and (bias is None or type(bias) is bool),
-            "invalid tactile flags",
-        )
-        return flags
 
     @schema.raw_input()
     def iter_camera_frames(self, *, needed: np.ndarray, needs_rgb: bool = True, needs_depth: bool = True):

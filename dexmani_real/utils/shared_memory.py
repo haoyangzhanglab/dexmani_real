@@ -44,14 +44,20 @@ class SharedMemoryRingBuffer:
     def latest_sequence(self) -> int:
         return self._sequence.value
 
-    def write(self, **fields) -> None:
-        require(fields.keys() == self._keys, "incomplete shared sample")
+    def write(self, sample: np.void | None = None, /, **fields) -> None:
         seq = self.latest_sequence + 1
-        row = np.frombuffer(self.buffer, dtype=self.dtype)[seq % self.capacity]
-        for name, value in fields.items():
-            row[name] = value
+        rows = np.frombuffer(self.buffer, dtype=self.dtype)
+        index = seq % self.capacity
+        row = rows[index]
+        if sample is None:
+            require(fields.keys() == self._keys, "incomplete shared sample")
+            for name, value in fields.items():
+                row[name] = value
+        else:
+            require(not fields and sample.dtype == self.dtype, "incompatible shared sample")
+            rows[index] = sample
 
-        # 读端以发布序号判断可见性，先写完样本和时间戳。
+        # 设备复用本地帧，序号和可见时间始终由发布端填写。
         row["sequence"], row["available_ns"] = seq, time.monotonic_ns()
         self._sequence.value = seq
 

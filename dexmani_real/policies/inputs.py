@@ -8,33 +8,15 @@ from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations.alignment import AlignedObservation, ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures, camera_features, object_processing
 from dexmani_real.observations.snapshot import Observation, read_control_state
-from dexmani_real.observations.spec import TACTILE_CHANNEL_BY_FIELD, ObservationSpec
+from dexmani_real.observations.spec import ObservationSpec
 from dexmani_real.observations.streams import CAMERA_TIMESTAMPS
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
-from dexmani_real.robots.xhand.feedback import tactile_columns
 from dexmani_real.utils import reject_if, require, require_value
-
-def check_processing(inputs):
-    # 两类触觉共用手部反馈时钟。训练可以只选其中一类，参与对齐的设备和时钟仍须一致。
-    unused = set(TACTILE_CHANNEL_BY_FIELD.values()) - set(inputs.spec.tactile_fields.values())
-    for name, actual in inputs.processing.items():
-        trained = inputs.info.data_processing.get(name)
-        require(isinstance(trained, dict), f"{name}: 缺少训练预处理参数")
-        expected = trained.copy()
-        alignment = expected.get("alignment")
-        if unused and isinstance(alignment, dict) and isinstance(alignment.get("tactile"), list):
-            channels = [channel for channel in alignment["tactile"] if channel not in unused]
-            expected["alignment"] = dict(alignment, tactile=channels)
-        if name in inputs.spec.tactile_fields:
-            # 触觉校准状态需要连接设备后才能核对。
-            for key in ("calibrated", "bias_applied", "mixed"):
-                expected.pop(key, None)
-        require(actual == expected, f"{name}: 训练与实际预处理不一致")
 
 class PolicyInputs:
     def __init__(self, info, runtime, *, task_dir: str | Path | None = None):
         self.info = info
-        self.spec = ObservationSpec(info.observation_fields, runtime)
+        self.spec = ObservationSpec(info.observation_shapes, runtime, alignment=info.data_processing["alignment"])
         self.features = ObservationFeatures(self.spec)
         self.table_plane = load_pointcloud_plane(runtime) if self.spec.scene else None
         self.processing = self.features.processing_metadata(
@@ -49,7 +31,8 @@ class PolicyInputs:
             self.hoi = HOITrackingTask(task_dir, runtime)
             self.processing["object_pointcloud"].update(object_processing(self.hoi))
 
-        check_processing(self)
+        for field, processing in self.processing.items():
+            require(info.data_processing[field] == processing, f"{field}: 训练与实际预处理不一致")
         if self.hoi:
             self.hoi.check_resources()
 
@@ -58,16 +41,11 @@ class PolicyInputs:
         self.scene_task: Future | None = None
         self.scene_key: tuple[int, int] | None = None
 
-        hand_fields = ["timestamp_ns"]
-        if "hand_qpos" in self.spec.joint_inputs:
-            hand_fields.append("qpos")
-        channels = self.spec.tactile_fields.values()
-        self.hand_check_fields = hand_fields + [f"tactile_{channel}_timestamp_ns" for channel in channels]
-        hand_fields.extend(tactile_columns(channels))
-
+        hand_fields = ("timestamp_ns", "qpos") if "hand_qpos" in self.spec.joint_inputs else ("timestamp_ns",)
         clock = self.spec.camera_clock
         camera_fields = CAMERA_TIMESTAMPS if clock == "timestamp_ns" else (clock,)
-        self.history_fields = {"arm": None, "hand": hand_fields, "camera": camera_fields}
+        arm_fields = ("timestamp_ns",) if "arm" in self.spec.clock_only else None
+        self.history_fields = {"arm": arm_fields, "hand": hand_fields, "camera": camera_fields}
 
     def configure_camera(self, camera: CameraSnapshot) -> None:
         if self.spec.needs_images:
@@ -112,8 +90,7 @@ class PolicyInputs:
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
         def read_range(name, start, stop):
-            fields = self.hand_check_fields if name == "hand" and not payload else self.history_fields[name]
-            return streams[name].read_range(start, stop, fields=fields)
+            return streams[name].read_range(start, stop, fields=self.history_fields[name])
 
         control = read_control_state(robot, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
@@ -123,12 +100,12 @@ class PolicyInputs:
             aligned = align_observation(
                 tick, self.spec, read_range,
                 hoi_sequence=cloud["sequence_id"] if cloud else None,
-                tactile_values=payload,
+                payload=payload,
             )
             for name in ("reference_ns", "source_ns", "image_sequence"):
                 tick[name] = getattr(aligned, name)
 
-            if self.spec.scene:
+            if payload and self.spec.scene:
                 scene_key = int(tick["generation"]), aligned.image_sequence
                 scene_by_ns = aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
                 aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))

@@ -14,6 +14,7 @@ class ArmTrajectory:
     def __init__(self, cfg: XArm7Config, q: np.ndarray, v: np.ndarray) -> None:
         self.lower = np.asarray(cfg.joint_limit_lower)
         self.upper = np.asarray(cfg.joint_limit_upper)
+        self.sample_bounds = self.lower - _POSITION_ROUNDOFF_RAD, self.upper + _POSITION_ROUNDOFF_RAD
 
         self.otg = ruckig.Ruckig(ARM_DOF, 1 / cfg.servo_hz)
         self.input = ruckig.InputParameter(ARM_DOF)
@@ -34,15 +35,11 @@ class ArmTrajectory:
     def propose(self, goal: np.ndarray | None) -> np.ndarray:
         # 保持时各关节独立制动，避免继续追赶旧位置目标。
         if goal is None:
-            self.input.control_interface, self.input.synchronization = (
-                ruckig.ControlInterface.Velocity,
-                ruckig.Synchronization.No,
-            )
+            self.input.control_interface = ruckig.ControlInterface.Velocity
+            self.input.synchronization = ruckig.Synchronization.No
         else:
-            self.input.control_interface, self.input.synchronization = (
-                ruckig.ControlInterface.Position,
-                ruckig.Synchronization.Time,
-            )
+            self.input.control_interface = ruckig.ControlInterface.Position
+            self.input.synchronization = ruckig.Synchronization.Time
             self.input.target_position = goal.tolist()
 
         result = self.otg.update(self.input, self.output)
@@ -51,11 +48,7 @@ class ArmTrajectory:
             validate_extrema(self.output.trajectory, self.input.current_position, self.lower, self.upper)
 
         # 连续轨迹已通过极值检查，仅修正采样点的舍入越界。
-        q = robot_model.validate_arm_target(
-            self.output.new_position,
-            self.lower - _POSITION_ROUNDOFF_RAD,
-            self.upper + _POSITION_ROUNDOFF_RAD,
-        )
+        q = robot_model.validate_arm_target(self.output.new_position, *self.sample_bounds)
         return np.clip(q, self.lower, self.upper)
 
     def commit(self, q: np.ndarray) -> None:

@@ -14,7 +14,7 @@ from dexmani_real.experiments.sensors import SensorWorkers
 from dexmani_real.object_tracking.online import run_hoi_worker
 from dexmani_real.observations.streams import SensorChannels
 from dexmani_real.policies.deployment import prepare_deployment
-from dexmani_real.policies.inference import PolicyInference, load_checkpoint
+from dexmani_real.policies.inference import PolicyInference, check_inference, load_checkpoint
 from dexmani_real.policies.inputs import PolicyInputs
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
@@ -43,13 +43,14 @@ def run_experiment(description, *, source):
         default=modes[0],
         help="Raw 录制模式，state 不保存图像，默认 %(default)s",
     )
+    parser.add_argument("--no-tactile", action="store_true", help="跳过触觉清零与录制，仍保留 XHand 关节、电流和告警")
     parser.add_argument("--output", type=Path, help="录制或部署的根目录")
     if source == "teleop":
         parser.add_argument("task_name", help="任务名，用作录制目录名")
     else:
         parser.add_argument("policy", help="可信的模型文件或训练目录")
         parser.add_argument("--task-dir", type=Path, help="使用物体点云时的任务目录")
-        parser.mode.add_argument("--check", action="store_true", help="加载检查点并预检，跳过设备与推理")
+        parser.mode.add_argument("--check", action="store_true", help="加载检查点，用合成观测预热推理，不连接设备")
 
     runtime, options = parser.options()
     check = options.pop("check", False)
@@ -59,8 +60,10 @@ def run_experiment(description, *, source):
         parser.error(str(exc))
 
     if check:
-        session.prepare(load_checkpoint(session.policy, runtime))
-        print("策略预检通过，未连接设备或执行推理。")
+        policy = load_checkpoint(session.policy, runtime)
+        session.prepare(policy)
+        check_inference(policy, session.runtime)
+        print("策略预检通过，未连接设备或发送动作。")
     else:
         raise SystemExit(run_session_cli(session.run))
 
@@ -69,7 +72,7 @@ class ExperimentSession(KeyboardSession):
 
     def __init__(
         self, runtime,
-        *, source, record, policy=None,
+        *, source, record, no_tactile=False, policy=None,
         task_dir=None, task_name=None, output=None,
     ):
         self.runtime = runtime
@@ -88,7 +91,9 @@ class ExperimentSession(KeyboardSession):
         self.policy = policy
         self.task_dir, self.task_name = task_dir, task_name
         self.output_root = Path(output or ("episodes" if self.demo else "rollouts")).expanduser().resolve()
-        self.tactile_channels: tuple[str, ...] = TACTILE_CHANNELS if self.record and runtime.hand.enabled else ()
+        self.tactile_channels = TACTILE_CHANNELS if self.record and runtime.hand.enabled and not no_tactile else ()
+        if not self.tactile_channels:
+            self.operation_keys = frozenset("bh")
 
         self.episodes: list[dict] = []
         self.errors: list[tuple[str, BaseException]] = []
@@ -150,24 +155,17 @@ class ExperimentSession(KeyboardSession):
                 "tactile_channels": self.tactile_channels,
                 "paired_visual_source": inputs.spec.cloud_field,
             }
-            params["policy"] = dict(
-                vars(policy.info),
-                policy_name=policy.policy_name,
-                global_step=policy.global_step,
-                training_action_steps=policy.training_action_steps,
-            )
-
+            params["policy"] = vars(policy.info).copy()
             training_processing = params["policy"].pop("data_processing")
             params["actual_processing"] = inputs.processing
-            report = {
+            report = to_jsonable_python({
                 "effective_parameters": params,
                 "training_processing": training_processing,
                 "recording_source": self.source if self.record else None,
                 "record_rgbd": self.record == "rgbd",
                 "task_dir": self.task_dir,
                 "effective_camera": camera_metadata(camera) if camera else None,
-            }
-            report = to_jsonable_python(report)
+            })
             with atomic_file(self.output_dir / "run_config.yaml", "w", overwrite=True) as stream:
                 yaml.safe_dump(report, stream, allow_unicode=True, sort_keys=False)
             if not self.record:
@@ -212,6 +210,8 @@ class ExperimentSession(KeyboardSession):
 
     def wait_for_start(self, index: int):
         motion, keys = self.motion, self.keys
+        # T 仅为当前待机阶段紧接着的 B 准备偏置。
+        pending = None
         while motion.accepts_operations:
             keys.allow_start()
             key_events = keys.poll(timeout=SERVICE_POLL_S)
@@ -220,27 +220,51 @@ class ExperimentSession(KeyboardSession):
             self.robot.service_idle()
 
             operation = next((key for key in key_events if key in keys.operation_keys), None)
-            if not operation or not STOP_KEYS.isdisjoint(key_events):
+            if not STOP_KEYS.isdisjoint(key_events):
+                pending = None
+                continue
+            if not operation:
                 continue
             epoch = keys.accept_operation()
             if epoch is None:
                 continue
             motion.hand_safety.require_ready()
+            calibration, pending = pending, None
 
-            if operation == "b":
-                trial = Trial(self, epoch, index)
-                with motion.lock:
-                    if not motion.operation_current(epoch):
-                        continue
-                    motion.stop_signal.set()
-                    self.episode = trial
-                if self.demo:
-                    trial.handle_intervention([*key_events, *keys.snapshot()])
-                return trial
+            if operation == "h":
+                standby_operation(self.robot, epoch, audio=self.audio)
+                keys.poll()  # 回位期间的按键不带入下一轮。
+                continue
 
-            standby_operation(self.robot, epoch, audio=self.audio, tactile=operation == "t")
-            # 停止键已在监听线程撤销授权，回位或校准期间的事件不带入下一轮。
-            keys.poll()
+            if self.tactile_channels and (operation == "t" or calibration is None):
+                logger.info("正在清零触觉，请保持五指无接触。可按 S 或 Esc 中断。")
+                try:
+                    calibration = self.robot.calibrate_tactile(cancel_epoch=epoch)
+                except OperationCancelled as exc:
+                    if type(exc) is not OperationCancelled or not self.robot.operation_cancelled(epoch):
+                        raise
+                    continue
+                finally:
+                    # 短按并松开的离合不会出现在按键快照里。
+                    key_events.extend(keys.poll())
+                if not motion.operation_current(epoch):
+                    continue
+                if calibration is None:
+                    logger.warning("触觉清零未通过，请确认五指无接触后按 T 重试，或按 B 清零并开始")
+                    continue
+            if operation == "t":
+                pending = calibration
+                continue
+
+            trial = Trial(self, epoch, index, calibration=calibration)
+            with motion.lock:
+                if not motion.operation_current(epoch):
+                    continue
+                motion.stop_signal.set()
+                self.episode = trial
+            if self.demo:
+                trial.handle_intervention([*key_events, *keys.snapshot()])
+            return trial
         return None
 
     def prepare(self, policy):
@@ -256,8 +280,6 @@ class ExperimentSession(KeyboardSession):
             if self.record:
                 validate_task_label(self.task_name)
             self.inputs = PolicyInputs(info, self.runtime, task_dir=self.task_dir)
-            if not self.record:
-                self.tactile_channels = tuple(self.inputs.spec.tactile_fields.values())
 
             print(
                 f"{info.checkpoint_path} | {info.task_name} | {info.action_mode} | {info.weights} | "
@@ -269,8 +291,6 @@ class ExperimentSession(KeyboardSession):
             self.period_ns = self.runtime.control_period_ns(self.control_hz)
 
         runtime, inputs = self.runtime, self.inputs
-        logger.info("末端允许范围 %s m，Raw %s", runtime.environment.eef_bounds_m.tolist(), self.record or "none")
-
         calibration_root = runtime.environment.calibration_root
         needs_extrinsics = bool(inputs and inputs.spec.needs_extrinsics)
         self.extrinsics = None
@@ -319,14 +339,11 @@ class ExperimentSession(KeyboardSession):
         self.check_startup()
 
         keys = ["B 开始", "S/C 停止并保存 | D 丢弃" if self.record else "S/C/D 停止"]
+        if self.tactile_channels:
+            keys.append("T 提前清零（每轮 B 自动清零，需五指无接触）")
         if self.teleoperator:
             keys.extend(("V 恢复" if self.demo else "V 接管/恢复/交还", "空格离合"))
-        keys.append("H 回位")
-        if self.runtime.hand.enabled:
-            keys.append("T 触觉校准")
-        print(" | ".join([*keys, "Q 退出", "Esc 急停"]))
-        if self.source == "dagger_intervention":
-            print("DAgger 训练导出每轮只接受一段连续专家动作。无专家动作时跳过，多段接管时整轮拒绝。")
+        print(" | ".join([*keys, "H 回位", "Q 退出", "Esc 急停"]))
 
     def start_devices(self):
         cfg, inputs = self.runtime, self.inputs
@@ -356,16 +373,17 @@ class ExperimentSession(KeyboardSession):
             self.camera_snapshot = sensors.start_camera(camera, self.extrinsics)
             if inputs:
                 inputs.configure_camera(self.camera_snapshot)
-                # 只需固定标定参数且没有 VR 时，可以提前关闭传感器进程。
-                if not self.stream_camera and not use_vr:
-                    sensors.shutdown(self.motion)
-                    self.sensors = None
-                elif inputs.hoi is not None:
-                    sensors.start(
-                        "hoi", run_hoi_worker,
-                        lambda: channels.hoi_ready.value, 120,
-                        self.camera_snapshot, inputs.hoi, camera.fps,
-                    )
+            # 只需固定标定参数时已取得相机快照。
+            if not self.stream_camera and not use_vr:
+                sensors.shutdown(self.motion)
+                self.sensors = None
+                return
+            if inputs and inputs.hoi is not None:
+                sensors.start(
+                    "hoi", run_hoi_worker,
+                    lambda: channels.hoi_ready.value, 120,
+                    self.camera_snapshot, inputs.hoi, camera.fps,
+                )
 
         if vr_stream := channels.vr:
             sensors.start("vr", run_vr, lambda: vr_stream.latest_sequence, 120, cfg.vr, cfg.hand.enabled)
@@ -416,7 +434,8 @@ class ExperimentSession(KeyboardSession):
                 report = trial.summary()
             report.update(
                 index=trial.index, started_utc=trial.started_utc, duration_s=trial.duration_s,
-                tactile_calibration=trial.tactile_calibration, discard_requested=trial.save_recording is False,
+                tactile_calibration=trial.calibration.summary if trial.calibration else None,
+                discard_requested=trial.save_recording is False,
                 raw=raw, errors=[error_detail(*error) for error in trial.errors],
             )
             self.episodes[trial.index - 1:] = [report]

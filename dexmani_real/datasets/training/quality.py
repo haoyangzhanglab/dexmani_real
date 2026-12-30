@@ -30,14 +30,12 @@ def validate_feedback(reader, max_age, rows, expert):
     attempts = reader.actions["attempt_ns"][rows]
     devices = ("arm", "hand") if reader.hand_enabled else ("arm",)
     for name in devices:
-        data = reader.stream(name)
+        samples = reader.stream(name)
         seq = reader.ticks[f"control_{name}_sequence"][rows]
         reject_first(seq == 0, "missing_control_feedback", name, ticks=rows)
-        samples = data[seq - data["sequence"][0]]
-        reject_first(
-            samples["available_ns"] > attempts, "feedback_after_submission", name,
-            stamps=samples["available_ns"], ticks=rows,
-        )
+        samples = schema.joint_samples(samples, seq, "available_ns")
+        available = samples["available_ns"]
+        reject_first(available > attempts, "feedback_after_submission", name, stamps=available, ticks=rows)
         stamps = samples["timestamp_ns"]
         stale = ~sample_is_fresh(stamps, max_age[name], attempts)
         reject_first(stale, name + "_source_stale", name, stamps=stamps, ticks=rows)
@@ -68,10 +66,9 @@ def validate_control(reader, collection) -> np.ndarray:
     boundaries = reader.boundaries
     holds = boundaries.holds
     reject_first(holds["stage"] != b"complete", "incomplete_submission", "control", ticks=holds["tick"])
-    arm_holds = holds[holds["kind"] == b"arm_hold"]
-    reject_first(~arm_published(arm_holds), "arm_hold_unpublished", "arm", ticks=arm_holds["tick"])
-    hand_holds = holds[holds["kind"] == b"hand_hold"]
-    reject_first(~hand_confirmed(hand_holds), "hand_hold_unconfirmed", "hand", ticks=hand_holds["tick"])
+    arm_hold = holds["kind"] == b"arm_hold"
+    reject_first(arm_hold & ~arm_published(holds), "arm_hold_unpublished", "arm", ticks=holds["tick"])
+    reject_first(~arm_hold & ~hand_confirmed(holds), "hand_hold_unconfirmed", "hand", ticks=holds["tick"])
 
     active = actions["kind"] == b"new"
     reasons = reader.rejection
@@ -128,14 +125,14 @@ def training_rows(reader, max_age, supervision) -> np.ndarray | None:
     collection = source["collection_source"]
     require_raw(collection in SUPERVISION_SOURCES[supervision], f"{collection} outside --supervision {supervision}")
 
-    rows = validate_control(reader, collection)
-    expert = rows[reader.ticks["phase"][rows] == b"EXPERT"]
-    validate_feedback(reader, max_age, rows, expert)
-    if collection == "dagger_intervention" and not len(expert):
-        return None
+    rows = selected = validate_control(reader, collection)
+    if collection == "dagger_intervention":
+        selected = rows[reader.ticks["phase"][rows] == b"EXPERT"]
+    # 关节反馈覆盖整轮，VR 只核对人工动作。
+    validate_feedback(reader, max_age, rows, selected if supervision == "human" else rows[:0])
 
-    # 同一控制者相邻拍间的断点已在 validate_control 拒绝，这里只需检查筛选后的拍号。
-    selected = expert if supervision == "human" else rows
+    if collection == "dagger_intervention" and not len(selected):
+        return None
     require_raw(len(selected), "no_actions")
     reject_first(np.diff(selected) != 1, "multiple_training_segments", "control", ticks=selected[1:])
     return selected

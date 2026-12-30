@@ -7,13 +7,13 @@ from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE
 from dexmani_real.utils import require
 
 JOINT_INPUTS = ("arm_qpos", "hand_qpos")
-HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud")
+HAND_FK_FIELDS = ("fingertip_xyz", "hand_pointcloud", "taxel_xyz")
+POINT_CLOUD_FIELDS = ("point_cloud", "hand_pointcloud", "object_pointcloud")
 TACTILE_CHANNEL_BY_FIELD = {"finger_tactile_force": "aggregate", "taxel_tactile_force": "dense"}
 
 CAMERA_PARAMETERS = ("camera_intrinsic", "camera_extrinsic")
 VISUAL_FIELDS = ("rgb", "depth", *CAMERA_PARAMETERS, "point_cloud", "object_pointcloud")
-OBSERVATION_FIELDS = ("joint_state", "eef_pose", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
-POLICY_OBSERVATIONS = set(OBSERVATION_FIELDS) - {"depth"}
+OBSERVATION_FIELDS = ("joint_state", "eef_pose", "hand_current_ma", *HAND_FK_FIELDS, *TACTILE_CHANNEL_BY_FIELD, *VISUAL_FIELDS)
 
 FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
     "joint_state": (ARM_DOF + HAND_DOF,),
@@ -21,12 +21,14 @@ FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
     "camera_extrinsic": (12,),
     "eef_pose": (EEF_POSE_DIM,),
     "fingertip_xyz": (len(XHAND_FINGERTIP_LINK_NAMES), 3),
+    "hand_current_ma": (HAND_DOF,),
     "object_pointcloud": HOI_POINT_SHAPE,
     **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
 }
+POLICY_OBSERVATIONS = {"joint_state", "rgb", *CAMERA_PARAMETERS, *POINT_CLOUD_FIELDS}
 
 class ObservationSpec:
-    def __init__(self, fields: Collection[str], runtime):
+    def __init__(self, fields: Collection[str], runtime, *, alignment: dict | None = None):
         selected = set(fields)
         if unknown := selected.difference(OBSERVATION_FIELDS):
             raise ValueError(f"unknown observation fields: {sorted(unknown)}")
@@ -58,39 +60,51 @@ class ObservationSpec:
 
         self.tactile_fields = {name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected}
 
+        self.hand_current = "hand_current_ma" in selected
+        self.paired_taxels = "taxel_xyz" in selected and "taxel_tactile_force" in selected
         # 基座系手部几何依赖臂和手，末端位姿只需臂。
         eef_inputs = ("arm_qpos",) if "eef_pose" in selected else ()
-        self.fk_inputs = JOINT_INPUTS if selected.intersection(HAND_FK_FIELDS) else eef_inputs
-        self.joint_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
+        reference = selected - {"taxel_xyz"} if self.paired_taxels else selected
+        self.fk_inputs = JOINT_INPUTS if reference.intersection(HAND_FK_FIELDS) else eef_inputs
+        # 保留导出时要求的关节插值区间，即使模型不读取相应的状态列。
+        alignment_joints = () if alignment is None else alignment["joints"]
+        required = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
+        self.joint_inputs = tuple(key for key in JOINT_INPUTS if key in required or key in alignment_joints)
 
         lengths = history_lengths(
             runtime.arm.feedback_hz,
             runtime.arm.feedback_max_age_s,
             runtime.hand.feedback_max_age_s,
         )
-        # 多路同时缺帧时，按臂、手、相机的顺序报告首个缺失源。
+        # 只参与选帧的设备只读最新可见时间戳，无需读取电流或触觉。
+        clocks = () if alignment is None else alignment["feedback"]
+        self.clock_only = set(clocks)
         self.history_lengths: dict[str, int] = {}
-        if self.joint_inputs:
-            self.history_lengths["arm"] = lengths["arm"]
-        if "hand_qpos" in self.joint_inputs or self.tactile_fields:
-            self.history_lengths["hand"] = lengths["hand"]
+        for name, needed in (
+            ("arm", self.joint_inputs or self.paired_taxels),
+            ("hand", "hand_qpos" in self.joint_inputs or self.tactile_fields or self.hand_current),
+        ):
+            if needed:
+                self.history_lengths[name] = lengths[name]
+                self.clock_only.discard(name)
+            elif name in self.clock_only:
+                self.history_lengths[name] = 1
         if self.camera_clock:
             self.history_lengths["camera"] = lengths["camera"]
 
     def alignment_metadata(self) -> dict:
-        """新增一种模态可能改变整组观测的参考时间，所有字段都要保留完整的对齐条件。"""
+        """记录整组观测共享的参考时间和采样条件。"""
         runtime = self.runtime
         alignment: dict = {
             "reference": "min_latest_visible",
             "joint_interpolation": "linear_bracket_2_periods",
-            "tactile_sampling": "last_valid_per_finger",
             "joints": list(self.joint_inputs),
-            "tactile": list(self.tactile_fields.values()),
+            "feedback": {
+                name: {"hz": hz, "max_age_s": getattr(runtime, name).feedback_max_age_s}
+                for name, hz in (("arm", runtime.arm.feedback_hz), ("hand", FEEDBACK_HZ))
+                if name in self.history_lengths
+            },
         }
-        for name, hz in (("arm", runtime.arm.feedback_hz), ("hand", FEEDBACK_HZ)):
-            if name in self.history_lengths:
-                alignment[f"{name}_hz"] = hz
-                alignment[f"{name}_max_age_s"] = getattr(runtime, name).feedback_max_age_s
 
         if self.camera_clock:
             alignment.update(camera_clock=self.camera_clock, camera_hz=runtime.camera.fps, max_offset_periods=1)

@@ -9,14 +9,14 @@ from dexmani_real.kinematics.robot_model import HAND_DOF, RATED_LIMITS, validate
 from dexmani_real.robots.errors import CommandExpired, FeedbackUnavailable, HandCommandUnconfirmed, OperationCancelled, RobotError
 from dexmani_real.robots.xhand import feedback
 from dexmani_real.robots.xhand.protocol import HOLD_COMMANDS, POSITION_COMMANDS, HandChannels
-from dexmani_real.robots.xhand.tactile_calibration import TactileCalibration, calibrate_tactile
+from dexmani_real.robots.xhand.tactile_calibration import calibrate_tactile
 from dexmani_real.utils import configure_logging, logger, next_tick_ns, reject_if, require
 
 HAND_HOME_OUTPUT_LIMIT = 150
 
 SDK_PROTOCOL = {"ethercat": "EtherCAT", "serial": "RS485"}
 CONNECT_TIMEOUT_S, CONNECT_POLL_INTERVAL_S = 2.0, 0.02
-# 串口 SDK 1.4.2 曾在丢包超时后返回 0，读写确认不能只看返回码。
+# 串口超时可能仍返回成功码，读写都要检查耗时。
 SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 POSITION_MODE = 3
@@ -28,33 +28,30 @@ class XHandError(RobotError):
         return f"XHand {operation} failed: code={code} msg={message}"
 
 class XHand:
-    def __init__(self, config: XHandConfig, *, tactile_channels: tuple[str, ...], io: HandChannels):
+    def __init__(self, config: XHandConfig, io: HandChannels):
         self.cfg = config
-        self.tactile_channels = tactile_channels
         self.io = io
 
         self.request_id = 0
         self.last_write_ns = 0
         self.next_read_ns: int
         self.home_tor_max = tuple(min(limit, HAND_HOME_OUTPUT_LIMIT) for limit in config.tor_max)
-        self.sample = np.zeros(1, dtype=feedback.HAND_STATE_DTYPE)[0]
-        feedback.clear_tactile(self.sample)
+        self.sample = np.zeros(1, dtype=io.feedback.dtype)[0]
         self.hold_tor_max: Sequence[int] = config.tor_max
-        self.next_warning_ns: dict[tuple[str, bool], int] = {}
+        self.next_warning_ns = 0
 
         self.control: Any = None
         self.command: Any = None
-        self.calibration = TactileCalibration()
+        self.fingers: list[Any] = []
 
-    def connect(self, *, cancel_requested) -> feedback.XHandState:
+    def connect(self, *, cancel_requested) -> dict:
         reject_if(self.control is not None, "XHand already open", RuntimeError)
 
-        # 离线解析 XHand 数据时无需加载原生 SDK。
         from xhand_controller import xhand_control
 
         reject_if(cancel_requested(), "XHand connection cancelled", OperationCancelled)
         cfg = self.cfg
-        device = self.cfg.device_name
+        device = cfg.device_name
         self.control = sdk = xhand_control.XHandControl()
         if device is None:
             devices = sdk.enumerate_devices(SDK_PROTOCOL[cfg.comm_type])
@@ -74,43 +71,62 @@ class XHand:
         while time.monotonic_ns() < deadline_ns:
             reject_if(cancel_requested(), "XHand connection cancelled", OperationCancelled)
             if cfg.device_id in sdk.list_hands_id():
-                state = self.get_state(deadline_ns=deadline_ns)
-                self.command = self._make_command(xhand_control)
+                info = self._device_info(cancel_requested)
+                self.get_state(deadline_ns=deadline_ns)
+                if not self.io.read_only:
+                    self.command = self._make_command(xhand_control)
                 logger.info("XHand %s on %s", cfg.device_id, device)
-                return state
+                return info
             time.sleep(CONNECT_POLL_INTERVAL_S)
         raise XHandError("connect", -1, f"no feedback for device {cfg.device_id} on {device}")
+
+    def _device_info(self, cancel_requested):
+        sdk, device_id = self.control, self.cfg.device_id
+        info = {"device_id": device_id, "sdk_version": sdk.get_sdk_version()}
+        for name, query, args in (
+            ("hand_type", sdk.get_hand_type, ()),
+            ("serial_number", sdk.get_serial_number, ()),
+            ("palm_version", sdk.read_version, (0x80 | device_id,)),
+        ):
+            reject_if(cancel_requested(), "XHand connection cancelled", OperationCancelled)
+            start_ns = time.monotonic_ns()
+            error, value = query(device_id, *args)
+            if error.error_code == feedback.OVERCURRENT_WARNING_CODE:
+                self._report_overcurrent(name)
+                self.io.safety.require_ready()
+            if error.error_code or self._serial_reply_timed_out(start_ns, time.monotonic_ns()):
+                logger.warning("XHand %s unavailable (code=%s)", name, error.error_code)
+                value = ""
+            info[name] = value
+
+        if not self.io.read_only:
+            side = str(info["hand_type"]).strip().lower()
+            require(side in ("r", "right", "right hand", "右手"), f"无法确认 XHand 为右手，hand_type={side!r}", RobotError)
+        return info
 
     def disconnect(self):
         if self.control is not None:
             self.control.close_device()
             self.control = self.command = None
 
-    def reset_tactile_sensors(self, cancel_requested) -> dict[int, int]:
-        """依次请求各指复位。SDK 返回码不能证明物理零点已校准。"""
-        results: dict[int, int] = {}
+    def reset_tactile_sensors(self, cancel_requested) -> None:
+        reject_if(self.io.read_only, "只读模式下无法清零 XHand", RobotError)
         for sensor_id in TACTILE_SENSOR_IDS:
-            reject_if(cancel_requested(), f"复位取消，已调用 SDK {len(results)}/5 次", OperationCancelled)
-            if not results:
-                self.calibration.begin_reset(results)
-
-            reply = self.control.reset_sensor(self.cfg.device_id, sensor_id)
-            code = results[sensor_id] = reply.error_code
+            reject_if(cancel_requested(), "XHand tactile reset cancelled", OperationCancelled)
             operation = f"tactile reset sensor=0x{sensor_id:02x}"
-            if code == feedback.OVERCURRENT_WARNING_CODE:
-                self._report_overcurrent(operation)
-                break
-            if code in feedback.TACTILE_OR_CRC_ERRORS:
-                logger.warning("XHand %s unconfirmed: code=%d %s", operation, code, reply.error_message)
-            elif code != 0:
-                raise XHandError(operation, code, reply.error_message)
-        return results
+            start_ns = time.monotonic_ns()
+            reply = self.control.reset_sensor(self.cfg.device_id, sensor_id)
+            reply_ns = time.monotonic_ns()
+            self._check_reply(operation, reply, reply_ns)
+            self.io.safety.require_ready()
+            if self._serial_reply_timed_out(start_ns, reply_ns):
+                raise XHandError(operation, reply.error_code, "serial timeout")
 
     def _serial_reply_timed_out(self, started_ns: int, reply_ns: int) -> bool:
         return self.cfg.comm_type == "serial" and reply_ns - started_ns >= SERIAL_REPLY_TIMEOUT_NS
 
-    def get_state(self, *, deadline_ns, tactile_channels=None) -> feedback.XHandState:
-        """用 SDK 查询起点标记关节反馈。过期回包中的过流告警仍要记录。"""
+    def get_state(self, *, deadline_ns=None) -> int:
+        """以查询起点标记反馈，返回本次汇总码。触觉错误统一为指尖板码。"""
         start_ns = time.monotonic_ns()
         reject_if(
             deadline_ns is not None and start_ns >= deadline_ns,
@@ -122,14 +138,14 @@ class XHand:
         code = error.error_code
         timed_out = self._serial_reply_timed_out(start_ns, reply_ns)
         overcurrent = code == feedback.OVERCURRENT_WARNING_CODE
-        if code and not overcurrent and code not in feedback.TACTILE_OR_CRC_ERRORS:
+        # SDK 汇总码映射为指尖板码。通信 CRC 等故障直接拒绝整帧。
+        board_code = feedback.TACTILE_BOARD_CODES.get(code, code)
+        if code and not overcurrent and board_code not in feedback.TACTILE_BOARD_CODES.values():
             raise XHandError("read", code, error.error_message)
 
         joint_mask = None
         try:
-            boards = None
-            if raw is not None and code != feedback.COMMUNICATION_CRC_ERROR_CODE:
-                boards = feedback.parse_joint_boards(raw, timed_out=timed_out)
+            boards = feedback.parse_joint_boards(raw, timed_out=timed_out) if raw is not None else None
             if boards is None:
                 raise XHandError("invalid feedback", code, f"serial_timeout={timed_out}")
 
@@ -151,27 +167,38 @@ class XHand:
             raise XHandError("read", code, "serial timeout")
         reject_if(not fresh, "XHand feedback expired during read", FeedbackUnavailable)
 
-        channels = self.tactile_channels if tactile_channels is None else tactile_channels
-        bias = self.calibration.bias if self.calibration.bias_applied else None
-        tactile = dict(feedback.tactile_samples(raw, joints, code, channels, bias)) if channels else {}
-        return feedback.XHandState(qpos, start_ns, overcurrent, joint_mask, tactile)
+        frame = self.sample
+        frame["qpos"], frame["timestamp_ns"], frame["reply_ns"] = qpos, start_ns, reply_ns
+        frame["overcurrent"], frame["overcurrent_joint_mask"] = overcurrent, joint_mask
+        frame["current_ma"] = [j.torque for j in joints]
+        frame["temperature_raw"] = [j.temperature for j in joints]
+        frame["commboard_err"] = [j.commboard_err for j in joints]
+        frame["jointboard_err"] = [j.jonitboard_err for j in joints]  # SDK 字段拼写
+        frame["tipboard_err"] = [j.tipboard_err for j in joints]
+        if self.io.tactile_channels:
+            feedback.update_tactile(frame, raw.sensor_data, board_code, self.io.tactile_channels)
+        return board_code
 
     def send_position(self, op, target, feedback_ns, deadline_ns, check_abort):
         """位置目标只写一次，成功及过流回执均须按期到达。"""
+        reject_if(self.command is None, "XHand uninitialized", RuntimeError)
         if op in HOLD_COMMANDS:
             target, feedback_ns = self._hold_target(deadline_ns, check_abort)
+            limits = RATED_LIMITS["hand"]
             tor_max = self.hold_tor_max
             max_age_ns = self.cfg.hold_max_age_ns
         else:
             max_age_ns = self.cfg.feedback_max_age_ns
+            limits = self.cfg.qpos_min_rad, self.cfg.qpos_max_rad
             tor_max = self.cfg.tor_max
             if op == "home":
                 target, tor_max = self.cfg.home_qpos_rad, self.home_tor_max
 
-        reject_if(self.command is None, "XHand uninitialized", RuntimeError)
-        target = validate_hand_target(target, *RATED_LIMITS["hand"])
-        for joint, value, output_limit in zip(self.command.finger_command, target, tor_max, strict=True):
-            joint.position, joint.tor_max, joint.mode = float(value), output_limit, POSITION_MODE
+        target = validate_hand_target(target, *limits)
+        for joint, value, output_limit in zip(self.fingers, target, tor_max, strict=True):
+            joint.position, joint.tor_max = float(value), output_limit
+        # pybind 取出的数组可能是副本，必须整体写回。
+        self.command.finger_command = self.fingers
 
         deadline_ns = min(deadline_ns, feedback_ns + max_age_ns)
         send_by_ns = deadline_ns - self.cfg.submission_budget_ns
@@ -216,9 +243,11 @@ class XHand:
             raise XHandError(operation, code, error.error_message)
 
     def _report_overcurrent(self, operation, code=feedback.OVERCURRENT_WARNING_CODE, mask=None, *, reply_ns=None):
-        warn_only = self.io.safety.warn_only.value
+        safety = self.io.safety
+        warn_only = safety.warn_only.value
+        first_stop = not warn_only and not safety.overcurrent.value
         if not warn_only:
-            self.io.safety.overcurrent.value = True
+            safety.overcurrent.value = True
             self.io.stop.set()
 
         now_ns = time.monotonic_ns()
@@ -230,12 +259,9 @@ class XHand:
             joint_mask=False if mask is None else mask,
         )
 
-        key = operation, bool(warn_only)
-        if now_ns >= self.next_warning_ns.get(key, 0):
-            self.next_warning_ns[key] = now_ns + 1_000_000_000
-            joints = np.flatnonzero(mask).tolist() if mask is not None else []
-            action = "告警" if warn_only else "已请求停止"
-            logger.warning("XHand %s 过流%s sdk=%s joints=%s", operation, action, code, joints)
+        if first_stop or now_ns >= self.next_warning_ns:
+            self.next_warning_ns = now_ns + 1_000_000_000
+            logger.warning("XHand %s 过流%s (sdk=%s)", operation, "告警" if warn_only else "已请求停止", code)
 
     def _make_command(self, sdk: Any) -> Any:
         command = sdk.HandCommand_t()
@@ -243,25 +269,22 @@ class XHand:
         require(len(joints) == HAND_DOF, "wrong XHand joint count")
         for i, joint in enumerate(joints):
             joint.id, joint.kp, joint.ki, joint.kd = i, cfg.kp[i], cfg.ki, cfg.kd
+            joint.mode = POSITION_MODE
             joint.res0 = joint.res1 = joint.res2 = joint.res3 = 0
+        self.fingers = joints
         return command
 
     def read(self, *, deadline_ns=None):
         self.io.read_due_ns.value = time.monotonic_ns() + self.cfg.submission_budget_ns
         try:
-            state = self.get_state(deadline_ns=deadline_ns)
+            self.get_state(deadline_ns=deadline_ns)
         finally:
             self.io.read_due_ns.value = 0
 
         finished_ns = time.monotonic_ns()
         if self.next_read_ns <= finished_ns:
             self.next_read_ns = next_tick_ns(self.next_read_ns, FEEDBACK_PERIOD_NS, finished_ns)
-        self._publish_feedback(state)
-
-    def _publish_feedback(self, state=None):
-        if state is not None:
-            state.update_feedback(self.sample)
-        self.io.feedback.write(**{key: self.sample[key] for key in self.io.feedback.field_names})
+        self.io.feedback.write(self.sample)
 
     def _hold_target(self, deadline_ns, check_abort):
         io, cfg = self.io, self.cfg
@@ -313,6 +336,7 @@ class XHand:
             CommandExpired,
         )
         if op != "connect":
+            reject_if(io.read_only, "XHand 只读诊断禁止下发动作或清零", RobotError)
             io.safety.require_ready()
         check_abort()
 
@@ -323,14 +347,15 @@ class XHand:
             return cancelled() or time.monotonic_ns() >= deadline_ns
 
         if op == "connect":
-            state = self.connect(cancel_requested=lifecycle_cancelled)
-            self.next_read_ns = state.timestamp_ns + FEEDBACK_PERIOD_NS
-            self._publish_feedback(state)
-            return None
+            info = self.connect(cancel_requested=lifecycle_cancelled)
+            self.next_read_ns = int(self.sample["timestamp_ns"]) + FEEDBACK_PERIOD_NS
+            io.feedback.write(self.sample)
+            return info
         if op == "calibrate":
-            feedback.clear_tactile(self.sample)
-            self._publish_feedback()
-            return calibrate_tactile(self, cancel_requested=lifecycle_cancelled)
+            calibration = calibrate_tactile(self, cancel_requested=lifecycle_cancelled)
+            if calibration is not None:
+                io.feedback.write(self.sample)
+            return calibration
         raise ValueError(f"unknown XHand operation {op!r}")
 
     def run(self, pipe):
@@ -353,8 +378,7 @@ class XHand:
                 finally:
                     self.request_id = 0
 
-                metadata = self.calibration.metadata if operation in ("calibrate", "connect") else None
-                pipe.send((request_id, result, error, metadata))
+                pipe.send((request_id, result, error))
                 if operation == "connect" and error is not None:
                     return
 
@@ -362,16 +386,16 @@ class XHand:
             if io.ready.value and not io.closing.value and time.monotonic_ns() >= self.next_read_ns:
                 self.read()
 
-def run_hand(cfg, channels, io, pipe):
+def run_hand(cfg, io, pipe):
     configure_logging()
-    hand = XHand(cfg, tactile_channels=channels, io=io)
+    hand = XHand(cfg, io)
     with pipe:
         try:
             hand.run(pipe)
         except BaseException as exc:  # noqa: BLE001 -- owner 异常退出时必须通知臂停止。
             io.closing.value = True  # 臂恢复时会清除普通停止信号，先永久拒绝新请求。
             io.stop.set()
-            pipe.send((None, None, exc, None))
+            pipe.send((None, None, exc))
         finally:
             error = None
             try:
@@ -381,4 +405,4 @@ def run_hand(cfg, channels, io, pipe):
                     raise
                 error = exc
             if not pipe.closed:
-                pipe.send((None, "closed", error, None))
+                pipe.send((None, "closed", error))

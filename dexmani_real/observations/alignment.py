@@ -32,6 +32,7 @@ class AlignedObservation(NamedTuple):
     image_sequence: int
     expires_ns: int
     expiry_reason: str
+    tactile_ns: dict[str, np.ndarray]
 
 def _at_or_before(stamps, ref):
     # 同一来源时间可能发布多次，取冻结窗口中最后一条。
@@ -45,6 +46,7 @@ def interpolate_joint(rows, ref, name, runtime, check_joint):
     if left_ns == ref:
         samples = rows[left:left + 1]
     else:
+        reject_if(left + 1 == len(stamps), f"alignment_{name}_unbracketed", ObservationUnavailable)
         right_ns = int(stamps[left + 1])
         hz = runtime.arm.feedback_hz if name == "arm" else FEEDBACK_HZ
         reject_if(right_ns - left_ns > round(2e9 / hz), f"alignment_{name}_gap", ObservationUnavailable)
@@ -103,13 +105,15 @@ def _camera_sample(camera, spec, ref, period, floor, anchor):
     reject_if(abs(stamp_ns - ref) > period, "alignment_camera_gap", ObservationUnavailable)
     return ref, int(camera["sequence"][frame_idx]), stamp_ns
 
-def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None, tactile_values=True):
+def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None, calibration=None, payload=True):
     """按冻结序号读取 [start, stop) 窗口。插值右端可以晚于参考时间，必须已发布。"""
     runtime = spec.runtime
     cutoff_ns = ref_ns = int(tick["cutoff_ns"])
     history = {}
+    sources = []
+    tactile_ns = {}
 
-    # 参考时刻不能晚于任一关节流的最新样本，否则需要外推。
+    # 参与选帧的反馈流即使不提供模型输入，也必须在本拍可见且有效。
     for name, length in spec.history_lengths.items():
         stop_seq = int(tick[name + "_sequence"]) + 1
         rows = read_range(name, max(1, stop_seq - length), stop_seq)
@@ -117,10 +121,12 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
         if not len(rows) or rows["available_ns"][-1] > cutoff_ns:
             raise ObservationUnavailable(f"alignment_{name}_unavailable")
         if name != "camera":
-            ref_ns = min(ref_ns, int(rows["timestamp_ns"][-1]))
+            latest_ns = int(rows["timestamp_ns"][-1])
+            ref_ns = min(ref_ns, latest_ns)
+            if name in spec.clock_only:
+                sources.append((latest_ns, getattr(runtime, name).feedback_max_age_s, f"alignment_{name}_stale"))
 
     image_sequence = 0
-    sources = []
     if "camera" in history:
         period_ns = round(1e9 / runtime.camera.fps)
         ref_ns, image_sequence, sample_ns = _camera_sample(
@@ -132,27 +138,48 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
             max_age_s = min(max_age_s, runtime.camera.max_frame_age_s)
         sources.append((sample_ns, max_age_s, "hoi_stale" if spec.hoi else "camera_source_stale"))
 
-    values = {}
-    for key in spec.joint_inputs:
-        name = key.removesuffix("_qpos")
-        values[key], sample_ns = interpolate_joint(history[name], ref_ns, name, runtime, check_joint)
+    def joint(name, stamp_ns):
+        positions, sample_ns = interpolate_joint(history[name], stamp_ns, name, runtime, check_joint)
         sources.append((sample_ns, getattr(runtime, name).feedback_max_age_s, f"alignment_{name}_stale"))
+        return positions
 
-    if spec.tactile_fields:
-        # 触觉保留实测值，只能取参考时刻及之前的反馈。
+    values = {key: joint(key.removesuffix("_qpos"), ref_ns) for key in spec.joint_inputs}
+    if spec.tactile_fields or spec.hand_current:
+        # 电流和触觉只取参考时刻及之前的真实样本。
         hand = history["hand"]
-        hand_idx = _at_or_before(hand["timestamp_ns"], ref_ns)
+        idx = _at_or_before(hand["timestamp_ns"], ref_ns)
+        reject_if(idx < 0, "alignment_hand_unavailable", ObservationUnavailable)
+        row = hand[idx]
+        if spec.hand_current:
+            sources.append((int(row["timestamp_ns"]), runtime.hand.feedback_max_age_s, "hand_current_stale"))
+            if payload:
+                values["hand_current_ma"] = row["current_ma"].astype(np.float32)
+
+        if spec.tactile_fields and calibration is None:
+            raise ObservationUnavailable("hand_tactile_uncalibrated")
         for key, channel in spec.tactile_fields.items():
             expiry_reason = f"hand_tactile_{channel}_stale"
-            reject_if(hand_idx < 0, expiry_reason, ObservationUnavailable)
-
-            finger_ns = hand[f"tactile_{channel}_timestamp_ns"][hand_idx]
+            clock = f"tactile_{channel}_timestamp_ns"
+            finger_ns = row[clock]
             oldest_ns = int(finger_ns.min())
-            reject_if(not oldest_ns or finger_ns.max() > ref_ns, expiry_reason, ObservationUnavailable)
-
-            if tactile_values:
-                values[key] = hand[f"tactile_{channel}"][hand_idx]
+            reject_if(oldest_ns < calibration.valid_from_ns, expiry_reason, ObservationUnavailable)
             sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
+            if payload:
+                values[key] = calibration.force(channel, row[f"tactile_{channel}"])
+                tactile_ns[clock] = finger_ns
+
+        if spec.paired_taxels:
+            # 多指可共用同一来源时刻，逐个时刻插值后按指序展开。
+            stamps = row["tactile_dense_timestamp_ns"].tolist()
+            poses = {}
+            for stamp in dict.fromkeys(stamps):
+                shared = values if stamp == ref_ns else {}
+                arm_qpos = shared["arm_qpos"] if "arm_qpos" in shared else joint("arm", stamp)
+                hand_qpos = shared["hand_qpos"] if "hand_qpos" in shared else joint("hand", stamp)
+                if payload:
+                    poses[stamp] = np.concatenate((arm_qpos, hand_qpos))
+            if payload:
+                values["taxel_qpos"] = np.stack([poses[stamp] for stamp in stamps])
 
     # 各模态有效期不同，最早采样的来源未必最先过期。
     expires_ns, expiry_reason = min(
@@ -161,4 +188,4 @@ def align_observation(tick, spec, read_range, *, hoi_sequence, check_joint=None,
     )
     reject_if(cutoff_ns >= expires_ns, expiry_reason, ObservationUnavailable)
     source_ns = min((stamp_ns for stamp_ns, _, _ in sources), default=ref_ns)
-    return AlignedObservation(values, ref_ns, source_ns, image_sequence, expires_ns, expiry_reason)
+    return AlignedObservation(values, ref_ns, source_ns, image_sequence, expires_ns, expiry_reason, tactile_ns)

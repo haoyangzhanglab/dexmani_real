@@ -39,11 +39,7 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
             frame_poses = None
 
             for frame_idx, frame in frames:
-                frame_poses = task.track_frame(
-                    tracker, projector, frame,
-                    source_sequence=frame["sequence_id"],
-                    initialize=frame_poses is None,
-                )
+                frame_poses = task.track_frame(tracker, projector, frame, initialize=frame_poses is None)
                 for obj_idx, name in enumerate(task.prompts):
                     if name in frame_poses:
                         poses[frame_idx, obj_idx] = frame_poses[name]

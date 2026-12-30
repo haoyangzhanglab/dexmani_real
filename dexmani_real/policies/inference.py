@@ -1,5 +1,8 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+import numpy as np
+from dexmani_real.configs.real import XYZRGB_DIM
+from dexmani_real.observations.spec import POINT_CLOUD_FIELDS
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
@@ -17,6 +20,32 @@ def load_checkpoint(path, runtime):
         inference_steps=run.inference_steps,
         action_steps=runtime.execution.action_steps,
     )
+
+def warmup(policy, history, execution):
+    if execution.mode == "rtc":
+        policy.warmup(history, rtc_delay=execution.prefetch_steps, rtc_guidance_cap=execution.rtc_guidance_cap)
+    else:
+        policy.warmup(history)
+
+def check_inference(policy, runtime):
+    """用部署端的输入布局试跑模型，合成数据不会进入控制流程。"""
+    info = policy.info
+    history = {}
+    rng = np.random.default_rng(0)
+    for name, shape in info.observation_shapes.items():
+        if name == "point_cloud":
+            shape = (runtime.pointcloud.num_points, XYZRGB_DIM)
+        values = np.zeros((info.n_obs_steps, *shape), dtype=np.uint8 if name == "rgb" else np.float32)
+        if name in POINT_CLOUD_FIELDS:
+            values[:] = rng.random(shape, dtype=np.float32)
+        elif name == "camera_intrinsic":
+            values[:] = np.eye(3).ravel()
+        elif name == "camera_extrinsic":
+            values[:] = np.eye(3, 4).ravel()
+        history[name] = values
+    start = time.monotonic()
+    warmup(policy, history, runtime.execution)
+    print(f"预热耗时 {(time.monotonic() - start) * 1000:.1f} ms，动作序列 [{info.future_steps}, {info.control_action_dim}]")
 
 def wait_for_task(task, service, deadline_ns):
     while True:
@@ -48,11 +77,7 @@ class PolicyInference:
 
         def run():
             try:
-                from dexmani_policy.common.runtime import torch_precision
-
-                # 与离线评测对齐，RTC 的卷积梯度也需要确定性设置。
-                with torch_precision(enabled=True, benchmark=False, deterministic=True, allow_tf32=True):
-                    return work()
+                return work()
             finally:
                 if request is not None:
                     self.prediction_finished_ns = time.monotonic_ns()
@@ -97,14 +122,7 @@ class PolicyInference:
         def prepare():
             assert self.model is not None
             if not self.warmed_up:
-                execution = inputs.spec.runtime.execution
-                history = inputs.stack_history((aligned,))
-                delay_steps = execution.prefetch_steps if execution.mode == "rtc" else 0
-                self.model.warmup(
-                    history,
-                    rtc_delay=delay_steps,
-                    rtc_guidance_cap=execution.rtc_guidance_cap,
-                )
+                warmup(self.model, inputs.stack_history((aligned,)), inputs.spec.runtime.execution)
                 self.warmed_up = True
 
             self.model.reset_episode()
@@ -117,7 +135,7 @@ class PolicyInference:
             assert policy is not None
             if reset_state:
                 # 在旧推理结束后清除递推状态。reset_episode 还会重置本轮的随机序列。
-                policy.model.episode_state = None
+                policy.reset_state()
 
             options: dict[str, object] = {}
             if request.prefix is not None:

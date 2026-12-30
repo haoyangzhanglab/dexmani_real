@@ -4,21 +4,16 @@ from dexmani_real.observations.spec import FIXED_OBSERVATION_SHAPES, POLICY_OBSE
 from dexmani_real.robots.commands import COMMAND_LEASE_NS
 from dexmani_real.utils import logger, positive_number, reject_if, require
 
-def check_policy_layout(policy, runtime) -> None:
-    info = policy.info
-    key = policy.action_key
+def check_policy_layout(info, runtime) -> None:
+    key = info.action_key
     action = ACTION_SPECS.get(key)
     if action is None or action.mode != info.action_mode:
         raise ValueError(f"invalid action mode {info.action_mode}")
     require(info.control_action_dim == action.dim, f"{key}: invalid action dimension")
 
-    training = info.data_processing
-    require(
-        isinstance(training, dict) and training.get(key) == action_metadata(key),
-        f"{key} 动作定义或提交条件不符",
-    )
+    require(info.data_processing.get(key) == action_metadata(key), f"检查点缺少真机 {key} 定义或提交条件不符")
 
-    shapes = policy.observation_shapes
+    shapes = info.observation_shapes
     unsupported = shapes.keys() - POLICY_OBSERVATIONS
     if unsupported:
         raise ValueError(f"unsupported modalities: {unsupported}")
@@ -29,18 +24,17 @@ def check_policy_layout(policy, runtime) -> None:
     if "point_cloud" in shapes:
         shape = shapes["point_cloud"]
         reject_if(len(shape) != 2 or shape[-1] not in (3, XYZRGB_DIM), "expected point cloud [N,3] or [N,6]")
-        policy.check_point_count(runtime.pointcloud.num_points)
+        require(shape[0] == runtime.pointcloud.num_points, "point_cloud: number of points differs from training")
 
-    rgb_hw = policy.calibrated_rgb_hw
-    if rgb_hw is not None and rgb_hw != runtime.camera.image_shape:
-        raise ValueError(f"Calibrated RGB requires camera (height, width)={rgb_hw}, got {runtime.camera.image_shape}")
+    if "rgb" in shapes:
+        require(shapes["rgb"] == (*runtime.camera.image_shape, 3), f"RGB shape mismatch: {shapes['rgb']}")
 
 def prepare_deployment(policy, runtime: RealConfig) -> tuple[RealConfig, float, int]:
     """录制保留检查点频率，策略和人工接管共用取整后的纳秒周期。"""
     require(runtime.hand.enabled, "Dexterous policy deployment requires hand.enabled=true")
-    check_policy_layout(policy, runtime)
-
     info, execution = policy.info, runtime.execution
+    check_policy_layout(info, runtime)
+
     mode = execution.mode
     require(mode != "rtc" or info.supports_rtc, "Policy does not support RTC", NotImplementedError)
     if execution.prefetch_steps is not None:

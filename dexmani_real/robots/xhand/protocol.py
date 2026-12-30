@@ -5,7 +5,7 @@ from dexmani_real.configs.real import FEEDBACK_CAPACITY
 from dexmani_real.kinematics.robot_model import HAND_DOF
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.commands import HandWrite
-from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, WARNING_DTYPE
+from dexmani_real.robots.xhand.feedback import WARNING_DTYPE, hand_state_dtype
 from dexmani_real.utils.processes import SPAWN
 from dexmani_real.utils.shared_memory import SharedMemoryRingBuffer
 
@@ -24,12 +24,14 @@ class SDKWrite(ctypes.Structure):
 class HandChannels:
     """SDK 进程发布采样和写入结果，控制进程在同一请求结束前完成快照。"""
 
-    def __init__(self, motion: MotionAuthority):
+    def __init__(self, motion: MotionAuthority, tactile_channels, *, read_only=False):
+        self.read_only = read_only
+        self.tactile_channels = tactile_channels
         self.stop = motion.stop_signal
         self.emergency = motion.emergency_signal
         self.safety = motion.hand_safety
 
-        self.feedback = SharedMemoryRingBuffer(HAND_STATE_DTYPE, capacity=FEEDBACK_CAPACITY)
+        self.feedback = SharedMemoryRingBuffer(hand_state_dtype(tactile_channels), capacity=FEEDBACK_CAPACITY)
         self.warnings = SharedMemoryRingBuffer(WARNING_DTYPE, capacity=256)
         self.hold_target = SPAWN.RawArray("d", HAND_DOF)
         self.hold_feedback_ns = SPAWN.RawValue("q", 0)

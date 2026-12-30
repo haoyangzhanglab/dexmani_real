@@ -1,23 +1,15 @@
 # DexMani Real
 
-DexMani Real 用于 xArm7 机械臂与 XHand 灵巧右手的真机操作实验。VR 示教时，机械臂跟随手腕的相对运动，灵巧手跟随手形。策略部署后，操作者可以通过 DAgger 接管机器人，录制纠正动作。
+DexMani Real 用于 xArm7 机械臂和 XHand 灵巧右手的 VR 示教与策略部署。示教时，机械臂跟随手腕的相对运动，灵巧手跟随手形。
 
-[真机实验指南](scripts/README.md) · [物体跟踪与点云](third_party/cordvip_geometry/README.md) · [实验配置](dexmani_real/configs/presets/) · [代码规范](code_style.md)
+[真机实验指南](scripts/README.md) · [设备参数](dexmani_real/configs/presets/devices.yaml) · [实验配置](dexmani_real/configs/presets/defaults.yaml)
 
 ## 从示教到部署
 
-```mermaid
-flowchart LR
-    Demo[VR 示教] --> Raw[Raw 单轮录制]
-    Raw -->|验收与对齐| Data[Zarr 训练集]
-    Data -->|dexmani_policy 训练| Model[策略模型]
-    Model --> Run[真机部署]
-    Run -->|DAgger 接管与录制| Raw
-    Raw --> Replay[轨迹回放]
-```
+1. [准备设备](scripts/README.md#采集前)并[录制示教](scripts/README.md#录制示教)。每轮原始记录（Raw）默认包含 RGB-D、臂手状态、控制目标和触觉。
+2. [查看与回放](scripts/README.md#查看与回放)。检查抓取过程、指尖接触和设备告警，按需回放连续片段。
+3. [导出训练集](scripts/README.md#导出训练集)。从同一批 Raw 按观测类型分别导出 Zarr 训练集。
+4. [训练策略](scripts/README.md#真机数据训练)。在 `dexmani_policy` 中用 RGB 训练 DP，或用场景点云训练 DP3。
+5. [部署与接管](scripts/README.md#部署与接管)。先离线试跑模型，再上机执行。通过 DAgger 录制的人工纠正动作可用于下一轮训练。
 
-**Raw** 保存每轮实验的传感器数据和控制记录。可以直接查看录制，或选取连续片段回放臂手目标，无需加载策略模型。
-
-**Zarr** 按整轮验收，每轮最多导出一个连续训练段，将动作前可见的观测与通过回执检查的控制目标配对。动作标签表示已提交的目标，实际姿态以关节反馈为准。
-
-训练和部署共用观测处理方法，可按任务选用关节状态、触觉、图像或点云。
+采集、查看和导出无需安装 `dexmani_policy`。当前策略不使用触觉或手部电流，可单独[查看和分析触觉数据](scripts/README.md#按触点配对导出)。

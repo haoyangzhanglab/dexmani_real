@@ -30,10 +30,10 @@ RATED_LIMITS = {
         (-2 * pi, -2.042035, -2 * pi, -0.10472, -2 * pi, -1.692969, -2 * pi),
         (2 * pi, 2.024581, 2 * pi, 3.92699, 2 * pi, pi, 2 * pi),
     ),
-    # 右手 URDF 的关节限位按 SDK ID 排列。
+    # RobotEra XHAND1 MH2.25 右手 URDF，按 SDK ID 排列。
     "hand": (
         (0.0, -0.698, 0.0, -0.174) + (0.0,) * 8,
-        (1.832, 1.745, 1.745, 0.174) + (1.919,) * 8,
+        (1.832, 1.57, 1.57, 0.174) + (1.919,) * 8,
     ),
 }
 
@@ -88,19 +88,22 @@ def validate_feedback(name: str, qpos) -> np.ndarray:
     valid = valid_feedback_positions(name, measured)
     if not valid.all():
         i = valid.argmin()
-        raise ValueError(f"{JOINT_NAMES[name][i]} measured {measured[i]:.6g} rad outside rated limits")
+        lower, upper = RATED_LIMITS[name]
+        raise ValueError(
+            f"{JOINT_NAMES[name][i]} measured {measured[i]:.6g} rad ({np.degrees(measured[i]):.2f}°) "
+            f"outside rated limits [{lower[i]}, {upper[i]}] rad"
+        )
     return measured
 
 def validate_hand_target(qpos, lower, upper) -> np.ndarray:
     try:
         target = _positions("hand", qpos)
-        require(np.isfinite(target).all(), "nonfinite XHand joint position")
     except (TypeError, ValueError) as exc:
         raise HandTargetRejected(str(exc)) from exc
 
-    outside = (target < lower) | (target > upper)
-    if outside.any():
-        i = outside.argmax()
+    valid = (lower <= target) & (target <= upper)
+    if not valid.all():
+        i = valid.argmin()
         raise HandTargetRejected(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]} outside [{lower[i]}, {upper[i]}] rad")
     return target
 

@@ -2,20 +2,19 @@ import math
 from pathlib import Path
 import numpy as np
 import zarr
-from dexmani_real.actions import ACTION_SPECS, TRAINING_ACTION_SEMANTICS, action_metadata
+from dexmani_real.actions import action_metadata
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
-from dexmani_real.datasets.training import samples
-from dexmani_real.kinematics import robot_model
+from dexmani_real.datasets.training.samples import AlignedRows
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.observations.features import object_processing
-from dexmani_real.observations.spec import CAMERA_PARAMETERS
-from dexmani_real.utils import logger, require
+from dexmani_real.observations.spec import CAMERA_PARAMETERS, POINT_CLOUD_FIELDS
+from dexmani_real.utils import require
 
 STORAGE_CHUNK_BYTES = 1024 * 1024
 STORAGE_CHUNK_MAX_ROWS = 128
 CANONICAL_FORMAT = "dexmani.real.canonical"
 
-def check_episode_layout(root, arrays, reader):
+def check_episode_layout(root, arrays, reader, depth_scale):
     attrs = root.attrs
     require_raw(
         reader.task_label == attrs["task_name"] and math.isclose(1 / reader.control_hz, attrs["dt"], rel_tol=1e-6),
@@ -23,7 +22,7 @@ def check_episode_layout(root, arrays, reader):
     )
     if "depth" in arrays:
         same_scale = math.isclose(
-            reader.camera.require_depth().scale_m, attrs["depth_scale_m_per_unit"], rel_tol=1e-6,
+            reader.camera.require_depth().scale_m, depth_scale, rel_tol=1e-6,
         )
         require_raw(same_scale, "depth_scale_m_per_unit must be uniform")
 
@@ -36,32 +35,20 @@ def check_episode_layout(root, arrays, reader):
 def create_store(staging, block, inputs, *, rows):
     reader = inputs.reader
     root = zarr.open_group(str(staging), mode="w")
-    attrs = {
-        "format": CANONICAL_FORMAT,
-        "dt": 1 / reader.control_hz,
-        "task_name": reader.task_label,
-        "action_space": "joint",
-    }
-    if block.keys() & ACTION_SPECS.keys():
-        attrs.update(TRAINING_ACTION_SEMANTICS)
-    if "fingertip_xyz" in block:
-        attrs["fingertip_link_names"] = list(robot_model.XHAND_FINGERTIP_LINK_NAMES)
-    if block.keys() & {"rgb", "depth"}:
-        attrs["image_geometry"] = "pinhole"
-    if "depth" in block:
-        attrs["depth_scale_m_per_unit"] = reader.camera.require_depth().scale_m
-    root.attrs.update(attrs)
+    root.attrs.update(format=CANONICAL_FORMAT, dt=1 / reader.control_hz, task_name=reader.task_label)
 
     data = root.create_group("data")
+    meta = root.create_group("meta")
     arrays = {}
     compressor = zarr.get_codec({"id": "zstd", "level": 3})
     for name, values in block.items():
         row_shape = values.shape[1:]
         row_bytes = values.nbytes // len(values)
         chunk_rows = min(STORAGE_CHUNK_MAX_ROWS, STORAGE_CHUNK_BYTES // row_bytes)
-        if name in samples.POINT_CLOUD_FIELDS:
+        if name in POINT_CLOUD_FIELDS:
             chunk_rows = min(chunk_rows, inputs.batch_size)
-        arrays[name] = data.create_dataset(
+        group = meta if name in inputs.timing else data
+        arrays[name] = group.create_dataset(
             name,
             shape=(rows, *row_shape),
             chunks=(max(1, chunk_rows), *row_shape),
@@ -70,24 +57,23 @@ def create_store(staging, block, inputs, *, rows):
         )
     return root, arrays
 
-def holdout_ids(path) -> set[str]:
-    root = zarr.open_group(str(Path(path).expanduser()), mode="r")
-    attrs = root.attrs
-    require(attrs.get("format") == CANONICAL_FORMAT, f"{path}: incompatible Zarr")
-    sources, names = attrs["source_metadata"], attrs["source_episodes"]
-    count = len(sources)
-    require(count and len(names) == count and set(names) == sources.keys(), "expected one holdout episode per Raw source")
+def read_episode_index(root):
+    require(root.attrs["format"] == CANONICAL_FORMAT, "expected a Real Zarr")
+    episodes, ends = root.attrs["episodes"], root["meta/episode_ends"][:]
+    require(episodes and ends.shape == (len(episodes),), "invalid episode count")
+    ids = {episode["episode_id"] for episode in episodes}
+    require(len(ids) == len(episodes) and all(isinstance(uid, str) and uid for uid in ids), "invalid Raw identities")
+    ranges = np.asarray([episode["raw_range"] for episode in episodes])
     require(
-        len(attrs["source_row_ranges"]) == count and root["meta/episode_ends"].shape == (count,),
-        "invalid holdout episode layout",
+        ranges.shape == (len(episodes), 2) and ranges.dtype.kind in "iu" and (ranges[:, 0] >= 0).all()
+        and (ranges[:, 1] > ranges[:, 0]).all() and np.array_equal(np.cumsum(ranges[:, 1] - ranges[:, 0]), ends),
+        "Raw ranges disagree with episode boundaries",
     )
+    return episodes, ends
 
-    episode_ids = {source["episode_id"] for source in sources.values()}
-    require(
-        len(episode_ids) == count and all(isinstance(uid, str) and uid for uid in episode_ids),
-        "invalid Raw identities",
-    )
-    return episode_ids
+def holdout_ids(path) -> set[str]:
+    episodes, _ = read_episode_index(zarr.open_group(str(Path(path).expanduser()), mode="r"))
+    return {episode["episode_id"] for episode in episodes}
 
 class TrainingZarrWriter:
     """整轮写完才登记来源和监督区间。Raw 验收失败时回滚本轮，写盘或程序错误中止导出。"""
@@ -100,8 +86,8 @@ class TrainingZarrWriter:
         if "action_ee" in actions and self.fk is None:
             self.fk = XArm7Kinematics()
 
-        self.sources: dict[str, dict] = {}
-        self.row_ranges: list[list[int]] = []
+        self.episodes: list[dict] = []
+        self.depth_scale = None
         self.total_frames = 0
         self.root = None
         self.plane = None
@@ -110,17 +96,17 @@ class TrainingZarrWriter:
         self.arrays: dict[str, zarr.Array] = {}
 
     def append(self, name, reader, raw_ticks):
-        source = reader.source_metadata.copy()
+        source = {
+            "name": name,
+            "episode_id": reader.episode_id,
+            "collection_source": reader.source_metadata["collection_source"],
+            "raw_range": [int(raw_ticks[0]), int(raw_ticks[-1]) + 1],
+        }
         spec = self.features.spec
         if self.root is not None:
-            check_episode_layout(self.root, self.arrays, reader)
+            check_episode_layout(self.root, self.arrays, reader, self.depth_scale)
 
         targets = reader.label_targets(raw_ticks) if self.actions else None
-
-        if spec.tactile_fields:
-            channels = set(spec.tactile_fields.values())
-            require_raw(channels.issubset(reader.tactile_channels), "requested tactile channel was not recorded")
-            source["tactile_calibration"] = reader.read_tactile_calibration()
 
         plane = reader.table_plane if spec.scene and spec.runtime.pointcloud.remove_table else None
         if self.plane is not None and plane != self.plane:
@@ -137,7 +123,7 @@ class TrainingZarrWriter:
             aligned_fields = set(spec.fields).difference(CAMERA_PARAMETERS)
             source["annotations"] = dict.fromkeys(sorted(aligned_fields), hoi.annotation_id)
 
-        inputs = samples.AlignedRows(reader, self.features, raw_ticks, hoi, targets)
+        inputs = AlignedRows(reader, self.features, raw_ticks, hoi, targets)
         if spec.needs_images:
             self.features.configure_camera(reader.calibrated_camera if spec.cloud_field else reader.camera, plane)
         self.root, self.arrays = self._write_batches(inputs)
@@ -146,8 +132,9 @@ class TrainingZarrWriter:
         self.hoi_processing = hoi_processing
         if hoi is not None:
             self.hoi_template = hoi.template
-        self.sources[name] = source
-        self.row_ranges.append([int(raw_ticks[0]), int(raw_ticks[-1]) + 1])
+        if spec.depth and self.depth_scale is None:
+            self.depth_scale = reader.camera.require_depth().scale_m
+        self.episodes.append(source)
         self.total_frames += len(raw_ticks)
 
     def _write_batches(self, inputs):
@@ -187,29 +174,15 @@ class TrainingZarrWriter:
         processing = self.features.processing_metadata(self.plane, rgb_shape=rgb_shape)
         processing.update({key: action_metadata(key) for key in self.actions})
         if spec.depth:
-            processing["depth"]["depth_scale_m_per_unit"] = root.attrs["depth_scale_m_per_unit"]
+            processing["depth"]["depth_scale_m_per_unit"] = self.depth_scale
         if self.hoi_processing is not None:
             processing["object_pointcloud"].update(self.hoi_processing)
 
-        if spec.tactile_fields:
-            calibrations = (source["tactile_calibration"] for source in self.sources.values())
-            calibration = next(calibrations)
-            if any(flags != calibration for flags in calibrations):
-                calibration = {"mixed": True}
-                logger.warning("触觉校准条件混用，请核对 source_metadata。")
-            for key in spec.tactile_fields:
-                processing[key].update(calibration)
-
-        segment_lengths = [stop - start for start, stop in self.row_ranges]
+        segment_lengths = [row["raw_range"][1] - row["raw_range"][0] for row in self.episodes]
         segment_ends = np.cumsum(segment_lengths, dtype=np.int64)
-        require(self.arrays.keys() == set(manifest["fields"]), "incomplete Zarr columns", RuntimeError)
+        require(set(root["data"]) == processing.keys() - {"alignment"}, "incomplete Zarr columns", RuntimeError)
         root.create_dataset("meta/episode_ends", data=segment_ends, chunks=(256,))
-        manifest.update(
-            source_metadata=self.sources,
-            data_processing=processing,
-            source_episodes=list(self.sources),
-            source_row_ranges=self.row_ranges,
-        )
+        manifest.update(episodes=self.episodes, data_processing=processing)
         root.attrs.update(manifest)
         return segment_lengths
 

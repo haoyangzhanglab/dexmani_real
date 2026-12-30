@@ -10,20 +10,6 @@ from dexmani_real.utils import CONTINUITY_FACTOR
 _POSITION_SOURCES = tuple(source.encode() for source in get_args(ActionSource))
 _HOLD_KINDS = (b"arm_hold", b"hand_hold")
 
-def _arm_fields(row, attempt: CommandSubmission, receipt):
-    row["command_id"] = attempt.command_id
-    row["overcurrent"] = attempt.overcurrent
-    row["arm_expires_ns"] = attempt.arm_expires_ns
-    row["arm_published_ns"] = attempt.arm_published_ns or 0
-    for key, value in receipt.items():
-        row[key] = value
-
-    arm = attempt.command.arm_qpos
-    if arm is not None and arm.shape == row["arm_target"].shape:
-        row["arm_target"] = arm
-        if attempt.arm_feedback is not None:
-            row["arm_feedback_ns"], row["arm_feedback_sequence"] = attempt.arm_feedback
-
 def command_rows(commands, receipts):
     # 未完成的提交也要写入，缺失目标不能与零关节角混淆。
     rows = np.zeros(len(commands), schema.COMMAND_DTYPE)
@@ -31,7 +17,7 @@ def command_rows(commands, receipts):
         rows[key].fill(np.nan)
     rows["sdk_code"] = rows["request_slot"] = rows["action_index"] = -1
 
-    for row, (tick, attempt, request) in zip(rows, commands, strict=True):
+    for row, (tick, attempt, request) in zip(rows, commands):
         row["tick"] = tick
         if request:
             row["source"], row["kind"], row["hand_mapping"] = request.source, "new", request.mapping or ""
@@ -43,14 +29,22 @@ def command_rows(commands, receipts):
             row["source"] = "hold"
             row["kind"] = "hand_hold" if isinstance(attempt, HandHold) else "arm_hold"
 
-        row["stage"] = attempt.stage
-        row["attempt_ns"] = attempt.attempt_ns
-        row["submit_by_ns"] = attempt.submit_by_ns
-        row["hand_request_id"] = attempt.hand_request_id
+        row["stage"], row["hand_request_id"] = attempt.stage, attempt.hand_request_id
+        row["attempt_ns"], row["submit_by_ns"] = attempt.attempt_ns, attempt.submit_by_ns
         row["hand_confirmed_ns"] = attempt.hand_confirmed_ns or 0
         row["hand_feedback_ns"] = attempt.hand_feedback_ns or 0
         if isinstance(attempt, CommandSubmission):
-            _arm_fields(row, attempt, receipts[attempt.command_id])
+            row["command_id"] = attempt.command_id
+            row["overcurrent"] = attempt.overcurrent
+            row["arm_expires_ns"] = attempt.arm_expires_ns
+            row["arm_published_ns"] = attempt.arm_published_ns or 0
+            for key, value in receipts[attempt.command_id].items():
+                row[key] = value
+            arm = attempt.command.arm_qpos
+            if arm is not None and arm.shape == row["arm_target"].shape:
+                row["arm_target"] = arm
+                if attempt.arm_feedback is not None:
+                    row["arm_feedback_ns"], row["arm_feedback_sequence"] = attempt.arm_feedback
 
         if (hand := attempt.hand_target) is not None and hand.shape == row["hand_target"].shape:
             row["hand_target"] = hand
@@ -81,7 +75,7 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBound
     require_raw(np.isin(holds["kind"], _HOLD_KINDS).all(), "unknown command kind")
     require_raw((holds["attempt_ns"] > 0).all(), "invalid hold attempt_ns")
 
-    new_commands = commands[is_new]
+    new_commands = commands[is_new] if len(holds) else commands
     require_raw(np.isin(new_commands["source"], _POSITION_SOURCES).all(), "invalid position command source")
 
     # 仅比较实际发出的请求。未请求手部时编号为 0，独立手部保持没有臂指令。
@@ -96,7 +90,6 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBound
             0 <= tick_ids[0] and tick_ids[-1] < len(ticks) and (tick_ids[1:] > tick_ids[:-1]).all(),
             "invalid command tick",
         )
-    # 拍号严格递增且在界内，只有缺拍时才需要补空行。
     actions = new_commands
     if len(new_commands) < len(ticks):
         actions = np.zeros(len(ticks), schema.COMMAND_DTYPE)

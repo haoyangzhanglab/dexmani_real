@@ -9,15 +9,18 @@ from dexmani_real.datasets.raw.schema import RawDataError, checked_joint_positio
 from dexmani_real.observations.alignment import ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures, camera_features
 from dexmani_real.observations.object_template import transform_task_points
-from dexmani_real.observations.spec import CAMERA_PARAMETERS
+from dexmani_real.observations.spec import POINT_CLOUD_FIELDS
+from dexmani_real.robots.xhand.feedback import FINGER_COUNT
 
 PROCESSING_BYTES = 16 * 1024 * 1024
 MAX_BATCH_FRAMES = 128
 IMAGE_WORKERS = 2
-POINT_CLOUD_FIELDS = ("point_cloud", "hand_pointcloud", "object_pointcloud")
 
-def _processed_images(frames, features):
-    if not (features.spec.depth or features.spec.scene):
+def _processed_images(reader, features, needed):
+    # 物体点云可从跟踪结果恢复。只有生成深度图或场景点云才需读取原生深度。
+    needs_depth = features.projector is not None
+    frames = reader.iter_camera_frames(needed=needed, needs_rgb=features.spec.needs_rgb, needs_depth=needs_depth)
+    if not needs_depth:
         for i, frame in frames:
             yield i, features.image(frame)
         return
@@ -57,45 +60,51 @@ class AlignedRows:
 
         spec = features.spec
         ticks = reader.ticks
-        streams = {name: reader.stream(name) for name in spec.history_lengths}
-        if "arm" in streams:
+        if "arm" in spec.history_lengths:
             hz = reader.parameter("arm", "feedback_hz")
             require_raw(type(hz) in (int, float) and hz == spec.runtime.arm.feedback_hz, "arm feedback_hz mismatch")
-        if "camera" in streams:
+        if spec.camera_clock:
             require_raw(reader.camera_fps == spec.runtime.camera.fps, "camera fps mismatch")
 
         hoi_sequences = reader.hoi_camera_sequences(hoi) if spec.hoi else None
         needs_image_rows = spec.needs_images or hoi is not None
         if needs_image_rows:
             self.image_rows = np.empty(len(rows), dtype=np.int64)
+            first_camera_seq = int(reader.stream("camera")["sequence"][0])
 
-        first_seq = {name: int(data["sequence"][0]) for name, data in streams.items()}
         columns: dict[str, np.ndarray] = {}
-
-        def read_range(name, start, stop):
-            # Raw 已核对连续序号与冻结范围，文件可能从环形缓冲中间开始。
-            offset = first_seq[name]
-            return streams[name][max(0, start - offset):stop - offset]
+        self.timing: dict[str, np.ndarray] = {}
+        if spec.tactile_fields:
+            self.timing["cutoff_ns"] = ticks["cutoff_ns"][rows]
+            self.timing["reference_ns"] = np.empty(len(rows), dtype=np.int64)
+            for channel in spec.tactile_fields.values():
+                self.timing[f"tactile_{channel}_timestamp_ns"] = np.empty((len(rows), FINGER_COUNT), dtype=np.int64)
 
         def check_joint(name, samples):
             # 检查本拍实际使用的插值端点，包括录制首拍之前的历史。
             checked_joint_positions(name, samples, tick)
 
         # 纯动作和固定标定字段无需逐拍对齐。
-        raw_ticks = rows if streams else ()
+        raw_ticks = rows if spec.history_lengths else ()
         for train_row, tick in enumerate(raw_ticks):
             hoi_seq = int(hoi_sequences[tick]) if hoi_sequences is not None else None
             try:
                 aligned = align_observation(
-                    ticks[tick], spec, read_range,
+                    ticks[tick], spec, reader.read_range,
                     hoi_sequence=hoi_seq,
                     check_joint=check_joint,
+                    calibration=reader.calibration,
                 )
             except ObservationUnavailable as exc:
                 raise RawDataError(str(exc), tick=int(tick), device="observation") from exc
 
             if needs_image_rows:
-                self.image_rows[train_row] = aligned.image_sequence - first_seq["camera"]
+                self.image_rows[train_row] = aligned.image_sequence - first_camera_seq
+
+            if self.timing:
+                self.timing["reference_ns"][train_row] = aligned.reference_ns
+                for clock, stamps in aligned.tactile_ns.items():
+                    self.timing[clock][train_row] = stamps
 
             for key, value in aligned.values.items():
                 if key not in columns:
@@ -115,12 +124,10 @@ class AlignedRows:
         image_rows = self.image_rows
         last_use = np.full(len(reader.stream("camera")), -1, dtype=np.intp)
         np.maximum.at(last_use, image_rows, np.arange(len(image_rows)))
-        spec = self.features.spec
-        video = reader.iter_camera_frames(needed=last_use >= 0, needs_rgb=spec.needs_rgb, needs_depth=spec.depth or spec.scene)
 
         pending: dict[int, dict | None] = {}
         train_row = 0
-        for frame_idx, image in _processed_images(video, self.features):
+        for frame_idx, image in _processed_images(reader, self.features, last_use >= 0):
             pending[frame_idx] = image
 
             while train_row < len(image_rows) and image_rows[train_row] <= frame_idx:
@@ -173,13 +180,16 @@ class AlignedRows:
             if self.targets is not None:
                 output.update(encode_actions(self.targets[batch], actions, arm_fk=arm_fk))
 
-            # 相机参数已在 camera_features 转为 float32 后校验，各行只读共享。
+            # 原始列、关节和动作已在读取时校验。离线 HOI 变换会检查坐标，录制的点云仍需检查。
             for name, values in output.items():
-                if values.dtype.kind == "f" and name not in CAMERA_PARAMETERS:
+                if name in self.columns or name in ("joint_state", "action"):
+                    continue
+                if values.dtype.kind == "f" and not (name == "object_pointcloud" and hoi is not None):
                     valid = np.isfinite(values).reshape(len(raw_ticks), -1).all(axis=1)
                     reject_first(~valid, f"nonfinite {name}", name, ticks=raw_ticks)
                 if name in POINT_CLOUD_FIELDS:
                     has_xyz = values[..., :3].any(axis=(1, 2))
                     reject_first(~has_xyz, "empty point cloud", name, ticks=raw_ticks)
 
+            output.update({name: column[batch] for name, column in self.timing.items()})
             yield len(raw_ticks), output

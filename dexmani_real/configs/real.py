@@ -85,7 +85,7 @@ class XHandConfig(Config):
     comm_type: Literal["ethercat", "serial"]
     device_name: Name | None
     baudrate: Count
-    device_id: Annotated[Index, Field(le=255)]
+    device_id: Annotated[Index, Field(le=125)]
 
     home_qpos_deg: HandPose
     qpos_min_rad: HandPose

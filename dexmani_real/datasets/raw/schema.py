@@ -6,7 +6,7 @@ from dexmani_real.actions import ACTION_SPECS
 from dexmani_real.kinematics import robot_model
 from dexmani_real.observations.streams import CLOUD_DTYPE, RGBD_FRAME_FIELDS, VR_DTYPE
 from dexmani_real.robots.xarm7.protocol import ARM_RECEIPT_FIELDS, ARM_STATE_DTYPE
-from dexmani_real.robots.xhand.feedback import HAND_STATE_DTYPE, TACTILE_TIMESTAMPS, WARNING_DTYPE
+from dexmani_real.robots.xhand.feedback import WARNING_DTYPE, hand_state_dtype, valid_tactile_counts
 from dexmani_real.utils import fields, require
 from dexmani_real.utils.shared_memory import sample_dtype
 
@@ -78,7 +78,7 @@ COMMAND_DTYPE = np.dtype([
 ])
 
 def interruption_reason(source: dict) -> str | None:
-    reason, detail = source["termination_reason"], source.get("termination_details")
+    reason, detail = source["termination_reason"], source["termination_details"]
     if reason not in NORMAL_ENDINGS:
         return f"{reason} ({detail})" if detail and detail != reason else str(reason or "unknown termination")
     if source["failure_tick"] is not None:
@@ -95,15 +95,16 @@ def numeric_metadata_scalar(meta, key):
     require_raw(not value.ndim and value.dtype.kind in "fiu", f"Raw metadata {key}: expected numeric scalar")
     return float(value)
 
-# 相机像素另存为视频和深度数组，帧表只保留时钟和帧号。
-STREAM_DTYPES = {
-    "arm": sample_dtype(ARM_STATE_DTYPE),
-    "hand": sample_dtype(HAND_STATE_DTYPE),
-    "overcurrent": sample_dtype(WARNING_DTYPE),
-    "camera": sample_dtype(RGBD_FRAME_FIELDS),
-    "vr": sample_dtype(VR_DTYPE),
-    "cloud": sample_dtype(CLOUD_DTYPE),
-}
+def stream_dtypes(tactile_channels) -> dict[str, np.dtype]:
+    # 相机像素另存为视频和深度数组，帧表只保留时钟和帧号。
+    return {
+        "arm": sample_dtype(ARM_STATE_DTYPE),
+        "hand": sample_dtype(hand_state_dtype(tactile_channels)),
+        "overcurrent": sample_dtype(WARNING_DTYPE),
+        "camera": sample_dtype(RGBD_FRAME_FIELDS),
+        "vr": sample_dtype(VR_DTYPE),
+        "cloud": sample_dtype(CLOUD_DTYPE),
+    }
 
 def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
     """来源时间可重复。录制可从任意正序号开始，后续样本必须连续。"""
@@ -121,6 +122,9 @@ def validate_timing(name: str, rows: np.ndarray, ticks: np.ndarray) -> None:
         require_raw(values[0] > 0 and (values[1:] >= values[:-1]).all(), f"invalid {name} timestamps")
     require_raw((source_ns <= available_ns).all(), f"{name}: published before sample")
 
+    if name == "hand":
+        reply_ns = rows["reply_ns"]
+        require_raw(((rows["timestamp_ns"] <= reply_ns) & (reply_ns <= rows["available_ns"])).all(), "invalid hand reply time")
     if name == "overcurrent":
         # 独立采样的异步告警没有对应请求，编号为 0。
         require_raw((rows["request_id"] >= 0).all(), "invalid overcurrent event")
@@ -146,12 +150,37 @@ def validate_joint_feedback(name: str, rows: np.ndarray, ticks: np.ndarray, meta
     outside = (control_seq < ticks[f"{name}_sequence"]) | (control_seq > rows["sequence"][-1])
     reject_first(outside & (control_seq != 0), f"invalid {name} control sample", name)
 
-    # 各指可沿用旧值，但不能使用查询之后才获得的触觉。
-    for field in TACTILE_TIMESTAMPS:
-        if field in rows.dtype.fields:
-            require_raw((rows[field] <= rows["timestamp_ns"][:, None]).all(), f"{field} exceeds hand feedback time")
+def validate_tactile_feedback(rows: np.ndarray, channels) -> None:
+    """只检查清零后读取的通道，时间为 0 的指尖尚无有效计数。"""
+    for channel in channels:
+        key = f"tactile_{channel}"
+        clock = f"{key}_timestamp_ns"
+        stamps = rows[clock]
+        require_raw((stamps <= rows["timestamp_ns"][:, None]).all(), f"{clock} exceeds hand feedback time")
+        # 连续发布的反馈里，每指要么是本次读取，要么沿用上一条读数及其时间。
+        current = rows["timestamp_ns"][1:, None]
+        held = (stamps[1:] != current) & (stamps[1:] != 0)
+        require_raw((~held | (stamps[1:] == stamps[:-1])).all(), f"invalid {clock} history")
+        if held.any():
+            require_raw(np.array_equal(rows[key][1:][held], rows[key][:-1][held]), f"changed cached {key}")
+        valid = valid_tactile_counts(rows[key])
+        if channel == "dense":
+            valid = valid.all(axis=-1)
+        invalid = (stamps != 0) & ~valid
+        if invalid.any():
+            row, finger = divmod(int(invalid.argmax()), stamps.shape[1])
+            finger_name = TACTILE_FINGER_ORDER.split(",")[finger]
+            raise RawDataError(
+                f"{key} outside SDK range at hand sequence {rows['sequence'][row]}, {finger_name}",
+                device="hand", timestamp_ns=int(stamps[row, finger]),
+            )
 
-def checked_joint_positions(name: str, samples: np.ndarray, ticks: int | np.ndarray) -> np.ndarray:
+def joint_samples(stream: np.ndarray, sequences: np.ndarray, *extra_fields: str) -> dict[str, np.ndarray]:
+    """先选列再按序号取行，避免逐拍复制整帧分布力。"""
+    rows = sequences - stream["sequence"][0]
+    return {key: stream[key][rows] for key in ("qpos", "timestamp_ns", *extra_fields)}
+
+def checked_joint_positions(name: str, samples: np.ndarray | dict[str, np.ndarray], ticks: int | np.ndarray) -> np.ndarray:
     """插值端点共用一个 Raw 拍号，批量反馈按行对应拍号。"""
     qpos = samples["qpos"]
     valid = robot_model.valid_feedback_positions(name, qpos)

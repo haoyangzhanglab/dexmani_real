@@ -19,7 +19,6 @@ from dexmani_real.kinematics.robot_model import JOINT_NAMES
 from dexmani_real.observations.alignment import history_lengths
 from dexmani_real.observations.snapshot import TICK_DTYPE
 from dexmani_real.robots.commands import CommandSubmission, HandHold
-from dexmani_real.robots.xhand.feedback import TACTILE_SCALE_DIVISOR
 from dexmani_real.utils import SERVICE_POLL_S, logger, reject_if, require
 from dexmani_real.utils.io import publish, write_json
 
@@ -94,7 +93,7 @@ class EpisodeRecorder:
         if not self.ticks[-1]["skip_reason"]:
             self.ticks[-1]["skip_reason"] = "stopped_before_submit"
 
-    def start(self, streams, metadata, camera_snapshot, hand, episode_index=None):
+    def start(self, streams, metadata, camera_snapshot, hand, *, calibration, episode_index):
         require(self.job is None and not self.done.is_set(), "recorder is single-use", RuntimeError)
         self.source = metadata["collection_source"]
         metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=hand is not None)
@@ -123,10 +122,16 @@ class EpisodeRecorder:
                 hand.io.warnings,
                 hand.io.warnings.latest_sequence + 1,
             )
-            metadata["effective_parameters"] = params | hand.tactile_metadata
+            params = dict(params, hand_device_info=hand.device_info)
+            if hand.io.tactile_channels:
+                require(calibration is not None, "recording tactile signals requires calibration")
+                params["tactile_calibration"] = calibration.metadata
+            metadata["effective_parameters"] = params
 
+        channels = hand.io.tactile_channels if hand else ()
+        self.stream_dtypes = schema.stream_dtypes(channels)
         metadata["recorded_streams"] = json.dumps(sorted(self.streams))
-        metadata["tactile_channels"] = json.dumps(hand.channels if hand else ())
+        metadata["tactile_channels"] = json.dumps(channels)
 
         self.staging, self.target = reserve(self.directory, episode_index)
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="episode-writer")
@@ -160,9 +165,10 @@ class EpisodeRecorder:
             attrs.update(
                 control_hz=self.control_hz,
                 joint_units="rad",
-                hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER,
-                hand_tactile_scale_divisor=TACTILE_SCALE_DIVISOR,
+                hand_current_unit="mA",
             )
+            if "tactile_calibration" in metadata["effective_parameters"]:
+                attrs.update(hand_tactile_finger_order=schema.TACTILE_FINGER_ORDER, hand_tactile_unit="sdk_count")
 
             group = data.create_group("streams")
             self.datasets = {}
@@ -173,7 +179,7 @@ class EpisodeRecorder:
                     name, (0,),
                     maxshape=(None,),
                     chunks=(32,),
-                    dtype=schema.STREAM_DTYPES[name],
+                    dtype=self.stream_dtypes[name],
                 )
 
             ready.set_result(None)

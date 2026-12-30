@@ -62,10 +62,12 @@ class XHandKinematics:
 
         # Pinocchio 原地更新 oMf，可复用视图，每次 FK 后再复制到结果数组。
         self.frames = tuple(self.data.oMf)
-        self.fingertip_frame_ids = tuple(
-            self.model.getFrameId(name) for name in robot_model.XHAND_FINGERTIP_LINK_NAMES
-        )
-        reject_if(any(fid >= self.model.nframes for fid in self.fingertip_frame_ids), "missing fingertip frame")
+        self.fingertip_frame_ids = tuple(map(self.frame_id, robot_model.XHAND_FINGERTIP_LINK_NAMES))
+
+    def frame_id(self, name: str) -> int:
+        frame = self.model.getFrameId(name)
+        reject_if(frame >= self.model.nframes, f"missing XHand frame {name}")
+        return frame
 
     def forward_batch(self, qpos: np.ndarray, frame_ids: Sequence[int]) -> np.ndarray:
         """按 SDK 关节顺序计算各帧的手基座系连杆变换。"""

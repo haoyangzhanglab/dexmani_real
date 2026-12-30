@@ -42,8 +42,7 @@ class XArm7Process(DeviceProcess):
 
     def _require_connected(self):
         self.check_error()
-        running = self.process and self.process.is_alive()
-        require(running and self.io.ready.is_set() and not self.io.closing.is_set(), "arm unavailable", RobotError)
+        require(self.process and self.io.ready.is_set() and not self.io.closing.is_set(), "arm unavailable", RobotError)
 
     def snapshot(self):
         self._require_connected()

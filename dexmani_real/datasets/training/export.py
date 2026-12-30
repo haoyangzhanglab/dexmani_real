@@ -13,7 +13,7 @@ from dexmani_real.utils.io import publish, write_json
 
 DEFAULT_SUPERVISION = "human"
 
-# 固定导出顺序，避免命令行参数顺序影响数据清单。模型输入顺序由检查点决定。
+# 命令行帮助将关节状态和动作列在最前面。
 FEATURE_FIELDS = ("joint_state", *ACTION_SPECS, *(k for k in OBSERVATION_FIELDS if k != "joint_state"))
 
 def select_episodes(source, *, sessions, include):
@@ -48,12 +48,13 @@ def export_zarr(
     reject_if(os.path.lexists(target), target, FileExistsError)
     selected, excluded = select_episodes(input_root, sessions=sessions, include=include)
     require(supervision in SUPERVISION_SOURCES, f"unknown supervision mode: {supervision!r}")
-    require(fields and set(fields).issubset(FEATURE_FIELDS), "invalid export fields")
+    requested = set(fields or ())
+    require(requested and requested.issubset(FEATURE_FIELDS), "invalid export fields")
 
-    fields = tuple(key for key in FEATURE_FIELDS if key in fields)
     held_out_ids = holdout_ids(holdout) if holdout is not None else set()
-    action_fields = tuple(key for key in ACTION_SPECS if key in fields)
-    spec = ObservationSpec(tuple(key for key in fields if key not in action_fields), runtime)
+    # 按各自的定义顺序导出，避免命令行参数顺序影响数据清单。
+    action_fields = tuple(key for key in ACTION_SPECS if key in requested)
+    spec = ObservationSpec(tuple(key for key in OBSERVATION_FIELDS if key in requested), runtime)
 
     max_age = sample_age_limits(runtime)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -72,7 +73,7 @@ def export_zarr(
         report = dict(
             decisions,
             supervision=supervision,
-            accepted_episodes=list(writer.sources),
+            accepted_episodes=[row["name"] for row in writer.episodes],
             output=str(target),
             total_frames=writer.total_frames,
             max_sample_age_s=max_age,
@@ -83,7 +84,7 @@ def export_zarr(
             first = rejected[0]
             raise RawDataError(f"required Raw rejected: {first['episode']}: {first['reason']}")
 
-        manifest = {"supervision": supervision, "fields": list(fields), "holdout_ids": sorted(held_out_ids)}
+        manifest = {"supervision": supervision, "holdout_ids": sorted(held_out_ids)}
         segment_lengths = writer.finish(manifest)
         if not segment_lengths:
             issues = rejected or decisions["skipped_episodes"]
