@@ -7,8 +7,10 @@ from mergedeep import merge
 from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictFloat, StrictInt
 from dexmani_real.configs import RULES, Count, Index, Name, Nonnegative, Positive
 from dexmani_real.kinematics import robot_model
-from dexmani_real.paths import PRESET_DIR, PROJECT_DIR
+from dexmani_real.paths import PROJECT_DIR
 from dexmani_real.utils import reject_if, require, sampling_period_ns
+
+PRESET_DIR = Path(__file__).resolve().with_name("presets")
 
 class _ConfigLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):

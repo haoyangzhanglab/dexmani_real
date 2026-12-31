@@ -46,7 +46,7 @@ class Trial:
         self.reason: str | None = None
         self.termination_details: str | None = None
         self.deadline_ns: int | None = None
-        self.started_utc = None
+        self.started_utc: str | None = None
         self.duration_s = 0.0
         self.play_start_sound = self.demo
         self.overcurrent_count = 0

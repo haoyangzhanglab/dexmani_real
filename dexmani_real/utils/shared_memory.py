@@ -1,5 +1,7 @@
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import lru_cache
 import numpy as np
 from numpy.typing import DTypeLike
 from dexmani_real.utils import reject_if, require
@@ -8,11 +10,20 @@ from dexmani_real.utils.processes import SPAWN
 SAMPLE_HEADER = (("sequence", "<i8"), ("available_ns", "<i8"))
 
 def sample_dtype(payload: np.dtype) -> np.dtype:
-    """共享内存和 Raw 都按字段顺序紧密存储，不带设备结构体的对齐填充。"""
-    return np.dtype([*SAMPLE_HEADER, *((key, payload[key]) for key in payload.names or ())])
+    """共享内存与 Raw 共用紧凑布局，去掉设备结构体的对齐填充。"""
+    fields = ((name, payload[name]) for name in payload.names or ())
+    return np.dtype([*SAMPLE_HEADER, *fields])
+
+@lru_cache
+def _field_layout(dtype: np.dtype, fields: tuple[str, ...]) -> tuple[np.dtype, np.dtype]:
+    # 读取时保留原偏移，复制时压紧字段，避免取时间戳时复制整幅图像。
+    names = [name for name, _ in SAMPLE_HEADER] + list(fields)
+    view_dtype = dtype[names]
+    packed_dtype = np.dtype([(name, dtype[name]) for name in names])
+    return view_dtype, packed_dtype
 
 @contextmanager
-def try_lock(lock, timeout_s: float = 0):
+def try_lock(lock, timeout_s: float = 0) -> Iterator[bool]:
     # 抢锁失败时由调用方决定丢帧、沿用旧值或报超时。
     acquired = lock.acquire(timeout=timeout_s) if timeout_s else lock.acquire(False)
     try:
@@ -22,10 +33,7 @@ def try_lock(lock, timeout_s: float = 0):
             lock.release()
 
 class SharedMemoryRingBuffer:
-    """改自 ManiUniCon 的单写多读环形缓冲，适用于 Linux x86_64。
-
-    序号从 1 开始。写端不等待读端，读端复制后复核覆盖。
-    """
+    """单写多读环形缓冲，序号从 1 开始。改自 ManiUniCon，适用于 Linux x86_64。"""
 
     def __init__(self, dtype: DTypeLike, capacity: int = 64):
         payload: np.dtype = np.dtype(dtype)
@@ -36,6 +44,7 @@ class SharedMemoryRingBuffer:
         self.field_names = payload.names
         self.capacity = capacity
         self._keys = frozenset(self.field_names)
+
         self.dtype = sample_dtype(payload)
         self.buffer = SPAWN.RawArray("b", capacity * self.dtype.itemsize)
         self._sequence = SPAWN.RawValue("Q", 0)
@@ -58,52 +67,57 @@ class SharedMemoryRingBuffer:
             require(not fields and sample.dtype == self.dtype, "incompatible shared sample")
             rows[slot] = sample
 
-        # 设备复用本地帧，序号和可见时间始终由发布端填写。
+        # 设备会复用帧，必须在写完载荷后更新可见时间，最后发布序号。
         row["sequence"], row["available_ns"] = seq, time.monotonic_ns()
         self._sequence.value = seq
 
     def _check_retained(self, start: int, latest: int) -> None:
-        # 下一个槽可能正在写入，发布序号尚未推进，不能把它当成可读的最老样本。
-        reject_if(
-            latest - start >= self.capacity - 1,
-            f"sample {start} overwritten (latest {latest})",
-            BufferError,
-        )
+        # 写端可能已开始覆盖下一槽，但尚未发布新序号。
+        if latest - start >= self.capacity - 1:
+            raise BufferError(f"sample {start} overwritten (latest {latest})")
 
-    def read_range(self, start: int, stop: int, *, fields=None) -> np.ndarray:
-        """读取 [start, stop) 的独立快照。可只取时钟，避免在控制线程复制整段图像。"""
+    def read_range(self, start: int, stop: int, *, fields: tuple[str, ...] | None = None) -> np.ndarray:
+        """按序号读取 [start, stop)，始终保留 sequence 和 available_ns。"""
         latest = self.latest_sequence
-        reject_if(start < 1 or stop > latest + 1 or stop < start, (start, stop), IndexError)
-        # 先拒绝已覆盖的区间，避免按积压量分配内存。
+        if not 1 <= start <= stop <= latest + 1:
+            raise IndexError((start, stop))
+
+        # 先排除已覆盖的区间，避免按积压量分配内存。
         self._check_retained(start, latest)
 
-        # 先折回环内，避免 take 的 wrap 开销随累计序号增长。
-        first = start % self.capacity
-        end = first + (stop - start)
-        rows = np.frombuffer(self.buffer, dtype=self.dtype)
-        if fields is None:
-            result = rows.take(np.arange(first, end), mode="wrap")
-        else:
-            # 多字段视图仍有原行的间隙，按紧凑布局复制才能跳过未请求的图像。
-            names = ["sequence", "available_ns", *fields]
-            packed = np.dtype([(key, self.dtype[key]) for key in names])
-            selected = rows[names]
-            if end <= self.capacity:
-                result = selected[first:end].astype(packed)
-            else:
-                result = np.concatenate((selected[first:], selected[:end - self.capacity]), dtype=packed)
+        # 先将起点折回环内，避免 take 的环绕开销随累计序号增长。
+        offset = start % self.capacity
+        end = offset + (stop - start)
 
-        # 复制期间写端不会等待，返回前要再次确认样本尚未被覆盖。
+        if fields is None:
+            rows = np.frombuffer(self.buffer, dtype=self.dtype)
+            result = rows.take(np.arange(offset, end), mode="wrap")
+        else:
+            view_dtype, packed_dtype = _field_layout(self.dtype, fields)
+            rows = np.frombuffer(self.buffer, dtype=view_dtype)
+            if end <= self.capacity:
+                result = rows[offset:end].astype(packed_dtype)
+            else:
+                tail = rows[offset:]
+                head = rows[:end - self.capacity]
+                result = np.concatenate((tail, head), dtype=packed_dtype)
+
+        # 写端不会等待读端，复制期间也可能发生覆盖。
         self._check_retained(start, self.latest_sequence)
         return result
 
     def latest_row(self) -> np.void:
-        seq = self.latest_sequence  # 设备 connect 在发布首帧后才返回。
-        rows = self.read_range(seq, seq + 1)
-        rows.flags.writeable = False
-        return rows[0]
+        seq = self.latest_sequence
+        if not seq:
+            raise IndexError((0, 1))
 
-    def read_sequence(self, sequence: int, *, fields=None) -> dict:
+        # 用不可变字节串作为底层存储，关节向量等子数组也只读。
+        rows = np.frombuffer(self.buffer, self.dtype)
+        snapshot = rows[seq % self.capacity].tobytes()
+        self._check_retained(seq, self.latest_sequence)
+        return np.frombuffer(snapshot, self.dtype)[0]
+
+    def read_sequence(self, sequence: int, *, fields: tuple[str, ...] | None = None) -> dict:
         sample = self.read_range(sequence, sequence + 1, fields=fields)[0]
         names = self.field_names if fields is None else fields
         values = sample.item()[len(SAMPLE_HEADER):]

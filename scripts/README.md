@@ -195,6 +195,8 @@ GAP、VO-DP 和 R3DP 可复用原分辨率 RGB 数据，训练前按 Policy 仓�
 
 回到 `dexmani_real` 仓库，确保当前环境能导入 `dexmani_policy`。将 `POLICY` 设为可信的训练目录或模型文件。使用物体点云时还需加 `--task-dir 任务目录`。
 
+检查点的 `action_key` 决定解码方式。`action` 给出 19 维关节目标，`action_ee` 给出 21 维末端位姿与手指关节目标，臂关节目标由 IK 求解。部署后可在 `run_config.yaml` 的 `effective_parameters.policy.action_key` 核对。
+
 ```bash
 python scripts/run_policy.py "$POLICY" --check
 python scripts/run_policy_with_dagger.py "$POLICY" --check

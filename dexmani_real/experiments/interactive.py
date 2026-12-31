@@ -12,16 +12,17 @@ class KeyboardSession:
     operation_keys: frozenset[str]
     stop_key = False
 
-    def setup(self, termination_requested, bindings=None):
+    def setup(self, termination_requested, *, stop_actions=None) -> MotionAuthority:
         require(not hasattr(self, "motion"), "session instances are single-use")
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
 
-        if bindings is None:
-            bindings = {"q": motion.request_quit}
+        if stop_actions is None:
+            stop_actions = {"q": motion.request_quit}
             if self.stop_key:
-                bindings["s"] = motion.request_stop
-        self.keys = Keyboard(motion, bindings=bindings, operation_keys=self.operation_keys)
+                stop_actions["s"] = motion.request_stop
+
+        self.keys = Keyboard(motion, stop_actions=stop_actions, operation_keys=self.operation_keys)
         self.robot = XArm7XHand(
             self.runtime.arm,
             self.runtime.hand,

@@ -12,12 +12,11 @@ MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
 MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
 
 def checked_actions(values, shape: tuple[int, ...]) -> np.ndarray:
-    """先检查完整物理动作，避免首尾切片吞掉多余元素或重叠。"""
+    """在拆分臂手目标前检查完整形状，避免切片掩盖维度错误。"""
     actions = np.asarray(values)
-    reject_if(
-        actions.shape != shape or actions.dtype.kind not in "fiu",
-        f"expected real actions {shape}, got {actions.shape}",
-    )
+    if actions.shape != shape or actions.dtype.kind not in "fiu":
+        raise ValueError(f"expected real actions {shape}, got {actions.shape}")
+
     actions = actions.astype(np.float64, copy=False)
     reject_if(not np.isfinite(actions).all(), "nonfinite policy action")
     return actions
@@ -27,37 +26,46 @@ def _correct_roundoff(values, lower, upper, tolerance):
     within_tolerance = (values >= lower - tolerance) & (values <= upper + tolerance)
     return np.where(within_tolerance, np.clip(values, lower, upper), values)
 
-def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, joint):
+def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, action_key: str) -> RobotCommand:
     max_step_rad = robot.target_speeds * (robot.targets.period_ns * 1e-9)
-    if joint:
+
+    # 只修正模型直接输出的关节角，避免改变 action_ee 的 IK 解。
+    if action_key == "action":
         arm_step_rad = max_step_rad[:ARM_DOF]
         arm = _correct_roundoff(
-            arm, previous_arm - arm_step_rad, previous_arm + arm_step_rad, MODEL_ARM_ROUNDOFF_RAD,
+            arm,
+            previous_arm - arm_step_rad,
+            previous_arm + arm_step_rad,
+            MODEL_ARM_ROUNDOFF_RAD,
         )
 
     hand_step_rad = max_step_rad[ARM_DOF:]
     hand = _correct_roundoff(
-        hand, previous_hand - hand_step_rad, previous_hand + hand_step_rad, MODEL_HAND_ROUNDOFF_RAD,
+        hand,
+        previous_hand - hand_step_rad,
+        previous_hand + hand_step_rad,
+        MODEL_HAND_ROUNDOFF_RAD,
     )
     return RobotCommand(arm, hand)
 
-def decode_action(action, robot, solver, measured, reference):
-    spec = ACTION_SPECS["action" if solver is None else "action_ee"]
-    action = checked_actions(action, (spec.dim,))
+def decode_action(action, robot, solver, measured, reference, *, action_key: str):
+    action = checked_actions(action, (ACTION_SPECS[action_key].dim,))
     ik_step = None
 
-    if solver is None:
+    # DAgger 的关节策略也会为接管加载 IK，不能靠 solver 判断动作类型。
+    if action_key == "action":
         arm_qpos = _correct_roundoff(
             action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD,
         )
     else:
-        # 容差只用于判断是否拒绝请求，传给 IK 的位置仍须裁剪到原工作区。
-        lower, upper = solver.limits.workspace_with_tolerance.T
+        # 容差只用于接收请求，IK 目标仍须位于原工作区内。
+        xyz_min, xyz_max = solver.limits.workspace_with_tolerance.T
         reject_if(
-            np.any((action[:3] < lower) | (action[:3] > upper)),
+            np.any((action[:3] < xyz_min) | (action[:3] > xyz_max)),
             "EEF target outside workspace",
             IKTargetRejected,
         )
+
         quat_wxyz = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
         target = Pose(np.clip(action[:3], *solver.limits.workspace.T), quat_wxyz)
 
@@ -71,13 +79,16 @@ def decode_action(action, robot, solver, measured, reference):
     hand_qpos = _correct_roundoff(
         action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD,
     )
-    last = robot.targets.last_joint_submission
-    if last is None:
+
+    # 首步的实测参考要到提交前才能确定。
+    previous = robot.targets.last_joint_submission
+    if previous is None:
         return RobotCommand(arm_qpos, hand_qpos), ik_step
 
     command = correct_model_step(
         arm_qpos, hand_qpos, robot,
-        last.command.arm_qpos, last.command.hand_qpos,
-        joint=solver is None,
+        previous_arm=previous.command.arm_qpos,
+        previous_hand=previous.command.hand_qpos,
+        action_key=action_key,
     )
     return command, ik_step

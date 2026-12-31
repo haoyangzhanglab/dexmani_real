@@ -10,32 +10,34 @@ _AT_FDCWD = -100
 _RENAME_NOREPLACE = 1
 
 def publish(src: str | Path, dst: str | Path) -> None:
-    source_bytes, target_bytes = os.fsencode(src), os.fsencode(dst)
-    require(b"\x00" not in source_bytes and b"\x00" not in target_bytes, "embedded null byte")
+    src_bytes, dst_bytes = os.fsencode(src), os.fsencode(dst)
+    require(b"\x00" not in src_bytes and b"\x00" not in dst_bytes, "embedded null byte")
 
-    # 让内核在同一原子操作中检查重名并发布，避免并发覆盖。
-    rename = ctypes.CDLL(None, use_errno=True).renameat2
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    if rename(_AT_FDCWD, source_bytes, _AT_FDCWD, target_bytes, _RENAME_NOREPLACE) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error), str(dst))
+    # 由内核原子地检查重名并发布，避免并发写入覆盖已有实验。
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    if renameat2(_AT_FDCWD, src_bytes, _AT_FDCWD, dst_bytes, _RENAME_NOREPLACE) != 0:
+        errno = ctypes.get_errno()
+        raise OSError(errno, os.strerror(errno), str(dst))
 
 @contextmanager
-def atomic_file(target, mode, *, overwrite, check_abort=None):
-    fd, temporary = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
+def atomic_file(target: Path, mode: str, *, overwrite: bool, check_abort=None):
+    # 与目标放在同一目录，确保最终重命名不跨文件系统。
+    fd, temp_path = tempfile.mkstemp(prefix=f".{target.name}.tmp-", dir=target.parent)
     try:
         with os.fdopen(fd, mode, encoding="utf-8" if mode == "w" else None) as stream:
             yield stream
 
         if check_abort is not None:
             check_abort()
+
         commit = os.replace if overwrite else publish
-        commit(temporary, target)
+        commit(temp_path, target)
     except BaseException:
         try:
-            Path(temporary).unlink(missing_ok=True)
+            Path(temp_path).unlink(missing_ok=True)
         except BaseException:  # noqa: BLE001 — 保留引发回滚的原异常。
-            logger.exception("Temporary file cleanup also failed: %s", temporary)
+            logger.exception("Temporary file cleanup also failed: %s", temp_path)
         raise
 
 def write_json(obj, target: Path, *, overwrite=True, check_abort=None) -> Path:

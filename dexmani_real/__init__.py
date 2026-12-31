@@ -7,14 +7,15 @@ from pathlib import Path
 from typing import Literal
 import numpy as np
 from dexmani_real.configs.real import RealConfig, load_config
-from dexmani_real.ui.cli import handle_sigterm
 
 __all__ = ["load_config", "run_session"]
+
+PolicyFn = Callable[[dict[str, np.ndarray]], np.ndarray]
 
 def run_session(
     cfg: RealConfig,
     *,
-    policy: str | Path | Callable[[dict[str, np.ndarray]], np.ndarray] | None = None,
+    policy: str | Path | PolicyFn | None = None,
     task_name: str | None = None,
     dagger: bool = False,
     record: Literal["rgbd", "state", "none"] | None = None,
@@ -38,16 +39,17 @@ def run_session(
     主线程默认将 SIGTERM 转为协作式退出。工作线程或宿主已管理 SIGTERM 时，
     须传入非阻塞的 termination_requested 回调（如 stop_event.is_set）。
     """
-    # 设备子进程也会导入包入口，不应随配置加载整套录制和推理依赖。
+    # 设备子进程也会导入包入口，启动会话时再加载录制与推理依赖。
     from dexmani_real.experiments.session import ExperimentSession
     from dexmani_real.policies.deployment import FunctionPolicy
+    from dexmani_real.utils.processes import handle_sigterm
 
     if policy is None and (dagger or check):
         raise ValueError("DAgger 和离线预检需要策略")
 
-    selected: str | Path | FunctionPolicy | None
+    session_policy: str | Path | FunctionPolicy | None
     if callable(policy):
-        selected = FunctionPolicy(
+        session_policy = FunctionPolicy(
             policy, cfg,
             task_name=task_name,
             control_hz=control_hz,
@@ -69,15 +71,19 @@ def run_session(
             raise ValueError("控制频率、观测和动作布局及 reset 参数仅适用于函数策略")
         if policy is not None and (not isinstance(policy, (str, Path)) or task_name is not None):
             raise ValueError("请提供检查点路径，任务名由检查点指定")
-        selected = policy
+        session_policy = policy
 
-    source = "teleop" if policy is None else ("dagger_intervention" if dagger else "policy_rollout")
+    if policy is None:
+        source = "teleop"
+    else:
+        source = "dagger_intervention" if dagger else "policy_rollout"
+
     session = ExperimentSession(
         cfg,
         source=source,
         record=record,
         no_tactile=no_tactile,
-        policy=selected,
+        policy=session_policy,
         task_name=task_name,
         task_dir=task_dir,
         output=output,
@@ -91,6 +97,7 @@ def run_session(
     ):
         with handle_sigterm(termination_requested) as requested:
             return session.run(requested)
+
     if termination_requested is None:
         raise ValueError("工作线程或宿主已管理 SIGTERM 时，请传入 termination_requested 回调")
     return session.run(termination_requested)

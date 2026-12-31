@@ -19,7 +19,7 @@ def run_policy_tick(trial, skipped):
     ):
         return trial.stop("prediction_expired")
 
-    # 旧请求尚未回收时仍要检查观测，但本拍不会消费模型输入。
+    # 等待旧推理结束时仍需检查观测时效，可省去模型输入的构造。
     request = trial.model.request
     discard_pending = request is not None and request is not scheduler.pending
     observe_by_ns = trial.tick_deadline() - scheduler.submission_budget_ns
@@ -41,7 +41,7 @@ def run_policy_tick(trial, skipped):
     if trial.phase == "HOLD" and trial.observe_recovery(observation) is None:
         return trial.skip("return_pending")
 
-    # 作废预测会清空历史。后续首次提交改变控制权，但仍沿用这段历史。
+    # 交还时可能在 HOLD 开始积累历史，首条策略动作仍属于这段历史。
     if not scheduler.history:
         trial.event("policy_history_start")
     scheduler.history.append(observation.aligned)
@@ -86,49 +86,52 @@ def execute_prediction(trial, row):
             selected.action,
             trial.robot,
             trial.session.solver,
-            row.arm["qpos"],
-            trial.ik_reference,
+            measured=row.arm["qpos"],
+            reference=trial.ik_reference,
+            action_key=trial.inputs.info.action_key,
         )
         submission = send_policy_action(trial, row, command, selected, submit_by_ns)
     except (DegenerateRotationError, IKTargetRejected, PositionLimitError) as exc:
         return trial.stop(str(exc))
 
-    # 只有完整提交的动作才能更新执行游标和下一次 IK 的参考。
+    # 只有完整提交后才能推进执行游标和 IK 参考。
     if submission is not None:
         trial.scheduler.commit(selected)
         trial.activate("POLICY")
         trial.ik_reference = ik_step.commit(submission) if ik_step is not None else None
 
 def send_policy_action(trial, row, command, selected, submit_by):
-    robot, scheduler = trial.robot, trial.scheduler
+    robot = trial.robot
+    scheduler = trial.scheduler
     latest_start_ns = submit_by - scheduler.submission_budget_ns
     generation = trial.generation
 
     # 推理耗时会压缩相邻指令的间隔。只在本拍内等待，不追发。
     earliest_start_ns = robot.earliest_submission_ns(command)
     while (now_ns := time.monotonic_ns()) < earliest_start_ns < latest_start_ns:
-        if not trial.service_control(
-            min(SERVICE_POLL_S, (earliest_start_ns - now_ns) / 1e9),
-            generation=generation,
-        ):
+        wait_s = min(SERVICE_POLL_S, (earliest_start_ns - now_ns) / 1e9)
+        if not trial.service_control(wait_s, generation=generation):
             return trial.skip("control_changed")
 
     if trial.control_changed() or selected.request is not scheduler.current:
         return trial.skip("control_changed")
 
     start_state = None
-    if trial.phase == "HOLD" and (start_state := trial.observe_recovery()) is None:
-        return trial.skip("return_pending")
+    if trial.phase == "HOLD":
+        start_state = trial.observe_recovery()
+        if start_state is None:
+            return trial.skip("return_pending")
 
-    # 首步没有上次提交可供比较，按实测关节角校正步长的舍入误差。
+    # 启动和交还后的首步以实测关节角为准，不能跨 HOLD 沿用旧目标。
     if trial.targets.last_joint_submission is None:
         start_state = robot.require_feedback(start_state)
-        arm_qpos = start_state.arm["qpos"]
-        hand_qpos = start_state.hand["qpos"]
+        measured_arm = start_state.arm["qpos"]
+        measured_hand = start_state.hand["qpos"]
         command = correct_model_step(
-            command.arm_qpos, command.hand_qpos,
-            robot, arm_qpos, hand_qpos,
-            joint=trial.session.solver is None,
+            command.arm_qpos, command.hand_qpos, robot,
+            previous_arm=measured_arm,
+            previous_hand=measured_hand,
+            action_key=trial.inputs.info.action_key,
         )
 
     trial.check_motion()
@@ -181,7 +184,7 @@ def check_tracking(trial):
         reject_if(issue, "hoi_unavailable", FeedbackUnavailable)
 
 def check_stall(trial):
-    # 切换控制权无法取消在途推理，推理耗时和策略等待时间须分别检查。
+    # 交接不会取消在途推理，需分别判断推理超时和策略停滞。
     now_ns = time.monotonic_ns()
     model = trial.model
     stall_ns = trial.scheduler.stall_ns

@@ -24,7 +24,6 @@ class FunctionInfo:
     observation_shapes: dict[str, tuple[int, ...]]
     n_obs_steps: int
     action_key: str
-    action_mode: str
     control_action_dim: int
     future_steps: int
     n_action_steps: int
@@ -61,7 +60,6 @@ class FunctionPolicy:
             raise ValueError(f"unsupported modalities: {unsupported}")
 
         require(action_key in ACTION_SPECS, f"unknown action field: {action_key}")
-        action = ACTION_SPECS[action_key]
         self.info = FunctionInfo(
             task_name=task_name,
             policy_name=getattr(predict, "__qualname__", type(predict).__qualname__),
@@ -69,8 +67,7 @@ class FunctionPolicy:
             observation_shapes={key: shapes[key] for key in observations},
             n_obs_steps=n_obs_steps,
             action_key=action_key,
-            action_mode=action.mode,
-            control_action_dim=action.dim,
+            control_action_dim=ACTION_SPECS[action_key].dim,
             future_steps=future_steps,
             n_action_steps=action_steps,
         )
@@ -93,22 +90,24 @@ class FunctionPolicy:
         self.reset_state()
 
 def check_policy_layout(info, runtime) -> None:
-    key = info.action_key
-    action = ACTION_SPECS.get(key)
-    if action is None or action.mode != info.action_mode:
-        raise ValueError(f"invalid action mode {info.action_mode}")
-    require(info.control_action_dim == action.dim, f"{key}: invalid action dimension")
-
-    require(info.data_processing[key] == action_metadata(key), f"{key}: 训练与现场动作定义不一致")
+    action_key = info.action_key
+    require(action_key in ACTION_SPECS, f"unknown action field: {action_key}")
+    require(info.control_action_dim == ACTION_SPECS[action_key].dim, f"{action_key}: invalid action dimension")
+    require(
+        info.data_processing[action_key] == action_metadata(action_key),
+        f"{action_key}: 训练与现场动作定义不一致",
+    )
 
     shapes = info.observation_shapes
     expected = observation_shapes(runtime)
     unsupported = shapes.keys() - expected.keys()
     if unsupported:
         raise ValueError(f"unsupported modalities: {unsupported}")
+
     for name, shape in shapes.items():
         if name == "point_cloud" and shape == (runtime.pointcloud.num_points, 3):
-            continue  # XYZ 模型由训练端运行时截取 XYZRGB 的前三列。
+            # XYZ 模型在训练端只使用 XYZRGB 的前三列。
+            continue
         require(shape == expected[name], f"{name}: checkpoint {shape}, Real {expected[name]}")
 
 def prepare_deployment(policy, runtime: RealConfig) -> tuple[RealConfig, float, int]:

@@ -1,4 +1,3 @@
-from dexmani_real.experiments.replay import ReplaySession
 from dexmani_real.ui.cli import ConfigParser, run_session_cli
 
 if __name__ == "__main__":
@@ -7,8 +6,11 @@ if __name__ == "__main__":
     parser.add_argument("episode")
     parser.add_argument("--segment", type=int)
     parser.add_argument("--rows", nargs=2, type=int, metavar=("START", "STOP"))
-    cfg, opts = parser.options()
-    execute = opts.pop("execute")
-    session = ReplaySession(cfg, **opts)
+    runtime, options = parser.options()
+
+    from dexmani_real.experiments.replay import ReplaySession
+
+    execute = options.pop("execute")
+    session = ReplaySession(runtime, **options)
     if execute:
         raise SystemExit(run_session_cli(session.run))

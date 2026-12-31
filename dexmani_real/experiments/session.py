@@ -7,6 +7,7 @@ import yaml
 from pydantic_core import to_jsonable_python
 from dexmani_real.calibration.io import load_camera_transforms, load_pointcloud_plane, load_vr_transform
 from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS, validate_task_label
+from dexmani_real.experiments import RECORD_MODES
 from dexmani_real.experiments.interactive import KeyboardSession, standby_operation
 from dexmani_real.experiments.rollout.episode import Trial
 from dexmani_real.experiments.sensors import SensorWorkers, camera_request
@@ -21,56 +22,9 @@ from dexmani_real.robots.xhand.feedback import TACTILE_CHANNELS
 from dexmani_real.teleop.stream import run_vr
 from dexmani_real.teleop.tracking import VRTeleoperator
 from dexmani_real.ui.audio import play_wav
-from dexmani_real.ui.cli import BackgroundShutdownTimeout, ConfigParser, run_session_cli
 from dexmani_real.utils import SERVICE_POLL_S, error_detail, logger, reject_if, require, utc_now
 from dexmani_real.utils.io import atomic_file, write_json
-
-STOP_KEYS = {"s", "c", "d", "esc", "q"}
-
-RECORD_MODES = {
-    "teleop": ("rgbd", "state", "none"),
-    "policy_rollout": ("none", "state", "rgbd"),
-    "dagger_intervention": ("rgbd", "state"),
-}
-
-def run_experiment(description, *, source):
-    modes = RECORD_MODES[source]
-    parser = ConfigParser(description)
-    parser.set_defaults(source=source)
-    parser.add_argument(
-        "--record",
-        choices=modes,
-        default=modes[0],
-        help="Raw 录制模式，state 不保存图像，默认 %(default)s",
-    )
-    parser.add_argument(
-        "--no-tactile",
-        action="store_true",
-        help="跳过触觉清零与录制，仍保留 XHand 关节、电流和告警",
-    )
-    parser.add_argument("--output", type=Path, help="录制或部署的根目录")
-
-    if source == "teleop":
-        parser.add_argument("task_name", help="任务名，用作录制目录名")
-    else:
-        parser.add_argument("policy", help="可信的模型文件或训练目录")
-        parser.add_argument("--task-dir", type=Path, help="使用物体点云时的任务目录")
-        parser.mode.add_argument(
-            "--check",
-            action="store_true",
-            help="加载检查点，用合成观测预热推理，不连接设备",
-        )
-
-    runtime, options = parser.options()
-    check = options.pop("check", False)
-    try:
-        session = ExperimentSession(runtime, **options)
-    except ValueError as exc:
-        parser.error(str(exc))
-
-    if check:
-        return session.check()
-    raise SystemExit(run_session_cli(session.run))
+from dexmani_real.utils.processes import BackgroundShutdownTimeout
 
 class ExperimentSession(KeyboardSession):
     operation_keys = frozenset("bht")
@@ -133,11 +87,10 @@ class ExperimentSession(KeyboardSession):
         print("策略预检通过，未连接设备或发送动作。")
         return 0
 
-    def run(self, termination_requested=None):
-        motion = self.setup(
-            termination_requested,
-            {key: partial(self.request_end, key) for key in STOP_KEYS - {"esc"}},
-        )
+    def run(self, termination_requested=None) -> int:
+        stop_actions = {key: partial(self.request_end, key) for key in "scdq"}
+        motion = self.setup(termination_requested, stop_actions=stop_actions)
+
         starting = True
         try:
             self.start()
@@ -216,8 +169,9 @@ class ExperimentSession(KeyboardSession):
         if self.sensors:
             self.sensors.check()
 
-    def request_end(self, key):
+    def request_end(self, key: str) -> None:
         with self.motion.lock:
+            # 第一次停止决定是否保存，随后按 Q 退出也不改变本轮选择。
             if self.episode and self.episode.save_recording is None:
                 self.episode.save_recording = key != "d"
             self.motion.request_stop(quit_session=key == "q")
@@ -232,7 +186,7 @@ class ExperimentSession(KeyboardSession):
             trial.stop("estop", reason="estop")
         elif "q" in keys:
             trial.stop("quit", reason="quit")
-        elif not STOP_KEYS.isdisjoint(keys):
+        elif self.keys.has_stop(keys):
             trial.stop("discard" if trial.save_recording is False else "stop", reason="operator")
         else:
             trial.handle_intervention(keys)
@@ -249,7 +203,7 @@ class ExperimentSession(KeyboardSession):
             self.robot.service_idle()
 
             operation = next((key for key in key_events if key in keys.operation_keys), None)
-            if not STOP_KEYS.isdisjoint(key_events):
+            if keys.has_stop(key_events):
                 pending_calibration = None
                 continue
             if not operation:
@@ -309,7 +263,7 @@ class ExperimentSession(KeyboardSession):
                 )
 
             self.task_name = info.task_name
-            # 函数策略构造时已校验任务名。检查点的任务名来自训练元数据。
+            # 函数策略已在构造时校验，检查点的任务名来自训练元数据。
             is_function = isinstance(policy, FunctionPolicy)
             if self.record and not is_function:
                 validate_task_label(self.task_name)
@@ -319,7 +273,7 @@ class ExperimentSession(KeyboardSession):
                 f"{info.checkpoint_path} | {info.weights} | inference_steps={info.inference_steps}"
             )
             print(
-                f"{name} | {info.task_name} | {info.action_mode} | "
+                f"{name} | {info.task_name} | {info.action_key} | "
                 f"{self.runtime.execution.mode} {self.control_hz:g} Hz | action_steps={info.n_action_steps}"
             )
         else:
@@ -333,10 +287,10 @@ class ExperimentSession(KeyboardSession):
         if request and request.output != "snapshot":
             streams = "RGB-D" if request.depth else "RGB"
         print(f"camera_output={self.camera_output} | streams={streams}")
+
         calibration_root = runtime.environment.calibration_root
         needs_extrinsics = bool(inputs and inputs.spec.needs_extrinsics)
         self.extrinsics = None
-        self.solver = None
         if needs_extrinsics or self.record == "rgbd":
             self.extrinsics = load_camera_transforms(
                 calibration_root / "cameras.json",
@@ -345,19 +299,17 @@ class ExperimentSession(KeyboardSession):
             )
 
         use_vr = self.source != "policy_rollout"
-        eef_policy = inputs and inputs.info.action_mode == "eef"
-        if use_vr or eef_policy:
+        self.solver = None
+        if use_vr or (inputs and inputs.info.action_key == "action_ee"):
             # 无 VR 接管的关节策略无需加载 Pink 和 QP 求解器。
             from dexmani_real.kinematics.differential_ik import DifferentialIK
 
-            solver = DifferentialIK(runtime)
-            if eef_policy:
-                self.solver = solver
+            self.solver = DifferentialIK(runtime)
             if use_vr:
                 self.teleoperator = VRTeleoperator(
                     runtime,
                     load_vr_transform(calibration_root / "vr_transform.json"),
-                    solver,
+                    self.solver,
                     period_ns=self.period_ns,
                 )
 
