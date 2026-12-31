@@ -351,7 +351,8 @@ class XArm7Controller:
         except OperationCancelled as exc:
             self.io.stop.set()
             logger.warning("arm operation ended: %s", exc)
-        except BaseException as exc:  # noqa: BLE001 — Owner 负责所有退出路径的停止收尾。
+        except BaseException as exc:  # noqa: BLE001
+            # 异常退出也须通知主进程并执行停机。
             self.fault(exc)
         finally:
             self.io.closing.set()
@@ -396,9 +397,12 @@ def run_arm(cfg, io, eef_bounds_m, startup_deadline_ns, pipe):
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError(f"xArm at {cfg.ip} is already owned by another local DexMani session") from None
+                raise RuntimeError(
+                    f"xArm at {cfg.ip} is already owned by another local DexMani session"
+                ) from None
             controller.run(startup_deadline_ns)
-    except BaseException as exc:  # noqa: BLE001 — 锁或 Owner 启动失败通过原故障通道报告。
+    except BaseException as exc:  # noqa: BLE001
+        # 启动失败时控制循环尚未接管错误上报。
         controller.fault(exc)
         io.closing.set()
         pipe.close()

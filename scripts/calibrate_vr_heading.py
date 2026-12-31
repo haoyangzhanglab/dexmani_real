@@ -5,7 +5,7 @@ from itertools import islice
 import numpy as np
 from scipy.spatial.transform import Rotation
 from dexmani_real.calibration.vr_heading import estimate_heading
-from dexmani_real.teleop.stream import VRSource, iter_vr_events
+from dexmani_real.teleop.stream import iter_vr_events
 from dexmani_real.ui.audio import play_wav
 from dexmani_real.ui.cli import ConfigParser
 from dexmani_real.utils import require, utc_now
@@ -30,15 +30,14 @@ def _read_poses(events, timeout_s: float):
         signal.signal(signal.SIGALRM, previous_handler)
     return poses
 
-def calibrate_heading(runtime, ref: VRSource) -> None:
+def calibrate_heading(runtime) -> None:
     vr = runtime.vr
     config = runtime.calibration.vr_heading
-    instruction = "面朝" if ref == "head" else "伸直右臂指向"
-    print(f"HTS {vr.transport} {vr.host}:{vr.port}，请{instruction}机器人 +X 方向，启动追踪。")
+    print(f"HTS {vr.transport} {vr.host}:{vr.port}，请面朝机器人 +X 方向，启动追踪。")
 
-    with closing(iter_vr_events(vr, source=ref, running=lambda: True)) as events:
+    with closing(iter_vr_events(vr, source="head", running=lambda: True)) as events:
         first_pose = _read_poses(islice(events, 1), config.tracking_timeout_s)
-        require(first_pose, f"等待 {ref} 姿态超时", TimeoutError)
+        require(first_pose, "等待头显姿态超时", TimeoutError)
         print(
             f"已收到有效位姿。准备 {config.prepare_s:g} 秒，随后保持静止 {config.duration_s:g} 秒。",
             flush=True,
@@ -53,7 +52,7 @@ def calibrate_heading(runtime, ref: VRSource) -> None:
     require(window_poses, "未收到采样窗口内的有效位姿")
 
     recv_ns = np.array([pose["recv_ts_ns"] for pose in window_poses])
-    quats_wxyz = np.stack([pose["wrist_quat_wxyz"] for pose in window_poses])
+    quats_wxyz = np.stack([pose["head_quat_wxyz"] for pose in window_poses])
     forward_axes = Rotation.from_quat(quats_wxyz, scalar_first=True).apply([1, 0, 0])
     theta_deg, std_deg, inlier_count = estimate_heading(forward_axes, recv_ns, config)
 
@@ -62,7 +61,7 @@ def calibrate_heading(runtime, ref: VRSource) -> None:
         "theta_deg": theta_deg,
         "std_deg": std_deg,
         "frames": inlier_count,
-        "source": ref,
+        "source": "head",
         "calibrated_at_utc": utc_now(),
     }
     path = write_json(stats, runtime.environment.calibration_root / "vr_transform.json")
@@ -73,7 +72,5 @@ def calibrate_heading(runtime, ref: VRSource) -> None:
     play_wav("轴向已标定.wav")
 
 if __name__ == "__main__":
-    parser = ConfigParser("通过头显或手腕标定 VR 朝向")
-    parser.add_argument("--ref", choices=("wrist", "head"), default="head")
-    runtime, options = parser.options()
-    calibrate_heading(runtime, options["ref"])
+    runtime, _ = ConfigParser("通过头显标定 VR 朝向").options()
+    calibrate_heading(runtime)

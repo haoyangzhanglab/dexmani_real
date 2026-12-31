@@ -93,12 +93,18 @@ class EpisodeRecorder:
             self.ticks[-1]["skip_reason"] = "stopped_before_submit"
 
     def start(
-        self, streams, metadata, camera_snapshot: CameraSnapshot | None, hand,
-        *, calibration, episode_index,
+        self,
+        streams,
+        metadata,
+        camera_snapshot: CameraSnapshot | None,
+        hand,
+        *,
+        calibration,
+        episode_index,
     ):
         require(self.job is None and not self.done.is_set(), "recorder is single-use", RuntimeError)
         self.source = metadata["collection_source"]
-        metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=hand is not None)
+        metadata = dict(metadata, episode_id=self.episode_id, hand_enabled=True)
         if camera_snapshot is not None:
             require("camera" in streams, "missing RGB-D stream")
 
@@ -119,17 +125,15 @@ class EpisodeRecorder:
             for name, stream in self.streams.items()
         }
 
-        channels = ()
-        if hand:
-            warnings = hand.io.warnings
-            self.streams["overcurrent"] = warnings
-            self.cursor["overcurrent"] = warnings.latest_sequence + 1
-            params = dict(params, hand_device_info=hand.device_info)
-            channels = hand.io.tactile_channels
-            if channels:
-                require(calibration is not None, "recording tactile signals requires calibration")
-                params["tactile_calibration"] = calibration.metadata
-            metadata["effective_parameters"] = params
+        warnings = hand.io.warnings
+        self.streams["overcurrent"] = warnings
+        self.cursor["overcurrent"] = warnings.latest_sequence + 1
+        params = dict(params, hand_device_info=hand.device_info)
+        channels = hand.io.tactile_channels
+        if channels:
+            require(calibration is not None, "recording tactile signals requires calibration")
+            params["tactile_calibration"] = calibration.metadata
+        metadata["effective_parameters"] = params
 
         self.stream_dtypes = schema.stream_dtypes(channels)
         metadata["recorded_streams"] = json.dumps(sorted(self.streams))
@@ -177,7 +181,8 @@ class EpisodeRecorder:
             group = data.create_group("streams")
             if camera is not None:
                 fps = metadata["effective_parameters"]["camera"]["fps"]
-                self._open_camera(stack, self.staging / "rgb.mp4", group, camera, fps)
+                self._open_camera(stack, self.staging / "rgb.mp4", group, camera=camera, fps=fps)
+
             self.datasets = {}
             for name in self.streams:
                 self.datasets[name] = group.create_dataset(

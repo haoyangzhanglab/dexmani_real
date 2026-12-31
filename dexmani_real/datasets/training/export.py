@@ -1,36 +1,26 @@
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from dexmani_real.actions import ACTION_SPECS
 from dexmani_real.datasets.raw.reader import RawEpisodeReader, discover_episode_dirs
 from dexmani_real.datasets.raw.schema import RawDataError, require_raw
-from dexmani_real.datasets.training.quality import SUPERVISION_SOURCES, sample_age_limits, training_rows
+from dexmani_real.datasets.training.quality import sample_age_limits, training_rows
 from dexmani_real.datasets.training.zarr_store import TrainingZarrWriter, holdout_ids
 from dexmani_real.observations.features import ObservationFeatures
 from dexmani_real.observations.spec import OBSERVATION_FIELDS, ObservationSpec
 from dexmani_real.utils import logger, reject_if, require
 from dexmani_real.utils.io import publish, write_json
 
-DEFAULT_SUPERVISION = "human"
-
-# 命令行帮助将关节状态和动作列在最前面。
-FEATURE_FIELDS = ("joint_state", *ACTION_SPECS, *(k for k in OBSERVATION_FIELDS if k != "joint_state"))
-
-def select_episodes(source, *, sessions, include):
+def select_episodes(source, export):
     episodes = {} if source is None else {path.name: path for path in discover_episode_dirs(source)}
-    session_names = {".", ".."}
-    for name, root in sessions:
-        require(
-            name.strip() and name not in session_names and "/" not in name and "\0" not in name,
-            f"invalid session {name!r}",
-        )
-        session_names.add(name)
+    for name, root in export.sessions.items():
         for path in discover_episode_dirs(root):
             episodes[f"{name}/{path.name}"] = path
 
     excluded = set()
-    if include is not None:
-        requested = set(include)
+    if export.include is not None:
+        requested = set(export.include)
         if unknown := requested - episodes.keys():
             raise ValueError(f"unknown source ID(s): {sorted(unknown)}")
         excluded = episodes.keys() - requested
@@ -39,30 +29,28 @@ def select_episodes(source, *, sessions, include):
     require(episodes, "export has no selected episodes")
     return episodes, excluded
 
-def export_zarr(
-    input_root, output_path, runtime,
-    *,
-    fields, supervision=DEFAULT_SUPERVISION,
-    holdout=None, sessions=(), include=None,
-):
+def export_zarr(input_root, output_path, runtime, *, fields, supervision) -> None:
     target = Path(output_path).expanduser().absolute()
     reject_if(os.path.lexists(target), target, FileExistsError)
-    selected, excluded = select_episodes(input_root, sessions=sessions, include=include)
 
-    require(supervision in SUPERVISION_SOURCES, f"unknown supervision mode: {supervision!r}")
-    requested = set(fields or ())
-    require(requested and requested.issubset(FEATURE_FIELDS), "invalid export fields")
-    held_out_ids = holdout_ids(holdout) if holdout is not None else set()
+    export = runtime.export
+    selected, excluded = select_episodes(input_root, export)
+    held_out_ids = holdout_ids(export.holdout) if export.holdout else set()
+    explicit_selection = export.include is not None
 
-    # 按各自的定义顺序导出，避免命令行参数顺序影响数据清单。
-    action_fields = tuple(key for key in ACTION_SPECS if key in requested)
-    spec = ObservationSpec(tuple(key for key in OBSERVATION_FIELDS if key in requested), runtime)
+    # 按字段定义顺序导出，YAML 中的排列不影响数据清单。
+    action_fields = tuple(key for key in ACTION_SPECS if key in fields)
+    spec = ObservationSpec(
+        tuple(key for key in OBSERVATION_FIELDS if key in fields),
+        runtime,
+    )
     max_age_s = sample_age_limits(runtime)
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    report_path = target.with_name(target.name + ".export_report.json")
     with TemporaryDirectory(
-        prefix=f".{target.name}.tmp-", dir=target.parent, ignore_cleanup_errors=True,
+        prefix=f".{target.name}.tmp-",
+        dir=target.parent,
+        ignore_cleanup_errors=True,
     ) as staging:
         writer = TrainingZarrWriter(staging, ObservationFeatures(spec), action_fields)
         decisions = _write_episodes(
@@ -71,50 +59,46 @@ def export_zarr(
             held=held_out_ids,
             supervision=supervision,
             vr_max_age_s=max_age_s["vr"],
-            required=include is not None,
+            required=explicit_selection,
         )
 
-        # 指定来源验收失败时也要保留报告，只有完整数据才发布到目标路径。
         rejected = decisions["rejected_episodes"]
+        skipped = decisions["skipped_episodes"]
         report = dict(
             decisions,
             supervision=supervision,
+            fields=fields,
             accepted_episodes=[row["name"] for row in writer.episodes],
             output=str(target),
             total_frames=writer.total_frames,
             max_sample_age_s=max_age_s,
         )
-        write_json(report, report_path)
+        if (explicit_selection and rejected) or not writer.episodes:
+            failure = target.with_name(f"{target.name}.failed-{uuid4().hex}.json")
+            write_json(report, failure, overwrite=False)
+            issues = rejected or skipped
+            reason = f"{issues[0]['episode']}: {issues[0]['reason']}" if issues else "all sources excluded"
+            raise RawDataError(f"未发布 {target}，{reason}，报告 {failure}")
 
-        logger.info(
-            "拒绝 %d 轮，跳过 %d 轮，报告 %s",
-            len(rejected), len(decisions["skipped_episodes"]), report_path,
-        )
-        if rejected and include is not None:
-            first = rejected[0]
-            raise RawDataError(f"required Raw rejected: {first['episode']}: {first['reason']}")
-
-        manifest = {"supervision": supervision, "holdout_ids": sorted(held_out_ids)}
-        segment_lengths = writer.finish(manifest)
-        if not segment_lengths:
-            issues = rejected or decisions["skipped_episodes"]
-            reason = issues[0]["reason"] if issues else "all sources excluded"
-            raise RawDataError(f"no Raw sources left after selection: {reason}")
+        # 数据和报告只在目录发布时一同可见。
+        writer.finish(supervision=supervision, holdout_ids=sorted(held_out_ids))
+        write_json(report, Path(staging) / "export_report.json")
         publish(staging, target)
 
-    logger.info("已发布 %s，共 %d 轮、%d 帧", target, len(segment_lengths), writer.total_frames)
-    return dict(
-        manifest, **decisions,
-        path=str(target),
-        total_frames=writer.total_frames,
-        segment_lengths=segment_lengths,
+    logger.info(
+        "已发布 %s，共 %d 轮、%d 帧，拒绝 %d 轮，跳过 %d 轮",
+        target, len(writer.episodes), writer.total_frames, len(rejected), len(skipped),
     )
 
 def _write_episodes(
-    writer, selected, excluded, held,
-    *, supervision, vr_max_age_s, required,
+    writer, selected,
+    excluded, held,
+    *,
+    supervision,
+    vr_max_age_s,
+    required,
 ):
-    """按发现顺序验收。只有写完的来源才占用 episode_id，显式指定的来源不能跳过。"""
+    """只登记写完的 episode_id，避免失败的副本挡住后续有效来源。"""
     name_by_id: dict[str, str] = {}
     rejected = []
     skipped = []

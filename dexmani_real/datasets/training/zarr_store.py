@@ -10,7 +10,7 @@ from dexmani_real.datasets.training import CANONICAL_FORMAT
 from dexmani_real.datasets.training.samples import MAX_BATCH_FRAMES, AlignedRows
 from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.observations.features import object_processing
-from dexmani_real.observations.spec import DYNAMIC_OBSERVATIONS, FEEDBACK_CHECK, TACTILE_CHANNEL_BY_FIELD, aligned_columns
+from dexmani_real.observations.spec import DYNAMIC_OBSERVATIONS, FEEDBACK_CHECK, TACTILE_CHANNEL_BY_FIELD
 from dexmani_real.robots.xhand.feedback import FINGER_COUNT
 from dexmani_real.utils import require
 
@@ -57,12 +57,6 @@ def create_columns(root, block, inputs, *, rows):
             compressor=compressor,
         )
 
-def _template_digest(settings: dict) -> str:
-    digest = settings.get("template_sha256")
-    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
-        raise RawDataError("invalid template_sha256")
-    return digest
-
 def _object_settings(settings: dict) -> dict:
     require_raw(isinstance(settings, dict), "invalid recorded object_pointcloud settings")
     names, config = settings.get("object_names"), settings.get("tracking_config")
@@ -74,11 +68,9 @@ def _object_settings(settings: dict) -> dict:
         "invalid object names",
     )
     require_mesh_digests(names, config)
-    return {
-        "object_names": names,
-        "template_sha256": _template_digest(settings),
-        "tracking_config": config,
-    }
+    digest = settings.get("template_sha256")
+    require_raw(isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest), "invalid template_sha256")
+    return {"object_names": names, "template_sha256": digest, "tracking_config": config}
 
 def read_episode_index(root):
     require(root.attrs["format"] == CANONICAL_FORMAT, "expected a Real Zarr")
@@ -107,22 +99,38 @@ def read_episode_index(root):
         "Raw ranges disagree with episode boundaries",
     )
 
-    data, meta = root["data"], root["meta"]
-    if "hand_pointcloud" in data:
-        _template_digest(processing["hand_pointcloud"])
-    if "object_pointcloud" in data:
-        _object_settings(processing["object_pointcloud"])
-    if keys := aligned_columns(data):
-        for key in ("cutoff_ns", *keys):
-            require(key in meta and meta[key].shape == (episode_ends[-1],), f"invalid meta/{key}")
-        for field, channel in TACTILE_CHANNEL_BY_FIELD.items():
-            if field in data:
-                key = f"tactile_{channel}_timestamp_ns"
-                require(
-                    key in meta and meta[key].shape == (episode_ends[-1], FINGER_COUNT),
-                    f"invalid meta/{key}",
-                )
     return episodes, episode_ends
+
+def read_tactile_clock(root, rows: slice, *, total: int) -> np.ndarray | None:
+    """核对选段内各指的采样时间，返回对应的控制参考时间。"""
+    data = root["data"]
+    channels = [channel for field, channel in TACTILE_CHANNEL_BY_FIELD.items() if field in data]
+    if not channels:
+        return None
+
+    meta = root["meta"]
+
+    def read(key, *shape):
+        column = meta.get(key)
+        require(
+            column is not None and column.shape == (total, *shape) and column.dtype == np.int64,
+            f"invalid meta/{key}",
+        )
+        return column[rows]
+
+    reference = read("reference_ns")
+    source = read("source_ns")
+    require((read("hand_sample_sequence") > 0).all(), "invalid meta/hand_sample_sequence")
+    require((source > 0).all(), "invalid meta/source_ns")
+    require((reference <= read("cutoff_ns")).all(), "meta/reference_ns exceeds cutoff_ns")
+    for channel in channels:
+        key = f"tactile_{channel}_timestamp_ns"
+        stamps = read(key, FINGER_COUNT)
+        require(
+            ((source[:, None] <= stamps) & (stamps <= reference[:, None])).all(),
+            f"meta/{key} outside [source_ns, reference_ns]",
+        )
+    return reference
 
 def holdout_ids(path) -> set[str]:
     episodes, _ = read_episode_index(zarr.open_group(str(Path(path).expanduser()), mode="r"))
@@ -172,10 +180,11 @@ class TrainingZarrWriter:
             aligned_fields = DYNAMIC_OBSERVATIONS.intersection(spec.fields)
             source["annotations"] = dict.fromkeys(sorted(aligned_fields), hoi.annotation_id)
 
-        inputs = AlignedRows(reader, self.features, raw_ticks, hoi, targets)
+        inputs = AlignedRows(reader, self.features, raw_ticks, hoi=hoi, targets=targets)
         if spec.needs_images:
             self.features.configure_camera(
-                reader.calibrated_camera if spec.cloud_field else reader.camera, plane,
+                reader.calibrated_camera if spec.cloud_field else reader.camera,
+                plane,
             )
         self.root, self.arrays = self._write_batches(inputs)
 
@@ -218,12 +227,10 @@ class TrainingZarrWriter:
             raise
         return root, arrays
 
-    def finish(self, manifest):
+    def finish(self, *, supervision, holdout_ids) -> None:
         root = self.root
-        if root is None:
-            return []
+        assert root is not None
         spec = self.features.spec
-
         rgb_shape = self.arrays["rgb"].shape[1:3] if spec.rgb else None
         processing = self.features.processing_metadata(self.plane, rgb_shape=rgb_shape)
         processing.update({key: action_metadata(key) for key in self.actions})
@@ -232,13 +239,20 @@ class TrainingZarrWriter:
         if self.hoi_processing is not None:
             processing["object_pointcloud"].update(self.hoi_processing)
 
-        segment_lengths = [row["raw_range"][1] - row["raw_range"][0] for row in self.episodes]
-        segment_ends = np.cumsum(segment_lengths, dtype=np.int64)
-        require(set(root["data"]) == processing.keys() - {"alignment"}, "incomplete Zarr columns", RuntimeError)
-        root.create_dataset("meta/episode_ends", data=segment_ends, chunks=(256,))
-        manifest.update(episodes=self.episodes, data_processing=processing)
-        root.attrs.update(manifest)
-        return segment_lengths
+        lengths = [row["raw_range"][1] - row["raw_range"][0] for row in self.episodes]
+        episode_ends = np.cumsum(lengths, dtype=np.int64)
+        require(
+            set(root["data"]) == processing.keys() - {"alignment"},
+            "incomplete Zarr columns",
+            RuntimeError,
+        )
+        root.create_dataset("meta/episode_ends", data=episode_ends, chunks=(256,))
+        root.attrs.update(
+            supervision=supervision,
+            holdout_ids=holdout_ids,
+            episodes=self.episodes,
+            data_processing=processing,
+        )
 
 def _hoi_source(reader):
     if "cloud" in reader.datasets:

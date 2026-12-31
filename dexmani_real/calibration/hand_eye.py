@@ -119,9 +119,14 @@ def solve_hand_eye(eef_poses: np.ndarray, marker_poses: np.ndarray, config: Hand
             errors_deg / config.max_rotation_rms_deg,
         )
         quality_ok = rms_mm <= config.max_position_rms_mm and rms_deg <= config.max_rotation_rms_deg
-        candidates.append(
-            HandEyeResult(base_from_camera, name, rms_mm, rms_deg, int(np.argmax(normalized_errors)), quality_ok)
-        )
+        candidates.append(HandEyeResult(
+            T_base_from_camera=base_from_camera,
+            method=name,
+            position_rms_mm=rms_mm,
+            rotation_rms_deg=rms_deg,
+            worst_sample=int(np.argmax(normalized_errors)),
+            quality_ok=quality_ok,
+        ))
 
     require(candidates, "no hand-eye candidate produced a valid transform and residuals")
     return min(

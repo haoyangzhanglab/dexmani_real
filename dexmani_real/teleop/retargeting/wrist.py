@@ -59,31 +59,31 @@ def map_wrist(
         )
 
     dt_s = (stamp_ns - previous.source_ns) * 1e-9
-    last = previous.filtered
+    last_pose = previous.filtered
 
     # 起点可能在内缩边界外，保持静止时不能把末端拉回边界。
-    lo, hi = np.minimum(lo, last.p), np.maximum(hi, last.p)
+    lo, hi = np.minimum(lo, last_pose.p), np.maximum(hi, last_pose.p)
     raw_p = wrist_p + previous.position_offset
     target_p = np.clip(raw_p, lo, hi)
 
     # 吸收越界位移，手腕回撤时末端可立即跟随。
-    offset = previous.position_offset + (target_p - raw_p)
-    dp = target_p - last.p
+    offset_m = previous.position_offset + (target_p - raw_p)
+    dp = target_p - last_pose.p
     cutoff_hz = config.wrist_min_cutoff_hz
     alpha_p = smoothing_gain(np.linalg.norm(dp), dt_s, cutoff_hz, config.wrist_position_beta_hz_per_m)
-    p = last.p + alpha_p * dp
+    filtered_p = last_pose.p + alpha_p * dp
 
-    last_rot = Quaternion(*last.q)
+    last_rot = Quaternion(*last_pose.q)
     target_rot = wrist_rot * previous.rotation_offset
     angle_rad = last_rot.angularDistance(target_rot)
     alpha_r = smoothing_gain(angle_rad, dt_s, cutoff_hz, config.wrist_rotation_beta_hz_per_rad)
-    rot = last_rot.slerp(alpha_r, target_rot)
+    filtered_rot = last_rot.slerp(alpha_r, target_rot)
 
     # 相对已提交目标限制超前量，避免 IK 滞后时继续积累位姿误差。
-    lead_m = np.linalg.norm(p - command.p)
-    lead_rad = command_rot.angularDistance(rot)
+    lead_m = np.linalg.norm(filtered_p - command.p)
+    lead_rad = command_rot.angularDistance(filtered_rot)
     reject_if(lead_m > config.max_position_lead_m, "末端位置跟随偏差过大", WristTrackingLost)
     reject_if(lead_rad > radians(config.max_rotation_lead_deg), "末端旋转跟随偏差过大", WristTrackingLost)
 
-    filtered = Pose(np.clip(p, lo, hi), rot.coeffs()[[3, 0, 1, 2]])
-    return WristMapping(stamp_ns, offset, previous.rotation_offset, filtered)
+    filtered = Pose(np.clip(filtered_p, lo, hi), filtered_rot.coeffs()[[3, 0, 1, 2]])
+    return WristMapping(stamp_ns, offset_m, previous.rotation_offset, filtered)

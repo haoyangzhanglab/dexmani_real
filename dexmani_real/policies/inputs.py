@@ -1,46 +1,41 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from pathlib import Path
 import numpy as np
 from dexmani_real.calibration.io import load_pointcloud_plane
 from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations.alignment import AlignedObservation, ObservationUnavailable, align_observation
-from dexmani_real.observations.features import ObservationFeatures, camera_features, object_processing
+from dexmani_real.observations.features import ObservationFeatures, object_processing
 from dexmani_real.observations.snapshot import Observation, record_control_state
 from dexmani_real.observations.spec import ObservationSpec
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.utils import reject_if, require, require_value
 
 class PolicyInputs:
-    def __init__(self, info, runtime, *, task_dir: str | Path | None = None):
+    def __init__(self, info, runtime):
         self.info = info
         training = info.data_processing
-        alignment = None if training is None else training["alignment"]
-        self.spec = ObservationSpec(info.observation_shapes, runtime, alignment=alignment)
+        self.spec = ObservationSpec(info.observation_shapes, runtime, alignment=training["alignment"])
         self.features = ObservationFeatures(self.spec)
         self.table_plane = load_pointcloud_plane(runtime) if self.spec.scene else None
         self.processing = self.features.processing_metadata(
             self.table_plane,
             rgb_shape=runtime.camera.image_shape,
         )
-        if self.spec.camera_clock:
-            self.processing["alignment"]["image_max_age_s"] = self.spec.image_max_age_s
+        self.processing["alignment"]["image_max_age_s"] = self.spec.image_max_age_s
 
         self.hoi = None
+        self.task_dir = None
         if self.spec.hoi:
-            if task_dir is None:
-                raise ValueError("HOI policy requires --task-dir")
-            self.hoi = HOITrackingTask(task_dir, runtime)
+            self.task_dir = runtime.environment.hoi_directory(info.task_name)
+            self.hoi = HOITrackingTask(self.task_dir, runtime)
             self.processing["object_pointcloud"].update(object_processing(self.hoi))
 
-        if training is not None:
-            for field, processing in self.processing.items():
-                require(training.get(field) == processing, f"{field}: 训练与实际预处理不一致")
+        for field, processing in self.processing.items():
+            require(training.get(field) == processing, f"{field}: 训练与实际预处理不一致")
         if self.hoi:
             self.hoi.check_resources()
 
-        self.camera_parameters: dict[str, np.ndarray] = {}
         self.scene_worker: ThreadPoolExecutor | None = None
         self.scene_task: Future | None = None
         self.scene_key: tuple[int, int] | None = None
@@ -51,7 +46,6 @@ class PolicyInputs:
         if self.spec.scene:
             self.scene_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="scene")
         self._rgb: dict[int, np.ndarray] = {}
-        self.camera_parameters = camera_features(self.spec.fields, camera)
 
     def close(self):
         if self.scene_worker is not None:
@@ -84,8 +78,10 @@ class PolicyInputs:
     def get_observation(
         self, hoi, robot, streams,
         *,
-        tick, payload,
-        service, deadline_ns=None,
+        tick,
+        payload,
+        service,
+        deadline_ns=None,
     ) -> Observation:
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
@@ -109,13 +105,18 @@ class PolicyInputs:
             if payload:
                 if self.spec.scene:
                     scene_key = int(tick["generation"]), aligned.image_sequence
-                    scene_deadline_ns = (
+                    scene_by_ns = (
                         aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
                     )
-                    aligned.values.update(self._scene(streams["camera"], scene_key, scene_deadline_ns, service))
+                    aligned.values.update(
+                        self._scene(streams["camera"], scene_key, scene_by_ns, service)
+                    )
                 elif self.spec.rgb:
                     aligned.values.update(
-                        streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb", "color_frame_number"))
+                        streams["camera"].read_sequence(
+                            aligned.image_sequence,
+                            fields=("rgb", "color_frame_number"),
+                        )
                     )
                 if cloud is not None:
                     aligned.values["object_pointcloud"] = cloud["object_pointcloud"]
@@ -135,7 +136,7 @@ class PolicyInputs:
             for key in spec.measured_inputs
         })
 
-        # 只对真实观测做 FK。其余模态先补首帧引用，避免整段图像堆叠后再复制。
+        # FK 只算真实观测。图像先补首帧引用，避免堆叠后再复制。
         padding = self.info.n_obs_steps - len(rows)
         if padding:
             indices = [0] * padding + list(range(len(rows)))
@@ -150,15 +151,14 @@ class PolicyInputs:
                 frame_id = int(row.values["color_frame_number"])
                 if frame_id not in rgb_by_frame:
                     rgb_by_frame[frame_id] = (
-                        self._rgb[frame_id] if frame_id in self._rgb else self.features.image(row.values)["rgb"]
+                        self._rgb[frame_id] if frame_id in self._rgb
+                        else self.features.image(row.values)["rgb"]
                     )
                 images.append(rgb_by_frame[frame_id])
 
             self._rgb = rgb_by_frame
             arrays["rgb"] = np.stack(images)
 
-        for key, value in self.camera_parameters.items():
-            arrays[key] = value[None].repeat(len(rows), axis=0)
         return {
             key: arrays[key] if key in arrays else np.stack([row.values[key] for row in rows])
             for key in spec.fields

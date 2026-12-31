@@ -91,7 +91,8 @@ def execute_prediction(trial, row) -> None:
             action_key=trial.inputs.info.action_key,
         )
         submission = send_policy_action(
-            trial, row, command, ik_step,
+            trial, row, command,
+            ik_step=ik_step,
             selected=selected,
             submit_by=submit_by_ns,
         )
@@ -103,17 +104,21 @@ def execute_prediction(trial, row) -> None:
         trial.scheduler.commit(selected)
         trial.activate("POLICY")
 
-def send_policy_action(trial, row, command, ik_step, selected: SelectedAction, submit_by: int):
+def send_policy_action(
+    trial, row, command, ik_step,
+    selected: SelectedAction,
+    submit_by: int,
+):
     """提交窗口同时受预测时效、相邻指令间隔和手部写入耗时约束。"""
     robot = trial.robot
     scheduler = trial.scheduler
-    latest_start_ns = submit_by - scheduler.submission_budget_ns
+    latest_ns = submit_by - scheduler.submission_budget_ns
     generation = trial.generation
 
-    # 推理耗时会压缩相邻指令的间隔。只在本拍内等待，不追发。
-    earliest_start_ns = robot.earliest_submission_ns(command)
-    while (now_ns := time.monotonic_ns()) < earliest_start_ns < latest_start_ns:
-        wait_s = min(SERVICE_POLL_S, (earliest_start_ns - now_ns) / 1e9)
+    # 推理会压缩相邻指令的间隔，只在本拍内等待。
+    earliest_ns = robot.earliest_submission_ns(command)
+    while (now_ns := time.monotonic_ns()) < earliest_ns < latest_ns:
+        wait_s = min(SERVICE_POLL_S, (earliest_ns - now_ns) / 1e9)
         if not trial.service_control(wait_s, generation=generation):
             return trial.skip("control_changed")
 
@@ -144,7 +149,7 @@ def send_policy_action(trial, row, command, ik_step, selected: SelectedAction, s
 
     now_ns = time.monotonic_ns()
     scheduler.update_window(now_ns)
-    if max(now_ns, earliest_start_ns) >= latest_start_ns:
+    if max(now_ns, earliest_ns) >= latest_ns:
         return trial.skip("insufficient_budget")
 
     request = ActionRequest(
@@ -194,16 +199,16 @@ def check_stall(trial) -> None:
     now_ns = time.monotonic_ns()
     model = trial.model
     stall_ns = trial.scheduler.stall_ns
-    started_ns = model.prediction_started_ns
-    waiting_since_ns = trial.waiting_since_ns
+    inference_start_ns = model.prediction_started_ns
+    wait_start_ns = trial.waiting_since_ns
 
-    if started_ns is not None:
-        elapsed_ns = (model.prediction_finished_ns or now_ns) - started_ns
+    if inference_start_ns is not None:
+        elapsed_ns = (model.prediction_finished_ns or now_ns) - inference_start_ns
         if elapsed_ns >= stall_ns:
             raise TimeoutError("prediction_timeout")
 
     reject_if(
-        waiting_since_ns is not None and now_ns - waiting_since_ns >= stall_ns,
+        wait_start_ns is not None and now_ns - wait_start_ns >= stall_ns,
         "policy_no_progress",
         TimeoutError,
     )

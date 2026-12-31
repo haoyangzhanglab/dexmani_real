@@ -28,7 +28,9 @@ class ArmTrajectory:
         self.set_start(q, v)
 
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
-        self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
+        self.input.current_position = robot_model.arm_reference_from_feedback(
+            q, self.lower, self.upper,
+        ).tolist()
         reject_if(
             np.any(np.abs(v) > self.input.max_velocity[0] + 1e-08),
             "initial arm velocity exceeds limit",

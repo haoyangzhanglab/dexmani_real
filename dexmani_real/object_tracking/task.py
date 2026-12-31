@@ -19,7 +19,10 @@ def tracking_mesh_path(task: Path, name: str) -> Path:
 
 def task_objects(task: Path):
     objects = json.loads((task / "task.json").read_text())["objects"]
-    require(objects and len({obj["name"] for obj in objects}) == len(objects), "任务必须包含非空且不重复的对象")
+    require(
+        objects and len({obj["name"] for obj in objects}) == len(objects),
+        "任务必须包含非空且不重复的对象",
+    )
 
     for obj in objects:
         name = obj["name"]
@@ -63,7 +66,7 @@ class HOITrackingTask:
         for name, path in self.mesh_paths.items():
             require(
                 mesh_sha256(load_mesh(path)) == digests[name],
-                f"{name} 跟踪网格与模板不一致，请重新运行 scripts/hoi/prepare_task.py",
+                f"{name} 跟踪网格与模板不一致，请恢复原网格或使用新任务目录",
             )
 
         self.config = runtime.hoi_tracking or tracking.DEFAULT_TRACKING_CONFIG
@@ -89,5 +92,8 @@ class HOITrackingTask:
 
         rgb = np.require(projector.color.apply(row["rgb"]), requirements=["W"])
         depth_m = projector.project(row["depth"], for_cloud=False).color_z_m
-        frame = RGBDFrame(rgb, depth_m, projector.K, row["sequence_id"], row["timestamp_ns"])
+        frame = RGBDFrame(
+            rgb, depth_m, projector.K,
+            row["sequence_id"], row["timestamp_ns"],
+        )
         return tracker.initialize(frame, self.prompts) if initialize else tracker.track(frame)

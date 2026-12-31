@@ -20,7 +20,9 @@ CONNECT_TIMEOUT_S, CONNECT_POLL_INTERVAL_S = 2.0, 0.02
 SERIAL_REPLY_TIMEOUT_NS = 100_000_000
 TACTILE_SENSOR_IDS = (0x11, 0x12, 0x13, 0x14, 0x15)
 POSITION_MODE = 3
-MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)  # XHAND 1 手册 5.2，所有位置写入按 SDK 调用起点限频。
+
+# 按相邻两次 SDK 调用的起点限频（XHAND 1 手册 5.2）。
+MIN_SEND_PERIOD_NS = ceil(1e9 / MAX_COMMAND_HZ)
 
 class XHandError(RobotError):
     def __str__(self) -> str:
@@ -251,18 +253,21 @@ class XHand:
         *, reply_ns=None,
     ):
         safety = self.io.safety
-        warn_only = safety.warn_only.value
+        now_ns = time.monotonic_ns()
+        stamp_ns = now_ns if reply_ns is None else reply_ns
+        # 准备阶段收到的回包可能到控制开始后才完成解析。
+        start_ns = safety.warn_since_ns.value
+        warn_only = 0 < start_ns <= stamp_ns and not self.io.stop.is_set()
         first_stop = not warn_only and not safety.overcurrent.value
         if not warn_only:
             safety.overcurrent.value = True
             self.io.stop.set()
 
-        now_ns = time.monotonic_ns()
         self.io.warnings.write(
             operation=operation,
             request_id=self.request_id,
             sdk_code=code,
-            timestamp_ns=now_ns if reply_ns is None else reply_ns,
+            timestamp_ns=stamp_ns,
             joint_mask=False if mask is None else mask,
         )
 
@@ -348,7 +353,12 @@ class XHand:
         check_abort()
 
         if op in POSITION_COMMANDS:
-            return self.send_position(op, target, stamp, deadline_ns, check_abort)
+            return self.send_position(
+                op, target,
+                feedback_ns=stamp,
+                deadline_ns=deadline_ns,
+                check_abort=check_abort,
+            )
 
         def lifecycle_cancelled():
             return cancelled() or time.monotonic_ns() >= deadline_ns
@@ -380,7 +390,8 @@ class XHand:
                 try:
                     self.request_id = request_id
                     result = self.handle_request(operation, deadline_ns, feedback_ns, target)
-                except Exception as exc:  # noqa: BLE001 -- 保留可传输的 SDK 异常给请求方。
+                except Exception as exc:  # noqa: BLE001
+                    # 让请求方区分 SDK 报错和回执丢失。
                     error = exc
                 finally:
                     self.request_id = 0

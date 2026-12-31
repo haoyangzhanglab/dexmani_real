@@ -52,20 +52,18 @@ class RawEpisodeReader(ExitStack):
         super().__init__()
         self.path = published_raw_path(Path(episode_path).expanduser())
 
+        # 只有所有字段验收通过，文件句柄才交给 reader 管理。
         with schema.raw_input(), ExitStack() as cleanup:
             data = cleanup.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = data["meta"].attrs
+
             self.recorded_streams = json.loads(self.meta["recorded_streams"])
             self.tactile_channels = json.loads(self.meta["tactile_channels"])
-            for names in (self.recorded_streams, self.tactile_channels):
+            for entries in (self.recorded_streams, self.tactile_channels):
                 require_raw(
-                    isinstance(names, list) and all(isinstance(s, str) for s in names),
+                    isinstance(entries, list) and all(isinstance(name, str) for name in entries),
                     "invalid recording manifest",
                 )
-
-            hand_enabled = self.meta["hand_enabled"]
-            require_raw(isinstance(hand_enabled, (bool, np.bool_)), "hand_enabled must be a boolean")
-            self.hand_enabled = bool(hand_enabled)
 
             self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
             self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
@@ -86,7 +84,7 @@ class RawEpisodeReader(ExitStack):
             require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
             self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
             require_raw(
-                all(self.meta.get(k) == v for k, v in ACTION_SEMANTICS.items()),
+                all(self.meta.get(key) == value for key, value in ACTION_SEMANTICS.items()),
                 "invalid action semantics",
             )
 
@@ -101,12 +99,15 @@ class RawEpisodeReader(ExitStack):
                 isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict),
                 "invalid streams or parameters",
             )
-            names = set(self.recorded_streams)
-            require_raw("arm" in names and ("hand" in names) == self.hand_enabled, "invalid robot streams")
+
+            streams = set(self.recorded_streams)
+            hand_enabled = self.meta["hand_enabled"]
+            require_raw(isinstance(hand_enabled, (bool, np.bool_)) and hand_enabled, "Raw requires XHand")
+            require_raw({"arm", "hand", "overcurrent"} <= streams, "missing robot streams")
 
             self._camera = CAMERA_SNAPSHOT.validate_json(self.meta["camera_snapshot"])
             require_raw(
-                ("camera" in names)
+                ("camera" in streams)
                 == ("camera" in self.datasets)
                 == ("depth" in self.datasets)
                 == (self._camera is not None),
@@ -115,41 +116,38 @@ class RawEpisodeReader(ExitStack):
             if self._camera is not None:
                 self._camera.require_depth()
 
-            recorded_channels = tuple(self.tactile_channels)
-            require_raw(
-                not recorded_channels or (self.hand_enabled and recorded_channels == feedback.TACTILE_CHANNELS),
-                "invalid tactile channels",
-            )
-            self.stream_dtypes = schema.stream_dtypes(recorded_channels)
+            recorded = tuple(self.tactile_channels)
+            require_raw(recorded in ((), feedback.TACTILE_CHANNELS), "invalid tactile channels")
+            self.stream_dtypes = schema.stream_dtypes(recorded)
 
-            # 打开时确认手部反馈和过流记录的布局，实际读取时复用已校验的数据集。
-            self._hand_datasets = {}
-            if self.hand_enabled:
-                require_raw("overcurrent" in names, "missing overcurrent stream")
-                for name in ("hand", "overcurrent"):
-                    self._hand_datasets[name] = _records(self.datasets, name, self.stream_dtypes[name])
-                require_raw(isinstance(self.parameters["hand_device_info"], dict), "invalid hand_device_info")
-                require_raw(self.meta["hand_current_unit"] == "mA", "hand current unit")
+            # 先校验完整布局，再投影到本次需要的手部字段。
+            self._hand_datasets = {
+                name: _records(self.datasets, name, self.stream_dtypes[name])
+                for name in ("hand", "overcurrent")
+            }
+            require_raw(isinstance(self.parameters["hand_device_info"], dict), "invalid hand_device_info")
+            require_raw(self.meta["hand_current_unit"] == "mA", "hand current unit")
 
-            # 查看器选择全部已录制通道，导出和回放只校验所需列。
-            requested_channels = set(recorded_channels if tactile is None else tactile)
+            # None 读取完整触觉，空集合可跳过大块触觉数据。
+            requested = set(recorded if tactile is None else tactile)
             require_raw(
-                requested_channels.issubset(recorded_channels),
+                requested.issubset(recorded),
                 "requested tactile channel was not recorded",
             )
-            if len(requested_channels) < len(recorded_channels):
-                columns = sample_dtype(feedback.hand_state_dtype(requested_channels)).names
+            if len(requested) < len(recorded):
+                columns = sample_dtype(feedback.hand_state_dtype(requested)).names
                 self._hand_datasets["hand"] = self._hand_datasets["hand"].fields(columns)
 
             self.calibration = None
-            if requested_channels:
+            if requested:
                 require_raw(self.meta["hand_tactile_unit"] == "sdk_count", "tactile unit")
                 require_raw(
                     self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER,
                     "finger order",
                 )
+
                 self.calibration = TactileCalibration.from_metadata(
-                    self.parameters["tactile_calibration"], requested_channels,
+                    self.parameters["tactile_calibration"], requested,
                     contact_limits=self.parameter("hand", "tactile_contact_limits"),
                     residual_limits=self.parameter("hand", "tactile_residual_limits"),
                 )
@@ -159,7 +157,10 @@ class RawEpisodeReader(ExitStack):
 
     def parameter(self, section: str, key: str):
         values = self.parameters.get(section)
-        require_raw(isinstance(values, dict) and key in values, f"missing effective_parameters.{section}.{key}")
+        require_raw(
+            isinstance(values, dict) and key in values,
+            f"missing effective_parameters.{section}.{key}",
+        )
         return values[key]
 
     def checked_targets(self, rows, arm_limits, hand_limits) -> np.ndarray:
@@ -178,7 +179,6 @@ class RawEpisodeReader(ExitStack):
     @schema.raw_input()
     def label_targets(self, rows) -> np.ndarray:
         """训练标签遵循采集时的限位，不能替换成导出机器的当前配置。"""
-        require_raw(self.hand_enabled, "action labels require XHand")
         arm = self.parameter("arm", "joint_limit_lower"), self.parameter("arm", "joint_limit_upper")
         hand = self.parameter("hand", "qpos_min_rad"), self.parameter("hand", "qpos_max_rad")
         robot_model.validate_joint_limits("arm", arm)
@@ -204,19 +204,14 @@ class RawEpisodeReader(ExitStack):
         for event in failures:
             require_raw(type(event["tick"]) is int, "invalid submission failure tick")
 
-        fields = (
-            "episode_id", "termination_reason", "error_stages",
-            "overcurrent_count", "hand_hold", "termination_details",
-        )
-        source = {key: result[key] for key in fields}
-        source.update(
-            raw_ticks=self.num_ticks,
-            collection_source=collection,
-            recorded_streams=self.recorded_streams,
-            tactile_channels=self.tactile_channels,
-            failure_tick=min((max(0, failure["tick"]) for failure in failures), default=None),
-        )
-        return source
+        return {
+            "collection_source": collection,
+            "termination_reason": result["termination_reason"],
+            "termination_details": result["termination_details"],
+            "error_stages": result["error_stages"],
+            "overcurrent_count": result["overcurrent_count"],
+            "failure_tick": min((max(0, event["tick"]) for event in failures), default=None),
+        }
 
     def stream(self, name: str) -> np.ndarray:
         if name in self._streams:
@@ -271,41 +266,41 @@ class RawEpisodeReader(ExitStack):
     def rejection(self) -> np.ndarray:
         reasons = command_log.rejection_reasons(
             self.ticks, self.commands, self.actions,
-            hand_enabled=self.hand_enabled,
             period_ns=self.period_ns,
         )
-
         finite = np.isfinite(self.actions["arm_target"]).all(axis=1)
-        if self.hand_enabled:
-            finite &= np.isfinite(self.actions["hand_target"]).all(axis=1)
+        finite &= np.isfinite(self.actions["hand_target"]).all(axis=1)
         schema.reject_first((reasons == b"") & ~finite, "nonfinite confirmed targets", "control")
-        for name in ("arm", "hand") if self.hand_enabled else ("arm",):
+
+        for name in ("arm", "hand"):
             command_log.reject_feedback(
                 reasons, self.ticks, self.actions,
-                name, self.stream(name), self.parameter(name, "feedback_max_age_s"),
+                name=name,
+                stream=self.stream(name),
+                max_age_s=self.parameter(name, "feedback_max_age_s"),
             )
         return reasons
 
     @cached_property
-    def replay_issue(self) -> str | None:
-        if issue := schema.interruption_reason(self.source_metadata):
-            return issue
-        return None if self.hand_enabled else "replay requires recorded XHand targets"
+    def interruption_reason(self) -> str | None:
+        source = self.source_metadata
+        reason, detail = source["termination_reason"], source["termination_details"]
+        if reason not in schema.NORMAL_ENDINGS:
+            return (
+                f"{reason} ({detail})" if detail and detail != reason
+                else str(reason or "unknown termination")
+            )
+        if source["failure_tick"] is not None:
+            return f"submission_failure at tick {source['failure_tick']}"
+        if source["error_stages"]:
+            return f"episode_error {source['error_stages']}"
+        return None
 
     @cached_property
     def replay_ranges(self) -> list[list[int]]:
-        """回放额外排除匹配到过流告警的动作。"""
-        if self.replay_issue:
+        if self.interruption_reason:
             return []
-        valid = self.rejection == b""
-        affected = command_log.overcurrent_mask(
-            self.ticks,
-            self.actions,
-            self.stream("hand"),
-            self.stream("overcurrent"),
-            self.boundaries,
-        )
-        return self.boundaries.row_ranges(valid & ~affected)
+        return self.boundaries.row_ranges(self.rejection == b"")
 
     @cached_property
     @schema.raw_input()
@@ -360,7 +355,9 @@ class RawEpisodeReader(ExitStack):
 
         frames = rgbd.decode_frames(
             self.path / "rgb.mp4", timing, color.image_shape,
-            depth, needed, needs_rgb=needs_rgb,
+            depth=depth,
+            needed=needed,
+            needs_rgb=needs_rgb,
         )
         self.callback(frames.close)
         return frames

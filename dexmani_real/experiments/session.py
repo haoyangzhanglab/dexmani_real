@@ -8,15 +8,14 @@ from pydantic_core import to_jsonable_python
 from dexmani_real.calibration.io import load_camera_transforms, load_pointcloud_plane, load_vr_transform
 from dexmani_real.configs.real import RealConfig
 from dexmani_real.datasets.raw.schema import NORMAL_ENDINGS, validate_task_label
-from dexmani_real.experiments import RECORD_MODES
 from dexmani_real.experiments.interactive import KeyboardSession, standby_operation
 from dexmani_real.experiments.rollout.episode import Trial
-from dexmani_real.experiments.sensors import SensorWorkers, camera_request
+from dexmani_real.experiments.sensors import SensorWorkers, camera_mode
 from dexmani_real.geometry.camera import CAMERA_SNAPSHOT, CameraSnapshot
 from dexmani_real.kinematics import build_ik
 from dexmani_real.object_tracking.online import run_hoi_worker
-from dexmani_real.observations.streams import SensorChannels
-from dexmani_real.policies.deployment import FunctionPolicy, prepare_deployment
+from dexmani_real.observations.streams import SensorChannels, camera_buffer
+from dexmani_real.policies.deployment import prepare_deployment
 from dexmani_real.policies.inference import PolicyInference, check_inference, load_session_policy
 from dexmani_real.policies.inputs import PolicyInputs
 from dexmani_real.robots.errors import OperationCancelled
@@ -39,23 +38,20 @@ class ExperimentSession(KeyboardSession):
         runtime: RealConfig,
         *,
         source: str,
-        record: str | None,
-        no_tactile: bool = False,
-        policy: str | Path | FunctionPolicy | None = None,
-        task_dir=None,
-        task_name=None,
-        output=None,
+        record: str,
+        no_tactile: bool,
+        policy: Path | None = None,
+        task_name: str | None = None,
     ):
         self.runtime = runtime
         self.source = source
         self.demo = source == "teleop"
-        require(policy is None if self.demo else bool(policy), "示教无需模型，策略运行需要指定策略")
-
-        modes = RECORD_MODES[source]
-        if record is None:
-            record = modes[0]
-        require(record in modes, f"{source} requires record in {modes}")
         self.record = None if record == "none" else record
+        self.policy = policy
+        self.task_name = task_name
+
+        assert runtime.run.output_root is not None
+        self.output_root = Path(runtime.run.output_root)
 
         self.model: PolicyInference | None = None
         self.inputs: PolicyInputs | None = None
@@ -63,17 +59,12 @@ class ExperimentSession(KeyboardSession):
         self.camera_snapshot: CameraSnapshot | None = None
         self.teleoperator: VRTeleoperator | None = None
         self.episode: Trial | None = None
+
         self.output_dir: Path | None = None
         self.recording_dir: Path | None = None
         self.audio = ThreadPoolExecutor(1, thread_name_prefix="audio") if self.demo else None
 
-        self.policy = policy
-        self.task_dir, self.task_name = task_dir, task_name
-        self.output_root = Path(output or ("episodes" if self.demo else "rollouts")).expanduser().resolve()
-
-        self.tactile_channels = (
-            TACTILE_CHANNELS if self.record and runtime.hand.enabled and not no_tactile else ()
-        )
+        self.tactile_channels = TACTILE_CHANNELS if self.record and not no_tactile else ()
         if not self.tactile_channels:
             self.operation_keys = frozenset("bh")
 
@@ -82,19 +73,15 @@ class ExperimentSession(KeyboardSession):
         self.started_utc = utc_now()
 
         if self.demo and self.record:
-            validate_task_label(task_name)
-            reject_if(task_name in (".", "..") or "/" in task_name or "\\" in task_name, "expected a single task name")
-            require(runtime.run.max_duration_s != "none", "recording requires a finite run.max_duration_s")
+            assert task_name is not None
             self.recording_dir = self.output_root / task_name
 
-    def check(self) -> int:
+    def check(self) -> None:
         """离线准入与预热。此路径不创建键盘监听或设备进程。"""
-        require(not self.demo, "离线策略预检需要策略")
         policy = load_session_policy(self.policy, self.runtime)
         self.prepare(policy)
         check_inference(policy, self.runtime)
         print("策略预检通过，未连接设备或发送动作。")
-        return 0
 
     def run(self, termination_requested: TerminationCheck | None = None) -> int:
         stop_actions = {key: partial(self.request_end, key) for key in "scdq"}
@@ -128,10 +115,13 @@ class ExperimentSession(KeyboardSession):
             self.check_startup()
             self.model = PolicyInference()
             policy = self.model.load(self.policy, self.runtime, service=self.check_startup)
+
         self.prepare(policy)
 
         if policy:
-            self.output_dir = self.output_root / datetime.now(timezone.utc).strftime("session_%Y%m%d_%H%M%S_%f")
+            self.output_dir = self.output_root / datetime.now(timezone.utc).strftime(
+                "session_%Y%m%d_%H%M%S_%f"
+            )
             self.output_dir.mkdir(parents=True)
             self.recording_dir = self.output_dir if self.record else None
 
@@ -156,14 +146,8 @@ class ExperimentSession(KeyboardSession):
             self.period_ns = self.runtime.control_period_ns(self.control_hz)
 
         runtime, inputs = self.runtime, self.inputs
-        request = camera_request(self.record, inputs.spec if inputs else None)
-        self.camera_request = request
-        self.camera_output = request.output if request else "off"
-
-        streams = "none"
-        if request and request.output != "snapshot":
-            streams = "RGB-D" if request.depth else "RGB"
-        print(f"camera_output={self.camera_output} | streams={streams}")
+        self.camera_mode = camera_mode(self.record, inputs.spec if inputs else None)
+        print(f"camera={self.camera_mode or 'off'}")
 
         calibration_root = runtime.environment.calibration_root
         needs_extrinsics = bool(inputs and inputs.spec.needs_extrinsics)
@@ -189,63 +173,58 @@ class ExperimentSession(KeyboardSession):
             )
 
     def _prepare_policy(self, policy) -> None:
-        self.runtime, self.control_hz, self.period_ns = prepare_deployment(policy, self.runtime)
         info = policy.info
-        if self.source == "dagger_intervention":
-            # 人工接管与策略共用控制时钟，录制段才能按同一周期对齐。
-            self.runtime = self.runtime.updated(
-                teleop=self.runtime.teleop.updated(control_hz=self.control_hz),
-            )
-
-        # 只对检查点补验任务名，函数策略已在构造时校验。
+        self.control_hz, self.period_ns = prepare_deployment(info, self.runtime)
         self.task_name = info.task_name
-        is_function = isinstance(policy, FunctionPolicy)
-        if self.record and not is_function:
-            validate_task_label(self.task_name)
-        self.inputs = PolicyInputs(info, self.runtime, task_dir=self.task_dir)
+        validate_task_label(self.task_name)
+        self.inputs = PolicyInputs(info, self.runtime)
 
-        policy_label = info.policy_name if is_function else (
-            f"{info.checkpoint_path} | {info.weights} | inference_steps={info.inference_steps}"
-        )
+        execution = self.runtime.execution
         print(
-            f"{policy_label} | {info.task_name} | {info.action_key} | "
-            f"{self.runtime.execution.mode} {self.control_hz:g} Hz | action_steps={info.n_action_steps}"
+            f"{info.checkpoint_path} | {info.weights} | inference_steps={info.inference_steps} | "
+            f"{info.task_name} | {info.action_key} | {execution.mode} {self.control_hz:g} Hz | "
+            f"action_steps={info.n_action_steps} | prefetch_steps={execution.prefetch_steps} | "
+            f"rtc_guidance_cap={execution.rtc_guidance_cap}"
         )
 
     def start_devices(self) -> None:
         runtime, inputs = self.runtime, self.inputs
-        use_vr = self.teleoperator is not None
-        request = self.camera_request
-
-        if request or use_vr:
-            channels = SensorChannels(
-                camera=request.buffer(runtime.camera) if request else None,
-                vr=use_vr,
-                hoi=bool(inputs and inputs.hoi is not None),
-            )
-            self.sensors = SensorWorkers(channels, self.check_startup)
+        depth = self.camera_mode == "rgbd"
+        channels = SensorChannels(
+            camera=camera_buffer(runtime.camera, depth=depth) if self.camera_mode else None,
+            vr=self.teleoperator is not None,
+            hoi=bool(inputs and inputs.hoi is not None),
+        )
+        self.sensors = SensorWorkers(channels, self.check_startup)
 
         # 相机和跟踪器初始化可能耗时，先让机器人进入待命。
         self.check_startup()
         self.robot.connect(tactile_channels=self.tactile_channels)
         self.robot.stop()
-        if not (sensors := self.sensors):
-            return
 
-        if request:
-            self.camera_snapshot = sensors.start_camera(runtime.camera, request, self.extrinsics)
+        if self.camera_mode:
+            self.camera_snapshot = self.sensors.start_camera(
+                runtime.camera,
+                depth=depth,
+                extrinsics=self.extrinsics,
+            )
             if inputs:
                 inputs.configure_camera(self.camera_snapshot)
+
             if inputs and inputs.hoi is not None:
-                sensors.start(
-                    "hoi", run_hoi_worker, lambda: channels.hoi_ready.value, 120,
+                self.sensors.start(
+                    "hoi", run_hoi_worker,
+                    lambda: channels.hoi_ready.value,
+                    runtime.execution.hoi_start_timeout_s,
                     self.camera_snapshot, inputs.hoi, runtime.camera.fps,
                 )
 
         if vr_stream := channels.vr:
-            sensors.start(
-                "vr", run_vr, lambda: vr_stream.latest_sequence, 120,
-                runtime.vr, runtime.hand.enabled,
+            self.sensors.start(
+                "vr", run_vr,
+                lambda: vr_stream.latest_sequence,
+                120,
+                runtime.vr,
             )
 
     def check_startup(self) -> None:
@@ -258,10 +237,11 @@ class ExperimentSession(KeyboardSession):
         camera = self.camera_snapshot
         inputs = self.inputs
 
-        excluded_sections = {"jog", "replay", "calibration", "template_sampling"}
-        params = runtime.model_dump(exclude=excluded_sections)
+        excluded = {"jog", "replay", "calibration", "template_sampling", "export", "viewer"}
+        params = runtime.model_dump(exclude=excluded)
 
         if teleop := self.teleoperator:
+            params["teleop"]["control_hz"] = self.control_hz
             params["vr_to_robot_rotation"] = teleop.rotation.matrix().tolist()
         if inputs and inputs.table_plane is not None:
             params["table_plane_abcd"] = inputs.table_plane
@@ -274,8 +254,8 @@ class ExperimentSession(KeyboardSession):
         if policy:
             assert inputs and self.output_dir
             params["acquisition"] = {
-                "camera_output": self.camera_output,
-                "rgb": self.camera_output in ("clock", "images"),
+                "camera_output": "images" if camera else "off",
+                "rgb": camera is not None,
                 "depth": camera is not None and camera.depth is not None,
                 "tactile_channels": self.tactile_channels,
                 "paired_visual_source": inputs.spec.cloud_field,
@@ -290,7 +270,7 @@ class ExperimentSession(KeyboardSession):
                 "training_processing": training_processing,
                 "recording_source": self.source if self.record else None,
                 "record_rgbd": self.record == "rgbd",
-                "task_dir": self.task_dir,
+                "task_dir": inputs.task_dir,
                 "effective_camera": CAMERA_SNAPSHOT.dump_python(camera, mode="json"),
             })
             with atomic_file(self.output_dir / "run_config.yaml", "w", overwrite=True) as stream:
@@ -309,27 +289,24 @@ class ExperimentSession(KeyboardSession):
         }
 
     def run_episodes(self) -> None:
-        remaining = self.runtime.run.num_episodes
+        episodes_left = self.runtime.run.num_episodes
 
-        # 取消和丢弃不复用轮号，只有已启动的策略轮占用配额。
+        # 轮号用于追溯取消和丢弃，配额只计已启动的策略轮。
         for index in count(1):
             trial = self.wait_for_start(index)
             if trial is None:
                 return
 
-            self.motion.hand_safety.warn_only.value = True
-            try:
-                trial.run()
-            finally:
-                self.motion.hand_safety.warn_only.value = False
+            trial.run()
 
             if not self.demo and trial.started_utc is not None:
-                remaining -= 1
-                if not remaining:
+                episodes_left -= 1
+                if not episodes_left:
                     return self.motion.request_quit()
 
             if not self.finish_episode(trial):
                 return
+
             self.episode = None
             if self.output_dir:
                 self.save_results()
@@ -337,8 +314,8 @@ class ExperimentSession(KeyboardSession):
     def wait_for_start(self, index: int) -> Trial | None:
         motion, keys = self.motion, self.keys
 
-        # 触觉偏置只对本次待机中紧接着的启动操作有效。
-        pending_calibration = None
+        # 触觉偏置只对紧接着的一轮有效。
+        next_calibration = None
 
         while motion.accepts_operations:
             keys.allow_start()
@@ -349,7 +326,7 @@ class ExperimentSession(KeyboardSession):
 
             operation = next((key for key in events if key in keys.operation_keys), None)
             if keys.has_stop(events):
-                pending_calibration = None
+                next_calibration = None
                 continue
             if not operation:
                 continue
@@ -358,7 +335,7 @@ class ExperimentSession(KeyboardSession):
             if epoch is None:
                 continue
             motion.hand_safety.require_ready()
-            calibration, pending_calibration = pending_calibration, None
+            calibration, next_calibration = next_calibration, None
 
             if operation == "h":
                 standby_operation(self.robot, epoch, audio=self.audio)
@@ -371,7 +348,7 @@ class ExperimentSession(KeyboardSession):
                     continue
 
             if operation == "t":
-                pending_calibration = calibration
+                next_calibration = calibration
                 continue
 
             trial = Trial(self, epoch, index, calibration=calibration)
@@ -434,7 +411,7 @@ class ExperimentSession(KeyboardSession):
             self.sensors.check()
 
     def finish_episode(self, trial: Trial, *, closing: bool = False) -> bool:
-        # 轮间等待允许被退出打断。关闭设备后继续同一次等待，写入结果只登记一次。
+        # 退出会打断轮间等待，关闭设备后再继续收尾，避免重复登记。
         if closing:
             self.motion.cleanup(
                 self.errors, "episode_finalize", trial.finalize,

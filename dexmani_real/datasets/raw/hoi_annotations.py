@@ -104,4 +104,9 @@ def load_hoi(path: Path, raw_timing: np.ndarray, camera: CameraSnapshot) -> HOIA
             raise RawDataError(f"{path}: {exc}. Recompute with --overwrite") from exc
 
     # 物体点云按模板拼接，缺任一物体都无法生成该帧的完整点云。
-    return HOIAnnotations(template, poses, object_valid.all(axis=1), tracking_config, annotation_id)
+    return HOIAnnotations(
+        template, poses,
+        complete=object_valid.all(axis=1),
+        tracking_config=tracking_config,
+        annotation_id=annotation_id,
+    )

@@ -7,8 +7,9 @@ from dexmani_real.utils.processes import SPAWN
 
 class HandSafety:
     def __init__(self):
-        # 示教和策略控制可仅告警，但切换模式或清除 stop 不能解除已锁存的故障。
-        self.warn_only, self.overcurrent, self.hold_failed = (SPAWN.RawValue("b", False) for _ in range(3))
+        self.warn_since_ns = SPAWN.RawValue("q", 0)
+        self.overcurrent = SPAWN.RawValue("b", False)
+        self.hold_failed = SPAWN.RawValue("b", False)
 
     @property
     def fault(self) -> str | None:

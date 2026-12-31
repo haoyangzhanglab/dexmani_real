@@ -15,10 +15,12 @@ MAX_BATCH_FRAMES = 128
 IMAGE_WORKERS = 2
 
 def _processed_images(reader, features, needed):
-    # 物体点云可从跟踪结果恢复。只有生成深度图或场景点云才需读取原生深度。
+    # 物体点云可从跟踪结果恢复，无需解码原生深度。
     needs_depth = features.projector is not None
     frames = reader.iter_camera_frames(
-        needed=needed, needs_rgb=features.spec.needs_rgb, needs_depth=needs_depth,
+        needed=needed,
+        needs_rgb=features.spec.needs_rgb,
+        needs_depth=needs_depth,
     )
     if not needs_depth:
         # 只有深度更新时，沿用上一次的彩色校正结果，仍逐行返回原帧组。
@@ -81,10 +83,10 @@ class AlignedRows:
         hoi_sequences = reader.hoi_camera_sequences(hoi) if spec.hoi else None
         columns: dict[str, np.ndarray] = {}
         self.timing: dict[str, np.ndarray] = {}
-        keys = aligned_columns(spec.fields)
-        if keys:
+        timing_keys = aligned_columns(spec.fields)
+        if timing_keys:
             self.timing["cutoff_ns"] = ticks["cutoff_ns"][rows]
-            for key in keys:
+            for key in timing_keys:
                 self.timing[key] = np.empty(len(rows), dtype=np.int64)
 
         def check_joint(name, samples):
@@ -92,7 +94,7 @@ class AlignedRows:
             checked_joint_positions(name, samples, raw_tick)
 
         # 仅导出动作或固定标定时，无需读取逐拍观测历史。
-        raw_ticks = rows if keys else ()
+        raw_ticks = rows if timing_keys else ()
         for train_row, raw_tick in enumerate(raw_ticks):
             hoi_seq = int(hoi_sequences[raw_tick]) if hoi_sequences is not None else None
             try:
@@ -105,7 +107,7 @@ class AlignedRows:
             except ObservationUnavailable as exc:
                 raise RawDataError(str(exc), tick=int(raw_tick), device="observation") from exc
 
-            for key in keys:
+            for key in timing_keys:
                 self.timing[key][train_row] = getattr(aligned, key)
             for key, value in aligned.values.items():
                 if key not in columns:
@@ -120,7 +122,7 @@ class AlignedRows:
             hand_rows = self.timing["hand_sample_sequence"] - hand["sequence"][0]
             for channel in spec.tactile_fields.values():
                 clock = f"tactile_{channel}_timestamp_ns"
-                # 逐指时钟不晚于已校验的手部反馈，先按有符号纳秒读取，再一次取出选中行。
+                # 逐指时钟不晚于已验收的手部反馈，可直接按 int64 纳秒读取。
                 self.timing[clock] = hand[clock].view(np.int64)[hand_rows]
 
         if spec.needs_camera:

@@ -50,8 +50,13 @@ def _rgb_frames(path: Path):
         raise RawDataError(f"{path}: {exc}") from exc
 
 def decode_frames(
-    path: Path, camera: np.ndarray, color_shape: tuple[int, int],
-    depth, needed, *, needs_rgb: bool,
+    path: Path,
+    camera: np.ndarray,
+    color_shape: tuple[int, int],
+    depth,
+    needed,
+    *,
+    needs_rgb: bool,
 ):
     first_rgb_ns = int(camera["rgb_timestamp_ns"][0])
     last_color_number = rgb = None

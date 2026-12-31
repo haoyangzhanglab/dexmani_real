@@ -43,8 +43,8 @@
 
 ## 4. 配置与实验复现
 
-- YAML 用 2 个空格缩进。实验默认值放在 [defaults.yaml](dexmani_real/configs/presets/defaults.yaml)，设备参数放在 [devices.yaml](dexmani_real/configs/presets/devices.yaml)，类型和跨字段约束放在 [real.py](dexmani_real/configs/real.py)。
-- 只把实验需要调整的量做成配置。用 `--config` 一次覆盖差异。RTC 需要显式指定 `mode`、`prefetch_steps` 和 `rtc_guidance_cap`，见 [RTC 示例](dexmani_real/configs/presets/rtc.yaml)。
+- YAML 用 2 个空格缩进。常调实验参数放在 [defaults.yaml](dexmani_real/configs/presets/defaults.yaml)，设备参数放在 [devices.yaml](dexmani_real/configs/presets/devices.yaml)，稳定默认值和校验放在 [real.py](dexmani_real/configs/real.py)。默认值只维护一处。
+- 用 `--config` 一次覆盖差异。切换推理方式只改 `execution.mode`，预取步数和 RTC 引导上限按模式提供默认值。示教、策略和回放的时钟分别取自示教配置、检查点和 Raw。
 - 脚本复用 [ConfigParser](dexmani_real/ui/cli.py)，让 `--help` 和 `--print-config` 在连接设备前返回。
 - 参考 [LeRobot](https://huggingface.co/docs/lerobot/en/lerobot-dataset-v3)，用元数据描述[字段和轮次边界](scripts/README.md#数据布局与时间对齐)。保留数据来源、生效配置、标定和预处理参数。随机采样时记录种子。
 

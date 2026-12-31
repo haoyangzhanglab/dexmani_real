@@ -7,7 +7,7 @@ from mergedeep import merge
 from pydantic import AfterValidator, BaseModel, Field, StrictBool, StrictFloat, StrictInt
 from dexmani_real.configs import RULES, Count, Index, Name, Nonnegative, Positive
 from dexmani_real.kinematics import robot_model
-from dexmani_real.paths import PROJECT_DIR
+from dexmani_real.paths import ASSET_DIR, PROJECT_DIR
 from dexmani_real.utils import reject_if, require, sampling_period_ns
 
 PRESET_DIR = Path(__file__).resolve().with_name("presets")
@@ -34,6 +34,7 @@ HandPose = Annotated[tuple[StrictFloat, ...], Field(min_length=12, max_length=12
 MAX_COMMAND_HZ = 83
 FEEDBACK_HZ = 30
 FEEDBACK_PERIOD_NS = round(1e9 / FEEDBACK_HZ)
+
 # 回看最多占用半个反馈环，给并发采样和录制留出余量。
 FEEDBACK_CAPACITY = 64
 
@@ -42,7 +43,7 @@ HOI_NUM_POINTS = 1024
 HOI_POINT_SHAPE = (HOI_NUM_POINTS, 3)
 
 class Config(BaseModel):
-    model_config = {**RULES, "frozen": True}
+    model_config = {**RULES, "frozen": True, "validate_default": True}
 
     def updated(self, **changes):
         return type(self)(**(vars(self) | changes))
@@ -56,6 +57,7 @@ class XArm7Config(Config):
     joint_limit_lower: ArmPose = robot_model.RATED_LIMITS["arm"][0]
     joint_limit_upper: ArmPose = robot_model.RATED_LIMITS["arm"][1]
     max_tracking_error_deg: Positive | None
+
     max_joint_velocity_deg_per_s: Annotated[StrictFloat, Field(ge=degrees(0.0001), le=180)]
     max_joint_acceleration_deg_per_s2: Annotated[StrictFloat, Field(ge=degrees(0.01), le=degrees(20))]
     max_joint_jerk_deg_per_s3: Positive
@@ -63,6 +65,7 @@ class XArm7Config(Config):
     servo_hz: Positive
     feedback_hz: Positive
     feedback_max_age_s: Positive
+
     standstill_position_tolerance_rad: Positive
     standstill_velocity_tolerance_rad_s: Positive
     home_speed_deg_s: Annotated[StrictFloat, Field(ge=degrees(0.0001))]
@@ -183,33 +186,33 @@ Workspace = Annotated[
 ]
 
 class IKConfig(Config):
-    target_speed_deg_s: Positive
-    singularity_threshold: Annotated[Positive, Field(lt=1)]
-    max_joint_step_deg: Positive
-    workspace_margin_m: Nonnegative
-    max_tracking_error_deg: Positive
-    max_rate_change_ratio: Annotated[StrictFloat, Field(gt=1, le=2)]
+    target_speed_deg_s: Positive = 90.0
+    singularity_threshold: Annotated[Positive, Field(lt=1)] = 0.06
+    max_joint_step_deg: Positive = 6.0
+    workspace_margin_m: Nonnegative = 0.005
+    max_tracking_error_deg: Positive = 25.0
+    max_rate_change_ratio: Annotated[StrictFloat, Field(gt=1, le=2)] = 1.3333333333333333
 
-    position_scale_m: Positive
-    joint_damping: Positive
-    lm_damping: Nonnegative
-    joint_margin_rad: Nonnegative
-    goal_tolerance: Positive
-    min_relative_progress_per_rad: Nonnegative
+    position_scale_m: Positive = 0.08
+    joint_damping: Positive = 0.01
+    lm_damping: Nonnegative = 2.0
+    joint_margin_rad: Nonnegative = 0.001
+    goal_tolerance: Positive = 1e-06
+    min_relative_progress_per_rad: Nonnegative = 0.015
 
-    joint_approach_s: Positive
-    workspace_approach_s: Positive
-    joint_normal_approach_s: Positive
-    workspace_step_fraction: Annotated[Positive, Field(le=1)]
-    workspace_tolerance_fraction: Annotated[Nonnegative, Field(le=1)]
-    edge_speed_rad_s: Positive
-    edge_slowdown_m: Positive
+    joint_approach_s: Positive = 0.2
+    workspace_approach_s: Positive = 0.1
+    joint_normal_approach_s: Positive = 0.06
+    workspace_step_fraction: Annotated[Positive, Field(le=1)] = 0.95
+    workspace_tolerance_fraction: Annotated[Nonnegative, Field(le=1)] = 0.1
+    edge_speed_rad_s: Positive = 0.2
+    edge_slowdown_m: Positive = 0.01
 
 class LandmarkConfig(Config):
-    min_bone_m: Positive
-    max_bone_m: Positive
-    min_palm_span_m: Positive
-    min_flexion_projection_m: Positive
+    min_bone_m: Positive = 0.002
+    max_bone_m: Positive = 0.18
+    min_palm_span_m: Positive = 0.01
+    min_flexion_projection_m: Positive = 0.002
 
     def model_post_init(self, context):
         reject_if(self.min_bone_m >= self.max_bone_m, "invalid bone length interval")
@@ -217,72 +220,81 @@ class LandmarkConfig(Config):
 class HandRetargetingConfig(Config):
     min_cutoff_hz: Positive
     beta_hz_per_rad: Nonnegative
-    joint_margin_rad: Nonnegative
-    max_evaluations: Annotated[StrictInt, Field(ge=2)]
-    max_solve_time_s: Positive
-    landmarks: LandmarkConfig
-    ftol_abs: Positive
+    joint_margin_rad: Nonnegative = radians(1)
+    max_evaluations: Annotated[StrictInt, Field(ge=2)] = 300
+    max_solve_time_s: Positive = 0.025
+    landmarks: LandmarkConfig = Field(default_factory=LandmarkConfig)
+    ftol_abs: Positive = 1e-08
+
     scaling: Positive
     project_dist: Positive
     escape_dist: Positive
-    eta1: Positive
+    eta1: Positive = 0.008
     grip_weight_m_per_rad: Positive
 
     def model_post_init(self, context):
         reject_if(self.project_dist >= self.escape_dist, "DexPilot requires project_dist < escape_dist")
 
 class AnchorConfig(Config):
-    wrist_stability_m: Positive
-    wrist_stability_deg: Annotated[Positive, Field(lt=180)]
-    tip_stability_m: Positive
-    hand_stability_deg: Annotated[Positive, Field(lt=180)]
-    min_duration_s: Positive
-    arm_samples: Annotated[StrictInt, Field(ge=2)]
-    hand_intervals: Count
+    wrist_stability_m: Positive = 0.005
+    wrist_stability_deg: Annotated[Positive, Field(lt=180)] = 3.0
+    tip_stability_m: Positive = 0.002
+    hand_stability_deg: Annotated[Positive, Field(lt=180)] = 5.0
+    min_duration_s: Positive = 0.1
+    hand_intervals: Count = 3
 
 class TeleopConfig(Config):
     control_hz: Positive
     vr_pos_scale: Positive
+
     wrist_min_cutoff_hz: Positive
     wrist_position_beta_hz_per_m: Nonnegative
     wrist_rotation_beta_hz_per_rad: Nonnegative
-    max_position_lead_m: Positive
-    max_rotation_lead_deg: Annotated[Positive, Field(lt=180)]
+    max_position_lead_m: Positive = 0.06
+    max_rotation_lead_deg: Annotated[Positive, Field(lt=180)] = 60.0
 
-    vr_max_pair_skew_s: Positive
-    vr_stale_threshold_s: Positive
-    target_max_age_s: Positive
-    vr_max_wrist_speed_m_s: Positive
-    vr_max_wrist_angular_speed_deg_s: Positive
-    anchor: AnchorConfig
+    vr_max_pair_skew_s: Positive = 0.05
+    vr_stale_threshold_s: Positive = 0.5
+    target_max_age_s: Positive = 0.25
+    vr_max_wrist_speed_m_s: Positive = 1.4
+    vr_max_wrist_angular_speed_deg_s: Positive = 650.0
+    anchor: AnchorConfig = Field(default_factory=AnchorConfig)
 
 class JogConfig(Config):
-    control_hz: Positive
-    target_max_age_s: Positive
-    delta_pos_m: Positive
-    delta_rpy_rad: Positive
+    control_hz: Positive = 30.0
+    target_max_age_s: Positive = 0.25
+    delta_pos_m: Positive = 0.008
+    delta_rpy_rad: Positive = 0.03
 
 class RunConfig(Config):
     num_episodes: Count
     max_duration_s: Positive | Literal["none"]
-    seed: StrictInt
-    inference_steps: Count | None
-    device: Name
+    output_root: Name | None = None
 
 class ReplayConfig(Config):
-    max_start_error_deg: Annotated[Positive, Field(le=10)]
-    endpoint_dwell_s: Positive
+    max_start_error_deg: Annotated[Positive, Field(le=10)] = 10.0
+    endpoint_dwell_s: Positive = 0.5
 
 class ExecutionConfig(Config):
-    action_steps: Count | None
     mode: Literal["sync", "async", "rtc"]
-    prefetch_steps: Count | None
-    rtc_guidance_cap: Nonnegative | None
+    device: Name
+    seed: StrictInt
+    action_steps: Count | None
+    inference_steps: Count | None
 
-    max_prediction_age_s: Positive
-    policy_stall_timeout_s: Positive
-    hoi_max_age_s: Positive
-    hoi_start_timeout_s: Positive
+    # Pydantic 只向默认值工厂传入已验证的字段，mode 须先声明。
+    prefetch_steps: Count | None = Field(
+        default_factory=lambda data: 1 if data.get("mode") in ("async", "rtc") else None,
+    )
+    rtc_guidance_cap: Nonnegative | None = Field(
+        default_factory=lambda data: 10.0 if data.get("mode") == "rtc" else None,
+    )
+
+    max_prediction_age_s: Positive = 0.25
+    policy_stall_timeout_s: Positive = 1.0
+
+    hoi_max_age_s: Positive = 0.25
+    hoi_start_timeout_s: Positive = 120.0
 
     def model_post_init(self, context):
         require(
@@ -299,64 +311,65 @@ class ExecutionConfig(Config):
         )
 
 class TemplateSamplingConfig(Config):
-    seed: Index
-    candidates_per_point: Annotated[StrictInt, Field(ge=2)]
-    hand_min_area_m2: Nonnegative
+    seed: Index = 0
+    candidates_per_point: Annotated[StrictInt, Field(ge=2)] = 8
+    hand_min_area_m2: Nonnegative = 0.0001
 
 class PointCloudFilter(Config):
-    depth_range_m: tuple[Positive, Positive]
-    edge_jump_m: Positive
-    depth_min_support: Annotated[Count, Field(le=8)]
+    depth_range_m: tuple[Positive, Positive] = (0.3, 1.5)
+    edge_jump_m: Positive = 0.03
+    depth_min_support: Annotated[Count, Field(le=8)] = 2
 
-    voxel_size_m: Positive
-    outlier_radius_m: Positive
-    outlier_min_neighbors: Count
+    voxel_size_m: Positive = 0.005
+    outlier_radius_m: Positive = 0.012
+    outlier_min_neighbors: Count = 6
 
     def model_post_init(self, context):
         reject_if(self.depth_range_m[0] >= self.depth_range_m[1], "invalid depth range")
 
 class PointCloudConfig(Config):
-    remove_table: StrictBool
     num_points: Count
     table_margin_m: Nonnegative | None
     workspace: Workspace
-    min_component_points: Annotated[StrictInt, Field(ge=2)] | None
-    filter: PointCloudFilter
+    min_component_points: Annotated[StrictInt, Field(ge=2)] | None = 10
+    filter: PointCloudFilter = Field(default_factory=PointCloudFilter)
 
-    def model_post_init(self, context):
-        require(not self.remove_table or self.table_margin_m is not None, "missing table margin")
+    @property
+    def remove_table(self) -> bool:
+        return self.table_margin_m is not None
 
 class HandEyeConfig(Config):
     marker_id: Annotated[Index, Field(lt=50)]
     marker_size_m: Positive
-    capture_frames: Count
-    frame_timeout_s: Positive
-    min_detected_frames: Annotated[StrictInt, Field(ge=2)]
+    capture_frames: Count = 5
+    frame_timeout_s: Positive = 2.0
+    min_detected_frames: Annotated[StrictInt, Field(ge=2)] = 4
 
-    max_reprojection_rms_px: Positive
-    max_position_spread_m: Positive
-    max_rotation_spread_deg: Positive
+    max_reprojection_rms_px: Positive = 1.0
+    max_position_spread_m: Positive = 0.005
+    max_rotation_spread_deg: Positive = 3.0
 
-    min_samples: Annotated[StrictInt, Field(ge=4)]
-    min_rotation_deg: Annotated[Positive, Field(lt=180)]
-    min_axis_separation_deg: Annotated[Positive, Field(le=90)]
-    max_position_rms_mm: Positive
-    max_rotation_rms_deg: Positive
+    min_samples: Annotated[StrictInt, Field(ge=4)] = 10
+    min_rotation_deg: Annotated[Positive, Field(lt=180)] = 5.0
+    min_axis_separation_deg: Annotated[Positive, Field(le=90)] = 15.0
+    max_position_rms_mm: Positive = 5.0
+    max_rotation_rms_deg: Positive = 3.0
 
     def model_post_init(self, context):
         reject_if(self.min_detected_frames > self.capture_frames, "too few frames for marker detection")
 
 class TablePlaneConfig(Config):
-    capture_frames: Count
-    inlier_distance_m: Positive
-    min_xy_std_m: Positive
-    max_tilt_deg: Annotated[Positive, Field(lt=90)]
-    min_inlier_points: Annotated[StrictInt, Field(ge=3)]
-    min_inlier_ratio: Annotated[Positive, Field(le=1)]
-    max_points_per_frame: Annotated[StrictInt, Field(ge=3)]
-    max_evaluated_points: Annotated[StrictInt, Field(ge=3)]
-    ransac_trials: Count
-    seed: Annotated[Index, Field(le=2**32 - 1)]
+    capture_frames: Count = 30
+    inlier_distance_m: Positive = 0.006
+    min_xy_std_m: Positive = 0.03
+    max_tilt_deg: Annotated[Positive, Field(lt=90)] = 20.0
+
+    min_inlier_points: Annotated[StrictInt, Field(ge=3)] = 1000
+    min_inlier_ratio: Annotated[Positive, Field(le=1)] = 0.2
+    max_points_per_frame: Annotated[StrictInt, Field(ge=3)] = 30000
+    max_evaluated_points: Annotated[StrictInt, Field(ge=3)] = 60000
+    ransac_trials: Count = 500
+    seed: Annotated[Index, Field(le=2**32 - 1)] = 0
 
     def model_post_init(self, context):
         if self.min_inlier_points > min(
@@ -366,23 +379,24 @@ class TablePlaneConfig(Config):
             raise ValueError("not enough points for plane")
 
 class VRHeadingConfig(Config):
-    prepare_s: Positive
-    tracking_timeout_s: Positive
-    duration_s: Positive
-    min_samples: Annotated[StrictInt, Field(ge=2)]
-    outlier_sigma: Positive
-    max_std_deg: Positive
+    prepare_s: Positive = 6.0
+    tracking_timeout_s: Positive = 120.0
+    duration_s: Positive = 10.0
+    min_samples: Annotated[StrictInt, Field(ge=2)] = 30
+    outlier_sigma: Positive = 3.0
+    max_std_deg: Positive = 2.0
 
 class CalibrationConfig(Config):
     hand_eye: HandEyeConfig
-    table_plane: TablePlaneConfig
-    vr_heading: VRHeadingConfig
+    table_plane: TablePlaneConfig = Field(default_factory=TablePlaneConfig)
+    vr_heading: VRHeadingConfig = Field(default_factory=VRHeadingConfig)
 
 class EnvironmentConfig(Config):
     workspace: Workspace
     eef_workspace_tolerance_m: Nonnegative
     calibration_dir: Name
     hand_template_dir: Name | None
+    hoi_task_dir: Name | None = None
 
     @property
     def eef_bounds_m(self) -> np.ndarray:
@@ -393,24 +407,83 @@ class EnvironmentConfig(Config):
     def calibration_root(self) -> Path:
         return (PROJECT_DIR / Path(self.calibration_dir).expanduser()).resolve()
 
+    def hoi_directory(self, task_name: str) -> Path:
+        if self.hoi_task_dir:
+            return Path(self.hoi_task_dir).expanduser().resolve()
+        validate_task_name(task_name)
+        return ASSET_DIR / "pointcloud_template" / "object" / task_name
+
+def validate_task_name(name: str) -> None:
+    require(
+        isinstance(name, str)
+        and name.strip()
+        and name not in (".", "..")
+        and not any(c in name for c in ("/", "\\", "\0")),
+        "expected a single task name",
+    )
+
+class ViewerConfig(Config):
+    max_frames: Count | None = None
+    contact_threshold: Nonnegative = 5.0  # 去偏后的 SDK 计数，仅用于显示。
+
+EXPORT_PRESETS = {
+    "rgb": ("joint_state", "rgb", "action", "action_ee"),
+    "cloud": ("joint_state", "point_cloud", "action", "action_ee"),
+    "hoi": ("joint_state", "hand_pointcloud", "object_pointcloud", "action"),
+    "tactile": ("joint_state", "finger_tactile_force", "taxel_xyz", "taxel_tactile_force", "action"),
+}
+
+class ExportConfig(Config):
+    presets: dict[Name, tuple[Name, ...]] = Field(default_factory=dict)
+    sessions: dict[Name, Name] = Field(default_factory=dict)
+    include: Annotated[tuple[Name, ...], Field(min_length=1)] | None = None
+    holdout: Name | None = None
+
+    def model_post_init(self, context):
+        for name in self.sessions:
+            validate_task_name(name)
+
+        if self.presets:
+            # 观测规格依赖本模块的设备常量，只在校验自定义预设时加载。
+            from dexmani_real.actions import ACTION_SPECS
+            from dexmani_real.observations.spec import validate_observations
+
+            for name, fields in self.presets.items():
+                require(name not in EXPORT_PRESETS, f"reserved export preset: {name}")
+                require(
+                    fields and len(fields) == len(set(fields)),
+                    f"{name}: expected nonempty, distinct fields",
+                )
+                validate_observations(set(fields).difference(ACTION_SPECS))
+
+    def fields(self, preset: str) -> tuple[str, ...]:
+        presets = EXPORT_PRESETS | self.presets
+        require(preset in presets, f"unknown preset {preset!r}, choose from {', '.join(presets)}")
+        return presets[preset]
+
 class RealConfig(Config):
     execution: ExecutionConfig
     arm: XArm7Config
     hand: XHandConfig
+
     teleop: TeleopConfig
-    jog: JogConfig
+    jog: JogConfig = Field(default_factory=JogConfig)
     vr: VRConfig
     camera: CameraConfig
+
     pointcloud: PointCloudConfig
     hand_num_points: Count
     hand_retargeting: HandRetargetingConfig
     environment: EnvironmentConfig
     hoi_tracking: Any = None
-    ik: IKConfig
+    ik: IKConfig = Field(default_factory=IKConfig)
+
     run: RunConfig
-    replay: ReplayConfig
+    replay: ReplayConfig = Field(default_factory=ReplayConfig)
     calibration: CalibrationConfig
-    template_sampling: TemplateSamplingConfig
+    template_sampling: TemplateSamplingConfig = Field(default_factory=TemplateSamplingConfig)
+    export: ExportConfig = Field(default_factory=ExportConfig)
+    viewer: ViewerConfig = Field(default_factory=ViewerConfig)
 
     def control_period_ns(self, hz: float) -> int:
         period_ns = sampling_period_ns(hz)

@@ -76,7 +76,10 @@ class XHandProcess(DeviceProcess):
         )
 
     def hold(
-        self, *, deadline_ns: int | None = None, check_abort=None,
+        self,
+        *,
+        deadline_ns: int | None = None,
+        check_abort=None,
         register: Callable[[commands.HandHold], None] | None = None,
     ) -> int:
         """返回父进程确认时间。普通停机复用上次有效保持，流式保持独立确认。"""
@@ -197,7 +200,11 @@ class XHandProcess(DeviceProcess):
                 self._request_id, op, deadline, stamp,
                 attempt.hand_target if attempt else None,
             ))
-            return self._await_reply(op, deadline, check_abort, attempt, started_ns)
+            return self._await_reply(
+                op, deadline, check_abort,
+                attempt=attempt,
+                started_ns=started_ns,
+            )
         except BaseException as exc:
             self._abort_request(op, exc)
             raise

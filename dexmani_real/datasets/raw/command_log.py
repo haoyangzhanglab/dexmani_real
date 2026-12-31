@@ -57,7 +57,6 @@ def command_rows(commands, receipts):
 
 class CommandBoundaries(NamedTuple):
     holds: np.ndarray
-    next_hold: np.ndarray
     gaps: np.ndarray
     breaks: np.ndarray
 
@@ -69,7 +68,7 @@ class CommandBoundaries(NamedTuple):
         return np.column_stack((starts, stops)).tolist()
 
 def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBoundaries]:
-    """每拍至多一个新目标。拍间保持同时决定断段和告警归属。"""
+    """每拍至多一个新目标，拍间保持会断开连续轨迹。"""
     # 未知命令可能是制动，忽略它会把两段轨迹拼在一起。
     is_new = commands["kind"] == b"new"
     holds = commands[~is_new]
@@ -108,20 +107,21 @@ def index_commands(ticks, commands, period_ns) -> tuple[np.ndarray, CommandBound
     breaks = gaps.copy()
     for values in (ticks["generation"], actions["source"], next_hold):
         breaks |= values[:-1] != values[1:]
-    return actions, CommandBoundaries(holds, next_hold, gaps, breaks)
+    return actions, CommandBoundaries(holds, gaps, breaks)
 
-def rejection_reasons(ticks, commands, actions, *, hand_enabled, period_ns):
-    """按回执判断新目标。无目标拍的等待、跳过和停止由训练验收区分。"""
+def rejection_reasons(ticks, commands, actions, *, period_ns):
+    """同一拍可能有多处异常，后写入的拒绝原因优先。"""
     stage = actions["stage"]
     reasons = np.zeros(len(actions), dtype=stage.dtype)
     reasons[ticks["skip_reason"] != b""] = b"conflicting_action_and_skip"
 
-    if hand_enabled:
-        reasons[~hand_confirmed(actions)] = b"hand_unconfirmed"
-        attempted = np.flatnonzero(actions["attempt_ns"] > 0)
-        prev, curr = attempted[:-1], attempted[1:]
-        overlap = actions["hand_confirmed_ns"][prev] > actions["attempt_ns"][curr]
-        reasons[prev[overlap]] = reasons[curr[overlap]] = b"hand_receipt_order"
+    reasons[~hand_confirmed(actions)] = b"hand_unconfirmed"
+
+    # 上一条手部回执晚于下一次提交时，两拍都不能作为监督。
+    attempted = np.flatnonzero(actions["attempt_ns"] > 0)
+    prev_idx, curr_idx = attempted[:-1], attempted[1:]
+    overlap = actions["hand_confirmed_ns"][prev_idx] > actions["attempt_ns"][curr_idx]
+    reasons[prev_idx[overlap]] = reasons[curr_idx[overlap]] = b"hand_receipt_order"
 
     published_ns = actions["arm_published_ns"]
     taken_ns = actions["arm_taken_ns"]
@@ -166,7 +166,7 @@ def reject_feedback(reasons, ticks, actions, name, stream, max_age_s):
         rows = rows[valid]
 
         samples = schema.joint_samples(stream, sequence[rows], "available_ns")
-        # 设备时间是 uint64，与有符号的命令时间比较时避免升到 float64。
+        # 统一为 int64，避免有符号与无符号纳秒混算时丢失精度。
         feedback_ns = samples["timestamp_ns"].view(np.int64)
         positions_ok = robot_model.valid_feedback_positions(name, samples["qpos"]).all(axis=1)
         reasons[rows[~positions_ok]] = f"{name}_feedback_position"
@@ -222,39 +222,3 @@ def _arm_out_of_order(commands, actions):
         actions["command_id"],
         commands["command_id"][np.r_[prev[conflict], curr[conflict]]],
     )
-
-def overcurrent_mask(ticks, actions, hand, events, boundaries):
-    """检查动作及其引用的反馈。另录的告警按请求号或提交时间窗匹配，未覆盖整个目标保持期。"""
-    warning = hand["overcurrent"] | hand["overcurrent_joint_mask"].any(axis=1)
-    affected = actions["overcurrent"] | (actions["sdk_code"] == feedback.OVERCURRENT_WARNING_CODE)
-    first_seq = hand["sequence"][0]
-    frozen_seq, control_seq = ticks["hand_sequence"], ticks["control_hand_sequence"]
-    affected |= warning[frozen_seq - first_seq]
-    newer = control_seq > frozen_seq
-    affected[newer] |= warning[control_seq[newer] - first_seq]
-
-    request_ids = events["request_id"]
-    affected |= np.isin(actions["hand_request_id"], request_ids[request_ids > 0])
-    warning_ns = events["timestamp_ns"][request_ids == 0]
-    if not len(warning_ns):
-        return affected
-
-    # 连续动作的归属窗口前开后闭，禁止跨过保持或断段。
-    holds, next_hold = boundaries.holds, boundaries.next_hold
-    has_receipts = (actions["hand_confirmed_ns"] > 0) & (actions["servo_returned_ns"] > 0)
-    end_ns = np.maximum.reduce([
-        ticks["cutoff_ns"], actions["hand_confirmed_ns"], actions["servo_returned_ns"],
-    ])
-    start_ns = ticks["control_ns"] - 1
-    adjacent = has_receipts[1:] & has_receipts[:-1] & ~boundaries.breaks
-    np.minimum(start_ns[1:], end_ns[:-1], out=start_ns[1:], where=adjacent)
-
-    if len(holds):
-        hold_end_ns = np.maximum.reduce([
-            holds["attempt_ns"], holds["hand_confirmed_ns"], holds["servo_returned_ns"],
-        ])
-        start_ns = np.maximum(start_ns, np.r_[0, np.maximum.accumulate(hold_end_ns)][next_hold])
-        end_ns = np.minimum(end_ns, np.r_[holds["attempt_ns"], np.iinfo(np.int64).max][next_hold] - 1)
-
-    lo, hi = warning_ns.searchsorted((start_ns, end_ns), "right")
-    return affected | (has_receipts & (hi > lo))

@@ -34,6 +34,7 @@ def scene_metadata(
 ) -> dict:
     exclude = {"filter"} if scene.remove_table else {"filter", "table_margin_m"}
     config = scene.model_dump(mode="json", exclude=exclude)
+    config["remove_table"] = scene.remove_table
     metadata: dict = {
         "xyz_unit": "m",
         "depth_geometry": NATIVE_RGBD,
@@ -84,7 +85,9 @@ class ObservationFeatures:
 
     def configure_camera(self, camera, table_plane):
         spec = self.spec
-        self.processor = PointCloudProcessor(camera, spec.runtime.pointcloud, table_plane) if spec.scene else None
+        self.processor = (
+            PointCloudProcessor(camera, spec.runtime.pointcloud, table_plane) if spec.scene else None
+        )
         self.projector = DepthProjector(camera) if spec.scene or spec.depth else None
         self.color = color_rectification(camera.color)
 

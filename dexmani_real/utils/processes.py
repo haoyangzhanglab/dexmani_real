@@ -13,7 +13,7 @@ class BackgroundShutdownTimeout(TimeoutError):
     """设备已关闭，后台工作未能在时限内结束。"""
 
 @contextmanager
-def handle_sigterm(external: TerminationCheck | None = None) -> Iterator[TerminationCheck]:
+def handle_sigterm() -> Iterator[TerminationCheck]:
     """信号处理器只置位，停机和清理由控制线程执行。"""
     sigterm_received = False
 
@@ -22,7 +22,7 @@ def handle_sigterm(external: TerminationCheck | None = None) -> Iterator[Termina
         sigterm_received = True
 
     def requested() -> bool:
-        return sigterm_received or (external is not None and external())
+        return sigterm_received
 
     prev_handler = signal.signal(signal.SIGTERM, on_sigterm)
     try:

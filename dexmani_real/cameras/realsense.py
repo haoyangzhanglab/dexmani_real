@@ -35,7 +35,9 @@ def _intrinsics(stream, config: CameraConfig) -> CameraIntrinsics:
     intr = stream.as_video_stream_profile().get_intrinsics()
     reject_if((intr.height, intr.width) != config.image_shape, "mismatched RealSense resolution")
     return CameraIntrinsics(
-        intr.width, intr.height, intr.fx, intr.fy, intr.ppx, intr.ppy,
+        intr.width, intr.height,
+        intr.fx, intr.fy,
+        intr.ppx, intr.ppy,
         str(intr.model), tuple(intr.coeffs),
     )
 
@@ -64,12 +66,6 @@ def _snapshot(rs, profile, config: CameraConfig, depth: DepthCalibration | None)
     serial = profile.get_device().get_info(rs.camera_info.serial_number)
     color = _intrinsics(profile.get_stream(rs.stream.color), config)
     return CameraSnapshot(serial, color, depth, None)
-
-def resolve_realsense(config: CameraConfig) -> CameraSnapshot:
-    """只查询固定参数，不开流或修改设备选项。"""
-    rs, context, streams = _stream_config(config, depth=False)
-    profile = streams.resolve(rs.pipeline(context))
-    return _snapshot(rs, profile, config, None)
 
 @dataclass(frozen=True, slots=True)
 class CameraFrame:
@@ -114,30 +110,36 @@ class RealSenseStream:
             color = frames.get_color_frame()
             channels = (color, frames.get_depth_frame()) if self._depth else (color,)
             require(all(channels), "missing RealSense channel", RuntimeError)
-            ids = tuple(frame.get_frame_number() for frame in channels)
+            frame_ids = tuple(frame.get_frame_number() for frame in channels)
 
             with self._condition:
                 if self._error is not None:
                     return
 
-                for current, previous in zip(ids, self._ids, strict=True):
+                for current, previous in zip(frame_ids, self._ids, strict=True):
                     require(current >= max(0, previous), "RealSense counter decreased", RuntimeError)
-                if ids == self._ids:
+                if frame_ids == self._ids:
                     return
-                # 一路更新时，另一路沿用首次接收时间，即使它所在的旧帧组已被淘汰。
-                stamps = tuple(
-                    now_ns if number != self._ids[i] else self._received_ns[i]
-                    for i, number in enumerate(ids)
+
+                # 单路更新不能刷新另一路的接收时间。
+                received_ns = tuple(
+                    now_ns if frame_id != self._ids[i] else self._received_ns[i]
+                    for i, frame_id in enumerate(frame_ids)
                 )
-                timing = {"timestamp_ns": min(stamps), "color_frame_number": ids[0], "rgb_timestamp_ns": stamps[0]}
+                timing = {
+                    "timestamp_ns": min(received_ns),
+                    "color_frame_number": frame_ids[0],
+                    "rgb_timestamp_ns": received_ns[0],
+                }
                 if self._depth:
-                    timing.update(depth_frame_number=ids[1], depth_timestamp_ns=stamps[1])
+                    timing.update(depth_frame_number=frame_ids[1], depth_timestamp_ns=received_ns[1])
 
                 frames.keep()
-                self._ids, self._received_ns = ids, stamps
+                self._ids, self._received_ns = frame_ids, received_ns
                 self._pending.append(CameraFrame(timing, channels, self._shape))
                 self._condition.notify()
-        except Exception as error:  # noqa: BLE001 — SDK 回调中保留首个异常，唤醒读端传播。
+        except Exception as error:  # noqa: BLE001
+            # SDK 回调无法直接抛给读端，保留首个异常并唤醒它。
             with self._condition:
                 if self._error is None:
                     self._error = error
@@ -186,7 +188,12 @@ class RealSenseStream:
                 self._condition.wait((wake_ns - now_ns) / 1e9)
 
 @contextmanager
-def open_realsense(config: CameraConfig, *, depth: bool, prioritize_fps: bool = True) -> Iterator[RealSenseStream]:
+def open_realsense(
+    config: CameraConfig,
+    *,
+    depth: bool,
+    prioritize_fps: bool = True,
+) -> Iterator[RealSenseStream]:
     """打开一台相机，预热后提供 RGB 和可选的原生 Z16 深度。"""
     rs, context, streams = _stream_config(config, depth=depth)
     pipeline = rs.pipeline(context)

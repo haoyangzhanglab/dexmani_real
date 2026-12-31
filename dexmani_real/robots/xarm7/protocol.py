@@ -39,12 +39,16 @@ class ArmChannels:
         self.emergency = motion.emergency_signal
 
         # device_claimed 在连接前置位，SDK 启动失败也要确认停止。
-        self.closing, self.sdk_stop_handled, self.ready, self.device_claimed = (SPAWN.Event() for _ in range(4))
+        self.closing, self.sdk_stop_handled, self.ready, self.device_claimed = (
+            SPAWN.Event() for _ in range(4)
+        )
 
         self.fault, self.stop_error, self.disconnect_error = (SPAWN.RawArray("c", 1024) for _ in range(3))
         self.stop_observed_ns = SPAWN.RawValue("q", 0)
         self.home_hand_stamp = SPAWN.RawValue("q", 0)
-        self.stop_reason = SPAWN.RawArray("c", 64)  # 先写原因再置 stop，父进程才能读到本次原因。
+
+        # 先写原因再置 stop，父进程才不会读到上次的值。
+        self.stop_reason = SPAWN.RawArray("c", 64)
 
         self.goal_lock = SPAWN.Lock()
         self.goal = SPAWN.RawArray("b", GOAL_DTYPE.itemsize)

@@ -7,7 +7,7 @@ from dexmani_real.utils import require
 
 def load_object_template(path: Path) -> tuple[dict[str, np.ndarray], dict[str, str]]:
     with np.load(path, allow_pickle=False) as saved:
-        require("mesh_sha256" in saved, f"{path} 缺少网格摘要，请运行 scripts/hoi/prepare_task.py")
+        require("mesh_sha256" in saved, f"{path} 缺少网格摘要，请在新任务目录准备模板")
         template = {key: saved[key] for key in ("object_names", "offsets", "points_local")}
         digests = saved["mesh_sha256"].tolist()
     validate_task_template(template)

@@ -75,11 +75,11 @@ def fit_table_plane(points_base: np.ndarray, config: TablePlaneConfig) -> TableP
         f"table inlier XY spread {xy_std_m:.4f} m below {config.min_xy_std_m} m",
     )
     return TablePlaneFit(
-        tuple(plane.tolist()),
-        inlier_ratio,
-        float(np.sqrt(np.mean(residual_m[inliers]**2))),
-        float(np.degrees(np.arccos(plane[2]))),
-        xy_std_m,
+        plane_abcd=tuple(plane.tolist()),
+        inlier_ratio=inlier_ratio,
+        rms_residual_m=float(np.sqrt(np.mean(residual_m[inliers]**2))),
+        tilt_deg=float(np.degrees(np.arccos(plane[2]))),
+        xy_std_m=xy_std_m,
     )
 
 def fit_table_from_depth(depth_frames, camera, xy_bounds, filters, config):

@@ -10,7 +10,6 @@ from dexmani_real.experiments.rollout import expert, policy
 from dexmani_real.kinematics import IKReferenceError
 from dexmani_real.kinematics.robot_model import HandTargetRejected, arm_reference_from_feedback
 from dexmani_real.observations import snapshot as obs
-from dexmani_real.observations.streams import sample_streams
 from dexmani_real.policies.action_chunking import ActionChunkScheduler, ControlClock, WindowEnded
 from dexmani_real.robots import commands
 from dexmani_real.robots.errors import FeedbackUnavailable, OperationCancelled
@@ -58,9 +57,15 @@ class Trial:
         self.overcurrent_count = 0
         self.calibration = calibration
 
-        channels = session.sensors.channels if session.sensors else None
-        self.streams = sample_streams(self.robot, channels)
-        self.hoi = channels if "cloud" in self.streams else None
+        channels = session.sensors.channels
+        self.streams = {
+            "arm": self.robot.arm.io.feedback,
+            "hand": self.robot.hand.io.feedback,
+        }
+        for name in ("camera", "vr", "cloud"):
+            if (stream := getattr(channels, name)) is not None:
+                self.streams[name] = stream
+        self.hoi = channels if channels.cloud is not None else None
         self.tick: np.ndarray | None = None
 
         self.generation = 0
@@ -71,9 +76,8 @@ class Trial:
         self.ik_reference: IKReference | None = None
         self.waiting_since_ns: int | None = None
 
-        hand = self.robot.hand
         self._warning_start = (
-            hand.io.warnings.latest_sequence if hand and (not self.demo or session.record) else None
+            self.robot.hand.io.warnings.latest_sequence if not self.demo or session.record else None
         )
 
         self.clock = ControlClock(session.period_ns)
@@ -81,7 +85,7 @@ class Trial:
             self.clock, self.runtime, self.inputs.info, self.targets,
         )
 
-        # 交接期间 phase 保持 HOLD，首条动作完整提交后才切换到 desired。
+        # 交接时先保持 HOLD，首条动作完整提交后才转移控制权。
         self.phase: ControlPhase = "EXPERT" if self.demo else "POLICY"
         self.desired: Owner | None = self.phase
         self.recovery: VRRecovery | None = None
@@ -103,6 +107,7 @@ class Trial:
             raise
         finally:
             self.motion.stop_signal.set()
+            self.motion.hand_safety.warn_since_ns.value = 0
             self._stop_control()
 
         if self.errors:
@@ -133,7 +138,8 @@ class Trial:
             camera = session.camera_snapshot if session.record == "rgbd" else None
             self.recorder.start(
                 self.streams, session.metadata,
-                camera, self.robot.hand,
+                camera_snapshot=camera,
+                hand=self.robot.hand,
                 calibration=self.calibration,
                 episode_index=None if self.demo else self.index,
             )
@@ -149,6 +155,7 @@ class Trial:
         with self.motion.lock:
             self.check_motion()
             self.clock.started_ns = now_ns = time.monotonic_ns()
+            self.motion.hand_safety.warn_since_ns.value = now_ns
 
         if runtime.run.max_duration_s != "none":
             self.deadline_ns = now_ns + int(runtime.run.max_duration_s * 1e9)
@@ -160,8 +167,13 @@ class Trial:
         self.motion.hand_safety.require_ready()
         require(self.motion.operation_current(self.epoch), "preparation cancelled", OperationCancelled)
 
-    def wait_for_observation(self, *, after_ns: int = 0, timeout: float = INITIAL_STATE_TIMEOUT_S) -> obs.Observation:
-        """阻塞期间关节反馈和配图可能过期，进入控制前须重新核对。"""
+    def wait_for_observation(
+        self,
+        *,
+        after_ns: int = 0,
+        timeout: float = INITIAL_STATE_TIMEOUT_S,
+    ) -> obs.Observation:
+        """准备设备和模型期间反馈可能过期，开始控制前须重新核对。"""
         deadline_ns = time.monotonic_ns() + int(timeout * 1e9)
         while True:
             self._poll_preparation()
@@ -199,7 +211,10 @@ class Trial:
 
         if self.session.record == "rgbd":
             sequence = int(tick["camera_sequence"])
-            frame = self.streams["camera"].read_sequence(sequence, fields=("timestamp_ns",)) if sequence else None
+            frame = (
+                self.streams["camera"].read_sequence(sequence, fields=("timestamp_ns",))
+                if sequence else None
+            )
             if issue := obs.source_issue("camera_source", frame, self.runtime.camera.max_frame_age_s):
                 return issue
 
@@ -258,19 +273,19 @@ class Trial:
             if self.phase == "POLICY":
                 self.start_policy_wait()
 
-            last_submission = self.targets.last
+            prior_submission = self.targets.last
             policy.run_policy_tick(self, skipped)
         except (StartPoseRejected, IKReferenceError, HandTargetRejected, WindowEnded) as exc:
             return self.stop(str(exc))
 
         # 策略本拍没有提交新目标时，旧目标必须能覆盖下拍的联合提交。
-        no_new_submission = (
+        no_new_target = (
             self.phase == "POLICY"
-            and self.targets.last is last_submission
+            and self.targets.last is prior_submission
             and not self.motion.stop_signal.is_set()
         )
         next_submit_by_ns = clock.next_step_ns + self.runtime.hand.submission_budget_ns
-        if no_new_submission and not self.should_end() and self.targets.expired(next_submit_by_ns):
+        if no_new_target and not self.should_end() and self.targets.expired(next_submit_by_ns):
             self.stop("handoff_missed")
 
     def open_tick(self, skipped: int) -> None:
@@ -281,8 +296,8 @@ class Trial:
 
         # 切段后，HOI 跟踪不能再引用上一段已可见的相机帧。
         if self.new_segment:
-            first_sequence = int(previous["camera_sequence"]) + 1 if previous is not None else 0
-            tick["camera_floor"] = max(int(tick["camera_sequence"]), first_sequence)
+            first_seq = int(previous["camera_sequence"]) + 1 if previous is not None else 0
+            tick["camera_floor"] = max(int(tick["camera_sequence"]), first_seq)
             self.new_segment = False
         elif previous is not None:
             tick["camera_floor"] = previous["camera_floor"]
@@ -357,7 +372,9 @@ class Trial:
 
         register = partial(recorder.add_command, request=request) if recorder else None
         submission = self.robot.send_action(
-            command, arm_expires_ns, submit_by_ns,
+            command,
+            arm_expires_ns=arm_expires_ns,
+            submit_by_ns=submit_by_ns,
             register=register,
             failed=record_failure,
             origin=origin,
@@ -438,17 +455,16 @@ class Trial:
         self.next_arm_hold_ns: int = submission.arm_published_ns + lease_ns // 2
 
         if self.recovery is None:
-            if self.runtime.hand.enabled:
-                confirmed_ns = self.robot.hand.hold(
-                    deadline_ns=submission.submit_by_ns,
-                    check_abort=self.check_motion,
-                    register=self.register_hand_hold,
-                )
-                self.event("hand_hold", confirmed_ns)
+            confirmed_ns = self.robot.hand.hold(
+                deadline_ns=submission.submit_by_ns,
+                check_abort=self.check_motion,
+                register=self.register_hand_hold,
+            )
+            self.event("hand_hold", confirmed_ns)
             self.recovery = VRRecovery(self.robot, self.teleoperator)
 
     def register_hand_hold(self, hold: commands.HandHold) -> None:
-        # 在请求发出前登记同一对象，回执和实测保持目标会在请求结束时补全。
+        # 先登记请求，异常中断时也能区分已下发和已确认。
         recorder = self.recorder
         self._hold_attempts.append((recorder.tick_index if recorder else -1, hold))
         if recorder:
@@ -522,7 +538,7 @@ class Trial:
 
         cleanup("stop", self.robot.stop, register=self.register_hand_hold)
         for tick, hold in self._hold_attempts:
-            # 后续位置写入会作废此前的保持。摘要只引用停机时仍有效的本轮请求。
+            # 后续位置写入会作废此前的保持，摘要只引用停机时仍有效的请求。
             if hold is self.robot.hand.last_hold:
                 self.hand_hold = hold
             if hold.hand_confirmed_ns is None:

@@ -22,9 +22,11 @@ task=assets/pointcloud_template/object/pnp_apple_banana
 python scripts/hoi/prepare_task.py "$task"
 ```
 
-一次准备会为每个物体生成 `mesh/mesh_tracking.obj`，再从这些网格采样 `hoi/template.npz`。示例附带参考图，首次使用也需在本地执行准备命令。已有 `mesh_m.obj` 时直接使用它，更新物体几何请替换该米制网格后重新准备。
+每个任务目录固定一组跟踪网格和模板。脚本优先使用已有的 `mesh/mesh_tracking.obj`，缺少时从米制网格生成。没有米制网格时才从参考图重建。首次采样生成 `hoi/template.npz`，重复运行会核对物体顺序、网格摘要与采样设置，保留原有点序。
 
-物体顺序、跟踪网格内容和采样设置相同时复用模板。网格摘要覆盖几何、顶点颜色或纹理与 UV。使用外置材质和纹理时，需一并保留 OBJ 引用的文件。调整采样参数可传入 `--config`。更换网格或采样设置后重新执行准备命令，训练与部署共用同一套模板。
+示例 `pnp_apple_banana` 保留了原实验的 1024 个点。复现实验时请同时保留匹配的跟踪网格、OBJ 引用的材质和纹理。网格文件仅保存在本地。模板中的 `mesh_sha256` 标识各物体的几何和外观，`sampler` 记录采样实现。相同种子在不同采样器下也可能产生不同的点。
+
+更换网格、调整采样设置或从参考图开始新实验时，新建任务目录，只放入 `task.json` 和各物体的原始输入。对新目录运行上面的命令，可用 `--config` 指定采样参数。标注和部署都使用该目录。
 
 ## 离线标注与导出
 
@@ -32,7 +34,7 @@ python scripts/hoi/prepare_task.py "$task"
 
 ```bash
 python scripts/hoi/annotate_episodes.py episodes/pnp_apple_banana "$task"
-python scripts/export_zarr.py episodes/pnp_apple_banana --preset cordvip --output datasets/cordvip.zarr
+python scripts/export_zarr.py episodes/pnp_apple_banana --preset hoi --output datasets/cordvip.zarr
 ```
 
 导出时优先使用录制中的在线物体点云。缺少该数据流时，才用离线标注和物体模板生成点云。手部点云由实测关节角和[手部模板](../../scripts/hoi/generate_hand_template.py)生成。
@@ -41,4 +43,4 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --preset cordvip --outpu
 
 ## 在线部署
 
-在[策略部署或 DAgger 接管](../../scripts/README.md)命令中加上 `--task-dir "$task"`。跟踪器只在所有物体的位姿都有效时发布新点云。物体暂时丢失时，上一帧完整点云保留原时间戳。
+[策略部署或 DAgger 接管](../../scripts/README.md)默认读取 `assets/pointcloud_template/object/<检查点任务名>`，其他位置在 YAML 中指定 `environment.hoi_task_dir`。跟踪器只在所有物体的位姿都有效时发布新点云。物体暂时丢失时，上一帧完整点云保留原时间戳。

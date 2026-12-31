@@ -33,7 +33,6 @@ FIXED_OBSERVATION_SHAPES: dict[str, tuple[int, ...]] = {
     "object_pointcloud": HOI_POINT_SHAPE,
     **{key: HAND_STATE_DTYPE[f"tactile_{channel}"].shape for key, channel in TACTILE_CHANNEL_BY_FIELD.items()},
 }
-POLICY_OBSERVATIONS = {"joint_state", "rgb", *CAMERA_PARAMETERS, *POINT_CLOUD_FIELDS}
 
 def aligned_columns(fields: Collection[str]) -> tuple[str, ...]:
     """从对齐结果直接保存的标量列。纯动作和固定标定没有动态来源。"""
@@ -47,17 +46,21 @@ def aligned_columns(fields: Collection[str]) -> tuple[str, ...]:
         names.append("hand_sample_sequence")
     return tuple(names)
 
+def validate_observations(selected: set[str]) -> str | None:
+    """返回决定配图时钟的点云字段。"""
+    if unknown := selected.difference(OBSERVATION_FIELDS):
+        raise ValueError(f"unknown observation fields: {sorted(unknown)}")
+    clouds = selected & {"point_cloud", "object_pointcloud"}
+    require(len(clouds) <= 1, "场景点云和物体点云使用不同的配图时间，请分别导出")
+    return next(iter(clouds), None)
+
 class ObservationSpec:
     def __init__(self, fields: Collection[str], runtime, *, alignment: dict | None = None):
         selected = set(fields)
-        if unknown := selected.difference(OBSERVATION_FIELDS):
-            raise ValueError(f"unknown observation fields: {sorted(unknown)}")
         self.fields = tuple(fields)
         self.runtime = runtime
 
-        clouds = selected & {"point_cloud", "object_pointcloud"}
-        require(len(clouds) <= 1, "场景点云和物体点云使用不同的配图时间，请分别导出")
-        self.cloud_field = next(iter(clouds), None)
+        self.cloud_field = validate_observations(selected)
         self.scene = self.cloud_field == "point_cloud"
         self.hoi = self.cloud_field == "object_pointcloud"
         self.rgb = "rgb" in selected
@@ -75,11 +78,6 @@ class ObservationSpec:
             self.camera_clock = "rgb_timestamp_ns"
         elif self.depth:
             self.camera_clock = "depth_timestamp_ns"
-        elif alignment is not None and "camera_clock" in alignment:
-            # 只读取状态的策略仍需复现导出时使用的相机时钟。
-            require(alignment["image"] == "nearest", "跟踪帧对齐需要 object_pointcloud")
-            self.camera_clock = alignment["camera_clock"]
-            require(self.camera_clock in CAMERA_TIMESTAMPS, "invalid alignment camera clock")
         self.needs_camera = bool(self.camera_clock) or not selected.isdisjoint(CAMERA_PARAMETERS)
         self.needs_depth = self.camera_clock in ("timestamp_ns", "depth_timestamp_ns")
 
@@ -89,11 +87,16 @@ class ObservationSpec:
             and "camera_clock" in alignment
             and alignment["image_max_age_s"] is not None
         )
-        self.image_max_age_s = runtime.camera.max_frame_age_s if self.needs_images or inherited_images else None
+        self.image_max_age_s = (
+            runtime.camera.max_frame_age_s if self.needs_images or inherited_images else None
+        )
         self.camera_max_age_s = self.image_max_age_s
         if self.hoi:
             hoi_age_s = runtime.execution.hoi_max_age_s
-            self.camera_max_age_s = hoi_age_s if self.image_max_age_s is None else min(hoi_age_s, self.image_max_age_s)
+            self.camera_max_age_s = (
+                hoi_age_s if self.image_max_age_s is None
+                else min(hoi_age_s, self.image_max_age_s)
+            )
 
         self.tactile_fields = {
             name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected
@@ -102,8 +105,7 @@ class ObservationSpec:
         self.needs_hand_sample = self.hand_current or bool(self.tactile_fields)
         self.paired_taxels = "taxel_xyz" in selected and "taxel_tactile_force" in selected
 
-        # 基座系手部几何依赖臂和手，末端位姿只需臂。
-        # 与触觉配对的触点另按逐指采样时间做 FK。
+        # 成对触点按逐指时钟计算 FK，不能复用整拍参考时刻的关节角。
         eef_inputs = ("arm_qpos",) if "eef_pose" in selected else ()
         reference_fields = selected - {"taxel_xyz"} if self.paired_taxels else selected
         self.fk_inputs = eef_inputs if reference_fields.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
@@ -162,6 +164,10 @@ class ObservationSpec:
         }
 
         if self.camera_clock:
-            alignment.update(camera_clock=self.camera_clock, camera_hz=runtime.camera.fps, max_offset_periods=1)
+            alignment.update(
+                camera_clock=self.camera_clock,
+                camera_hz=runtime.camera.fps,
+                max_offset_periods=1,
+            )
             alignment["image"] = "tracked_source" if self.hoi else "nearest"
         return alignment

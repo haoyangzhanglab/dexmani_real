@@ -1,171 +1,46 @@
-# 策略控制周期由检查点决定。动作步数和推理步数为 null 时沿用检查点。
 run:
-  num_episodes: 20
+  num_episodes: 20  # 只限制策略和 DAgger 轮数
   max_duration_s: 60.0
-  seed: 0
-  inference_steps: null
-  device: cuda:0
 
-# 回放周期由 Raw 决定。起点容差只允许收紧，末行驻留不延长设备目标的有效期。
-replay:
-  max_start_error_deg: 10.0
-  endpoint_dwell_s: 0.5
-
+# 策略控制周期由检查点决定。步数为 null 时沿用检查点。
 execution:
+  mode: sync  # sync、async、rtc
+  device: cuda:0
+  seed: 0
   action_steps: null
-  mode: sync
-  prefetch_steps: null
-  rtc_guidance_cap: null
+  inference_steps: null
 
-  max_prediction_age_s: 0.25
-  policy_stall_timeout_s: 1.0
-  hoi_max_age_s: 0.25
-  hoi_start_timeout_s: 120.0
-
-# 接管沿用策略频率。腕部位置和转角分别按残差改变低通截止频率。
 teleop:
-  control_hz: 16.0
+  control_hz: 16.0  # 仅示教，接管沿用策略频率
   vr_pos_scale: 0.7
-
   wrist_min_cutoff_hz: 1.0
   wrist_position_beta_hz_per_m: 1600.0
   wrist_rotation_beta_hz_per_rad: 12.0
-  max_position_lead_m: 0.06
-  max_rotation_lead_deg: 60.0
-
-  vr_max_pair_skew_s: 0.05
-  vr_stale_threshold_s: 0.5
-  target_max_age_s: 0.25
-  vr_max_wrist_speed_m_s: 1.4
-  vr_max_wrist_angular_speed_deg_s: 650.0
-
-  # 停稳后还要确认操作者不再移动，防止恢复首拍跳变。
-  anchor:
-    wrist_stability_m: 0.005
-    wrist_stability_deg: 3.0
-    tip_stability_m: 0.002
-    hand_stability_deg: 5.0
-    min_duration_s: 0.1
-    arm_samples: 3
-    hand_intervals: 3
 
 hand_retargeting:
-  # XHand 右手，掌系以米为单位，DexPilot 的两级投影。
   scaling: 1.2
   project_dist: 0.030
   escape_dist: 0.050
-  eta1: 0.008
   # 相对接管时，偏离初始抓握 1 rad 的代价等同于 1 cm 指尖误差。
   grip_weight_m_per_rad: 0.01
-  # 同指关节根据最大残差共用增益。
   min_cutoff_hz: 2.0
   beta_hz_per_rad: 12.0
-  joint_margin_rad: 0.017453292519943295  # 1°，不改变设备操作限位。
-
-  max_evaluations: 300
-  max_solve_time_s: 0.025
-  ftol_abs: 1.0e-8
-
-  # 手掌坐标系和屈曲平面退化时，微小的关键点噪声会放大为关节跳变。
-  landmarks:
-    min_bone_m: 0.002
-    max_bone_m: 0.18
-    min_palm_span_m: 0.01
-    min_flexion_projection_m: 0.002
-
-jog:
-  control_hz: 30.0
-  target_max_age_s: 0.25
-  delta_pos_m: 0.008
-  delta_rpy_rad: 0.03
-
-ik:
-  target_speed_deg_s: 90.0
-  singularity_threshold: 0.06
-  max_joint_step_deg: 6.0
-  workspace_margin_m: 0.005
-  max_tracking_error_deg: 25.0
-  max_rate_change_ratio: 1.3333333333333333
-
-  # 在各轴请求增量内，用 position_scale_m 平衡平移和转动的跟随误差。
-  position_scale_m: 0.08
-  joint_damping: 0.01
-  lm_damping: 2.0
-  joint_margin_rad: 0.001
-  goal_tolerance: 1.0e-6
-  min_relative_progress_per_rad: 0.015
-
-  joint_approach_s: 0.2
-  workspace_approach_s: 0.1
-  joint_normal_approach_s: 0.06
-  workspace_step_fraction: 0.95
-  workspace_tolerance_fraction: 0.1
-  edge_speed_rad_s: 0.2
-  edge_slowdown_m: 0.01
 
 # 基座系下的末端空间和场景裁剪范围分别设定，单位为米。
 environment:
   workspace: [0.25, -0.5, 0.05, 0.72, 0.5, 0.5]  # [xmin, ymin, zmin, xmax, ymax, zmax]
   eef_workspace_tolerance_m: 0.005
   calibration_dir: dexmani_real/configs/calibration
-  # null 使用随包分发的手部模板。自定义目录相对启动目录解析。
-  hand_template_dir: null
+  hand_template_dir: null  # 使用随包分发的手部模板
 
 pointcloud:
-  remove_table: true
   num_points: 1024
-  table_margin_m: 0.010
+  table_margin_m: 0.010  # null 关闭去桌面，0 仍使用标定平面
   workspace: [0.15, -0.50, 0.0, 0.85, 0.50, 0.80]
-  min_component_points: 10
-  filter:
-    depth_range_m: [0.30, 1.50]
-    edge_jump_m: 0.030
-    depth_min_support: 2
-    voxel_size_m: 0.005
-    outlier_radius_m: 0.012
-    outlier_min_neighbors: 6
 
 hand_num_points: 1024
-
-# 仅在生成模板时使用。导出和部署共用同一份模板文件。
-template_sampling:
-  seed: 0
-  candidates_per_point: 8
-  hand_min_area_m2: 0.0001
 
 calibration:
   hand_eye:
     marker_id: 1
     marker_size_m: 0.0982
-    capture_frames: 5
-    frame_timeout_s: 2.0
-    min_detected_frames: 4
-    max_reprojection_rms_px: 1.0
-    max_position_spread_m: 0.005
-    max_rotation_spread_deg: 3.0
-    min_samples: 10
-    min_rotation_deg: 5.0
-    min_axis_separation_deg: 15.0
-    max_position_rms_mm: 5.0
-    max_rotation_rms_deg: 3.0
-
-  table_plane:
-    capture_frames: 30
-    inlier_distance_m: 0.006
-    min_xy_std_m: 0.030  # 候选三点与最终内点沿 XY 短主轴的最小标准差
-    max_tilt_deg: 20.0
-    min_inlier_points: 1000
-    min_inlier_ratio: 0.20
-    max_points_per_frame: 30000
-    max_evaluated_points: 60000
-    ransac_trials: 500
-    seed: 0
-
-  vr_heading:
-    prepare_s: 6.0
-    tracking_timeout_s: 120.0
-    duration_s: 10.0
-    min_samples: 30
-    outlier_sigma: 3.0
-    # 手移 20 cm、默认增益 0.7 时，2° 对应约 4.9 mm 横向偏差。
-    max_std_deg: 2.0

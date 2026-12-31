@@ -5,27 +5,23 @@ from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.datasets.training import CANONICAL_FORMAT
 from dexmani_real.geometry.pose import EEF_POSE_DIM, rot6d_to_quat_wxyz
 from dexmani_real.observations.spec import POINT_CLOUD_FIELDS
-from dexmani_real.policies.deployment import FunctionPolicy
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.utils import SERVICE_POLL_S, reject_if, require
 
 POLICY_STARTUP_TIMEOUT_S = 120.0
 MODEL_SHUTDOWN_TIMEOUT_S = 5.0
 
-def load_session_policy(policy, runtime):
-    if isinstance(policy, FunctionPolicy):
-        return policy
-
+def load_session_policy(path, runtime):
     # 只有加载检查点时才需要训练端环境。
     from dexmani_policy.deployment import load_policy
 
-    run = runtime.run
+    execution = runtime.execution
     model = load_policy(
-        policy,
-        device=run.device,
-        seed=run.seed,
-        inference_steps=run.inference_steps,
-        action_steps=runtime.execution.action_steps,
+        path,
+        device=execution.device,
+        seed=execution.seed,
+        inference_steps=execution.inference_steps,
+        action_steps=execution.action_steps,
     )
     require(model.config["dataset"].get("format") == CANONICAL_FORMAT, "请选择使用真机数据训练的检查点")
     return model
@@ -50,21 +46,13 @@ def check_inference(policy, runtime):
         values = np.zeros((info.n_obs_steps, *shape), dtype=np.uint8 if name == "rgb" else np.float32)
         if name in POINT_CLOUD_FIELDS:
             values[:] = rng.random(shape, dtype=np.float32)
-        elif name == "camera_intrinsic":
-            values[:] = np.eye(3).ravel()
-        elif name == "camera_extrinsic":
-            values[:] = np.eye(3, 4).ravel()
         history[name] = values
 
     start_s = time.monotonic()
-    try:
-        windows = warmup(policy, history, runtime.execution)
-        if info.action_key == "action_ee":
-            for actions in windows:
-                rot6d_to_quat_wxyz(actions[:, 3:EEF_POSE_DIM])
-    finally:
-        if isinstance(policy, FunctionPolicy):
-            policy.reset_state()
+    windows = warmup(policy, history, runtime.execution)
+    if info.action_key == "action_ee":
+        for actions in windows:
+            rot6d_to_quat_wxyz(actions[:, 3:EEF_POSE_DIM])
 
     print(
         f"预热耗时 {(time.monotonic() - start_s) * 1000:.1f} ms，"

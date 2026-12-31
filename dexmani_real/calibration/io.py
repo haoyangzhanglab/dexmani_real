@@ -19,7 +19,12 @@ def read_camera_calibrations(path: Path, *, missing_ok: bool) -> dict:
     require(isinstance(cameras, dict), "camera calibration JSON must be an object keyed by serial", TypeError)
     return cameras
 
-def load_camera_transforms(path: Path, *, serial=None, optional=False) -> Callable[[CameraSnapshot], CameraSnapshot]:
+def load_camera_transforms(
+    path: Path,
+    *,
+    serial=None,
+    optional=False,
+) -> Callable[[CameraSnapshot], CameraSnapshot]:
     """一次实验只读一份标定。指定相机时提前核对，自动选相机时等实际序列号。"""
     cameras = read_camera_calibrations(path, missing_ok=optional)
 
@@ -27,7 +32,10 @@ def load_camera_transforms(path: Path, *, serial=None, optional=False) -> Callab
     def lookup(key: str) -> np.ndarray | None:
         if optional and key not in cameras:
             return None
-        return validate_rigid_transform(cameras[key]["T_base_from_camera"], label=f"camera {key} T_base_from_camera")
+        return validate_rigid_transform(
+            cameras[key]["T_base_from_camera"],
+            label=f"camera {key} T_base_from_camera",
+        )
 
     def apply(snapshot: CameraSnapshot) -> CameraSnapshot:
         return replace(snapshot, T_xarm_base_from_color=lookup(snapshot.serial))

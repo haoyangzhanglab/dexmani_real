@@ -38,7 +38,8 @@ HAND_STATE_DTYPE = np.dtype([
     # fx、fy 有符号而 fz 无符号，统一用 int16 保留原始计数。
     ("tactile_aggregate", "i2", (FINGER_COUNT, 3)),
     ("tactile_dense", "i2", (FINGER_COUNT, 120, 3)),
-    *((key, "u8", FINGER_COUNT) for key in TACTILE_TIMESTAMPS),  # 逐指缓存，时间 0 表示尚无样本。
+    # 各指可独立复用旧样本，时间 0 表示尚无读数。
+    *((key, "u8", FINGER_COUNT) for key in TACTILE_TIMESTAMPS),
     # 过流状态与关节共用来源时间。
     ("overcurrent", "?"),
     ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),
@@ -77,7 +78,9 @@ def parse_joint_boards(state, *, timed_out: bool):
         comm_code = joint.commboard_err
         joint_code = joint.jonitboard_err
         if comm_code not in (0, CRC_BOARD_CODE) or joint_code not in (0, OVERCURRENT_BOARD_CODE):
-            raise ValueError(f"XHand SDK id {joint_id}: commboard_err={comm_code}, jointboard_err={joint_code}")
+            raise ValueError(
+                f"XHand SDK id {joint_id}: commboard_err={comm_code}, jointboard_err={joint_code}"
+            )
         crc_error |= comm_code == CRC_BOARD_CODE
         overcurrent_mask[joint_id] = joint_code == OVERCURRENT_BOARD_CODE
 

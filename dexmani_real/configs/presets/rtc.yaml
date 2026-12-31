@@ -1,5 +1,0 @@
-# 通过 --config 显式加载，或将这三个参数一起写入实验配置。
-execution:
-  mode: rtc
-  prefetch_steps: 1
-  rtc_guidance_cap: 10.0

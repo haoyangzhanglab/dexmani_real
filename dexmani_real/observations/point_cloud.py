@@ -25,7 +25,7 @@ class PointCloudProcessor:
         self.translation = base_from_depth[:3, 3, None, None].astype(np.float32)
 
         if config.remove_table:
-            require(table_plane_abcd is not None, "remove_table=True requires a calibrated table plane")
+            require(table_plane_abcd is not None, "table_margin_m requires a calibrated table plane")
 
             # π_d = T_base_from_depthᵀ π_base，逐帧用 Z_d 直接求有符号高度。
             plane_depth = base_from_depth.T @ table_plane_abcd

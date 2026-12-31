@@ -37,7 +37,10 @@ class RobotCommand:
     arm_hold: bool = False  # 从当前伺服参考减速到零并保持，不退出 Mode 1。
 
     def __post_init__(self):
-        require(self.arm_hold == (self.arm_qpos is None), "expected either a position target or explicit arm hold")
+        require(
+            self.arm_hold == (self.arm_qpos is None),
+            "expected either a position target or explicit arm hold",
+        )
         require(not self.arm_hold or self.hand_qpos is None, "arm hold cannot carry a hand target")
 
         # 冻结 dataclass 不会阻止调用方改写原数组。
@@ -85,7 +88,7 @@ class Submission:
     hand_feedback_ns: int | None = None
     hand_write: HandWrite | None = None
     hand_request_id: int = 0
-    hand_error_reply: bool = False  # 子进程对本次请求返回了错误，是否进入 SDK 另看 hand_write。
+    hand_error_reply: bool = False  # 子进程报错时，需看 hand_write 判断是否调用了 SDK。
     hand_confirmed_ns: int | None = None
 
     @property
@@ -123,7 +126,8 @@ class CommandSubmission(Submission):
     stage: str = "validation"
     arm_published_ns: int | None = None
     feedback_overcurrent: bool = False
-    arm_feedback: tuple[int, int] | None = None  # 只保留来源时间和序号，避免录制期间持有整帧。
+    # 录制只需时间和序号，避免持有整帧反馈。
+    arm_feedback: tuple[int, int] | None = None
 
     @property
     def hand_target(self):

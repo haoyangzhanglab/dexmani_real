@@ -104,13 +104,16 @@ class XHandRetargeter:
     def _fingertips(self, qpos: np.ndarray) -> np.ndarray:
         robot = self.solver.robot
         pin.computeJointJacobians(robot.model, robot.data, qpos[self.sdk_to_urdf])
-        return np.array([pin.updateFramePlacement(robot.model, robot.data, i).translation for i in self.tip_ids])
+        return np.array([
+            pin.updateFramePlacement(robot.model, robot.data, tip_id).translation
+            for tip_id in self.tip_ids
+        ])
 
     def _relative_step(self, tips, anchor: GripAnchor, qpos, lower, upper):
         target_m = anchor.tip_offset_m + self.config.scaling * tips
         error_m = target_m - self._fingertips(qpos)
 
-        # _fingertips 已更新本拍的关节雅可比。拼接后按 SDK 关节顺序排列各列。
+        # 复用 _fingertips 更新的雅可比，列顺序须与 SDK 关节一致。
         robot = self.solver.robot
         jac = np.vstack([
             pin.getFrameJacobian(robot.model, robot.data, tip_id, pin.LOCAL_WORLD_ALIGNED)[:3]
@@ -154,8 +157,12 @@ class XHandRetargeter:
         return target, HandEstimate(source_ns, mapping)
 
     def propose_target(
-        self, tips: np.ndarray, reference,
-        source_ns: int, timestamp_ns: int, period_s: float,
+        self,
+        tips: np.ndarray,
+        reference,
+        source_ns: int,
+        timestamp_ns: int,
+        period_s: float,
     ) -> tuple[np.ndarray, HandEstimate]:
         submission, previous = reference
         last_qpos = submission.command.hand_qpos

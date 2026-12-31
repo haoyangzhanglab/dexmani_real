@@ -1,8 +1,4 @@
-"""从原生深度网格投影到去畸变的彩色图，整数像素坐标表示中心。
-
-Z_d 和 Z_c 分别沿深度相机和彩色相机的光轴测量，单位为米。
-反投影用 Z_d 保留原生几何，遮挡判断和对齐深度图共用 Z_c。
-"""
+"""深度投影以整数坐标为像素中心。Z_d 和 Z_c 分别沿深度和彩色相机光轴测量，单位为米。"""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -76,14 +72,12 @@ def unproject_depth(rays: np.ndarray, depth_m: np.ndarray, pixels: np.ndarray) -
 
 @dataclass(frozen=True, slots=True)
 class DepthProjection:
-    """native_m 保存原生 Z_d，color_z_m 保存彩色网格上的最近 Z_c。
-
-    点云模式下，center_pixels 和 center_z_m 按原生像素行序存放彩色图扁平索引和 Z_c。
-    """
+    """反投影用原生 Z_d 保留几何，遮挡判定和对齐深度共用彩色网格最近的 Z_c。"""
 
     native_m: np.ndarray
     color_z_m: np.ndarray
     scale_m: float
+    # 两列按原生像素行序配对，索引指向展平的彩色网格。
     center_pixels: np.ndarray
     center_z_m: np.ndarray
 
@@ -161,7 +155,12 @@ class DepthProjector:
         )
         if self.color.outside is not None:
             color_z_m[self.color.outside] = 0
-        return DepthProjection(native_m, color_z_m, self.depth.scale_m, center_pixels, center_z_m)
+        return DepthProjection(
+            native_m, color_z_m,
+            scale_m=self.depth.scale_m,
+            center_pixels=center_pixels,
+            center_z_m=center_z_m,
+        )
 
 @njit(cache=True, nogil=True, error_model="numpy")
 def _rasterize(depth_m, centers, corners, offset, shape, for_cloud):

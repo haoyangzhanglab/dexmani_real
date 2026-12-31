@@ -20,7 +20,8 @@ class CameraCalibrator(KeyboardTeleoperator):
     operation_keys = KeyboardTeleoperator.operation_keys | {"space", "enter", "backspace", "x"}
 
     def __init__(self, runtime: RealConfig):
-        super().__init__(runtime.updated(hand=runtime.hand.updated(enabled=False)))
+        require(not runtime.hand.enabled, "相机标定必须禁用 XHand")
+        super().__init__(runtime)
         self.hand_eye = runtime.calibration.hand_eye
         self.output_path = runtime.environment.calibration_root / "cameras.json"
 

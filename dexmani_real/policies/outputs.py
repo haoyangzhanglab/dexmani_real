@@ -15,7 +15,12 @@ def _correct_roundoff(values, lower, upper, tolerance):
     within_tolerance = (values >= lower - tolerance) & (values <= upper + tolerance)
     return np.where(within_tolerance, np.clip(values, lower, upper), values)
 
-def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, action_key: str) -> RobotCommand:
+def correct_model_step(
+    arm, hand, robot,
+    previous_arm, previous_hand,
+    *,
+    action_key: str,
+) -> RobotCommand:
     max_step_rad = robot.target_speeds * (robot.targets.period_ns * 1e-9)
 
     # 只修正模型直接输出的关节角，避免改变 action_ee 的 IK 解。

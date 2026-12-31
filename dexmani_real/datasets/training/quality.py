@@ -29,8 +29,7 @@ def sample_age_limits(runtime) -> dict[str, float]:
 def validate_vr(reader, expert, max_age_s):
     """仅人工动作依赖 VR，臂手反馈已由 Raw 和回放共用的验收检查。"""
     vr = reader.latest("vr", expert)
-    wrist_ns = vr["wrist_recv_ts_ns"]
-    hand_ns = vr["landmarks_recv_ts_ns"] if reader.hand_enabled else wrist_ns
+    wrist_ns, hand_ns = vr["wrist_recv_ts_ns"], vr["landmarks_recv_ts_ns"]
     reject_first(
         (np.minimum(wrist_ns, hand_ns) != vr["recv_ts_ns"])
         | (np.maximum(wrist_ns, hand_ns) > vr["available_ns"]),
@@ -112,7 +111,7 @@ def validate_control(reader, collection) -> np.ndarray:
 def training_rows(reader, supervision, *, vr_max_age_s: float) -> np.ndarray | None:
     """每轮只接受一个连续训练段，无专家动作的 DAgger 轮跳过。"""
     source = reader.source_metadata
-    if issue := schema.interruption_reason(source):
+    if issue := reader.interruption_reason:
         raise RawDataError(issue, tick=source["failure_tick"], device="control")
 
     collection = source["collection_source"]

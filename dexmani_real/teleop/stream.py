@@ -5,7 +5,7 @@ import numpy as np
 from dexmani_real.geometry.pose import normalize_quat_wxyz
 from dexmani_real.utils import configure_logging, logger, require
 
-VRSource = Literal["hand", "wrist", "head"]
+VRSource = Literal["hand", "head"]
 
 def _pose_to_flu(pose, hts):
     position_flu = hts.unity_left_to_flu_position(pose.x, pose.y, pose.z)
@@ -24,10 +24,7 @@ def _pose_to_flu(pose, hts):
 def _preprocess_packets(packets, source: VRSource, hts):
     # 关键点按行存储，坐标变换在右侧乘转置。
     flu_from_unity_t = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
-    wrist = None
-
-    # 仅跟踪腕部时仍需匹配共享内存的固定手形布局。
-    points = np.zeros((21, 3)) if source == "wrist" else None
+    wrist = points = None
     wrist_id = landmarks_id = 0
     wrist_ns = landmarks_ns = 0
 
@@ -36,7 +33,7 @@ def _preprocess_packets(packets, source: VRSource, hts):
             if not isinstance(packet, hts.HeadPosePacket) or packet.side != hts.HandSide.HEAD:
                 continue
             if pose := _pose_to_flu(packet.data, hts):
-                yield {"wrist_quat_wxyz": pose[1], "recv_ts_ns": stamp_ns}
+                yield {"head_quat_wxyz": pose[1], "recv_ts_ns": stamp_ns}
             continue
 
         if packet.side != hts.HandSide.RIGHT:
@@ -47,7 +44,7 @@ def _preprocess_packets(packets, source: VRSource, hts):
             wrist = _pose_to_flu(packet.data, hts)
             wrist_ns = stamp_ns
             wrist_id += 1
-        elif source == "hand" and isinstance(packet, hts.LandmarksPacket) and stamp_ns >= landmarks_ns:
+        elif isinstance(packet, hts.LandmarksPacket) and stamp_ns >= landmarks_ns:
             landmarks_ns = stamp_ns
             landmarks_id += 1
             points_unity = np.asarray(packet.data.points)
@@ -66,13 +63,12 @@ def _preprocess_packets(packets, source: VRSource, hts):
             "landmarks": points,
             "landmarks_recv_ts_ns": landmarks_ns,
             "landmarks_sequence_id": landmarks_id,
-            "recv_ts_ns": wrist_ns if source == "wrist" else min(wrist_ns, landmarks_ns),
+            "recv_ts_ns": min(wrist_ns, landmarks_ns),
         }
 
-def run_vr(shared, config, hand_enabled: bool) -> None:
+def run_vr(shared, config) -> None:
     configure_logging()
-    source: VRSource = "hand" if hand_enabled else "wrist"
-    with closing(iter_vr_events(config, source=source, running=lambda: shared.is_running.value)) as events:
+    with closing(iter_vr_events(config, source="hand", running=lambda: shared.is_running.value)) as events:
         for sample in events:
             shared.vr.write(**sample)
 

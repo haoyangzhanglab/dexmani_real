@@ -1,6 +1,4 @@
 import time
-from dataclasses import dataclass
-from typing import Literal
 import numpy as np
 from dexmani_real.configs.real import HOI_POINT_SHAPE, CameraConfig
 from dexmani_real.observations.alignment import HISTORY_SAMPLES
@@ -29,23 +27,14 @@ RGBD_FRAME_FIELDS = np.dtype(
     + fields("color_frame_number depth_frame_number", "<i8")
 )
 
-@dataclass(frozen=True, slots=True)
-class CameraRequest:
-    output: Literal["snapshot", "clock", "images"]
-    depth: bool
-
-    def buffer(self, config: CameraConfig) -> SharedMemoryRingBuffer | None:
-        if self.output == "snapshot":
-            return None
-        clocks = CAMERA_TIMESTAMPS if self.depth else CAMERA_TIMESTAMPS[:2]
-        layout: list[tuple] = [(key, RGBD_FRAME_FIELDS[key]) for key in (*clocks, "color_frame_number")]
-        if self.output == "images":
-            layout.append(("rgb", "u1", (*config.image_shape, 3)))
-        if self.depth:
-            layout.append(("depth_frame_number", RGBD_FRAME_FIELDS["depth_frame_number"]))
-            if self.output == "images":
-                layout.append(("depth", "<u2", config.image_shape))
-        return SharedMemoryRingBuffer(np.dtype(layout), max(HISTORY_SAMPLES + 2, 2 * config.fps + 4))
+def camera_buffer(config: CameraConfig, *, depth: bool) -> SharedMemoryRingBuffer:
+    clocks = CAMERA_TIMESTAMPS if depth else CAMERA_TIMESTAMPS[:2]
+    layout: list[tuple] = [(key, RGBD_FRAME_FIELDS[key]) for key in (*clocks, "color_frame_number")]
+    layout.append(("rgb", "u1", (*config.image_shape, 3)))
+    if depth:
+        layout.append(("depth_frame_number", RGBD_FRAME_FIELDS["depth_frame_number"]))
+        layout.append(("depth", "<u2", config.image_shape))
+    return SharedMemoryRingBuffer(np.dtype(layout), max(HISTORY_SAMPLES + 2, 2 * config.fps + 4))
 
 class SensorChannels:
     def __init__(self, *, camera: SharedMemoryRingBuffer | None, vr: bool, hoi: bool):
@@ -77,13 +66,3 @@ class SensorChannels:
         columns = None if payload else ("request_sequence", "timestamp_ns", "sequence_id")
         cloud = self.cloud.read_sequence(sequence, fields=columns)
         return cloud if cloud["request_sequence"] == self.hoi_request.latest_sequence else None
-
-def sample_streams(robot, channels):
-    streams = {name: device.io.feedback for name in ("arm", "hand") if (device := getattr(robot, name))}
-    if channels:
-        streams.update({
-            name: stream
-            for name in ("camera", "vr", "cloud")
-            if (stream := getattr(channels, name)) is not None
-        })
-    return streams

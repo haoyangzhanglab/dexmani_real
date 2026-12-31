@@ -13,10 +13,11 @@ class WindowEnded(RuntimeError):
 class PredictionRequest:
     """按请求对象的身份区分控制段，避免接管后误用旧预测。"""
 
-    slot: int  # 观测拍
-    handoff_slot: int  # 最早可执行拍
-    deadline_ns: int  # 预测窗口结束时间
-    first_by_ns: int  # 观测时效限定的首次提交截止时间
+    slot: int
+    handoff_slot: int  # 异步推理的首个可执行拍晚于观测拍。
+    deadline_ns: int  # 整段预测窗口的上限。
+    first_by_ns: int  # 首次提交还受原始观测时效约束。
+
     prefix_start: int
     prefix: np.ndarray | None
     reset_state: bool
@@ -57,7 +58,7 @@ class ControlClock:
         return skipped
 
 class ActionChunkScheduler:
-    """只允许一个在途预测。commit 只消耗完整提交的动作，中断清空窗口且保留时钟。"""
+    """只允许一个在途预测，动作完整提交后才推进游标。"""
 
     def __init__(self, clock: ControlClock, runtime, info, targets):
         self.clock = clock
@@ -80,7 +81,7 @@ class ActionChunkScheduler:
         self.invalidate()
 
     def invalidate(self):
-        """作废历史观测和动作窗口。在途推理仍由控制线程回收。"""
+        """中断只清空观测和动作窗口。时钟继续走，在途推理由控制线程回收。"""
         if self.history:
             # 旧推理可能尚在写入递推状态，留到新段第一次预测前再重置。
             self._reset_state = True

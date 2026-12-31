@@ -69,7 +69,7 @@ class XArm7XHand:
         arm.connect(check_abort=check)
         if self.hand_config.enabled:
             utils.logger.warning(
-                "XHand 过流在示教和策略控制期间仅告警，待命、回位、清零和回放时请求停止。请核对设备保护设置。"
+                "示教、策略控制和回放执行期间，XHand 过流只告警，请及时停止检查。其余阶段过流会锁存故障并请求停止。"
             )
             self.hand = XHandProcess(self.hand_config, tactile_channels=tactile_channels, motion=self.motion)
             self.hand.connect(check_abort=check)
@@ -160,16 +160,17 @@ class XArm7XHand:
         self.targets.period_ns, self.targets.last = period_ns, None
 
     def send_action(
-        self, command, arm_expires_ns, submit_by_ns=None,
+        self,
+        command,
+        arm_expires_ns,
+        submit_by_ns=None,
         *,
         state,
-        failed=None, register=None,
+        failed=None,
+        register=None,
         origin=None,
     ):
-        """在线预算不足且尚未发布时返回 None。
-
-        origin 保留求解时的反馈。提交复核可使用更新的 state，两份反馈都要有效。
-        """
+        """求解用的 origin 和提交前的 state 都须有效。预算不足且尚未发布时返回 None。"""
         deadline_ns = self.targets.limit(
             arm_expires_ns if submit_by_ns is None else min(arm_expires_ns, submit_by_ns)
         )
@@ -180,8 +181,11 @@ class XArm7XHand:
 
         self.command_id += 1
         attempt = commands.CommandSubmission(
-            time.monotonic_ns(), int(deadline_ns),
-            command, int(arm_expires_ns), self.command_id,
+            attempt_ns=time.monotonic_ns(),
+            submit_by_ns=int(deadline_ns),
+            command=command,
+            arm_expires_ns=int(arm_expires_ns),
+            command_id=self.command_id,
         )
         if register is not None:
             register(attempt)

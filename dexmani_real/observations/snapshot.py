@@ -12,7 +12,11 @@ TICK_DTYPE = np.dtype([
     ("skip_reason", "S48"),
     ("generation", "i8"),
     *fields("arm_sequence hand_sequence camera_sequence vr_sequence cloud_sequence", "i8"),
-    *fields("control_arm_sequence control_hand_sequence camera_floor reference_ns source_ns image_sequence", "i8"),
+    *fields(
+        "control_arm_sequence control_hand_sequence camera_floor "
+        "reference_ns source_ns image_sequence",
+        "i8",
+    ),
 ])
 
 def capture_tick(streams, planned_ns=0, phase=""):

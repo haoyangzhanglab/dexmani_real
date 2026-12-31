@@ -77,18 +77,11 @@ COMMAND_DTYPE = np.dtype([
     ("overcurrent", "?"),
 ])
 
-def interruption_reason(source: dict) -> str | None:
-    reason, detail = source["termination_reason"], source["termination_details"]
-    if reason not in NORMAL_ENDINGS:
-        return f"{reason} ({detail})" if detail and detail != reason else str(reason or "unknown termination")
-    if source["failure_tick"] is not None:
-        return f"submission_failure at tick {source['failure_tick']}"
-    if source["error_stages"]:
-        return f"episode_error {source['error_stages']}"
-    return None
-
 def validate_task_label(task_label) -> None:
-    require(isinstance(task_label, str) and task_label.strip() and "\0" not in task_label, "invalid task_label")
+    require(
+        isinstance(task_label, str) and task_label.strip() and "\0" not in task_label,
+        "invalid task_label",
+    )
 
 def numeric_metadata_scalar(meta, key):
     value = np.asarray(meta[key])

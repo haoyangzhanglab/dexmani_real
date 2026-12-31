@@ -25,6 +25,7 @@ class ImageReconstruction:
     parameters: dict
 
 def prepare_task(task_dir: Path, sampling: TemplateSamplingConfig) -> Path:
+    # 只在实际准备任务时加载可选的几何工具，配置预览无需安装。
     from cordvip_geometry import mesh, reconstruction
 
     task = task_dir.expanduser().resolve()
@@ -39,8 +40,12 @@ def prepare_task(task_dir: Path, sampling: TemplateSamplingConfig) -> Path:
     for obj in objects:
         directory = task / obj["name"]
         metric_path = directory / task_files.METRIC_MESH_PATH
+        # 训练和部署直接依赖跟踪网格。重复准备时不再重建或简化它。
+        if metric_path.with_name(task_files.TRACKING_MESH_NAME).is_file():
+            continue
         has_mesh = metric_path.exists()
         scaling = mesh.scale_parameters(obj, required=not has_mesh)
+
         if has_mesh:
             prepare_tracking_mesh(metric_path, scaling)
             continue
@@ -100,18 +105,18 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
         np.savetxt(buffer, reduced.faces + 1, fmt="f %d %d %d")
         content = buffer.getvalue()
 
-    if tracking_path.exists() and tracking_path.read_bytes() == content:
-        return
-    with atomic_file(tracking_path, "wb", overwrite=True) as stream:
+    with atomic_file(tracking_path, "wb", overwrite=False) as stream:
         stream.write(content)
     print(f"已准备跟踪网格：{tracking_path}")
 
 def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingConfig) -> Path:
+    import trimesh
     from cordvip_geometry import load_mesh
 
     path = task / "hoi/template.npz"
     meshes = [load_mesh(task_files.tracking_mesh_path(task, name)) for name in names]
-    inputs: dict[str, np.ndarray | int] = {
+
+    sampling_info: dict[str, np.ndarray | int] = {
         "object_names": np.asarray(names),
         "mesh_sha256": np.asarray([task_files.mesh_sha256(mesh) for mesh in meshes]),
         "seed": sampling.seed,
@@ -120,11 +125,16 @@ def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingCon
         "min_points": MIN_POINTS,
     }
 
+    # 固定点序是模型输入的一部分，相同种子也不能保证跨采样器复现。
     if path.exists():
         with np.load(path, allow_pickle=False) as saved:
-            if all(key in saved and np.array_equal(saved[key], value) for key, value in inputs.items()):
-                validate_task_template(saved)
-                return path
+            for key, value in sampling_info.items():
+                require(
+                    key in saved and np.array_equal(saved[key], value),
+                    f"{path} 的 {key} 不匹配，请在新任务目录准备模板",
+                )
+            validate_task_template(saved)
+        return path
 
     # 每个物体重置种子，避免前一个物体的采样量影响后续候选点。
     seeds = [sampling.seed] * len(meshes)
@@ -135,8 +145,11 @@ def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingCon
     )
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with atomic_file(path, "wb", overwrite=True) as stream:
-        np.savez(stream, points_local=points, offsets=offsets, **inputs)
+    with atomic_file(path, "wb", overwrite=False) as stream:
+        np.savez(
+            stream, points_local=points, offsets=offsets,
+            sampler=f"trimesh@{trimesh.__version__}:sample_surface", **sampling_info,
+        )
     return path
 
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:

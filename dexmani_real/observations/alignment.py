@@ -55,7 +55,10 @@ def interpolate_joint(rows, ref, name, runtime, check_joint):
 
         # 右端时间可能重复发布。取最后一条，相邻时直接切片。
         right_idx = _at_or_before(stamps_ns, right_ns)
-        samples = rows[left_idx:left_idx + 2] if right_idx == left_idx + 1 else rows[[left_idx, right_idx]]
+        samples = (
+            rows[left_idx:left_idx + 2] if right_idx == left_idx + 1
+            else rows[[left_idx, right_idx]]
+        )
 
     if check_joint is not None:
         check_joint(name, samples)
@@ -120,7 +123,7 @@ def align_observation(
     calibration=None,
     payload=True,
 ):
-    """按冻结序号读取 [start, stop) 窗口。插值右端可以晚于参考时间，必须已发布。"""
+    """插值右端可晚于参考时间，但不能使用冻结窗口外的样本。"""
     runtime = spec.runtime
     cutoff_ns = ref_ns = int(tick["cutoff_ns"])
     history = {}
@@ -138,7 +141,11 @@ def align_observation(
             latest_ns = int(rows["timestamp_ns"][-1])
             ref_ns = min(ref_ns, latest_ns)
             if name in spec.clock_only:
-                sources.append((latest_ns, getattr(runtime, name).feedback_max_age_s, f"alignment_{name}_stale"))
+                sources.append((
+                    latest_ns,
+                    getattr(runtime, name).feedback_max_age_s,
+                    f"alignment_{name}_stale",
+                ))
 
     image_sequence = 0
     if "camera" in history:
@@ -148,7 +155,11 @@ def align_observation(
             first_seq=tick["camera_floor"],
             hoi_seq=hoi_sequence,
         )
-        sources.append((sample_ns, spec.camera_max_age_s, "hoi_stale" if spec.hoi else "camera_source_stale"))
+        sources.append((
+            sample_ns,
+            spec.camera_max_age_s,
+            "hoi_stale" if spec.hoi else "camera_source_stale",
+        ))
 
     def joint(name, stamp_ns):
         positions, sample_ns = interpolate_joint(history[name], stamp_ns, name, runtime, check_joint)
@@ -170,6 +181,7 @@ def align_observation(
 
         if spec.tactile_fields and calibration is None:
             raise ObservationUnavailable("hand_tactile_uncalibrated")
+
         for channel in spec.tactile_fields.values():
             expiry_reason = f"hand_tactile_{channel}_stale"
             oldest_ns = int(row[f"tactile_{channel}_timestamp_ns"].min())
@@ -178,17 +190,17 @@ def align_observation(
 
         if spec.paired_taxels:
             # 多指可能共用时间戳，每个时刻只插值一次，再恢复指序。
-            finger_stamps_ns = row["tactile_dense_timestamp_ns"].tolist()
-            qpos_by_time = {}
-            for finger_ns in dict.fromkeys(finger_stamps_ns):
-                shared = values if finger_ns == ref_ns else {}
-                arm_qpos = shared["arm_qpos"] if "arm_qpos" in shared else joint("arm", finger_ns)
-                hand_qpos = shared["hand_qpos"] if "hand_qpos" in shared else joint("hand", finger_ns)
+            finger_times_ns = row["tactile_dense_timestamp_ns"].tolist()
+            qpos_by_ns = {}
+            for finger_ns in dict.fromkeys(finger_times_ns):
+                at_ref = values if finger_ns == ref_ns else {}
+                arm_qpos = at_ref["arm_qpos"] if "arm_qpos" in at_ref else joint("arm", finger_ns)
+                hand_qpos = at_ref["hand_qpos"] if "hand_qpos" in at_ref else joint("hand", finger_ns)
                 if payload:
-                    qpos_by_time[finger_ns] = np.concatenate((arm_qpos, hand_qpos))
+                    qpos_by_ns[finger_ns] = np.concatenate((arm_qpos, hand_qpos))
 
             if payload:
-                values["taxel_qpos"] = np.stack([qpos_by_time[finger_ns] for finger_ns in finger_stamps_ns])
+                values["taxel_qpos"] = np.stack([qpos_by_ns[finger_ns] for finger_ns in finger_times_ns])
 
     # 各模态有效期不同，最早采样的来源未必最先过期。
     expires_ns, expiry_reason = min(
@@ -198,7 +210,11 @@ def align_observation(
     reject_if(cutoff_ns >= expires_ns, expiry_reason, ObservationUnavailable)
     source_ns = min((stamp_ns for stamp_ns, _, _ in sources), default=ref_ns)
     return AlignedObservation(
-        values, ref_ns, source_ns,
-        image_sequence, hand_sample_sequence,
-        expires_ns, expiry_reason,
+        values,
+        reference_ns=ref_ns,
+        source_ns=source_ns,
+        image_sequence=image_sequence,
+        hand_sample_sequence=hand_sample_sequence,
+        expires_ns=expires_ns,
+        expiry_reason=expiry_reason,
     )

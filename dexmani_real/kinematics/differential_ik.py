@@ -37,7 +37,10 @@ class IKLimits:
         reject_if((self.inner_workspace[:, 0] >= self.inner_workspace[:, 1]).any(), "empty IK workspace")
 
         lower, upper = model.lowerPositionLimit, model.upperPositionLimit
-        reject_if(not np.isfinite((lower, upper)).all() or (lower >= upper).any(), "invalid model joint limits")
+        reject_if(
+            not np.isfinite((lower, upper)).all() or (lower >= upper).any(),
+            "invalid model joint limits",
+        )
         reject_if(
             ((self.joints[:, 0] < lower - 1e-5) | (self.joints[:, 1] > upper + 1e-5)).any(),
             "IK limits exceed URDF",
@@ -164,7 +167,12 @@ class DifferentialIK:
 
     def __init__(self, config):
         self.ik = config.ik
-        require("daqp" in available_solvers, "Pink IK needs daqp. Install dexmani_real[control].", RuntimeError)
+        require(
+            "daqp" in available_solvers,
+            "Pink IK needs daqp. Install dexmani_real[control].",
+            RuntimeError,
+        )
+
         self.fk = XArm7Kinematics()
         model = self.fk.model
         self.limits = IKLimits(config, model)
@@ -182,8 +190,12 @@ class DifferentialIK:
         self.task_weights = np.asarray(self.frame_task.cost, dtype=np.float64).reshape(6, 1)
 
     def prepare_step(
-        self, previous: IKReference | None, measured: np.ndarray,
-        *, control_ns: int, period_s: float,
+        self,
+        previous: IKReference | None,
+        measured: np.ndarray,
+        *,
+        control_ns: int,
+        period_s: float,
     ) -> IKStep:
         reject_if(not isfinite(period_s) or period_s <= 0, "invalid IK period", IKReferenceError)
         try:
@@ -202,14 +214,19 @@ class DifferentialIK:
             q, dt_s = previous.command, min(elapsed_s, period_s)
 
         tracking_error = q - measured
-        abs_error = np.abs(tracking_error)
-        if (peak_rad := abs_error.max()) > self.limits.max_tracking_error + 1e-9:
-            raise IKReferenceError(f"J{abs_error.argmax() + 1} tracking error {np.rad2deg(peak_rad):.2f}°")
+        abs_error_rad = np.abs(tracking_error)
+        if (peak_rad := abs_error_rad.max()) > self.limits.max_tracking_error + 1e-9:
+            raise IKReferenceError(f"J{abs_error_rad.argmax() + 1} tracking error {np.rad2deg(peak_rad):.2f}°")
 
         # 候选解的 FK 用独立的 Data，避免覆盖起点的位姿和雅可比。
         self.configuration.update(q)
         transform = self.configuration.data.oMf[self.fk.eef_frame_id].homogeneous
-        return IKStep(self.configuration.q, dt_s, tracking_error, previous, transform)
+        return IKStep(
+            self.configuration.q, dt_s,
+            tracking_error=tracking_error,
+            previous=previous,
+            transform=transform,
+        )
 
     def _qp_step(self, step: IKStep, target: pin.SE3, dr: np.ndarray):
         ik, configuration, limits = self.ik, self.configuration, self.limits
@@ -223,11 +240,13 @@ class DifferentialIK:
         q_min, q_max = limits.joint_bounds(step, jac)
         dp, workspace = limits.workspace_step(xyz, target.translation, dt_s)
 
-        # 雅可比和残差都在基座系表达，才能逐轴限制运动方向和幅度。
+        # 雅可比与残差同在基座系，才能逐轴约束位移。
         delta = np.concatenate((dp, dr))
         bounds = np.concatenate((
-            q_max - q, np.maximum(delta, 0),
-            q - q_min, np.maximum(-delta, 0),
+            q_max - q,
+            np.maximum(delta, 0),
+            q - q_min,
+            np.maximum(-delta, 0),
         ))
         limit = _StepLimit(jac, bounds)
 

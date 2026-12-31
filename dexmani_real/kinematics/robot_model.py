@@ -93,11 +93,12 @@ def validate_feedback(name: str, qpos) -> np.ndarray:
     measured = _positions(name, qpos)
     valid = valid_feedback_positions(name, measured)
     if not valid.all():
-        i = valid.argmin()
+        joint = valid.argmin()
         lower, upper = RATED_LIMITS[name]
         raise ValueError(
-            f"{JOINT_NAMES[name][i]} measured {measured[i]:.6g} rad ({np.degrees(measured[i]):.2f}°) "
-            f"outside rated limits [{lower[i]}, {upper[i]}] rad"
+            f"{JOINT_NAMES[name][joint]} measured {measured[joint]:.6g} rad "
+            f"({np.degrees(measured[joint]):.2f}°) "
+            f"outside rated limits [{lower[joint]}, {upper[joint]}] rad"
         )
     return measured
 
@@ -109,8 +110,10 @@ def validate_hand_target(qpos, lower, upper) -> np.ndarray:
 
     valid = (lower <= target) & (target <= upper)
     if not valid.all():
-        i = valid.argmin()
-        raise HandTargetRejected(f"{XHAND_SDK_JOINT_NAMES[i]}={target[i]} outside [{lower[i]}, {upper[i]}] rad")
+        joint = valid.argmin()
+        raise HandTargetRejected(
+            f"{XHAND_SDK_JOINT_NAMES[joint]}={target[joint]} outside [{lower[joint]}, {upper[joint]}] rad"
+        )
     return target
 
 def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.ndarray:
@@ -121,7 +124,9 @@ def hand_target_from_feedback(qpos, lower, upper, *, max_step_rad: float) -> np.
     delta_rad = np.abs(target - measured)
     if (peak_rad := delta_rad.max()) > max_step_rad:
         name = XHAND_SDK_JOINT_NAMES[delta_rad.argmax()]
-        raise HandTargetRejected(f"{name} requires {peak_rad:.5g} rad to enter limits, allowed {max_step_rad:g}")
+        raise HandTargetRejected(
+            f"{name} requires {peak_rad:.5g} rad to enter limits, allowed {max_step_rad:g}"
+        )
     return target
 
 def arm_reference_from_feedback(qpos, lower, upper) -> np.ndarray:

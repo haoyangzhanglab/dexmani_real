@@ -24,9 +24,7 @@ class VRRecovery:
         self.robot, self.after_ns = robot, time.monotonic_ns()
         self.arm = ArmStandstillTracker(robot.arm_config)
         self.config = teleoperator.config.anchor
-        self.hand = (
-            HandStandstillTracker(robot.hand_config, self.after_ns) if robot.hand_config.enabled else None
-        )
+        self.hand = HandStandstillTracker(robot.hand_config, self.after_ns)
         self.reset()
 
     def reset(self) -> Literal[False]:
@@ -41,9 +39,10 @@ class VRRecovery:
         if distance_m > config.wrist_stability_m or angle_deg > config.wrist_stability_deg:
             return True
 
-        if shape is None or first_shape is None:
+        if shape is None:
             return False
 
+        assert first_shape is not None
         tip_shift_m = np.linalg.norm(shape.vectors - first_shape.vectors, axis=1)
         posture_delta_rad = np.abs(shape.posture - first_shape.posture)
         tip_cosines = (shape.directions * first_shape.directions).sum(axis=1)
@@ -69,20 +68,20 @@ class VRRecovery:
         if motion != "fresh":
             return False
 
+        assert shape is not None
         if self.first is None:
             self.first, self.first_shape = vr, shape
         self.samples += 1
 
-        required_samples = config.arm_samples if shape is None else config.hand_intervals + 1
         if (
-            self.samples < required_samples
+            self.samples <= config.hand_intervals
             or settled_state is None
             or int(row.arm["timestamp_ns"]) <= self.first["wrist_recv_ts_ns"]
         ):
             return False
 
         # 同时跟踪腕和手指时，以稳定时间较短的一路为准。
-        clocks = ("wrist_recv_ts_ns", "landmarks_recv_ts_ns") if shape is not None else ("wrist_recv_ts_ns",)
+        clocks = ("wrist_recv_ts_ns", "landmarks_recv_ts_ns")
         stable_ns = min(vr[key] - self.first[key] for key in clocks)
         return stable_ns >= round(config.min_duration_s * 1e9)
 
@@ -98,9 +97,6 @@ class VRRecovery:
         if self.first is not None and not self.arm.stable_since(self.first["wrist_recv_ts_ns"]):
             self.reset()
             return None
-        if self.hand is None:
-            return row if arm_settled else None
-
         assert row.hand is not None
         hand_settled = self.hand.observe(row.hand, observed_ns=now_ns)
         return row if arm_settled and hand_settled else None
@@ -113,7 +109,7 @@ class TeleopAction(NamedTuple):
     command: RobotCommand
     wrist: WristMapping
     ik_step: IKStep
-    hand_estimate: HandEstimate | None = None
+    hand_estimate: HandEstimate
     anchor_mode: Literal["absolute", "relative"] | None = None
 
 class VRTeleoperator:
@@ -121,26 +117,20 @@ class VRTeleoperator:
 
     def __init__(self, runtime, vr_to_robot_rot: np.ndarray, solver, *, period_ns: int):
         from pinocchio import Quaternion
+        from dexmani_real.teleop.retargeting.xhand import XHandRetargeter
 
         self.config = runtime.teleop
         self.solver = solver
-
-        hand_budget_ns = runtime.hand.submission_budget_ns if runtime.hand.enabled else 0
         self.period_s = period_ns * 1e-9
 
         # 当前样本还要覆盖下一拍的控制周期和手部提交时间。
-        self.renewal_ns = period_ns + hand_budget_ns
+        self.renewal_ns = period_ns + runtime.hand.submission_budget_ns
         self.vr_lifetime_ns = int(min(self.config.target_max_age_s, self.config.vr_stale_threshold_s) * 1e9)
         self.max_source_age_ns = self.vr_lifetime_ns - self.renewal_ns
         reject_if(self.max_source_age_ns <= 0, "short target lifetime")
 
         self.rotation = Quaternion(vr_to_robot_rot)
-        self.hand_retargeter = None
-        if runtime.hand.enabled:
-            # 只跟踪手腕时无需加载 DexPilot 和 NLopt。
-            from dexmani_real.teleop.retargeting.xhand import XHandRetargeter
-
-            self.hand_retargeter = XHandRetargeter(runtime.hand_retargeting, runtime.hand)
+        self.hand_retargeter = XHandRetargeter(runtime.hand_retargeting, runtime.hand)
 
         self.max_interval_ns = CONTINUITY_FACTOR * period_ns
         self.clear()
@@ -163,12 +153,10 @@ class VRTeleoperator:
         if recovery and not recovery.ready(row, status, shape):
             return "wait"
 
+        assert shape is not None
         # 首拍先保留人手参考，控制权复核后再读取机器人起点。
         if self.wrist is None:
-            if recovery and self.hand_retargeter:
-                assert shape is not None
-                return TeleopStart(row.vr, shape.vectors)
-            return TeleopStart(row.vr, None)
+            return TeleopStart(row.vr, shape.vectors if recovery else None)
 
         try:
             return self._track(row, shape, reference)
@@ -193,22 +181,21 @@ class VRTeleoperator:
         if age_ns >= self.max_source_age_ns:
             return "source_too_old", None
 
-        shape = None
-        if self.hand_retargeter:
-            skew_ns = abs(vr["wrist_recv_ts_ns"] - vr["landmarks_recv_ts_ns"])
-            if skew_ns > self.config.vr_max_pair_skew_s * 1e9:
-                return "pair_skew", None
+        skew_ns = abs(vr["wrist_recv_ts_ns"] - vr["landmarks_recv_ts_ns"])
+        if skew_ns > self.config.vr_max_pair_skew_s * 1e9:
+            return "pair_skew", None
 
-            if previous is None or vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]:
-                try:
-                    shape = HandShape(vr["landmarks"], self.hand_retargeter.config.landmarks)
-                except robot_model.HandTargetRejected:
-                    return "invalid_landmarks", None
+        shape = None
+        if previous is None or vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]:
+            try:
+                shape = HandShape(vr["landmarks"], self.hand_retargeter.config.landmarks)
+            except robot_model.HandTargetRejected:
+                return "invalid_landmarks", None
 
         # 同一接收时刻可有多个包。只有各路时间都推进才能生成新目标。
         if previous and (
             vr["wrist_recv_ts_ns"] <= previous["wrist_recv_ts_ns"]
-            or (self.hand_retargeter and vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"])
+            or vr["landmarks_recv_ts_ns"] <= previous["landmarks_recv_ts_ns"]
         ):
             return ("pending" if age_ns <= self.max_interval_ns else "pair_stalled"), shape
 
@@ -260,11 +247,10 @@ class VRTeleoperator:
         )
         wrist = map_wrist(
             None, proposal.vr, step.eef_pose,
-            self.rotation, self.solver.limits.workspace, self.config,
+            calibration=self.rotation,
+            workspace=self.solver.limits.workspace,
+            config=self.config,
         )
-        if self.hand_retargeter is None:
-            return TeleopAction(RobotCommand(step.command), wrist, step)
-
         assert state.hand is not None
         try:
             hand, estimate = self.hand_retargeter.start(
@@ -279,7 +265,7 @@ class VRTeleoperator:
             anchor_mode="absolute" if proposal.hand_anchor is None else "relative",
         )
 
-    def _track(self, row, shape: HandShape | None, reference: IKReference | None) -> TeleopAction:
+    def _track(self, row, shape: HandShape, reference: IKReference | None) -> TeleopAction:
         control_ns = time.monotonic_ns()
         step = self.solver.prepare_step(
             reference, row.arm["qpos"],
@@ -288,13 +274,11 @@ class VRTeleoperator:
         )
         wrist = map_wrist(
             self.wrist, row.vr, step.eef_pose,
-            self.rotation, self.solver.limits.inner_workspace, self.config,
+            calibration=self.rotation,
+            workspace=self.solver.limits.inner_workspace,
+            config=self.config,
         )
         arm = self.solver.solve(wrist.filtered, step)
-        if self.hand_retargeter is None:
-            return TeleopAction(RobotCommand(arm), wrist, step)
-
-        assert shape is not None
         hand, estimate = self.hand_retargeter.propose_target(
             shape.vectors, self.hand_reference,
             source_ns=row.vr["landmarks_recv_ts_ns"],
@@ -305,4 +289,4 @@ class VRTeleoperator:
 
     def commit(self, submission: CommandSubmission, target: TeleopAction) -> None:
         self.wrist = target.wrist
-        self.hand_reference = (submission, target.hand_estimate) if target.hand_estimate else None
+        self.hand_reference = submission, target.hand_estimate

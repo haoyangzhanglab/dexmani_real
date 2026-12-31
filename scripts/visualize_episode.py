@@ -8,13 +8,13 @@ import zarr
 from dexmani_real.configs.real import XYZRGB_DIM
 from dexmani_real.datasets.raw.reader import RawEpisodeReader
 from dexmani_real.datasets.raw.schema import TACTILE_FINGER_ORDER, RawDataError, joint_samples
-from dexmani_real.datasets.training.zarr_store import read_episode_index
+from dexmani_real.datasets.training.zarr_store import read_episode_index, read_tactile_clock
 from dexmani_real.kinematics.robot_model import JOINT_NAMES
 from dexmani_real.observations.alignment import ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures
 from dexmani_real.observations.object_template import transform_task_points
 from dexmani_real.observations.spec import FIXED_OBSERVATION_SHAPES, ObservationSpec
-from dexmani_real.ui.cli import ConfigParser
+from dexmani_real.ui.cli import ConfigParser, nonnegative_index
 from dexmani_real.utils import logger, require, sample_is_fresh
 
 FINGERTIP_COLORS = ((255, 60, 60), (60, 255, 60), (60, 120, 255), (255, 200, 40), (220, 60, 255))
@@ -22,78 +22,28 @@ CONTACT_COLORS = np.array([[255, 0, 0], [0, 0, 255]], dtype=np.uint8)
 GEOMETRY_BATCH_SIZE = 64
 FINGERS = TACTILE_FINGER_ORDER.split(",")
 
-def _print_reuse(label, ids):
-    if len(ids) > 1:
-        print(f"{label} 相邻复用 {np.mean(ids[1:] == ids[:-1]):.1%}")
-
-def _print_rate(label, stamps_ns):
-    elapsed_ns = int(stamps_ns[-1]) - int(stamps_ns[0])
-    if elapsed_ns > 0:
-        hz = (len(stamps_ns) - 1) * 1e9 / elapsed_ns
-        print(f"{label} {hz:.2f} Hz")
-
-def _print_stream_info(reader):
-    for name in reader.recorded_streams:
-        if name == "overcurrent":
-            continue
-        try:
-            samples = reader.stream(name)
-        except RawDataError as exc:
-            print(f"{name} 采样数据异常，{exc}")
-            continue
-
-        if name == "camera":
-            _print_rate("相机帧组发布", samples["available_ns"])
-            _print_reuse("RGB", samples["color_frame_number"])
-            _print_reuse("深度", samples["depth_frame_number"])
-        else:
-            _print_rate(f"{name} 采样", samples["recv_ts_ns" if name == "vr" else "timestamp_ns"])
-
-        if name == "hand" and reader.calibration:
-            for channel, residual in reader.calibration.residual_max.items():
-                print(f"{channel} 清零最大残差 {residual:.2f} SDK 计数")
-
-def _print_replay_info(reader):
-    if issue := reader.replay_issue:
-        print("本轮不可回放", issue)
-        return
-
-    ranges = reader.replay_ranges
-    if not ranges:
-        print("没有满足回放条件的动作")
-    for index, (start, stop) in enumerate(ranges):
-        owner = reader.actions["source"][start].decode()
-        print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
-
 def print_episode_info(reader):
     source = reader.source_metadata
     print(reader.path, reader.task_label, reader.num_ticks, "ticks @", reader.control_hz, "Hz")
-    print(source["collection_source"], source["termination_reason"])
-    if reader.hand_enabled:
-        print("XHand", reader.parameters["hand_device_info"])
-        recorded = len(reader.stream("overcurrent"))
-        if recorded or source["overcurrent_count"]:
-            print(f"XHand 过流告警 {source['overcurrent_count']} 次，Raw 窗口内 {recorded} 次")
+    print(source["collection_source"], source["termination_reason"], ", ".join(reader.recorded_streams))
+    if reader.tactile_channels:
+        print("触觉通道", ", ".join(reader.tactile_channels))
+    recorded = len(reader.stream("overcurrent"))
+    if recorded or source["overcurrent_count"]:
+        print(f"XHand 过流告警 {source['overcurrent_count']} 次，Raw 窗口内 {recorded} 次")
 
-    _print_replay_info(reader)
-    _print_stream_info(reader)
-
-def _print_alignment(meta, rows: slice) -> None:
-    if "cutoff_ns" not in meta:
+    if issue := reader.interruption_reason:
+        print("本轮不可回放", issue)
         return
-
-    cutoff_ns = meta["cutoff_ns"][rows]
-    for key, label in (("reference_ns", "参考时刻延迟"), ("source_ns", "最早来源年龄")):
-        p50, p95 = np.percentile(cutoff_ns - meta[key][rows], (50, 95)) * 1e-6
-        print(f"{label} P50 {p50:.2f} ms，P95 {p95:.2f} ms")
-
-    for key in ("image_sequence", "hand_sample_sequence"):
-        if key in meta:
-            _print_reuse(key, meta[key][rows])
+    if not reader.replay_ranges:
+        print("没有满足回放条件的动作")
+    for index, (start, stop) in enumerate(reader.replay_ranges):
+        owner = reader.actions["source"][start].decode()
+        print(f"回放候选段 {index}  [{start}, {stop})  {owner}")
 
 @contextmanager
 def _viewer(name):
-    # 仅查看摘要时无需 Rerun，启动查看器前先设置原生日志级别。
+    # Rerun 在导入时读取原生日志级别，--info 无需加载它。
     os.environ.setdefault("RUST_LOG", "error")
     import rerun as rr
 
@@ -104,13 +54,15 @@ def _viewer(name):
     finally:
         rr.disconnect()
 
-def show_episode(reader, runtime, max_frames, *, contact_threshold):
+def show_episode(reader, runtime):
+    max_frames = runtime.viewer.max_frames
     ticks = reader.ticks[:max_frames]
-    states = {"arm": joint_samples(reader.stream("arm"), ticks["arm_sequence"])}
-    fields = ["eef_pose"]
-    if reader.hand_enabled:
-        states["hand"] = joint_samples(reader.stream("hand"), ticks["hand_sequence"])
-        fields.extend(("fingertip_xyz", "hand_pointcloud"))
+    states = {
+        name: joint_samples(reader.stream(name), ticks[f"{name}_sequence"])
+        for name in ("arm", "hand")
+    }
+
+    fields = ["eef_pose", "fingertip_xyz", "hand_pointcloud"]
     if reader.calibration:
         fields.extend(("taxel_xyz", "taxel_tactile_force"))
 
@@ -133,28 +85,39 @@ def show_episode(reader, runtime, max_frames, *, contact_threshold):
 
     with _viewer(reader.path.name) as rr:
         _log_channels(rr, reader, ticks, states)
-        _log_geometry(rr, reader, ticks, states, geometry, contact_threshold)
+        _log_geometry(
+            rr, reader, ticks, states, geometry,
+            threshold=runtime.viewer.contact_threshold,
+        )
         if camera:
             _log_camera_frames(rr, reader, ticks, geometry)
 
-def show_zarr(path: Path, *, index: int, max_frames: int | None, threshold: float, info: bool) -> None:
+def show_zarr(
+    path: Path,
+    *,
+    index: int,
+    max_frames: int | None,
+    threshold: float,
+    info: bool,
+) -> None:
     root = zarr.open_group(str(path), mode="r")
-    episodes, ends = read_episode_index(root)
+    episodes, episode_ends = read_episode_index(root)
     data = root["data"]
-    require(0 <= index < len(ends), f"--episode-index 应在 [0, {len(ends)}) 内")
-    first = int(ends[index - 1]) if index else 0
-    count = int(ends[index]) - first
+    require(0 <= index < len(episode_ends), f"--episode-index 应在 [0, {len(episode_ends)}) 内")
+    first = int(episode_ends[index - 1]) if index else 0
+    stop = int(episode_ends[index])
+    if not info and max_frames is not None:
+        stop = min(stop, first + max_frames)
+    total = int(episode_ends[-1])
+    reference_ns = read_tactile_clock(root, slice(first, stop), total=total)
 
     if info:
-        print(path, len(ends), "episodes", int(ends[-1]), "frames", list(data))
-        print(episodes[index]["name"], episodes[index]["episode_id"], count, "frames")
-        _print_alignment(root["meta"], slice(first, first + count))
+        print(path, len(episode_ends), "episodes", total, "frames", list(data))
+        print(episodes[index]["name"], episodes[index]["episode_id"], stop - first, "frames")
         return
 
-    require(
-        "taxel_xyz" in data and "taxel_tactile_force" in data,
-        "请用 --preset tactile 导出触点坐标和分布力",
-    )
+    if reference_ns is None or "taxel_xyz" not in data or "taxel_tactile_force" not in data:
+        raise ValueError("请用 --preset tactile 导出触点坐标和分布力")
     processing = root.attrs["data_processing"]
     require(
         processing["taxel_xyz"]["clock"] == "tactile_dense_per_finger"
@@ -163,18 +126,15 @@ def show_zarr(path: Path, *, index: int, max_frames: int | None, threshold: floa
     )
     print(episodes[index]["name"], episodes[index]["episode_id"])
     xyz, forces = data["taxel_xyz"], data["taxel_tactile_force"]
-    shape = (int(ends[-1]), *FIXED_OBSERVATION_SHAPES["taxel_tactile_force"])
+    shape = (total, *FIXED_OBSERVATION_SHAPES["taxel_tactile_force"])
     require(xyz.shape == forces.shape == shape, f"expected paired taxel arrays of shape {shape}")
 
-    if max_frames is not None:
-        count = min(count, max_frames)
-    reference_ns = root["meta/reference_ns"]
-    origin_ns = int(reference_ns[first])
+    times_ns = reference_ns - reference_ns[0]
     with _viewer(f"{path.name} [{index}]") as rr:
-        for batch, steps in _geometry_batches(count, first):
+        for batch, steps in _geometry_batches(stop - first, first):
             points, force = xyz[batch], forces[batch]
             valid = np.isfinite(points).all(axis=(1, 2, 3)) & np.isfinite(force).all(axis=(1, 2, 3))
-            plot = _PlotBatch(rr, steps, reference_ns[batch] - origin_ns)
+            plot = _PlotBatch(rr, steps, times_ns[steps])
             plot.heatmap(force[..., 2])
 
             if not valid.all():
@@ -255,7 +215,7 @@ def _log_chart(rr, path, values, labels, indexes):
         rr.send_columns(entity, indexes=indexes, columns=rr.Scalar.columns(scalar=column))
 
 def _log_channels(rr, reader, ticks, states):
-    """按设备对照观测和目标。目标曲线分别使用臂发布时间与手部 SDK 回执时间。"""
+    """臂和手异步提交，目标曲线分别使用臂发布时间和手部 SDK 回执时间。"""
     origin_ns = int(ticks["control_ns"][0])
     steps = np.arange(len(ticks))
     action_steps = np.flatnonzero(reader.rejection[:len(ticks)] == b"")
@@ -272,11 +232,7 @@ def _log_channels(rr, reader, ticks, states):
             indexes = _time_columns(rr, action_steps, target_ns[action_steps] - origin_ns)
             _log_chart(rr, f"action/action_{device}_joint_target", targets, names, indexes)
 
-    if "hand" in states:
-        _log_hand_channels(rr, reader, ticks, origin_ns)
-
-def _log_hand_channels(rr, reader, ticks, origin_ns: int) -> None:
-    # 停机反馈可能晚于末拍，沿用末拍序号但保留真实采样时间。
+    # 完整回放时，停机反馈可能晚于末拍，沿用末拍序号但保留采样时间。
     samples = reader.stream("hand")
     preview = len(ticks) < reader.num_ticks
     if preview:
@@ -412,7 +368,7 @@ class _PlotBatch:
 
 def _log_geometry(rr, reader, ticks, states, geometry, threshold):
     origin_ns = int(ticks["control_ns"][0])
-    max_age_s = geometry.spec.runtime.execution.hoi_max_age_s
+    hoi_max_age_s = geometry.spec.runtime.execution.hoi_max_age_s
     if reader.calibration:
         taxel_spec = ObservationSpec(("taxel_xyz", "taxel_tactile_force"), geometry.spec.runtime)
 
@@ -423,26 +379,30 @@ def _log_geometry(rr, reader, ticks, states, geometry, threshold):
         arm_qpos = states["arm"]["qpos"][batch]
         arm_valid = np.isfinite(arm_qpos).all(axis=1)
         base_from_eef = geometry.arm_fk.forward_batch(arm_qpos[arm_valid])
-        eef = base_from_eef[:, None, :3, 3]
-        plot.points("eef", arm_valid, eef, colors=[255, 255, 255], radius=0.020)
+        eef_xyz = base_from_eef[:, None, :3, 3]
+        plot.points("eef", arm_valid, eef_xyz, colors=[255, 255, 255], radius=0.020)
 
-        if "hand" in states:
-            hand_qpos = states["hand"]["qpos"][batch]
-            hand_valid = arm_valid & np.isfinite(hand_qpos).all(axis=1)
+        hand_qpos = states["hand"]["qpos"][batch]
+        hand_valid = arm_valid & np.isfinite(hand_qpos).all(axis=1)
 
-            # FK 只计算臂关节有效的行，手部掩码也要按相同行序筛选。
-            eef_for_hand = base_from_eef[hand_valid[arm_valid]]
-            values = geometry.hand_geometry(eef_for_hand, hand_qpos[hand_valid])
-            plot.points("fingertips", hand_valid, values["fingertip_xyz"], colors=FINGERTIP_COLORS, radius=0.012)
-            plot.points("hand_pointcloud", hand_valid, values["hand_pointcloud"], colors=[100, 180, 255])
+        # FK 只计算臂关节有效的行，手部掩码也要按相同行序筛选。
+        eef_for_hand = base_from_eef[hand_valid[arm_valid]]
+        values = geometry.hand_geometry(eef_for_hand, hand_qpos[hand_valid])
+        plot.points("fingertips", hand_valid, values["fingertip_xyz"], colors=FINGERTIP_COLORS, radius=0.012)
+        plot.points("hand_pointcloud", hand_valid, values["hand_pointcloud"], colors=[100, 180, 255])
 
         if reader.calibration:
-            _log_taxels(plot, reader, ticks[batch], taxel_spec, geometry, threshold)
+            _log_taxels(
+                plot, reader, ticks[batch],
+                spec=taxel_spec,
+                geometry=geometry,
+                threshold=threshold,
+            )
 
         if "cloud" in reader.datasets:
             # 同一帧可能过期或跨段，清空用本拍截止时间，可见点云保留来源时间。
             clouds = reader.latest("cloud", batch)
-            visible = sample_is_fresh(clouds["timestamp_ns"], max_age_s, cutoff_ns)
+            visible = sample_is_fresh(clouds["timestamp_ns"], hoi_max_age_s, cutoff_ns)
             visible &= clouds["sequence_id"] >= ticks["camera_floor"][batch]
             cloud_times_ns = np.where(visible, clouds["timestamp_ns"], cutoff_ns) - origin_ns
             points = clouds["object_pointcloud"][visible]
@@ -451,12 +411,14 @@ def _log_geometry(rr, reader, ticks, states, geometry, threshold):
 
 def _log_taxels(plot: _PlotBatch, reader, ticks, spec, geometry, threshold: float) -> None:
     valid = np.zeros(len(ticks), dtype=bool)
-    joint_rows, hand_sequences = [], []
+    qpos_rows, hand_seq = [], []
 
     for row, tick in enumerate(ticks):
         try:
             aligned = align_observation(
-                tick, spec, reader.read_range, hoi_sequence=None, calibration=reader.calibration,
+                tick, spec, reader.read_range,
+                hoi_sequence=None,
+                calibration=reader.calibration,
             )
         except ObservationUnavailable:
             continue
@@ -464,13 +426,13 @@ def _log_taxels(plot: _PlotBatch, reader, ticks, spec, geometry, threshold: floa
         qpos = aligned.values["taxel_qpos"]
         if not np.isfinite(qpos).all():
             continue
-        joint_rows.append(qpos)
-        hand_sequences.append(aligned.hand_sample_sequence)
+        qpos_rows.append(qpos)
+        hand_seq.append(aligned.hand_sample_sequence)
         valid[row] = True
 
-    xyz = geometry.paired_taxel_xyz(np.stack(joint_rows)) if joint_rows else None
+    xyz = geometry.paired_taxel_xyz(np.stack(qpos_rows)) if qpos_rows else None
     samples = geometry.hand_samples(
-        reader.stream("hand"), np.asarray(hand_sequences, dtype=np.int64), reader.calibration,
+        reader.stream("hand"), np.asarray(hand_seq, dtype=np.int64), reader.calibration,
     )
     forces = samples["taxel_tactile_force"]
     plot.contacts(valid, xyz, forces, threshold)
@@ -478,34 +440,29 @@ def _log_taxels(plot: _PlotBatch, reader, ticks, spec, geometry, threshold: floa
 def main() -> None:
     parser = ConfigParser("离线查看 Raw 录制或 Zarr 触点，红色为 0 未接触，蓝色为 1 接触")
     parser.add_argument("episode", type=Path, help="Raw 单轮目录或含配对触点的 Zarr 目录")
-    parser.add_argument("--episode-index", type=int, default=0, help="Zarr 中的轮次，从 0 开始")
+    parser.add_argument("--episode-index", type=nonnegative_index, default=0, help="Zarr 中的轮次，从 0 开始")
     parser.add_argument("--info", action="store_true", help="打印摘要，不启动 Rerun")
-    parser.add_argument("--max-frames", type=int, help="只预览前 N 个控制拍")
-    parser.add_argument(
-        "--contact-threshold", type=float, default=5.0,
-        help="去偏后的逐点三轴范数超过该值判为接触，单位 SDK 计数，默认 %(default)g",
-    )
 
     runtime, options = parser.options()
     path, index = options["episode"].expanduser(), options["episode_index"]
-    limit, threshold = options["max_frames"], options["contact_threshold"]
-
-    if limit is not None and limit <= 0:
-        parser.error("--max-frames must be positive")
-    if not 0 <= threshold < np.inf:
-        parser.error("--contact-threshold must be finite and nonnegative")
-
     if (path / ".zgroup").is_file():
-        show_zarr(path, index=index, max_frames=limit, threshold=threshold, info=options["info"])
+        show_zarr(
+            path,
+            index=index,
+            info=options["info"],
+            max_frames=runtime.viewer.max_frames,
+            threshold=runtime.viewer.contact_threshold,
+        )
         return
 
     if index:
         parser.error("--episode-index 仅用于 Zarr")
-    with RawEpisodeReader(path, tactile=None) as reader:
+
+    with RawEpisodeReader(path, tactile=() if options["info"] else None) as reader:
         if options["info"]:
             print_episode_info(reader)
         else:
-            show_episode(reader, runtime, limit, contact_threshold=threshold)
+            show_episode(reader, runtime)
 
 if __name__ == "__main__":
     main()
