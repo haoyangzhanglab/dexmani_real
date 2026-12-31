@@ -43,7 +43,7 @@ def validate_rigid_transform(value, *, label: str) -> np.ndarray:
     return matrix
 
 def transform_points(points: np.ndarray, transform: np.ndarray) -> np.ndarray:
-    """行向量约定下 X_A = X_B Rᵀ + t。点集 [..., N, 3] 与 T_A_from_B 的批次维可广播。"""
+    """行向量满足 X_A = X_B Rᵀ + t。点集 [..., N, 3] 的批次维可广播。"""
     transformed = points @ transform[..., :3, :3].swapaxes(-1, -2)
     transformed += transform[..., None, :3, 3]
     return transformed
@@ -75,7 +75,7 @@ def eef_pose_columns(transform: np.ndarray) -> tuple[np.ndarray, ...]:
     return transform[..., :3, 3], transform[..., :3, 0], transform[..., :3, 1]
 
 def rot6d_to_quat_wxyz(r6: np.ndarray) -> np.ndarray:
-    """对按列排列的 rot6d 做 Gram–Schmidt 正交化，返回 [4] 或 [T, 4] 的 WXYZ 四元数。"""
+    """按列对 rot6d 做 Gram–Schmidt 正交化，返回 WXYZ [4] 或 [T, 4]。"""
     rot6d = np.asarray(r6, dtype=np.float64)
     require(
         rot6d.ndim in (1, 2) and rot6d.shape[-1] == 6 and np.isfinite(rot6d).all(),

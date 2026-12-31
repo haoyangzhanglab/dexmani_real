@@ -1,10 +1,7 @@
-import time
 import numpy as np
-from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
-from dexmani_real.kinematics import IKTargetRejected
+from dexmani_real.actions import solve_action_ee
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
 from dexmani_real.robots.commands import RobotCommand
-from dexmani_real.utils import reject_if
 
 # 反归一化会引入舍入误差，按臂、手各自量程留两个 float32 间距。
 MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
@@ -18,8 +15,7 @@ def _correct_roundoff(values, lower, upper, tolerance):
 def correct_model_step(
     arm, hand, robot,
     previous_arm, previous_hand,
-    *,
-    action_key: str,
+    *, action_key: str,
 ) -> RobotCommand:
     max_step_rad = robot.target_speeds * (robot.targets.period_ns * 1e-9)
 
@@ -47,29 +43,16 @@ def decode_action(action, robot, solver, measured, reference, *, action_key: str
     action = np.asarray(action, dtype=np.float64)
     ik_step = None
 
-    # DAgger 的关节策略也会加载 IK，动作类型取决于训练字段。
+    # DAgger 接管也会加载 IK，须按训练字段区分动作类型。
     if action_key == "action":
         arm_qpos = _correct_roundoff(
             action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD,
         )
     else:
-        # 容差只用于接收请求，IK 目标仍须位于原工作区内。
-        xyz_min, xyz_max = solver.limits.workspace_with_tolerance.T
-        reject_if(
-            np.any((action[:3] < xyz_min) | (action[:3] > xyz_max)),
-            "EEF target outside workspace",
-            IKTargetRejected,
+        arm_qpos, ik_step = solve_action_ee(
+            action, solver, measured, reference,
+            period_ns=robot.targets.period_ns,
         )
-
-        quat_wxyz = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
-        target = Pose(np.clip(action[:3], *solver.limits.workspace.T), quat_wxyz)
-
-        ik_step = solver.prepare_step(
-            reference, measured,
-            control_ns=time.monotonic_ns(),
-            period_s=robot.targets.period_ns * 1e-9,
-        )
-        arm_qpos = solver.solve(target, ik_step)
 
     hand_qpos = _correct_roundoff(
         action[-HAND_DOF:], robot.hand_lower, robot.hand_upper, MODEL_HAND_ROUNDOFF_RAD,

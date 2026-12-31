@@ -135,7 +135,7 @@ class ExperimentSession(KeyboardSession):
             shortcuts.append("T 提前清零（每轮 B 自动清零，需五指无接触）")
         if self.teleoperator:
             shortcuts.extend(("V 恢复" if self.demo else "V 接管/恢复/交还", "空格离合"))
-        print(" | ".join([*shortcuts, "H 回位", "Q 退出", "Esc 急停"]))
+        print(" | ".join([*shortcuts, "H 空手回位（可能先抬臂）", "Q 退出", "Esc 急停"]))
 
     def prepare(self, policy) -> None:
         """--check 和启动共用准入路径，加载配置和标定时不接触设备。"""
@@ -179,12 +179,9 @@ class ExperimentSession(KeyboardSession):
         validate_task_label(self.task_name)
         self.inputs = PolicyInputs(info, self.runtime)
 
-        execution = self.runtime.execution
         print(
-            f"{info.checkpoint_path} | {info.weights} | inference_steps={info.inference_steps} | "
-            f"{info.task_name} | {info.action_key} | {execution.mode} {self.control_hz:g} Hz | "
-            f"action_steps={info.n_action_steps} | prefetch_steps={execution.prefetch_steps} | "
-            f"rtc_guidance_cap={execution.rtc_guidance_cap}"
+            f"{info.checkpoint_path} | {info.weights} | {info.task_name} | "
+            f"{info.action_key} | {self.runtime.execution.mode} {self.control_hz:g} Hz"
         )
 
     def start_devices(self) -> None:

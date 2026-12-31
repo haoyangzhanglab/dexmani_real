@@ -17,6 +17,9 @@ teleop:
   wrist_position_beta_hz_per_m: 1600.0
   wrist_rotation_beta_hz_per_rad: 12.0
 
+ik:
+  action_ee_singularity_threshold: 0.05  # 末端策略和末端回放，示教、接管和点动沿用 0.06
+
 hand_retargeting:
   scaling: 1.2
   project_dist: 0.030
@@ -30,6 +33,7 @@ hand_retargeting:
 environment:
   workspace: [0.25, -0.5, 0.05, 0.72, 0.5, 0.5]  # [xmin, ymin, zmin, xmax, ymax, zmax]
   eef_workspace_tolerance_m: 0.005
+  home_table_clearance_m: 0.010  # 手动 HOME 的全臂手净距，独立于点云去桌面
   calibration_dir: dexmani_real/configs/calibration
   hand_template_dir: null  # 使用随包分发的手部模板
 

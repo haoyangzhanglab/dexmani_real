@@ -60,6 +60,30 @@ class ObservationSpec:
         self.fields = tuple(fields)
         self.runtime = runtime
 
+        self._configure_camera(selected, alignment)
+
+        self.tactile_fields = {
+            name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected
+        }
+        self.hand_current = "hand_current_ma" in selected
+        self.needs_hand_sample = self.hand_current or bool(self.tactile_fields)
+        self.paired_taxels = "taxel_xyz" in selected and "taxel_tactile_force" in selected
+
+        # 成对触点按逐指时钟计算 FK，不能复用整拍参考时刻的关节角。
+        eef_inputs = ("arm_qpos",) if "eef_pose" in selected else ()
+        reference_fields = selected - {"taxel_xyz"} if self.paired_taxels else selected
+        self.fk_inputs = eef_inputs if reference_fields.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
+
+        # 模型省略的关节列仍可能约束导出时的插值区间。
+        alignment_joints = () if alignment is None else alignment["joints"]
+        self.measured_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
+        self.joint_inputs = tuple(
+            key for key in JOINT_INPUTS if key in self.measured_inputs or key in alignment_joints
+        )
+        self._configure_history(alignment)
+
+    def _configure_camera(self, selected: set[str], alignment: dict | None) -> None:
+        runtime = self.runtime
         self.cloud_field = validate_observations(selected)
         self.scene = self.cloud_field == "point_cloud"
         self.hoi = self.cloud_field == "object_pointcloud"
@@ -98,25 +122,8 @@ class ObservationSpec:
                 else min(hoi_age_s, self.image_max_age_s)
             )
 
-        self.tactile_fields = {
-            name: channel for name, channel in TACTILE_CHANNEL_BY_FIELD.items() if name in selected
-        }
-        self.hand_current = "hand_current_ma" in selected
-        self.needs_hand_sample = self.hand_current or bool(self.tactile_fields)
-        self.paired_taxels = "taxel_xyz" in selected and "taxel_tactile_force" in selected
-
-        # 成对触点按逐指时钟计算 FK，不能复用整拍参考时刻的关节角。
-        eef_inputs = ("arm_qpos",) if "eef_pose" in selected else ()
-        reference_fields = selected - {"taxel_xyz"} if self.paired_taxels else selected
-        self.fk_inputs = eef_inputs if reference_fields.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
-
-        # 模型省略的关节列仍可能约束导出时的插值区间。
-        alignment_joints = () if alignment is None else alignment["joints"]
-        self.measured_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
-        self.joint_inputs = tuple(
-            key for key in JOINT_INPUTS if key in self.measured_inputs or key in alignment_joints
-        )
-
+    def _configure_history(self, alignment: dict | None) -> None:
+        runtime = self.runtime
         lengths = history_lengths(
             runtime.arm.feedback_hz,
             runtime.arm.feedback_max_age_s,

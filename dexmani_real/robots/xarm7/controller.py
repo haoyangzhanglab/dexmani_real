@@ -1,4 +1,4 @@
-"""机械臂 SDK 与伺服循环；阻塞的原生调用无法在此中断。"""
+"""机械臂 SDK 与伺服循环。原生调用阻塞时无法在此中断。"""
 
 import fcntl
 import os
@@ -10,11 +10,18 @@ from pathlib import Path
 from urllib.parse import quote
 import numpy as np
 from dexmani_real.kinematics.forward import XArm7Kinematics
-from dexmani_real.kinematics.robot_model import ARM_DOF
-from dexmani_real.robots.errors import CommandExpired, FeedbackUnavailable, HomeTimeout, OperationCancelled
-from dexmani_real.robots.standstill import HOME_POSITION_TOLERANCE_RAD, ArmStandstillTracker, within_standstill_speed
+from dexmani_real.kinematics.home_collision import LIFT_ANGLE_RAD, LIFT_XY_LIMIT_M, HomeTable, UnsafePath
+from dexmani_real.kinematics.robot_model import PositionLimitError
+from dexmani_real.robots.errors import CommandExpired, FeedbackUnavailable, HomePathRejected, HomeTimeout, OperationCancelled
+from dexmani_real.robots.standstill import (
+    HAND_HOLD_TOLERANCE_RAD,
+    HOME_POSITION_TOLERANCE_RAD,
+    STANDSTILL_DWELL_S,
+    ArmStandstillTracker,
+    within_standstill_speed,
+)
 from dexmani_real.robots.xarm7 import protocol
-from dexmani_real.robots.xarm7.trajectory import ArmTrajectory
+from dexmani_real.robots.xarm7.trajectory import ArmTrajectory, plan_home
 from dexmani_real.robots.xarm7.xarm7 import XArm7
 from dexmani_real.utils import configure_logging, logger, next_tick_ns, reject_if, require, require_value, sample_is_fresh
 
@@ -82,7 +89,10 @@ class XArm7Controller:
             FeedbackUnavailable,
         )
 
-    def wait_settled(self, check: Callable[[], int] | None, *, stage, deadline_ns, target=None):
+    def wait_settled(
+        self, check: Callable[[], int] | None,
+        *, stage, deadline_ns, target=None, check_home=None,
+    ):
         tracker = ArmStandstillTracker(self.cfg, target=target)
         wait = self.io.stop.wait if check is not None else time.sleep
         checked_time_ns = check or time.monotonic_ns
@@ -93,8 +103,8 @@ class XArm7Controller:
                 break
 
             sample_ns = self.require_feedback(observed_ns, f"{stage}: current arm feedback unavailable/stale")
-            if target is not None:
-                self.check_measured_workspace()
+            if check_home is not None:
+                check_home()
             if tracker.observe(self.status, observed_ns=observed_ns, require_continuous=True):
                 return
 
@@ -103,13 +113,15 @@ class XArm7Controller:
         raise TimeoutError(f"{stage}: measured position/velocity dwell not confirmed")
 
     def home(self, message):
+        segment = message.home
+
         def guarded():
             now_ns = self.check_lifecycle(
                 deadline_ns=message.deadline_ns,
                 stage="HOME",
                 timeout_error=HomeTimeout,
             )
-            if (max_age_s := message.hand_max_age_s) is not None:
+            if (max_age_s := segment.hand_max_age_s) is not None:
                 require(
                     sample_is_fresh(self.io.home_hand_stamp.value, max_age_s, now_ns),
                     "HOME hand feedback expired",
@@ -118,39 +130,76 @@ class XArm7Controller:
             return now_ns
 
         guarded()
-        samples = message.samples
-        reject_if(
-            samples.ndim != 2 or samples.shape[1] != ARM_DOF or len(samples) < 2,
-            "invalid HOME reference array",
-        )
-        require(
-            ((self.cfg.joint_limit_lower <= samples) & (samples <= self.cfg.joint_limit_upper)).all(),
-            "invalid HOME limits",
-        )
-        require(np.array_equal(samples[-1], self.cfg.home_qpos), "HOME references must end at home")
+        # 首次加载网格可能耗时，须在准备伺服和获取起点之前完成。
+        table = HomeTable(segment.plane, segment.clearance_m)
+        lift = segment.lift_target is not None
+        minimum_m = table.margin
+        if lift:
+            minimum_m = min(minimum_m, table.clearance(segment.start, segment.hand))
 
-        # 轨迹规划和伺服准备期间起点可能发生变化。
         self.driver.prepare_motion(check_abort=guarded, deadline_ns=message.deadline_ns)
         self.read_feedback()
         self.require_feedback(guarded(), "HOME start feedback stale")
+        q, v = self.status["qpos"], self.status["qvel"]
         tolerance_rad = min(self.cfg.standstill_position_tolerance_rad, HOME_POSITION_TOLERANCE_RAD)
-        start_error_rad = np.max(np.abs(self.status["qpos"] - samples[0]))
-        if start_error_rad > tolerance_rad or not within_standstill_speed(self.cfg, self.status["qvel"]):
+        if np.max(np.abs(q - segment.start)) > tolerance_rad or not within_standstill_speed(self.cfg, v):
             raise OperationCancelled("HOME start no longer matches the stationary planned start")
-        self.check_measured_workspace()
 
-        self._stream_home(samples, guarded)
+        # 停稳容差内的回跳也可能让指尖先向下运动。
+        origin = self.fk.forward(q)
+        hand_tolerance = HAND_HOLD_TOLERANCE_RAD if segment.hand_max_age_s is not None else 0.0
+        try:
+            motion = plan_home(self.cfg, q, v, guarded, lift_target=segment.lift_target)
+            shape = table.check_path(
+                self.fk, self.eef_bounds_m, motion, segment.hand, hand_tolerance, guarded, lift=lift,
+            )
+        except (UnsafePath, HomePathRejected, PositionLimitError) as exc:
+            raise OperationCancelled(f"HOME path from measured start rejected: {exc}") from exc
+
+        def check_measured():
+            nonlocal minimum_m
+            self.check_measured_workspace()
+            clearance_m = shape.clearance(self.fk, self.status["qpos"])
+            require(
+                clearance_m > 0 and clearance_m >= minimum_m - 1e-10,
+                "HOME measured table clearance", FeedbackUnavailable,
+            )
+            # 贴桌脱离时，下一帧净距不能低于这一帧，直至恢复正常余量。
+            minimum_m = min(clearance_m, segment.clearance_m)
+
+            if lift:
+                pose = self.fk.data.oMf[self.fk.eef_frame_id]
+                offset_m = np.linalg.norm(pose.translation[:2] - origin[:2, 3])
+                angle_rad = np.linalg.norm(self.fk.pin.log3(pose.rotation @ origin[:3, :3].T))
+                require(
+                    offset_m <= LIFT_XY_LIMIT_M and angle_rad <= LIFT_ANGLE_RAD,
+                    "HOME lift deviated", FeedbackUnavailable,
+                )
+
+        check_measured()
+        remaining_s = (message.deadline_ns - guarded()) * 1e-9
+        reject_if(
+            motion.curve.duration + 2 * STANDSTILL_DWELL_S >= remaining_s,
+            "HOME path exceeds remaining budget", HomeTimeout,
+        )
+        self._stream_home(motion.samples, guarded, check_measured)
         self.wait_settled(
             guarded,
             stage="arm HOME",
             deadline_ns=message.deadline_ns,
-            target=np.asarray(self.cfg.home_qpos),
+            target=motion.samples[-1],
+            check_home=check_measured,
+        )
+        require(
+            minimum_m >= segment.clearance_m - 1e-10,
+            "HOME lift clearance not confirmed", FeedbackUnavailable,
         )
 
-    def _stream_home(self, samples: np.ndarray, guarded: Callable[[], int]) -> None:
-        """按绝对时刻逐点发送，单点迟到或整段超时均终止。"""
-        start_ns = time.monotonic_ns()
-        feedback_due_ns = start_ns + self.feedback_period_ns
+    def _stream_home(self, samples: np.ndarray, guarded: Callable[[], int], check_measured) -> None:
+        """从实际准入时刻计下一个周期，迟到后不压缩相邻参考点的间隔。"""
+        due_ns = time.monotonic_ns()
+        # 起点样本已用于规划。首点准入仍检查时效，之后按原采样时间续读。
+        feedback_due_ns = max(due_ns + self.servo_period_ns, int(self.status["timestamp_ns"]) + self.feedback_period_ns)
         max_lag_ns = self.servo_period_ns * 4 // 5
 
         def check_point() -> int:
@@ -159,20 +208,21 @@ class XArm7Controller:
             self.require_feedback(now_ns, "HOME arm feedback stale")
             return now_ns
 
-        for index, q_ref in enumerate(samples):
-            due_ns = start_ns + index * self.servo_period_ns
+        for q_ref in samples:
             self.io.stop.wait(max(0, due_ns - time.monotonic_ns()) / 1e9)
 
             if guarded() >= feedback_due_ns:
                 self.read_feedback()
-                self.check_measured_workspace()
+                check_measured()
                 feedback_due_ns = int(self.status["timestamp_ns"]) + self.feedback_period_ns
 
-            self.driver.servo(q_ref, check_submission=check_point)
+            sent_ns = self.driver.servo(q_ref, check_submission=check_point)
+            assert sent_ns is not None
             reject_if(
                 guarded() - due_ns > max_lag_ns,
                 "HOME servo call exceeded schedule budget", HomeTimeout,
             )
+            due_ns = sent_ns + self.servo_period_ns
 
     def stop(self):
         self.io.stop.set()
@@ -199,7 +249,7 @@ class XArm7Controller:
         io.sdk_stop_handled.clear()
 
         try:
-            if message.samples is not None:
+            if message.home is not None:
                 self.home(message)
                 self.stop()
             else:

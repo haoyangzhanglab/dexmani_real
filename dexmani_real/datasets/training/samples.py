@@ -53,7 +53,7 @@ def _processed_images(reader, features, needed):
                 yield pending_row, task.result()
 
 class AlignedRows:
-    """只为入选的控制拍分配特征。rows 将训练行映射回 Raw，image_rows 指向原始相机帧。"""
+    """只为入选拍分配特征。rows 指向 Raw 控制拍，image_rows 指向相机帧。"""
 
     def __init__(
         self,

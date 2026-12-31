@@ -115,13 +115,31 @@ def _camera_sample(camera, spec, ref_ns, period_ns, first_seq, hoi_seq):
     reject_if(abs(stamp_ns - ref_ns) > period_ns, "alignment_camera_gap", ObservationUnavailable)
     return ref_ns, int(camera["sequence"][frame_idx]), stamp_ns
 
+def _hand_sample(hand, ref_ns, spec, calibration, sources):
+    """电流和触觉不能插值，须取参考时刻及之前的最后一条实测。"""
+    runtime = spec.runtime
+    index = _at_or_before(hand["timestamp_ns"], ref_ns)
+    reject_if(index < 0, "alignment_hand_unavailable", ObservationUnavailable)
+    row = hand[index]
+    sequence = int(row["sequence"])
+
+    if spec.hand_current:
+        sources.append((int(row["timestamp_ns"]), runtime.hand.feedback_max_age_s, "hand_current_stale"))
+
+    if spec.tactile_fields and calibration is None:
+        raise ObservationUnavailable("hand_tactile_uncalibrated")
+
+    for channel in spec.tactile_fields.values():
+        expiry_reason = f"hand_tactile_{channel}_stale"
+        oldest_ns = int(row[f"tactile_{channel}_timestamp_ns"].min())
+        reject_if(oldest_ns < calibration.valid_from_ns, expiry_reason, ObservationUnavailable)
+        sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
+
+    return row, sequence
+
 def align_observation(
     tick, spec, read_range,
-    *,
-    hoi_sequence,
-    check_joint=None,
-    calibration=None,
-    payload=True,
+    *, hoi_sequence, check_joint=None, calibration=None, payload=True,
 ):
     """插值右端可晚于参考时间，但不能使用冻结窗口外的样本。"""
     runtime = spec.runtime
@@ -170,23 +188,7 @@ def align_observation(
 
     hand_sample_sequence = 0
     if spec.needs_hand_sample:
-        # 电流和触觉只取参考时刻及之前的真实样本。
-        hand = history["hand"]
-        hand_idx = _at_or_before(hand["timestamp_ns"], ref_ns)
-        reject_if(hand_idx < 0, "alignment_hand_unavailable", ObservationUnavailable)
-        row = hand[hand_idx]
-        hand_sample_sequence = int(row["sequence"])
-        if spec.hand_current:
-            sources.append((int(row["timestamp_ns"]), runtime.hand.feedback_max_age_s, "hand_current_stale"))
-
-        if spec.tactile_fields and calibration is None:
-            raise ObservationUnavailable("hand_tactile_uncalibrated")
-
-        for channel in spec.tactile_fields.values():
-            expiry_reason = f"hand_tactile_{channel}_stale"
-            oldest_ns = int(row[f"tactile_{channel}_timestamp_ns"].min())
-            reject_if(oldest_ns < calibration.valid_from_ns, expiry_reason, ObservationUnavailable)
-            sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
+        row, hand_sample_sequence = _hand_sample(history["hand"], ref_ns, spec, calibration, sources)
 
         if spec.paired_taxels:
             # 多指可能共用时间戳，每个时刻只插值一次，再恢复指序。

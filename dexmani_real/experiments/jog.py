@@ -34,12 +34,12 @@ class KeyboardTeleoperator(KeyboardSession):
         reject_if(self.robot.operation_cancelled(self.epoch), "startup cancelled", OperationCancelled)
         self.prepare_jog(self.epoch)
 
-        home = "手、臂依次回位" if self.runtime.hand.enabled else "机械臂回位"
-        print(f"点动就绪。WASD、方向键和 IJKL 点动，R {home}，Q 退出，Esc 急停。")
+        print("点动就绪。WASD、方向键和 IJKL 点动，R 空手回位（检查桌面，必要时先抬臂），Q 退出，Esc 急停。")
         print("松键时减速保持。拒解结束点动会话。")
 
     def prepare_jog(self, cancel_epoch: int) -> None:
         self.ik_reference = None
+        self.translation_anchor = None
         self.robot.prepare_streaming(cancel_epoch, period_ns=self.period_ns)
         require(
             self.motion.streaming_allowed(cancel_epoch),
@@ -85,6 +85,7 @@ class KeyboardTeleoperator(KeyboardSession):
             command,
             state=state,
             arm_expires_ns=time.monotonic_ns() + self.target_max_age_ns,
+            ik_tracking_limit_rad=self.solver.limits.max_tracking_error if target is not None else None,
         )
 
     def step(self) -> None:
@@ -108,17 +109,24 @@ class KeyboardTeleoperator(KeyboardSession):
                 control_ns=time.monotonic_ns(),
                 period_s=self.period_ns * 1e-9,
             )
-            target_pose = jog_pose(step.eef_pose, directions, runtime.jog, self.solver.limits.inner_workspace)
+            pose = step.eef_pose
+            anchor = None if directions[3:].any() else (self.translation_anchor or pose)
+            target_pose = jog_pose(pose, directions, runtime.jog, self.solver.limits.inner_workspace)
+            if anchor is not None:
+                # 连续纯平移始终跟踪起始姿态，不能把上一拍的微调当作新姿态。
+                target_pose = Pose(target_pose.p, anchor.q)
             target_qpos = self.solver.solve(target_pose, step)
 
             # 求解期间可能已经松键，只有实际提交后才推进参考。
             if keys.snapshot() & JOG_CONTROL_KEYS == pressed:
                 submission = self.send_target(target_qpos, state)
                 self.ik_reference = step.commit(submission)
+                self.translation_anchor = anchor
                 return
 
         self.send_target(None)
         self.ik_reference = None
+        self.translation_anchor = None
 
 def jog_pose(command_pose: Pose, directions: np.ndarray, config: JogConfig, workspace: np.ndarray) -> Pose:
     axes = directions.reshape(2, 3)

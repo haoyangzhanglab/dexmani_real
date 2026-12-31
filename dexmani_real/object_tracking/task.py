@@ -1,5 +1,6 @@
 import json
 from dataclasses import asdict
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 import numpy as np
@@ -11,6 +12,13 @@ from dexmani_real.utils import require
 
 METRIC_MESH_PATH = Path("mesh/mesh_m.obj")
 TRACKING_MESH_NAME = "mesh_tracking.obj"
+
+@cache
+def _geometry():
+    # 普通策略无需跟踪依赖。任务会跨进程传递，模块只在各进程内缓存。
+    import cordvip_geometry
+
+    return cordvip_geometry
 
 def tracking_mesh_path(task: Path, name: str) -> Path:
     path = task / name / METRIC_MESH_PATH.with_name(TRACKING_MESH_NAME)
@@ -51,9 +59,7 @@ class HOITrackingTask:
     """部署与标注共用任务配置。任务会传给子进程，跟踪模型只在执行端创建。"""
 
     def __init__(self, directory: str | Path, runtime: RealConfig):
-        # 非 HOI 策略也会导入本模块，按需加载跟踪依赖。
-        from cordvip_geometry import load_mesh, tracking
-
+        geometry = _geometry()
         task_dir = Path(directory).expanduser().resolve()
         self.template, digests = load_object_template(task_dir / "hoi/template.npz")
 
@@ -65,10 +71,11 @@ class HOITrackingTask:
         self.mesh_paths = {name: tracking_mesh_path(task_dir, name) for name in digests}
         for name, path in self.mesh_paths.items():
             require(
-                mesh_sha256(load_mesh(path)) == digests[name],
+                mesh_sha256(geometry.load_mesh(path)) == digests[name],
                 f"{name} 跟踪网格与模板不一致，请恢复原网格或使用新任务目录",
             )
 
+        tracking = geometry.tracking
         self.config = runtime.hoi_tracking or tracking.DEFAULT_TRACKING_CONFIG
         self.tracking_config = asdict(self.config) | {
             "prompts": tracking.normalized_prompts(self.prompts),
@@ -76,23 +83,18 @@ class HOITrackingTask:
         }
 
     def check_resources(self) -> None:
-        from cordvip_geometry.tracking import check_tracking_resources
-
-        check_tracking_resources(PROJECT_DIR, self.config)
+        _geometry().tracking.check_tracking_resources(PROJECT_DIR, self.config)
 
     def create_tracker(self):
-        from cordvip_geometry import SceneTracker
-
-        return SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
+        return _geometry().SceneTracker(self.mesh_paths, workspace=PROJECT_DIR, config=self.config)
 
     def track_frame(
         self, tracker, projector: DepthProjector, row, *, initialize: bool,
     ) -> dict[str, np.ndarray]:
-        from cordvip_geometry import RGBDFrame
-
+        geometry = _geometry()
         rgb = np.require(projector.color.apply(row["rgb"]), requirements=["W"])
         depth_m = projector.project(row["depth"], for_cloud=False).color_z_m
-        frame = RGBDFrame(
+        frame = geometry.RGBDFrame(
             rgb, depth_m, projector.K,
             row["sequence_id"], row["timestamp_ns"],
         )

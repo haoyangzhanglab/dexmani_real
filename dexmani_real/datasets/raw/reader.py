@@ -52,7 +52,7 @@ class RawEpisodeReader(ExitStack):
         super().__init__()
         self.path = published_raw_path(Path(episode_path).expanduser())
 
-        # 只有所有字段验收通过，文件句柄才交给 reader 管理。
+        # 字段验收失败时由临时栈关闭文件，成功后才移交给 reader。
         with schema.raw_input(), ExitStack() as cleanup:
             data = cleanup.enter_context(h5py.File(self.path / "data.h5", "r"))
             self.meta = data["meta"].attrs
@@ -65,95 +65,99 @@ class RawEpisodeReader(ExitStack):
                     "invalid recording manifest",
                 )
 
-            self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
-            self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
-            self.events = _records(data, "control/events", schema.EVENT_DTYPE)[:]
-
-            self.num_ticks = len(self.ticks)
-            require_raw(self.num_ticks, "empty control log")
-            control_ns, cutoff_ns = self.ticks["control_ns"], self.ticks["cutoff_ns"]
-            require_raw(schema.positive_increasing(control_ns), "invalid control clock")
-            require_raw(
-                (control_ns <= cutoff_ns).all() and (cutoff_ns[:-1] <= control_ns[1:]).all(),
-                "invalid tick cutoff",
-            )
-
-            self.task_label = self.meta["task_label"]
-            self.episode_id = self.meta["episode_id"]
-            schema.validate_task_label(self.task_label)
-            require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
-            self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
-            require_raw(
-                all(self.meta.get(key) == value for key, value in ACTION_SEMANTICS.items()),
-                "invalid action semantics",
-            )
-
-            self.period_ns = sampling_period_ns(self.control_hz)
-            self.actions, self.boundaries = command_log.index_commands(
-                self.ticks, self.commands, self.period_ns,
-            )
-
-            self.parameters = json.loads(self.meta["effective_parameters"])
-            self.datasets = data["streams"]
-            require_raw(
-                isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict),
-                "invalid streams or parameters",
-            )
-
-            streams = set(self.recorded_streams)
-            hand_enabled = self.meta["hand_enabled"]
-            require_raw(isinstance(hand_enabled, (bool, np.bool_)) and hand_enabled, "Raw requires XHand")
-            require_raw({"arm", "hand", "overcurrent"} <= streams, "missing robot streams")
-
-            self._camera = CAMERA_SNAPSHOT.validate_json(self.meta["camera_snapshot"])
-            require_raw(
-                ("camera" in streams)
-                == ("camera" in self.datasets)
-                == ("depth" in self.datasets)
-                == (self._camera is not None),
-                "camera snapshot and recorded RGB-D streams disagree",
-            )
-            if self._camera is not None:
-                self._camera.require_depth()
-
-            recorded = tuple(self.tactile_channels)
-            require_raw(recorded in ((), feedback.TACTILE_CHANNELS), "invalid tactile channels")
-            self.stream_dtypes = schema.stream_dtypes(recorded)
-
-            # 先校验完整布局，再投影到本次需要的手部字段。
-            self._hand_datasets = {
-                name: _records(self.datasets, name, self.stream_dtypes[name])
-                for name in ("hand", "overcurrent")
-            }
-            require_raw(isinstance(self.parameters["hand_device_info"], dict), "invalid hand_device_info")
-            require_raw(self.meta["hand_current_unit"] == "mA", "hand current unit")
-
-            # None 读取完整触觉，空集合可跳过大块触觉数据。
-            requested = set(recorded if tactile is None else tactile)
-            require_raw(
-                requested.issubset(recorded),
-                "requested tactile channel was not recorded",
-            )
-            if len(requested) < len(recorded):
-                columns = sample_dtype(feedback.hand_state_dtype(requested)).names
-                self._hand_datasets["hand"] = self._hand_datasets["hand"].fields(columns)
-
-            self.calibration = None
-            if requested:
-                require_raw(self.meta["hand_tactile_unit"] == "sdk_count", "tactile unit")
-                require_raw(
-                    self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER,
-                    "finger order",
-                )
-
-                self.calibration = TactileCalibration.from_metadata(
-                    self.parameters["tactile_calibration"], requested,
-                    contact_limits=self.parameter("hand", "tactile_contact_limits"),
-                    residual_limits=self.parameter("hand", "tactile_residual_limits"),
-                )
-
+            self._read_control(data)
+            self._open_streams(data, tactile)
             self._streams: dict[str, np.ndarray] = {}
             self.callback(cleanup.pop_all().close)
+
+    def _read_control(self, data: h5py.File) -> None:
+        self.ticks = _records(data, "control/ticks", TICK_DTYPE)[:]
+        self.commands = _records(data, "control/commands", schema.COMMAND_DTYPE)[:]
+        self.events = _records(data, "control/events", schema.EVENT_DTYPE)[:]
+
+        self.num_ticks = len(self.ticks)
+        require_raw(self.num_ticks, "empty control log")
+        control_ns, cutoff_ns = self.ticks["control_ns"], self.ticks["cutoff_ns"]
+        require_raw(schema.positive_increasing(control_ns), "invalid control clock")
+        require_raw(
+            (control_ns <= cutoff_ns).all() and (cutoff_ns[:-1] <= control_ns[1:]).all(),
+            "invalid tick cutoff",
+        )
+
+        self.task_label = self.meta["task_label"]
+        self.episode_id = self.meta["episode_id"]
+        schema.validate_task_label(self.task_label)
+        require_raw(isinstance(self.episode_id, str) and self.episode_id, "invalid episode_id")
+        self.control_hz = schema.numeric_metadata_scalar(self.meta, "control_hz")
+        require_raw(
+            all(self.meta.get(key) == value for key, value in ACTION_SEMANTICS.items()),
+            "invalid action semantics",
+        )
+
+        self.period_ns = sampling_period_ns(self.control_hz)
+        self.actions, self.boundaries = command_log.index_commands(
+            self.ticks, self.commands, self.period_ns,
+        )
+
+    def _open_streams(self, data: h5py.File, tactile: Iterable[str] | None) -> None:
+        self.parameters = json.loads(self.meta["effective_parameters"])
+        self.datasets = data["streams"]
+        require_raw(
+            isinstance(self.datasets, h5py.Group) and isinstance(self.parameters, dict),
+            "invalid streams or parameters",
+        )
+
+        streams = set(self.recorded_streams)
+        hand_enabled = self.meta["hand_enabled"]
+        require_raw(isinstance(hand_enabled, (bool, np.bool_)) and hand_enabled, "Raw requires XHand")
+        require_raw({"arm", "hand", "overcurrent"} <= streams, "missing robot streams")
+
+        self._camera = CAMERA_SNAPSHOT.validate_json(self.meta["camera_snapshot"])
+        require_raw(
+            ("camera" in streams)
+            == ("camera" in self.datasets)
+            == ("depth" in self.datasets)
+            == (self._camera is not None),
+            "camera snapshot and recorded RGB-D streams disagree",
+        )
+        if self._camera is not None:
+            self._camera.require_depth()
+
+        recorded = tuple(self.tactile_channels)
+        require_raw(recorded in ((), feedback.TACTILE_CHANNELS), "invalid tactile channels")
+        self.stream_dtypes = schema.stream_dtypes(recorded)
+
+        # 即使只读部分手部字段，也要先检查录制时的完整布局。
+        self._hand_datasets = {
+            name: _records(self.datasets, name, self.stream_dtypes[name])
+            for name in ("hand", "overcurrent")
+        }
+        require_raw(isinstance(self.parameters["hand_device_info"], dict), "invalid hand_device_info")
+        require_raw(self.meta["hand_current_unit"] == "mA", "hand current unit")
+
+        # None 保留全部触觉，空集合跳过大块触觉数据。
+        requested = set(recorded if tactile is None else tactile)
+        require_raw(
+            requested.issubset(recorded),
+            "requested tactile channel was not recorded",
+        )
+        if len(requested) < len(recorded):
+            columns = sample_dtype(feedback.hand_state_dtype(requested)).names
+            self._hand_datasets["hand"] = self._hand_datasets["hand"].fields(columns)
+
+        self.calibration = None
+        if requested:
+            require_raw(self.meta["hand_tactile_unit"] == "sdk_count", "tactile unit")
+            require_raw(
+                self.meta["hand_tactile_finger_order"] == schema.TACTILE_FINGER_ORDER,
+                "finger order",
+            )
+
+            self.calibration = TactileCalibration.from_metadata(
+                self.parameters["tactile_calibration"], requested,
+                contact_limits=self.parameter("hand", "tactile_contact_limits"),
+                residual_limits=self.parameter("hand", "tactile_residual_limits"),
+            )
 
     def parameter(self, section: str, key: str):
         values = self.parameters.get(section)

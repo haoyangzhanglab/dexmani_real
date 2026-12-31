@@ -1,8 +1,10 @@
 from math import radians, sqrt
+from typing import NamedTuple
 import numpy as np
 import ruckig
 from dexmani_real.configs.real import XArm7Config
 from dexmani_real.kinematics import robot_model
+from dexmani_real.kinematics.home_collision import LIFT_SPEED_DEG_S
 from dexmani_real.kinematics.robot_model import ARM_DOF
 from dexmani_real.robots.errors import HomePathRejected, HomeTimeout
 from dexmani_real.robots.xarm7.protocol import ARM_HOME_TIMEOUT_S
@@ -99,14 +101,26 @@ def validate_extrema(trajectory, start, lower, upper):
                 f"reference braking/position extremum outside joint {joint + 1} limits"
             )
 
-def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarray:
+class HomeTrajectory(NamedTuple):
+    curve: ruckig.Trajectory
+    samples: np.ndarray
+    speed: float
+    acceleration: float
+
+def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check, *, lift_target=None) -> HomeTrajectory:
     check()
+    target = np.asarray(cfg.home_qpos)
     home_speed_rad_s = min(radians(cfg.home_speed_deg_s), cfg.max_joint_velocity_rad_per_s)
+    if lift_target is not None:
+        target = robot_model.validate_arm_target(lift_target, cfg.joint_limit_lower, cfg.joint_limit_upper)
+        home_speed_rad_s = min(home_speed_rad_s, radians(LIFT_SPEED_DEG_S))
     reject_if(np.any(np.abs(v) > home_speed_rad_s), "HOME initial overspeed", HomePathRejected)
 
     planner = ArmTrajectory(cfg, q, v)
     params = planner.input
-    params.target_position, params.max_velocity = list(cfg.home_qpos), [home_speed_rad_s] * ARM_DOF
+    if lift_target is not None:
+        params.synchronization = ruckig.Synchronization.Phase
+    params.target_position, params.max_velocity = list(target), [home_speed_rad_s] * ARM_DOF
     params.max_jerk = [np.deg2rad(min(cfg.max_joint_jerk_deg_per_s3, 3000))] * ARM_DOF
     params.duration_discretization = ruckig.DurationDiscretization.Discrete
 
@@ -125,7 +139,12 @@ def plan_home(cfg: XArm7Config, q: np.ndarray, v: np.ndarray, check) -> np.ndarr
         raise HomePathRejected(str(exc)) from exc
 
     n_steps = round(trajectory.duration * cfg.servo_hz)
+    require(n_steps > 0, "empty HOME trajectory", HomePathRejected)
     samples = np.array([trajectory.at_time(i / cfg.servo_hz)[0] for i in range(n_steps + 1)])
-    samples[-1] = cfg.home_qpos
+    np.clip(samples, planner.lower, planner.upper, out=samples)
+    samples[-1] = target
+    if lift_target is not None:
+        peak = np.max(np.abs(np.diff(samples, axis=0))) * cfg.servo_hz
+        require(peak <= home_speed_rad_s + 1e-9, "HOME lift speed", HomePathRejected)
     check()
-    return samples
+    return HomeTrajectory(trajectory, samples, home_speed_rad_s, params.max_acceleration[0])

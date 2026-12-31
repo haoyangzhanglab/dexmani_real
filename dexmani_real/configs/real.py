@@ -188,6 +188,7 @@ Workspace = Annotated[
 class IKConfig(Config):
     target_speed_deg_s: Positive = 90.0
     singularity_threshold: Annotated[Positive, Field(lt=1)] = 0.06
+    action_ee_singularity_threshold: Annotated[Positive, Field(lt=1)] = 0.05
     max_joint_step_deg: Positive = 6.0
     workspace_margin_m: Nonnegative = 0.005
     max_tracking_error_deg: Positive = 25.0
@@ -394,6 +395,7 @@ class CalibrationConfig(Config):
 class EnvironmentConfig(Config):
     workspace: Workspace
     eef_workspace_tolerance_m: Nonnegative
+    home_table_clearance_m: Positive = 0.010
     calibration_dir: Name
     hand_template_dir: Name | None
     hoi_task_dir: Name | None = None

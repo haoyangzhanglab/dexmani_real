@@ -1,11 +1,17 @@
-"""训练与部署共用绝对目标。手部始终用关节角，机械臂用关节角或基座系末端位姿。"""
+"""绝对动作约定。机械臂用关节角或基座系末端位姿，手指始终用关节角。"""
 
+import time
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 import numpy as np
-from dexmani_real.geometry.pose import EEF_POSE_DIM, eef_pose_columns
+from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, eef_pose_columns, rot6d_to_quat_wxyz
+from dexmani_real.kinematics import IKTargetRejected
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
+from dexmani_real.utils import reject_if
+
+if TYPE_CHECKING:
+    from dexmani_real.kinematics.differential_ik import DifferentialIK, IKReference, IKStep
 
 ActionSource = Literal["teleop", "expert", "policy"]
 
@@ -63,3 +69,31 @@ def encode_actions(targets: np.ndarray, fields: Collection[str], *, arm_fk) -> d
         )
 
     return labels
+
+def solve_action_ee(
+    action: np.ndarray, solver: "DifferentialIK",
+    measured: np.ndarray, reference: "IKReference | None",
+    *, period_ns: int, control_ns: int | None = None,
+) -> tuple[np.ndarray, "IKStep"]:
+    """将基座系 xyz 和 rot6d 转为单拍臂目标。离线试算传入模拟时钟。"""
+    # 容差只用于接收请求，IK 目标仍须位于原工作区内。
+    xyz_min, xyz_max = solver.limits.workspace_with_tolerance.T
+    xyz_m = action[:3]
+    reject_if(
+        np.any((xyz_m < xyz_min) | (xyz_m > xyz_max)),
+        "EEF target outside workspace",
+        IKTargetRejected,
+    )
+    quat_wxyz = rot6d_to_quat_wxyz(action[3:EEF_POSE_DIM])
+    target = Pose(np.clip(xyz_m, *solver.limits.workspace.T), quat_wxyz)
+
+    step = solver.prepare_step(
+        reference, measured,
+        control_ns=time.monotonic_ns() if control_ns is None else control_ns,
+        period_s=period_ns * 1e-9,
+    )
+    arm_qpos = solver.solve(
+        target, step,
+        singularity_threshold=solver.ik.action_ee_singularity_threshold,
+    )
+    return arm_qpos, step

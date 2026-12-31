@@ -22,7 +22,7 @@ python scripts/collect_teleop.py pnp_apple_banana --print-config
 | VR 示教或接管 | 戴上头显，面朝机器人 +X 方向标定 | `python scripts/calibrate_vr_heading.py` |
 | 图像或点云 | 确认视野覆盖操作区域 | `python scripts/tools/view_realsense.py` |
 | 场景或物体点云 | 标定相机外参 | `python scripts/calibrate_camera.py` |
-| 场景点云去桌面（默认） | 完成外参标定后，清空桌面再标定 | `python scripts/calibrate_table_plane.py` |
+| 手动 HOME、场景点云去桌面 | 完成外参标定后，清空桌面再标定 | `python scripts/calibrate_table_plane.py` |
 
 `pointcloud.table_margin_m` 默认为 0.010 m，设为 `null` 关闭去桌面，设为 0 仍按标定平面过滤。**导出点云使用录制时保存的标定。** 如果计划用同一批示教比较 RGB 和点云策略，请在采集前完成点云所需的标定。
 
@@ -30,9 +30,19 @@ python scripts/collect_teleop.py pnp_apple_banana --print-config
 
 桌面标定要求视野覆盖足够宽的空桌面，重复拍摄同一窄条无法增加覆盖。写入前核对覆盖范围、残差和倾角。默认阈值仅经合成数据验证。
 
+### 手动 HOME
+
+**先取下手中物体，清空抬升和回位空间，确认硬件急停可用。** 示教、策略及 DAgger 待机按 H，键盘点动和相机标定按 R，回放结束后按 H。只有这些手动回位检查桌面。运行中的遥操作、策略动作、点动与回放均不检查桌面。
+
+- 每次回位读取 `environment.calibration_dir` 下的 `table_plane.json`，核对 `cameras.json` 的外参，无需连接相机。标定缺失、无效或外参变化会拒绝回位。重新标定相机后请重新标定桌面。关闭点云去桌面不会关闭 HOME 检查。
+- `environment.home_table_clearance_m` 默认为 0.010 m。先检查手指回位与机械臂整段轨迹。桌面净距不足时，依次试算保持手形沿基座 +Z 抬升 5、10、15 cm，水平偏移不超过 10 mm，抬升段关节限速 10°/s。只有后续路径也通过才会抬臂。臂停稳后手指回位，再按实测手形复核臂回位路径。
+- 每段机械臂运动在伺服就绪后，从最新实测关节位置和速度重新规划到预检终点，整段复核通过才下发。指令迟到时不压缩下一步的间隔，超时即停。
+- 起点净距为正但低于阈值时仅允许向上脱离，接触、穿透或找不到安全路径时保持停止。出现异常请先检查实际姿态和标定，禁止反复按键强行回位。
+- `hand.enabled=false` 时请拆除 XHand 或固定在 HOME 手形。检查仍计入 HOME 手形，无法检测未固定的手指。检查仅覆盖 URDF 碰撞几何与标定平面，不覆盖人员、物体、标定板、线缆或自碰撞。默认净距需结合工位标定误差、跟踪及停止距离实测确认。
+
 ### 相机采集
 
-相机按策略和录制的共同需求启动。`--record state` 和 `--record none` 只改变保存内容。
+相机按策略和录制的共同需求启动。
 
 | 使用场景 | 实际采集 |
 |---|---|
@@ -96,6 +106,10 @@ python scripts/collect_teleop.py pnp_apple_banana
 
 示教、接管、键盘点动和 `action_ee` 共用机械臂 IK。默认关节目标速度上限 90°/s，每步最多 6°，提交间隔不足一拍时步长相应缩短。所有位置目标共用 100 Hz Ruckig 伺服。
 
+示教、接管和点动使用 `ik.singularity_threshold`（默认 0.06），末端策略和末端回放使用 `ik.action_ee_singularity_threshold`（默认 0.05）。单关节跟踪饱和时其余关节仍可跟随。整步 FK 验收失败时可在同拍复核半步。关节策略与关节回放跳过 IK。
+
+末端位于名义工作区外、仍在允许的容差内时，可保持或逐拍回撤。工作区内单面贴边且切向运动停滞时允许一次向内微调，指令 FK 相对边界最多内移 0.1 mm，纯平移姿态误差最多 0.05°。这些是指令限制，实测误差取决于设备。
+
 ## 查看与回放
 
 将 `EPISODE` 设为单轮 Raw 目录。用 `--info` 查看控制频率、录制通道、结束原因、过流告警和候选回放片段，去掉该选项可打开可视化窗口。
@@ -104,11 +118,19 @@ python scripts/collect_teleop.py pnp_apple_banana
 python scripts/visualize_episode.py "$EPISODE" --info
 python scripts/visualize_episode.py "$EPISODE"
 python scripts/replay_episode.py "$EPISODE" --segment 0
+python scripts/replay_episode.py "$EPISODE" --segment 0 --action-key action_ee
 ```
 
-片段从 0 编号。也可用 `--rows START STOP` 选取同一片段内的连续区间，包含起点、不含终点。
+片段从 0 编号。也可用 `--rows START STOP` 选取同一片段内的连续区间，包含起点、不含终点。两种回放都直接读取 Raw，沿用录制频率和通过回执检查的手指关节目标，无需导出 Zarr。
 
-过流告警不会切断已确认的连续动作。**带告警的旧录制可能发生片段合并或编号变化，请用 `--info` 重新核对区间。** 预检会提示整轮 Raw 中的告警次数，回放前请核对所选片段和保持期间的告警。
+- 默认 `action` 逐拍下发原始机械臂关节目标。
+- `--action-key action_ee` 从同一批关节目标生成与训练一致的基座系位置和 6D 旋转。预检使用录制时的控制反馈，按末端策略的 IK 逐拍试算，需安装 `.[control]` 依赖。
+
+两种模式都用首行的 19 个关节检查起姿。末端模式从当前实测起步，后续以最近一次完整提交为参考，结合实时反馈重新求解。冗余关节可能采用不同姿态。
+
+按 Raw 行号和录制周期排期，求解与臂手提交都计入当拍。关节限速以实际发布和写入时刻为准。求解失败、剩余时间不足或提交未确认时中止回放，不跳行、不补发。
+
+过流告警不会切断已确认的连续动作。预检会提示整轮 Raw 中的告警次数，回放前请核对所选片段和保持期间的告警。
 
 **回放默认只做离线预检。** 加上 `--execute` 会连接真机，起始姿态检查通过后直接回放，无需按 **B**。从通过起始姿态检查到末行驻留结束，过流只告警。收到停止请求或异常退出时立即结束该窗口。
 
@@ -152,6 +174,7 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --config experiment.yaml
 Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。
 
 - `data.h5` 的 `meta` 组属性 `camera_snapshot` 保存 JSON 相机快照，纯状态录制显式写入 `null`。`hoi.h5` 的同名根属性和相机帧时序须与对应 Raw 一致。
+- `control/ticks.control_arm_sequence` 记录控制拍使用的臂反馈。`control/commands.arm_feedback_sequence` 和 `arm_feedback_ns` 记录提交前复核实际使用的反馈。IK 求解期间可能收到新帧，两个序号可以不同。
 - Zarr 的 `data_processing.alignment.feedback_check` 为 `publication_and_confirmation`。机械臂求解和提交复核所用的反馈须在目标发布时有效，手部反馈须在手部确认时仍有效。回放和训练导出共用这项验收。
 - 部署沿用训练时的图像时效限制 `data_processing.alignment.image_max_age_s`。只用物体点云时按跟踪时限验收，同时导出图像时取两个时限中更短的一个。
 - 手部和物体点云的 `template_sha256` 标识模板内容与点序。训练与部署使用同一份模板。归档物体模板时一起保留匹配的跟踪网格和纹理。
@@ -273,6 +296,6 @@ python scripts/run_policy.py "$POLICY" --config experiment.yaml --check
 - **自主执行**默认不录制。需要保存数据时加 `--record rgbd`。
 - **DAgger** 默认录制 RGB-D，也可用 `--record state`，不允许关闭录制。按 **V** 接管，人工跟随时再按 **V** 交还策略。若用于训练，每轮只做一次连续纠正。
 
-接管和交还时先进入保持，清除旧预测和 IK 参考。接管时保持手腕、手指稳定，等臂手实测停稳至少 0.30 秒。系统复核停稳后，用同一份臂手反馈建立腕部和抓握参考。首拍完整提交后才切换控制权。交还后用新观测重新推理。策略和回放跳过人手平滑，`action` 与关节回放也跳过 IK。
+接管和交还时先进入保持，清除旧预测和 IK 参考。接管时保持手腕、手指稳定，等臂手实测停稳至少 0.30 秒。系统用同一份臂手反馈建立腕部和抓握参考，首拍完整提交后才切换控制权。交还后用新观测重新推理。
 
 执行结果保存在 `rollouts/session_*/session_result.json`。保存 Raw 的轮次由会话结果指向 `episode.json`。未保存 Raw 时可直接在会话结果中查看提交故障。

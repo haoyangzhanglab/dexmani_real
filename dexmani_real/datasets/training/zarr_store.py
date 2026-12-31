@@ -137,7 +137,7 @@ def holdout_ids(path) -> set[str]:
     return {episode["episode_id"] for episode in episodes}
 
 class TrainingZarrWriter:
-    """整轮写完才登记来源和监督区间。Raw 验收失败时回滚本轮，写盘或程序错误中止导出。"""
+    """整轮写完才登记来源和监督区间。仅 Raw 验收失败可回滚本轮后继续。"""
 
     def __init__(self, staging, features, actions):
         self.staging = staging

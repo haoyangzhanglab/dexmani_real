@@ -77,11 +77,7 @@ class PolicyInputs:
 
     def get_observation(
         self, hoi, robot, streams,
-        *,
-        tick,
-        payload,
-        service,
-        deadline_ns=None,
+        *, tick, payload, service, deadline_ns=None,
     ) -> Observation:
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
@@ -92,7 +88,8 @@ class PolicyInputs:
         record_control_state(control, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
 
-        aligned = missing = None
+        aligned = None
+        missing = None
         try:
             aligned = align_observation(
                 tick, self.spec, read_range,
@@ -105,8 +102,10 @@ class PolicyInputs:
             if payload:
                 if self.spec.scene:
                     scene_key = int(tick["generation"]), aligned.image_sequence
+                    # 即使推理预算充足，也不能等到观测过期。
                     scene_by_ns = (
-                        aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
+                        aligned.expires_ns if deadline_ns is None
+                        else min(deadline_ns, aligned.expires_ns)
                     )
                     aligned.values.update(
                         self._scene(streams["camera"], scene_key, scene_by_ns, service)

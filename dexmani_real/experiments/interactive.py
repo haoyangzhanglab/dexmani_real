@@ -27,9 +27,10 @@ class KeyboardSession:
         self.robot = XArm7XHand(
             self.runtime.arm,
             self.runtime.hand,
-            self.runtime.environment.eef_bounds_m,
+            self.runtime.environment,
             motion=motion,
             check_services=self.check_services,
+            table_config=self.runtime.calibration.table_plane,
         )
         return motion
 

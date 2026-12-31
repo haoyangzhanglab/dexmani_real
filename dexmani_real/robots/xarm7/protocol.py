@@ -28,10 +28,20 @@ GOAL_DTYPE = np.dtype([
 
 ARM_RECEIPT_FIELDS = fields("arm_taken_ns servo_started_ns servo_returned_ns", "i8") + [("servo_ok", "?")]
 
+class HomeSegment(NamedTuple):
+    """预检确定终点。轨迹由臂进程在伺服就绪后从实测状态生成。"""
+
+    start: np.ndarray
+    hand: np.ndarray
+    plane: np.ndarray
+    clearance_m: float
+    duration_s: float
+    hand_max_age_s: float | None = None
+    lift_target: np.ndarray | None = None  # 留空时终点必须为配置的 HOME。
+
 class ArmRequest(NamedTuple):
     deadline_ns: int
-    samples: np.ndarray | None = None  # 仅 HOME 携带轨迹。
-    hand_max_age_s: float | None = None
+    home: HomeSegment | None = None
 
 class ArmChannels:
     def __init__(self, motion: MotionAuthority):

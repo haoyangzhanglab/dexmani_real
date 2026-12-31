@@ -48,16 +48,10 @@ def check_inference(policy, runtime):
             values[:] = rng.random(shape, dtype=np.float32)
         history[name] = values
 
-    start_s = time.monotonic()
     windows = warmup(policy, history, runtime.execution)
     if info.action_key == "action_ee":
         for actions in windows:
             rot6d_to_quat_wxyz(actions[:, 3:EEF_POSE_DIM])
-
-    print(
-        f"预热耗时 {(time.monotonic() - start_s) * 1000:.1f} ms，"
-        f"动作序列 [{info.future_steps}, {info.control_action_dim}]"
-    )
 
 def wait_for_task(task, service, deadline_ns):
     while True:
@@ -140,7 +134,7 @@ class PolicyInference:
                 policy = self.model
                 assert policy is not None
                 if request.reset_state:
-                    # 在旧推理结束后清除递推状态。reset_episode 还会重置本轮的随机序列。
+                    # 等旧推理结束再清空递推状态，保留本轮随机序列。
                     policy.reset_state()
 
                 options: dict[str, object] = {}

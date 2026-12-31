@@ -48,12 +48,30 @@ def load_camera_transforms(
 def load_pointcloud_plane(runtime: RealConfig) -> tuple[float, float, float, float] | None:
     if not runtime.pointcloud.remove_table:
         return None
+    return _read_plane(runtime.environment.calibration_root)[0]
 
-    path = runtime.environment.calibration_root / "table_plane.json"
+def _read_plane(root: Path):
+    path = root / "table_plane.json"
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or data.get("depth_geometry") != NATIVE_RGBD:
         raise ValueError(f"{path}: native depth required, rerun scripts/calibrate_table_plane.py")
-    return normalize_table_plane([data.get(k) for k in "abcd"])
+    return normalize_table_plane([data.get(k) for k in "abcd"]), data
+
+def load_home_plane(root: Path, config) -> np.ndarray:
+    """每次 HOME 复核桌面拟合和标定时使用的相机外参。"""
+    plane, data = _read_plane(root)
+    require(plane[2] >= math.cos(math.radians(config.max_tilt_deg)), "HOME table tilt exceeds calibration limit")
+    fit = data["fit"]
+    require(config.min_inlier_ratio <= fit["inlier_ratio"] <= 1, "invalid table inlier ratio")
+    require(0 <= fit["rms_residual_m"] <= config.inlier_distance_m, "invalid table residual")
+
+    serial = data["camera_serial"]
+    cameras = read_camera_calibrations(root / "cameras.json", missing_ok=False)
+    require(serial in cameras, "unknown table camera")
+    calibrated = validate_rigid_transform(data["T_base_from_camera"], label="table camera")
+    current = validate_rigid_transform(cameras[serial]["T_base_from_camera"], label="current camera")
+    require(np.allclose(current, calibrated, rtol=0, atol=1e-8), "camera extrinsics changed, recalibrate table")
+    return np.asarray(plane)
 
 _PLANE = TypeAdapter(tuple[StrictFloat, StrictFloat, StrictFloat, StrictFloat], config=RULES)
 

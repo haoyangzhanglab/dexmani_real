@@ -26,6 +26,7 @@ dev = ["ruff>=0.11", "mypy>=1.12", "yapf==0.43.0"]
 interactive = ["pynput>=1.7.7"]
 calibration = ["scikit-learn==1.7.2"]
 control = [
+    "trimesh>=4",
     "ruckig==0.17.3",
     "pin==2.7.0",
     "pin-pink==4.2.0",
@@ -76,7 +77,7 @@ follow_imports = "silent"
 
 [[tool.mypy.overrides]]
 # Native bindings without complete stubs in the robot environment.
-module = ["dexmani_policy.*", "numba", "pinocchio", "pyrealsense2", "ruckig", "scipy.spatial", "scipy.spatial.transform", "sklearn.*"]
+module = ["dexmani_policy.*", "numba", "pinocchio", "pyrealsense2", "ruckig", "scipy.optimize", "scipy.spatial", "scipy.spatial.transform", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.ruff]

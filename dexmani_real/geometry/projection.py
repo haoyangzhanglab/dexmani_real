@@ -1,4 +1,4 @@
-"""深度投影以整数坐标为像素中心。Z_d 和 Z_c 分别沿深度和彩色相机光轴测量，单位为米。"""
+"""像素中心取整数坐标。Z_d、Z_c 分别是深度和彩色相机的光轴深度，单位 m。"""
 
 from dataclasses import dataclass, replace
 from functools import lru_cache

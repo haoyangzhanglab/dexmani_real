@@ -344,12 +344,10 @@ class Trial:
             self.tick["phase"], self.tick["generation"] = self.phase, self.generation
 
     def submit_target(
-        self,
-        command: commands.RobotCommand,
+        self, command: commands.RobotCommand,
         arm_expires_ns: int,
         request: ActionRequest | None = None,
-        *,
-        submit_by_ns: int | None,
+        *, submit_by_ns: int | None,
         ik_step: "IKStep | None" = None,
         origin: commands.RobotState | None = None,
         state: commands.RobotState | None = None,
@@ -379,6 +377,9 @@ class Trial:
             failed=record_failure,
             origin=origin,
             state=state,
+            ik_tracking_limit_rad=(
+                self.session.solver.limits.max_tracking_error if ik_step is not None else None
+            ),
         )
         if submission is None:
             return self.skip("insufficient_budget")
