@@ -2,7 +2,7 @@
 
 DexMani Real 用于 xArm7 机械臂和 XHand 灵巧右手的 VR 示教与策略部署。示教时，机械臂跟随手腕的相对运动，灵巧手跟随手形。
 
-[真机实验指南](scripts/README.md) · [设备参数](dexmani_real/configs/presets/devices.yaml) · [实验配置](dexmani_real/configs/presets/defaults.yaml)
+[项目全景图](docs/architecture/README.md) · [真机实验指南](scripts/README.md) · [设备参数](dexmani_real/configs/presets/devices.yaml) · [实验配置](dexmani_real/configs/presets/defaults.yaml)
 
 ## 从示教到部署
 
