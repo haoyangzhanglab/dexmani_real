@@ -11,6 +11,8 @@ from dexmani_real.utils import reject_if, require
 _POSITION_ROUNDOFF_RAD = 1e-12
 
 class ArmTrajectory:
+    """Ruckig 生成下一拍的候选参考，SDK 发送成功后才推进轨迹。"""
+
     def __init__(self, cfg: XArm7Config, q: np.ndarray, v: np.ndarray) -> None:
         self.lower = np.asarray(cfg.joint_limit_lower)
         self.upper = np.asarray(cfg.joint_limit_upper)
@@ -26,15 +28,13 @@ class ArmTrajectory:
         self.set_start(q, v)
 
     def set_start(self, q: np.ndarray, v: np.ndarray) -> None:
-        self.input.current_position = robot_model.arm_reference_from_feedback(
-            q, self.lower, self.upper,
-        ).tolist()
+        self.input.current_position = robot_model.arm_reference_from_feedback(q, self.lower, self.upper).tolist()
         reject_if(
             np.any(np.abs(v) > self.input.max_velocity[0] + 1e-08),
             "initial arm velocity exceeds limit",
         )
 
-        # 同位噪声可能导致 Ruckig 在近零时长下同步退化。
+        # 起点与目标重合时，微小速度噪声会干扰 Ruckig 的相位同步。
         self.input.current_velocity = np.where(np.abs(v) < 1e-12, 0.0, v).tolist()
         self.input.target_position = self.input.current_position
 
@@ -45,7 +45,7 @@ class ArmTrajectory:
             self.input.synchronization = ruckig.Synchronization.No
         else:
             self.input.control_interface = ruckig.ControlInterface.Position
-            self.input.synchronization = ruckig.Synchronization.Time
+            self.input.synchronization = ruckig.Synchronization.Phase
             self.input.target_position = goal.tolist()
 
         result = self.otg.update(self.input, self.output)
@@ -58,7 +58,6 @@ class ArmTrajectory:
         return np.clip(q, self.lower, self.upper)
 
     def commit(self, q: np.ndarray) -> None:
-        # SDK 准入前候选仍可撤销，只有成功发送后才能推进参考。
         self.output.pass_to_input(self.input)
         self.input.current_position = q.tolist()
 
@@ -69,8 +68,8 @@ def _stationary_times(v, a, j) -> tuple[float, ...]:
     discriminant = a * a - 2 * j * v
     if discriminant < 0:
         return ()
-    delta = sqrt(discriminant)
-    return ((-a - delta) / j, (-a + delta) / j)
+    root = sqrt(discriminant)
+    return ((-a - root) / j, (-a + root) / j)
 
 def validate_extrema(trajectory, start, lower, upper):
     # Ruckig 的 position_extrema 可能漏掉恒加速度段的极值。
@@ -81,6 +80,7 @@ def validate_extrema(trajectory, start, lower, upper):
             for p, v, a, j, t in zip(segment.p, segment.v, segment.a, segment.j, segment.t, strict=False):
                 if t == 0:
                     continue
+
                 positions.append(p)
                 positions.extend(
                     p + tau * (v + tau * (a / 2 + tau * j / 6))

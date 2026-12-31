@@ -65,8 +65,8 @@ def calibrate_tactile(hand, *, cancel_requested) -> TactileCalibration | None:
     cfg, channels = hand.cfg, hand.io.tactile_channels
     require(channels, "no XHand tactile channels selected")
     timeout_ns = int(cfg.tactile_calibration_timeout_s * 1e9)
-    contact = dict(zip(TACTILE_CHANNELS, cfg.tactile_contact_limits, strict=True))
-    residual = dict(zip(TACTILE_CHANNELS, cfg.tactile_residual_limits, strict=True))
+    contact_limits = dict(zip(TACTILE_CHANNELS, cfg.tactile_contact_limits, strict=True))
+    residual_limits = dict(zip(TACTILE_CHANNELS, cfg.tactile_residual_limits, strict=True))
 
     def read_sample(deadline_ns):
         while time.monotonic_ns() < deadline_ns:
@@ -82,7 +82,7 @@ def calibrate_tactile(hand, *, cancel_requested) -> TactileCalibration | None:
                 logger.warning("XHand 指尖传感器报告校准失败 (%d)", CALIBRATION_FAILED)
                 return None
 
-            # 任一新读数都能否决清零。预检、拟合和验证只接受五指同时更新的完整帧。
+            # 部分更新也可暴露接触，但只有五指同步更新才能用于清零。
             sample_ns = int(frame["timestamp_ns"])
             complete = sample_is_fresh(sample_ns, cfg.tactile_max_age_s, now_ns)
             for name in channels:
@@ -92,20 +92,24 @@ def calibrate_tactile(hand, *, cancel_requested) -> TactileCalibration | None:
                 if not updated.all():
                     complete = False
                     counts = counts[updated]
+
                 if not valid_tactile_counts(counts).all():
                     logger.warning("XHand %s 触觉计数越界", name)
                     return None
-                if (np.linalg.norm(counts, axis=-1) > contact[name]).any():
+                if (np.linalg.norm(counts, axis=-1) > contact_limits[name]).any():
                     logger.warning("XHand %s 触觉超过无接触阈值", name)
                     return None
+
             if complete:
                 return frame
             time.sleep(cfg.tactile_calibration_interval_s)
+
         logger.warning("XHand 缺少五指同时有效的触觉样本")
         return None
 
     if read_sample(time.monotonic_ns() + timeout_ns) is None:
         return None
+    # 传感器复位后，旧缓存不能参与新偏置的估计。
     for name in channels:
         hand.sample[f"tactile_{name}_timestamp_ns"] = 0
     hand.reset_tactile_sensors(cancel_requested)
@@ -125,7 +129,7 @@ def calibrate_tactile(hand, *, cancel_requested) -> TactileCalibration | None:
         values = samples[f"tactile_{name}"]
         bias[name] = values[:-1].mean(axis=0, dtype=np.float32)
         peaks[name] = float(np.linalg.norm(values - bias[name], axis=-1).max())
-        if peaks[name] > residual[name]:
+        if peaks[name] > residual_limits[name]:
             logger.warning("XHand %s 清零残差过大 %.2f", name, peaks[name])
             return None
 

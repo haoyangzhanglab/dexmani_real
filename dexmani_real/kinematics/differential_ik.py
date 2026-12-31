@@ -14,10 +14,10 @@ from dexmani_real.kinematics.forward import XArm7Kinematics
 from dexmani_real.utils import reject_if, require
 
 class IKLimits:
-    """操作限位、模型限位和伺服预算在此相交，求解器只在交集内提议目标。"""
+    """每拍可用行程同时受关节限位、工作区和伺服速度约束。"""
 
     def __init__(self, config, model):
-        arm, environment = config.arm, config.environment
+        arm, env = config.arm, config.environment
         self.ik = config.ik
         self.max_step = np.deg2rad(self.ik.max_joint_step_deg)
         self.max_tracking_error = np.deg2rad(self.ik.max_tracking_error_deg)
@@ -27,10 +27,11 @@ class IKLimits:
         joint_margin = np.minimum(self.ik.joint_margin_rad, 0.25 * np.ptp(self.joints, axis=1))
         self.approach_joints = self.joints + np.column_stack((joint_margin, -joint_margin))
 
-        self.workspace = np.reshape(environment.workspace, (2, 3)).T
-        tolerance_m = environment.eef_workspace_tolerance_m
+        # 目标、线性化步长和最终 FK 分别使用不同的边界余量。
+        self.workspace = np.reshape(env.workspace, (2, 3)).T
+        tolerance_m = env.eef_workspace_tolerance_m
         expansion = np.array([-tolerance_m, tolerance_m])
-        self.workspace_with_tolerance = environment.eef_bounds_m.T
+        self.workspace_with_tolerance = env.eef_bounds_m.T
         self.approach_workspace = self.workspace + self.ik.workspace_tolerance_fraction * expansion
         self.inner_workspace = self.workspace + self.ik.workspace_margin_m * np.array([1, -1])
         reject_if((self.inner_workspace[:, 0] >= self.inner_workspace[:, 1]).any(), "empty IK workspace")
@@ -50,7 +51,7 @@ class IKLimits:
         self.max_rate_change = self.ik.max_rate_change_ratio * self.speed
 
     def joint_bounds(self, step: "IKStep", jacobian: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        q, dt = step.command, step.dt_s
+        q, dt_s = step.command, step.dt_s
         xyz = step.transform[:3, 3]
         xyz_min, xyz_max = self.workspace.T
         to_lower = np.maximum(xyz - xyz_min, 0)
@@ -59,34 +60,36 @@ class IKLimits:
         # 靠近工作区边界时减速，限制转角和线性化误差。
         ramp = min(1.0, min(to_lower.min(), to_upper.min()) / self.ik.edge_slowdown_m)
         speed = self.speed - (1 - ramp) * max(0.0, self.speed - self.ik.edge_speed_rad_s)
-        max_dq = min(self.max_step, speed * dt)
+        max_dq = min(self.max_step, speed * dt_s)
 
-        # Ruckig 各轴独立制动，单关节对末端位移的贡献不能依赖其他轴抵消。
+        # Ruckig 各轴独立制动，不能依赖其他关节抵消末端位移。
         jac_xyz = jacobian[:3]
         jac_abs = np.abs(jac_xyz)
-        fraction = -expm1(-min(1.0, dt / self.ik.joint_normal_approach_s))
+        fraction = -expm1(-min(1.0, dt_s / self.ik.joint_normal_approach_s))
 
-        def travel(sign: int) -> np.ndarray:
+        def joint_travel(sign: int) -> np.ndarray:
             # 每列对应一个关节，三个方向中最先触边的方向决定可用转角。
             clearance_m = np.where(sign * jac_xyz > 0, to_upper[:, None], to_lower[:, None])
             travel_rad = np.divide(
-                clearance_m, jac_abs, out=np.full_like(jac_abs, np.inf), where=jac_abs != 0,
+                clearance_m, jac_abs,
+                out=np.full_like(jac_abs, np.inf),
+                where=jac_abs != 0,
             ).min(axis=0)
 
             # 尚未跟上的同向位移也占用制动空间。
             travel_rad -= np.maximum(0, sign * step.tracking_error)
             return np.clip(fraction * travel_rad, 0, max_dq)
 
-        q_min, q_max = _approach_bounds(q, self.approach_joints, dt, self.ik.joint_approach_s)
-        lower = np.maximum(q - travel(-1), q_min)
-        upper = np.minimum(q + travel(1), q_max)
+        q_min, q_max = _approach_bounds(q, self.approach_joints, dt_s, self.ik.joint_approach_s)
+        lower = np.maximum(q - joint_travel(-1), q_min)
+        upper = np.minimum(q + joint_travel(1), q_max)
 
         if step.previous is not None:
-            lower = np.maximum(lower, q + dt * (step.previous.target_rate - self.max_rate_change))
-            upper = np.minimum(upper, q + dt * (step.previous.target_rate + self.max_rate_change))
+            lower = np.maximum(lower, q + dt_s * (step.previous.target_rate - self.max_rate_change))
+            upper = np.minimum(upper, q + dt_s * (step.previous.target_rate + self.max_rate_change))
         return lower, upper
 
-    def workspace_bounds(self, start, target, dt_s):
+    def workspace_step(self, start, target, dt_s):
         lo, hi = _approach_bounds(start, self.approach_workspace, dt_s, self.ik.workspace_approach_s)
         xyz_min = np.maximum(lo, np.minimum(start, self.workspace[:, 0]))
         xyz_max = np.minimum(hi, np.maximum(start, self.workspace[:, 1]))
@@ -94,7 +97,13 @@ class IKLimits:
         # 为线性化误差留余量，但允许目标贴边。
         goal_min = np.maximum(xyz_min, np.minimum(target, self.inner_workspace[:, 0]))
         goal_max = np.minimum(xyz_max, np.maximum(target, self.inner_workspace[:, 1]))
-        return xyz_min, xyz_max, goal_min, goal_max
+        fraction = self.ik.workspace_step_fraction
+        dp = np.clip(
+            target - start,
+            fraction * np.minimum(goal_min - start, 0),
+            fraction * np.maximum(goal_max - start, 0),
+        )
+        return dp, (xyz_min, xyz_max)
 
 def tracking_scale(delta: np.ndarray, error: np.ndarray, limit: float) -> float:
     # 只扣除沿运动方向的跟踪误差，反向回撤时可用行程更大。
@@ -117,11 +126,13 @@ class _StepLimit(Limit):
     bounds: np.ndarray
 
     def compute_qp_inequalities(self, configuration, dt):
-        # 增量边界已按实际 dt 计算，不能再乘一次时间步长。
-        matrix = np.concatenate((configuration.tangent.eye, self.jacobian[:3]))
+        # 边界已经是本拍的位移，不能再乘时间步长。
+        matrix = np.concatenate((configuration.tangent.eye, self.jacobian))
         return np.vstack((matrix, -matrix)), self.bounds
 
 class IKReference(NamedTuple):
+    """用相邻完整提交的臂目标和发布时间估计目标速度。"""
+
     command: np.ndarray
     submitted_ns: int
     target_rate: np.ndarray
@@ -131,11 +142,13 @@ class IKStep(NamedTuple):
     dt_s: float
     tracking_error: np.ndarray
     previous: IKReference | None
-    transform: np.ndarray
+    transform: np.ndarray  # T_base_from_eef
 
     @property
     def eef_pose(self) -> Pose:
-        return Pose(self.transform[:3, 3], pin.Quaternion(self.transform[:3, :3]).coeffs()[[3, 0, 1, 2]])
+        position = self.transform[:3, 3]
+        quat_xyzw = pin.Quaternion(self.transform[:3, :3]).coeffs()
+        return Pose(position, quat_xyzw[[3, 0, 1, 2]])
 
     def commit(self, submission) -> IKReference:
         command, published_ns = submission.command.arm_qpos, submission.arm_published_ns
@@ -156,108 +169,118 @@ class DifferentialIK:
         model = self.fk.model
         self.limits = IKLimits(config, model)
         self.configuration = pink.Configuration(
-            model, self.fk.data,
-            np.asarray(config.arm.home_qpos, dtype=np.float64),
+            model, self.fk.data, np.asarray(config.arm.home_qpos),
+            forward_kinematics=False,
         )
 
-        frame_name = model.frames[self.fk.eef_frame_id].name
         self.frame_task = pink.FrameTask(
-            frame_name,
-            position_cost=1 / self.ik.position_scale_m, orientation_cost=1.0,
+            model.frames[self.fk.eef_frame_id].name,
+            position_cost=1 / self.ik.position_scale_m,
+            orientation_cost=1.0,
             lm_damping=self.ik.lm_damping,
         )
-        self.posture_task = pink.PostureTask(cost=self.ik.posture_cost)
+        self.task_weights = np.asarray(self.frame_task.cost, dtype=np.float64).reshape(6, 1)
 
-    def prepare_step(self, previous, measured, *, control_ns, period_s):
+    def prepare_step(
+        self, previous: IKReference | None, measured: np.ndarray,
+        *, control_ns: int, period_s: float,
+    ) -> IKStep:
         reject_if(not isfinite(period_s) or period_s <= 0, "invalid IK period", IKReferenceError)
         try:
             measured = robot_model.arm_reference_from_feedback(measured, *self.limits.joints.T)
         except ValueError as exc:
             raise IKReferenceError(f"invalid arm feedback: {exc}") from exc
 
-        if previous is None:
-            return IKStep(measured, period_s, np.zeros_like(measured), None, self.fk.forward(measured))
+        q, dt_s = measured, period_s
+        if previous is not None:
+            elapsed_s = (control_ns - previous.submitted_ns) * 1e-9
+            reject_if(elapsed_s < 0, "IK control time predates the previous submission", IKReferenceError)
+            if not (np.abs(previous.target_rate) <= self.limits.max_rate_change).all():
+                raise IKReferenceError("previous IK target rate does not permit a hold")
 
-        elapsed_s = (control_ns - previous.submitted_ns) * 1e-9
-        reject_if(elapsed_s < 0, "IK control time predates the previous submission", IKReferenceError)
-        if not (np.abs(previous.target_rate) <= self.limits.max_rate_change).all():
-            raise IKReferenceError("previous IK target rate does not permit a hold")
+            # 实测位置有滞后，连续求解从已提交目标起步以免回跳。
+            q, dt_s = previous.command, min(elapsed_s, period_s)
 
-        # 持续跟随时从已提交目标起步，避免按滞后的实测位置重新起步造成跳变。
-        error = previous.command - measured
-        abs_error = np.abs(error)
+        tracking_error = q - measured
+        abs_error = np.abs(tracking_error)
         if (peak_rad := abs_error.max()) > self.limits.max_tracking_error + 1e-9:
             raise IKReferenceError(f"J{abs_error.argmax() + 1} tracking error {np.rad2deg(peak_rad):.2f}°")
-        return IKStep(
-            previous.command, min(elapsed_s, period_s),
-            error, previous, self.fk.forward(previous.command),
-        )
 
-    def _qp_step(self, step: IKStep, position, rotation):
-        """Pink 约束的是线性化位移。保留本拍允许的位置区间，供缩步后用 FK 复核。"""
-        ik = self.ik
-        configuration = self.configuration
-        limits = self.limits
-        q, dt = step.command, step.dt_s
+        # 候选解的 FK 用独立的 Data，避免覆盖起点的位姿和雅可比。
+        self.configuration.update(q)
+        transform = self.configuration.data.oMf[self.fk.eef_frame_id].homogeneous
+        return IKStep(self.configuration.q, dt_s, tracking_error, previous, transform)
+
+    def _qp_step(self, step: IKStep, target: pin.SE3, dr: np.ndarray):
+        ik, configuration, limits = self.ik, self.configuration, self.limits
+        q, dt_s = step.command, step.dt_s
         xyz = step.transform[:3, 3]
 
-        configuration.update(q)
         jac = pin.getFrameJacobian(
             configuration.model, configuration.data,
             self.fk.eef_frame_id, pin.LOCAL_WORLD_ALIGNED,
         )
-
         q_min, q_max = limits.joint_bounds(step, jac)
-        xyz_min, xyz_max, goal_min, goal_max = limits.workspace_bounds(xyz, position, dt)
-        dx_min = ik.workspace_step_fraction * np.minimum(goal_min - xyz, 0)
-        dx_max = ik.workspace_step_fraction * np.maximum(goal_max - xyz, 0)
+        dp, workspace = limits.workspace_step(xyz, target.translation, dt_s)
 
-        # 约束右端按 _StepLimit 的行序排列，先关节和末端上界，再取下界的负值。
-        limit = _StepLimit(jac, np.concatenate((q_max - q, dx_max, q - q_min, -dx_min)))
+        # 雅可比和残差都在基座系表达，才能逐轴限制运动方向和幅度。
+        delta = np.concatenate((dp, dr))
+        bounds = np.concatenate((
+            q_max - q, np.maximum(delta, 0),
+            q - q_min, np.maximum(-delta, 0),
+        ))
+        limit = _StepLimit(jac, bounds)
 
-        self.frame_task.set_target(pin.SE3(rotation, position))
-        self.posture_task.set_target(q)
+        self.frame_task.set_target(target)
 
         # 奇异值按任务误差的相同尺度计算，避免直接混合平移与旋转。
-        sigma = np.linalg.svd(np.vstack((jac[:3] / ik.position_scale_m, jac[3:])), compute_uv=False)
-        damping = max(1e-12, (ik.singularity_threshold * sigma[0])**2 - sigma[-1]**2)
+        sigma = np.linalg.svd(self.task_weights * jac, compute_uv=False)
+        sigma_floor = ik.singularity_threshold * sigma[0]
+        damping = ik.joint_damping + max(0.0, sigma_floor**2 - sigma[-1]**2)
 
         try:
-            tasks = [self.frame_task, self.posture_task]
-            dq = dt * pink.solve_ik(
-                configuration, tasks, dt,
-                solver="daqp", damping=damping, limits=[limit], primal_tol=1e-10,
+            dq = dt_s * pink.solve_ik(
+                configuration, [self.frame_task], dt_s,
+                solver="daqp",
+                damping=damping,
+                limits=[limit],
+                primal_tol=1e-10,
             )
         except (NoSolutionFound, NotWithinConfigurationLimits, QPError) as exc:
             raise IKReferenceError(f"Pink IK failed: {exc}") from exc
 
-        require(
-            dq.shape == q.shape and ((q_min - 1e-9 <= q + dq) & (q + dq <= q_max + 1e-9)).all(),
-            "IK step", IKReferenceError,
-        )
+        require(dq.shape == q.shape, "invalid IK step shape", IKReferenceError)
+        candidate = q + dq
+        require(((q_min - 1e-9 <= candidate) & (candidate <= q_max + 1e-9)).all(), "IK step", IKReferenceError)
+
         scale = tracking_scale(dq, step.tracking_error, limits.max_tracking_error)
-        return np.clip(q + scale * dq, q_min, q_max), scale, (xyz_min, xyz_max)
+        if scale < 1:
+            candidate = q + scale * dq
+        return np.clip(candidate, q_min, q_max), scale, workspace
 
     def solve(self, target: Pose, step: IKStep) -> np.ndarray:
-        rotation = pin.Quaternion(*target.q).matrix()
+        require(step.command is self.configuration.q, "stale IK step", IKReferenceError)
+        target_rot = pin.Quaternion(*target.q).matrix()
 
-        def error(pose):
+        def residual(pose: np.ndarray) -> tuple[float, np.ndarray]:
             dp = (target.p - pose[:3, 3]) / self.ik.position_scale_m
-            dr = pin.log3(rotation @ pose[:3, :3].T)
-            return sqrt(dp @ dp + dr @ dr)
+            dr = pin.log3(target_rot @ pose[:3, :3].T)
+            return sqrt(dp @ dp + dr @ dr), dr
 
         q_next, pose = step.command, step.transform
-        initial_error = error(pose)
+        initial_error, dr = residual(pose)
         require(isfinite(initial_error), "non-finite IK error")
 
         if step.dt_s and initial_error >= self.ik.goal_tolerance:
-            q_next, scale, (xyz_min, xyz_max) = self._qp_step(step, target.p, rotation)
-            pose = self.fk.forward(q_next)
+            q_next, scale, (xyz_min, xyz_max) = self._qp_step(step, pin.SE3(target_rot, target.p), dr)
 
+            # QP 只约束线性化位移，用实际 FK 检查工作区和收敛进度。
+            pose = self.fk.forward(q_next)
+            final_error, _ = residual(pose)
             min_progress = (
                 self.ik.min_relative_progress_per_rad * initial_error * np.linalg.norm(q_next - step.command)
             )
-            progress = initial_error - error(pose)
+            progress = initial_error - final_error
             if not (
                 progress > max(1e-10, min_progress)
                 and ((xyz_min <= pose[:3, 3]) & (pose[:3, 3] <= xyz_max)).all()

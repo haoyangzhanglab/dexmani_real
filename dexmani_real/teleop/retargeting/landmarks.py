@@ -4,11 +4,11 @@ from dexmani_real.configs.real import LandmarkConfig
 from dexmani_real.kinematics.robot_model import HandTargetRejected
 from dexmani_real.utils import reject_if
 
-# 五指共用腕点 0，沿每行做差可同时得到四段骨向量。
+# 每行从腕点 0 起，保证五指的向量都以手腕为原点。
 FINGER_CHAINS = np.column_stack((np.zeros(5, dtype=int), np.arange(1, 21).reshape(5, 4)))
 
 class HandShape:
-    """仅接管时需要比较关节角和末节朝向，因此按需计算。"""
+    """掌系骨向量用于重定向，接管判稳时才计算关节角和末节方向。"""
 
     def __init__(self, points: np.ndarray, config: LandmarkConfig):
         bones = np.diff(points[FINGER_CHAINS], axis=1)
@@ -26,13 +26,15 @@ class HandShape:
         reject_if(span_m < config.min_palm_span_m, "degenerate palm", HandTargetRejected)
         palm_y /= span_m
 
-        bones = bones @ np.column_stack((np.cross(palm_y, palm_z), palm_y, palm_z))
+        palm_axes = np.column_stack((np.cross(palm_y, palm_z), palm_y, palm_z))
+        bones = bones @ palm_axes
         self.vectors = bones.sum(axis=1)
         self.bones = bones
         self.lengths = lengths
 
         # 四根长指共用屈伸模型，拇指单独计算。
-        self.proximal, self.distal = bones[1:, 1], bones[1:, 2] + bones[1:, 3]
+        self.proximal = bones[1:, 1]
+        self.distal = bones[1:, 2] + bones[1:, 3]
         x, _, z = np.vstack((self.proximal, self.distal)).T
         reject_if(
             np.hypot(x, z).min() < config.min_flexion_projection_m,
@@ -40,7 +42,7 @@ class HandShape:
         )
 
     @cached_property
-    def posture(self):
+    def posture(self) -> np.ndarray:
         thumb_proximal, thumb_distal = self.bones[0, 2:]
         angles_rad = np.empty(10)
         angles_rad[0] = np.arctan2(
@@ -49,7 +51,7 @@ class HandShape:
         )
         angles_rad[1] = np.arcsin(np.clip(self.proximal[0, 1] / self.lengths[1, 1], -1, 1))
 
-        # 长指在掌系 XZ 平面屈伸。直接计算相对角，避免指尖转过 -Z 时跳变。
+        # 在掌系 XZ 平面直接求相对角，避免越过 −Z 时跳变。
         x1, _, z1 = self.proximal.T
         x2, _, z2 = self.distal.T
         angles_rad[2::2] = np.arctan2(x1, z1)
@@ -57,5 +59,5 @@ class HandShape:
         return angles_rad
 
     @cached_property
-    def directions(self):
+    def directions(self) -> np.ndarray:
         return self.bones[:, -1] / self.lengths[:, -1, None]

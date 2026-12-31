@@ -326,7 +326,7 @@ class XHand:
         streaming = op in ("stream", "stream_hold")
 
         def cancelled():
-            # 普通停止中断 stream 和 stream_hold，保留收尾用的 hold。回位由父进程取消。
+            # 普通停止仍需执行收尾 hold，回位由父进程取消。
             return (
                 io.cancel.value
                 or io.closing.value

@@ -76,23 +76,33 @@ python scripts/collect_teleop.py pnp_apple_banana
 
 **用于训练的纯 VR 示教应保持连续。** 中途按空格暂停跟随会导致整轮无法通过导出验收。
 
+### 遥操作跟随与调参
+
+默认示教 16 Hz，DAgger 接管沿用策略频率。启动时以实测末端位姿建锚，手腕沿标定后的基座轴平移 10 cm，末端目标移动 7 cm，转角按 1:1 映射。触及工作区边界时扣除越界量，回撤即可离开边界。
+
+腕部位置、旋转和各指关节分别按残差调整平滑强度。静止时抖动可降低最低截止频率，快速移动时滞后可提高对应的 `beta`。每次只调一项，用同样的慢移、转腕和捏合动作复测。
+
+| 调节对象 | [默认配置](../dexmani_real/configs/presets/defaults.yaml) | 残差单位 |
+| --- | --- | --- |
+| 腕部 | `teleop.wrist_min_cutoff_hz`、`wrist_position_beta_hz_per_m`、`wrist_rotation_beta_hz_per_rad` | m、rad |
+| 手指 | `hand_retargeting.min_cutoff_hz`、`beta_hz_per_rad` | 同指最大关节角差，rad |
+
+手指从上次完整提交的目标出发，按 SDK 回执后的可用时间限速。手形映射由开始跟随的方式决定。
+
+- **开始示教**时，DexPilot 跟随绝对手形。拇指与其他指尖的原始间距低于 30 mm 时进入捏合投影，高于 50 mm 时退出。
+- **按 V 恢复或接管**时，首拍保持实测抓握。随后按掌系指尖相对起点的位移跟随，每拍求一次带阻尼的手指 IK，跨过捏合阈值也不会切换投影。`hand_retargeting.grip_weight_m_per_rad` 越大，越倾向保持初始抓握，默认 0.01。
+
+示教、接管、键盘点动和 `action_ee` 共用机械臂 IK。平移和转动分别按基座轴约束每拍的线性化增量，减少直移时的倾斜和转腕时的位置漂移。接近工作区边界或达到关节限速时，末端可能暂时落后。关节目标速度上限 90°/s，每步最多 6°，实际间隔不足一拍时相应缩短。所有位置目标共用 100 Hz Ruckig 伺服，保持时各轴独立制动。
+
 ## 查看与回放
 
-将 `EPISODE` 设为单轮 Raw 目录。用 `--info` 查看各设备采样频率、RGB 和深度帧复用率、过流告警、触觉质量和候选回放片段，去掉该选项可打开可视化窗口。
+将 `EPISODE` 设为单轮 Raw 目录。用 `--info` 查看采样频率、RGB 和深度帧复用率、过流告警、触觉清零残差和候选回放片段，去掉该选项可打开可视化窗口。
 
 ```bash
 python scripts/visualize_episode.py "$EPISODE" --info
 python scripts/visualize_episode.py "$EPISODE"
 python scripts/replay_episode.py "$EPISODE" --segment 0
 ```
-
-Raw 摘要先显示过流告警和候选回放片段，再逐路报告采样质量。相机、VR 或点云的时序异常会标明原因。需要该数据流的训练导出仍会校验原始数据。
-
-相机帧组发布频率按 `available_ns` 计算。RGB 和深度分别按去重后的帧号和首次接收时间计算新帧频率，并报告相邻复用率和缺失的帧号数。帧号缺口无法定位丢帧环节。接收时间差取两路主机接收时间之差的绝对值，发布延迟从较晚一路收到时算起，均报告 P50 和 P95。
-
-策略录制还会统计观测年龄和首次确认延迟。“策略请求匹配”的分母是至少有一次有效提交的预测窗口数。每个窗口按 `request_slot` 找到请求拍，从该拍的观测截止时刻计时，直到首次有效提交的臂、手回执都返回。
-
-交还策略时，预测可以在 `HOLD` 发起、在 `POLICY` 提交。每次重建观测历史时，Raw 在 `control/events` 记录首拍 `policy_history_start`。统计只匹配同一段历史内的请求和提交，允许异步执行从窗口中间开始。
 
 片段从 0 编号。也可用 `--rows START STOP` 选取同一片段内的连续区间，包含起点、不含终点。回放前请检查整段告警，尤其是保持目标期间发生的过流。
 
@@ -122,7 +132,7 @@ python scripts/export_zarr.py episodes/pnp_apple_banana --preset cloud --output 
 
 ### 数据布局与时间对齐
 
-Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。**旧数据和旧检查点不兼容。** 请重新采集 Raw，按需生成标注，重新导出并训练。
+Raw 按设备原始频率保存样本。Zarr 的 `data/<字段>` 每行对应一个控制拍，训练时再按轮次边界组装观测历史和动作窗口。
 
 - `data.h5` 的 `meta` 组属性 `camera_snapshot` 保存 JSON 相机快照，纯状态录制显式写入 `null`。`hoi.h5` 的同名根属性和相机帧时序须与对应 Raw 一致。
 - Zarr 的 `data_processing.alignment.feedback_check` 为 `publication_and_confirmation`。机械臂求解和提交复核所用的反馈须在目标发布时有效，手部反馈须在手部确认时仍有效。回放和训练导出共用这项验收。
@@ -189,8 +199,6 @@ python -m dexmani_policy.train --config-name dp3 platform=dexmani_real task_name
 
 GAP、VO-DP 和 R3DP 可复用原分辨率 RGB 数据，训练前按 Policy 仓库的 `data/README.md` 提取视觉特征。
 
-原始 Raw 和导出的 Zarr 可继续使用。使用相机时钟但缺少 `image_max_age_s` 的旧检查点无法部署或续训。请从原始 Zarr 重新训练，使用旧视觉特征缓存或 CordViP 接触图的任务也需先重新生成相应数据。
-
 ## 部署与接管
 
 回到 `dexmani_real` 仓库，确保当前环境能导入 `dexmani_policy`。将 `POLICY` 设为可信的训练目录或模型文件。使用物体点云时还需加 `--task-dir 任务目录`。
@@ -214,6 +222,8 @@ python scripts/run_policy.py "$POLICY" --config dexmani_real/configs/presets/rtc
 
 - **自主执行**默认不录制。需要保存数据时加 `--record rgbd`。
 - **DAgger** 默认录制 RGB-D。按 **V** 接管，人工跟随时再按 **V** 交还策略。若用于训练，每轮只做一次连续纠正。
+
+接管和交还时先进入保持，清除旧预测和 IK 参考。接管时保持手腕、手指稳定，等臂手实测停稳至少 0.30 秒。系统复核停稳后，用同一份臂手反馈建立腕部和抓握参考。首拍完整提交后才切换控制权。交还后用新观测重新推理。策略和回放跳过人手平滑，`action` 与关节回放也跳过 IK。
 
 执行结果保存在 `rollouts/session_*/session_result.json`。保存 Raw 的轮次由会话结果指向 `episode.json`。未保存 Raw 时可直接在会话结果中查看提交故障。
 

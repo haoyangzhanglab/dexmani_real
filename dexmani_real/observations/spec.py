@@ -84,7 +84,11 @@ class ObservationSpec:
         self.needs_depth = self.camera_clock in ("timestamp_ns", "depth_timestamp_ns")
 
         # 模型可以省略导出时的图像列，但同一帧组仍受原来的图像时效约束。
-        inherited_images = alignment is not None and "camera_clock" in alignment and alignment["image_max_age_s"] is not None
+        inherited_images = (
+            alignment is not None
+            and "camera_clock" in alignment
+            and alignment["image_max_age_s"] is not None
+        )
         self.image_max_age_s = runtime.camera.max_frame_age_s if self.needs_images or inherited_images else None
         self.camera_max_age_s = self.image_max_age_s
         if self.hoi:
@@ -104,7 +108,7 @@ class ObservationSpec:
         reference_fields = selected - {"taxel_xyz"} if self.paired_taxels else selected
         self.fk_inputs = eef_inputs if reference_fields.isdisjoint(HAND_FK_FIELDS) else JOINT_INPUTS
 
-        # 保留导出时要求的关节插值区间，即使模型不读取相应的状态列。
+        # 模型省略的关节列仍可能约束导出时的插值区间。
         alignment_joints = () if alignment is None else alignment["joints"]
         self.measured_inputs = JOINT_INPUTS if "joint_state" in selected else self.fk_inputs
         self.joint_inputs = tuple(

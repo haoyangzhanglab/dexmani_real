@@ -32,7 +32,7 @@ control = [
     "qpsolvers==4.12.0",
     "daqp==0.8.7",
 ]
-retargeting = ["dex-retargeting==0.4.6", "nlopt==2.7.1", "pin==2.7.0"]
+retargeting = ["dex-retargeting==0.4.6", "nlopt==2.7.1", "pin==2.7.0", "qpsolvers==4.12.0", "daqp==0.8.7"]
 geometry = ["pin==2.7.0", "trimesh>=4"]
 visualization = [
     "rerun-sdk==0.22.1",

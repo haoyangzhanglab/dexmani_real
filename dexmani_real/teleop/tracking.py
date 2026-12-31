@@ -4,7 +4,6 @@ import time
 from math import cos
 from typing import TYPE_CHECKING, Literal, NamedTuple
 import numpy as np
-from scipy.spatial.transform import Rotation
 from dexmani_real.kinematics import IKTargetRejected, robot_model
 from dexmani_real.observations import snapshot as obs
 from dexmani_real.robots.commands import CommandSubmission, RobotCommand, RobotState
@@ -15,7 +14,7 @@ from dexmani_real.teleop.retargeting.wrist import StartPoseRejected, WristMappin
 from dexmani_real.utils import CONTINUITY_FACTOR, logger, reject_if
 
 if TYPE_CHECKING:
-    from dexmani_real.kinematics.differential_ik import IKStep
+    from dexmani_real.kinematics.differential_ik import IKReference, IKStep
     from dexmani_real.teleop.retargeting.xhand import HandEstimate
 
 class VRRecovery:
@@ -41,6 +40,7 @@ class VRRecovery:
         distance_m, angle_deg = wrist_delta(self.first, vr)
         if distance_m > config.wrist_stability_m or angle_deg > config.wrist_stability_deg:
             return True
+
         if shape is None or first_shape is None:
             return False
 
@@ -59,8 +59,7 @@ class VRRecovery:
             return self.reset()
 
         settled_state = self.observe(row)
-        vr = row.vr
-        config = self.config
+        vr, config = row.vr, self.config
         if not row.sampled_since(self.after_ns) or not self.arm.stable_since(vr["wrist_recv_ts_ns"]):
             return self.reset()
 
@@ -82,6 +81,7 @@ class VRRecovery:
         ):
             return False
 
+        # 同时跟踪腕和手指时，以稳定时间较短的一路为准。
         clocks = ("wrist_recv_ts_ns", "landmarks_recv_ts_ns") if shape is not None else ("wrist_recv_ts_ns",)
         stable_ns = min(vr[key] - self.first[key] for key in clocks)
         return stable_ns >= round(config.min_duration_s * 1e9)
@@ -105,30 +105,23 @@ class VRRecovery:
         hand_settled = self.hand.observe(row.hand, observed_ns=now_ns)
         return row if arm_settled and hand_settled else None
 
-    def recheck(self) -> RobotState | None:
-        state = self.observe()
-        if state is None:
-            self.reset()
-        elif self.hand:
-            # 求解期间实测可能变化，接管前仍须确认可以原位保持抓握。
-            assert state.hand is not None
-            robot_model.hand_target_from_feedback(
-                state.hand["qpos"], self.robot.hand_lower, self.robot.hand_upper,
-                max_step_rad=robot_model.FEEDBACK_POSITION_ROUNDOFF_RAD,
-            )
-        return state
+class TeleopStart(NamedTuple):
+    vr: dict
+    hand_anchor: np.ndarray | None
 
 class TeleopAction(NamedTuple):
     command: RobotCommand
     wrist: WristMapping
     ik_step: IKStep
-    hand_estimate: HandEstimate | None
-    anchor_mode: Literal["absolute", "relative"] | None
+    hand_estimate: HandEstimate | None = None
+    anchor_mode: Literal["absolute", "relative"] | None = None
 
 class VRTeleoperator:
     """以最后一次完整提交为参考。建锚和跟随共用同一对臂手时钟。"""
 
     def __init__(self, runtime, vr_to_robot_rot: np.ndarray, solver, *, period_ns: int):
+        from pinocchio import Quaternion
+
         self.config = runtime.teleop
         self.solver = solver
 
@@ -141,7 +134,7 @@ class VRTeleoperator:
         self.max_source_age_ns = self.vr_lifetime_ns - self.renewal_ns
         reject_if(self.max_source_age_ns <= 0, "short target lifetime")
 
-        self.rotation = Rotation.from_matrix(vr_to_robot_rot)
+        self.rotation = Quaternion(vr_to_robot_rot)
         self.hand_retargeter = None
         if runtime.hand.enabled:
             # 只跟踪手腕时无需加载 DexPilot 和 NLopt。
@@ -152,31 +145,40 @@ class VRTeleoperator:
         self.max_interval_ns = CONTINUITY_FACTOR * period_ns
         self.clear()
 
-    def clear(self):
+    def clear(self) -> None:
         self._last_wrist: tuple[int, dict | None] = (0, None)
         self.last_pair = None
-        self.wrist = self.ik_reference = self.hand_reference = None
+        self.wrist: WristMapping | None = None
+        self.hand_reference: tuple[CommandSubmission, HandEstimate] | None = None
 
-    def packet_issue(self, row):
+    def packet_issue(self, row) -> str | None:
         return obs.source_issue("vr", row.vr, self.config.vr_stale_threshold_s, clock="recv_ts_ns")
 
-    def follow(self, row, recovery: VRRecovery | None):
-        motion, shape = self._update_pair(row, after_ns=recovery.after_ns if recovery else 0)
-        if motion in ("wrist_jump", "expired") or (recovery is None and motion != "fresh"):
-            return motion
-        if recovery and not recovery.ready(row, motion, shape):
+    def follow(
+        self, row, recovery: VRRecovery | None, reference: IKReference | None,
+    ) -> TeleopStart | TeleopAction | str:
+        status, shape = self._update_pair(row, after_ns=recovery.after_ns if recovery else 0)
+        if status in ("wrist_jump", "expired") or (recovery is None and status != "fresh"):
+            return status
+        if recovery and not recovery.ready(row, status, shape):
             return "wait"
 
+        # 首拍先保留人手参考，控制权复核后再读取机器人起点。
+        if self.wrist is None:
+            if recovery and self.hand_retargeter:
+                assert shape is not None
+                return TeleopStart(row.vr, shape.vectors)
+            return TeleopStart(row.vr, None)
+
         try:
-            target = self.get_action(row, shape, reanchor=recovery is not None)
+            return self._track(row, shape, reference)
         except (WristTrackingLost, robot_model.HandTargetRejected, IKTargetRejected) as exc:
             logger.warning("%s", exc)
             if isinstance(exc, WristTrackingLost):
                 return "wrist_jump"
             return "ik_rejected" if isinstance(exc, IKTargetRejected) else "hand_rejected"
-        return target, recovery.recheck() if recovery else None
 
-    def _update_pair(self, row, *, after_ns):
+    def _update_pair(self, row, *, after_ns: int) -> tuple[str, HandShape | None]:
         vr, previous = row.vr, self.last_pair
         if vr["recv_ts_ns"] <= after_ns:
             return "before_anchor", None
@@ -186,6 +188,7 @@ class VRTeleoperator:
         # 未配对的腕包也要测速，不能等手形到达后才发现跳变。
         if not self._track_wrist(row):
             return "wrist_jump", None
+
         age_ns = row.control_timestamp_ns - vr["recv_ts_ns"]
         if age_ns >= self.max_source_age_ns:
             return "source_too_old", None
@@ -195,6 +198,7 @@ class VRTeleoperator:
             skew_ns = abs(vr["wrist_recv_ts_ns"] - vr["landmarks_recv_ts_ns"])
             if skew_ns > self.config.vr_max_pair_skew_s * 1e9:
                 return "pair_skew", None
+
             if previous is None or vr["landmarks_sequence_id"] != previous["landmarks_sequence_id"]:
                 try:
                     shape = HandShape(vr["landmarks"], self.hand_retargeter.config.landmarks)
@@ -212,30 +216,30 @@ class VRTeleoperator:
         return ("fresh", shape) if previous else ("start", None)
 
     def _track_wrist(self, row) -> bool:
-        prev_control_ns, previous = self._last_wrist
+        prev_control_ns, prev_vr = self._last_wrist
         vr, config = row.vr, self.config
 
         # 重复腕包不能缩短下一次测速间隔。
-        if previous and vr["wrist_sequence_id"] <= previous["wrist_sequence_id"]:
+        if prev_vr and vr["wrist_sequence_id"] <= prev_vr["wrist_sequence_id"]:
             return True
 
         self._last_wrist = (row.control_timestamp_ns, vr)
-        if previous is None:
+        if prev_vr is None:
             return True
 
         # TCP 可成批到包，控制间隔和接收间隔共用同一单步上限。
         elapsed_ns = max(
             row.control_timestamp_ns - prev_control_ns,
-            vr["wrist_recv_ts_ns"] - previous["wrist_recv_ts_ns"],
+            vr["wrist_recv_ts_ns"] - prev_vr["wrist_recv_ts_ns"],
         )
         dt_s = min(elapsed_ns, self.max_interval_ns) * 1e-9
-        distance_m, angle_deg = wrist_delta(previous, vr)
+        distance_m, angle_deg = wrist_delta(prev_vr, vr)
         return (
             distance_m <= config.vr_max_wrist_speed_m_s * dt_s
             and angle_deg <= config.vr_max_wrist_angular_speed_deg_s * dt_s
         )
 
-    def deadline(self, targets, row):
+    def deadline(self, targets, row) -> int | None:
         expiry_ns = min(
             row.control_timestamp_ns + int(self.config.target_max_age_s * 1e9),
             row.vr["recv_ts_ns"] + self.vr_lifetime_ns,
@@ -244,44 +248,61 @@ class VRTeleoperator:
         reject_if(now_ns >= targets.limit(expiry_ns), "target_expired", CommandExpired)
         return None if now_ns + self.renewal_ns >= expiry_ns else expiry_ns
 
-    def can_wait(self, targets):
+    def can_wait(self, targets) -> bool:
         return not targets.expired(time.monotonic_ns() + self.renewal_ns)
 
-    def get_action(self, row, shape: HandShape | None, *, reanchor: bool) -> TeleopAction:
-        control_ns = time.monotonic_ns()
+    def start(self, proposal: TeleopStart, state: RobotState) -> TeleopAction:
+        """首拍仅用提交前的实测做 FK，允许从名义工作区边缘建锚。"""
         step = self.solver.prepare_step(
-            self.ik_reference, row.arm["qpos"],
-            control_ns=control_ns, period_s=self.period_s,
+            None, state.arm["qpos"],
+            control_ns=time.monotonic_ns(),
+            period_s=self.period_s,
+        )
+        wrist = map_wrist(
+            None, proposal.vr, step.eef_pose,
+            self.rotation, self.solver.limits.workspace, self.config,
+        )
+        if self.hand_retargeter is None:
+            return TeleopAction(RobotCommand(step.command), wrist, step)
+
+        assert state.hand is not None
+        try:
+            hand, estimate = self.hand_retargeter.start(
+                state.hand["qpos"], proposal.vr["landmarks_recv_ts_ns"], self.period_s,
+                anchor=proposal.hand_anchor,
+            )
+        except ValueError as exc:
+            raise StartPoseRejected(str(exc)) from exc
+
+        return TeleopAction(
+            RobotCommand(step.command, hand), wrist, step, estimate,
+            anchor_mode="absolute" if proposal.hand_anchor is None else "relative",
         )
 
-        # 建锚允许从名义工作区边缘起步，跟随时使用内缩范围。
-        starting = self.wrist is None
-        workspace = self.solver.limits.workspace if starting else self.solver.limits.inner_workspace
-        wrist = map_wrist(self.wrist, row.vr, step.eef_pose, self.rotation, workspace, self.config)
+    def _track(self, row, shape: HandShape | None, reference: IKReference | None) -> TeleopAction:
+        control_ns = time.monotonic_ns()
+        step = self.solver.prepare_step(
+            reference, row.arm["qpos"],
+            control_ns=control_ns,
+            period_s=self.period_s,
+        )
+        wrist = map_wrist(
+            self.wrist, row.vr, step.eef_pose,
+            self.rotation, self.solver.limits.inner_workspace, self.config,
+        )
+        arm = self.solver.solve(wrist.filtered, step)
+        if self.hand_retargeter is None:
+            return TeleopAction(RobotCommand(arm), wrist, step)
 
-        hand_qpos = estimate = None
-        anchor_mode: Literal["relative", "absolute"] | None = None
-        if retarget := self.hand_retargeter:
-            assert shape is not None
-            landmarks_ns = row.vr["landmarks_recv_ts_ns"]
-            if starting:
-                anchor_mode = "relative" if reanchor else "absolute"
-                anchor = shape.vectors if reanchor else None
-                try:
-                    hand_qpos, estimate = retarget.propose_start(
-                        row.hand["qpos"], landmarks_ns, self.period_s, anchor=anchor,
-                    )
-                except ValueError as exc:
-                    raise StartPoseRejected(str(exc)) from exc
-            else:
-                hand_qpos, estimate = retarget.propose_target(
-                    shape.vectors, self.hand_reference,
-                    landmarks_ns, control_ns, self.period_s,
-                )
+        assert shape is not None
+        hand, estimate = self.hand_retargeter.propose_target(
+            shape.vectors, self.hand_reference,
+            source_ns=row.vr["landmarks_recv_ts_ns"],
+            timestamp_ns=control_ns,
+            period_s=self.period_s,
+        )
+        return TeleopAction(RobotCommand(arm, hand), wrist, step, estimate)
 
-        arm_qpos = step.command if starting else self.solver.solve(wrist.filtered, step)
-        return TeleopAction(RobotCommand(arm_qpos, hand_qpos), wrist, step, estimate, anchor_mode)
-
-    def commit(self, submission: CommandSubmission, target: TeleopAction):
-        self.ik_reference, self.wrist = target.ik_step.commit(submission), target.wrist
+    def commit(self, submission: CommandSubmission, target: TeleopAction) -> None:
+        self.wrist = target.wrist
         self.hand_reference = (submission, target.hand_estimate) if target.hand_estimate else None

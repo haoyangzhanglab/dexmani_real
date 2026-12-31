@@ -17,11 +17,13 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
     reject_if(path.exists() and not overwrite, f"hand template exists: {path}", FileExistsError)
 
     meshes, link_names = [], []
-    for link in ET.parse(XHAND_RIGHT_URDF_PATH).findall("link[visual]"):
+    urdf = ET.parse(XHAND_RIGHT_URDF_PATH)
+    for link in urdf.findall("link[visual]"):
         (visual,) = link.findall("visual")
         mesh_tag = visual.find("geometry/mesh")
         if mesh_tag is None:
             raise ValueError(f"Hand visual requires a mesh: {link.attrib['name']}")
+
         mesh_path = XHAND_RIGHT_URDF_PATH.parent / mesh_tag.attrib["filename"]
         mesh = trimesh.load_mesh(mesh_path, process=False)
 
@@ -46,7 +48,8 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
     require(meshes, f"No hand visual surfaces in {XHAND_RIGHT_URDF_PATH}")
     seeds = range(sampling.seed, sampling.seed + len(meshes))
     points_local, offsets = sample_mesh_surfaces(
-        meshes, runtime.hand_num_points, seeds, candidates_per_point=sampling.candidates_per_point,
+        meshes, runtime.hand_num_points, seeds,
+        candidates_per_point=sampling.candidates_per_point,
     )
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,5 +65,5 @@ def generate_hand_template(runtime: RealConfig, *, overwrite: bool) -> Path:
 if __name__ == "__main__":
     parser = ConfigParser("从手部网格采样模板")
     parser.add_argument("--overwrite", action="store_true", help="替换已有结果")
-    cfg, opts = parser.options()
-    print(generate_hand_template(cfg, **opts))
+    runtime, options = parser.options()
+    print(generate_hand_template(runtime, **options))

@@ -7,7 +7,7 @@ from dexmani_real.geometry.camera import CameraSnapshot
 from dexmani_real.object_tracking.task import HOITrackingTask
 from dexmani_real.observations.alignment import AlignedObservation, ObservationUnavailable, align_observation
 from dexmani_real.observations.features import ObservationFeatures, camera_features, object_processing
-from dexmani_real.observations.snapshot import Observation, read_control_state
+from dexmani_real.observations.snapshot import Observation, record_control_state
 from dexmani_real.observations.spec import ObservationSpec
 from dexmani_real.policies.inference import MODEL_SHUTDOWN_TIMEOUT_S, wait_for_task
 from dexmani_real.utils import reject_if, require, require_value
@@ -84,17 +84,16 @@ class PolicyInputs:
     def get_observation(
         self, hoi, robot, streams,
         *,
-        tick,
-        payload,
-        service,
-        deadline_ns=None,
-    ):
+        tick, payload,
+        service, deadline_ns=None,
+    ) -> Observation:
         """模型使用时间对齐的历史，控制端另取本拍的实测反馈。"""
 
         def read_range(name, start, stop):
             return streams[name].read_range(start, stop, fields=self.spec.history_fields[name])
 
-        control = read_control_state(robot, tick)
+        control = robot.read_state()
+        record_control_state(control, tick)
         cloud = hoi.read_cloud(int(tick["cloud_sequence"]), payload=payload) if hoi else None
 
         aligned = missing = None
@@ -110,10 +109,10 @@ class PolicyInputs:
             if payload:
                 if self.spec.scene:
                     scene_key = int(tick["generation"]), aligned.image_sequence
-                    scene_by_ns = (
+                    scene_deadline_ns = (
                         aligned.expires_ns if deadline_ns is None else min(deadline_ns, aligned.expires_ns)
                     )
-                    aligned.values.update(self._scene(streams["camera"], scene_key, scene_by_ns, service))
+                    aligned.values.update(self._scene(streams["camera"], scene_key, scene_deadline_ns, service))
                 elif self.spec.rgb:
                     aligned.values.update(
                         streams["camera"].read_sequence(aligned.image_sequence, fields=("rgb", "color_frame_number"))
@@ -145,14 +144,17 @@ class PolicyInputs:
 
         if spec.rgb and not spec.scene:
             # 不同帧组可以复用同一张彩色图，只缓存当前窗口用到的校正结果。
-            rgb = {}
+            rgb_by_frame = {}
             images = []
             for row in rows:
-                number = int(row.values["color_frame_number"])
-                if number not in rgb:
-                    rgb[number] = self._rgb[number] if number in self._rgb else self.features.image(row.values)["rgb"]
-                images.append(rgb[number])
-            self._rgb = rgb
+                frame_id = int(row.values["color_frame_number"])
+                if frame_id not in rgb_by_frame:
+                    rgb_by_frame[frame_id] = (
+                        self._rgb[frame_id] if frame_id in self._rgb else self.features.image(row.values)["rgb"]
+                    )
+                images.append(rgb_by_frame[frame_id])
+
+            self._rgb = rgb_by_frame
             arrays["rgb"] = np.stack(images)
 
         for key, value in self.camera_parameters.items():

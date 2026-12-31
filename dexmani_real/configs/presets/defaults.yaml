@@ -27,9 +27,9 @@ teleop:
   control_hz: 16.0
   vr_pos_scale: 0.7
 
-  wrist_min_cutoff_hz: 1.25
-  wrist_position_beta_hz_per_m: 1500.0
-  wrist_rotation_beta_hz_per_rad: 4.0
+  wrist_min_cutoff_hz: 1.0
+  wrist_position_beta_hz_per_m: 1600.0
+  wrist_rotation_beta_hz_per_rad: 12.0
   max_position_lead_m: 0.06
   max_rotation_lead_deg: 60.0
 
@@ -55,7 +55,11 @@ hand_retargeting:
   project_dist: 0.030
   escape_dist: 0.050
   eta1: 0.008
-  low_pass_cutoff_hz: 3.0
+  # 相对接管时，偏离初始抓握 1 rad 的代价等同于 1 cm 指尖误差。
+  grip_weight_m_per_rad: 0.01
+  # 同指关节根据最大残差共用增益。
+  min_cutoff_hz: 2.0
+  beta_hz_per_rad: 12.0
   joint_margin_rad: 0.017453292519943295  # 1°，不改变设备操作限位。
 
   max_evaluations: 300
@@ -76,16 +80,16 @@ jog:
   delta_rpy_rad: 0.03
 
 ik:
-  target_speed_deg_s: 75.0
+  target_speed_deg_s: 90.0
   singularity_threshold: 0.06
-  max_joint_step_deg: 5.0
+  max_joint_step_deg: 6.0
   workspace_margin_m: 0.005
   max_tracking_error_deg: 25.0
   max_rate_change_ratio: 1.3333333333333333
 
-  # Pink 用 position_scale_m 归一化平移误差。
-  position_scale_m: 0.25
-  posture_cost: 0.1
+  # 在各轴请求增量内，用 position_scale_m 平衡平移和转动的跟随误差。
+  position_scale_m: 0.08
+  joint_damping: 0.01
   lm_damping: 2.0
   joint_margin_rad: 0.001
   goal_tolerance: 1.0e-6

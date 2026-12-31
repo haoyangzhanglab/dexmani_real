@@ -4,7 +4,6 @@ from dexmani_real.actions import ACTION_SPECS, action_metadata
 from dexmani_real.configs.real import XYZRGB_DIM, RealConfig
 from dexmani_real.datasets.raw.schema import validate_task_label
 from dexmani_real.observations.spec import FIXED_OBSERVATION_SHAPES, POLICY_OBSERVATIONS
-from dexmani_real.policies.outputs import checked_actions
 from dexmani_real.robots.commands import COMMAND_LEASE_NS
 from dexmani_real.utils import logger, positive_number, require
 
@@ -31,17 +30,14 @@ class FunctionInfo:
     data_processing: None = None  # 函数使用本次会话的观测处理，无训练元数据。
 
 class FunctionPolicy:
-    """只将同步函数接入现有推理线程，控制时钟和动作窗口由会话管理。"""
+    """函数只负责预测。会话统一管理控制时钟和动作窗口。"""
 
     def __init__(
-        self, predict, runtime,
+        self, predict, runtime: RealConfig,
         *,
-        task_name,
-        control_hz,
-        observations,
-        action_key,
-        n_obs_steps,
-        future_steps,
+        task_name, control_hz,
+        observations, action_key,
+        n_obs_steps, future_steps,
         reset,
     ):
         validate_task_label(task_name)
@@ -73,21 +69,27 @@ class FunctionPolicy:
         )
         self._predict, self._reset = predict, reset
 
-    def predict(self, history):
+    def predict(self, history) -> np.ndarray:
         result = np.asarray(self._predict(history))
         if self.info.future_steps == 1 and result.ndim == 1:
             result = result[None]
-        return checked_actions(result, (self.info.future_steps, self.info.control_action_dim))
+        shape = (self.info.future_steps, self.info.control_action_dim)
+        require(
+            result.shape == shape and result.dtype.kind in "fiu",
+            f"expected real actions {shape}, got {result.shape}",
+        )
+        actions = result.astype(np.float64, copy=False)
+        require(np.isfinite(actions).all(), "nonfinite policy action")
+        return actions
 
     def warmup(self, history):
         return (self.predict(history),)
 
-    def reset_state(self):
+    def reset_state(self) -> None:
         if self._reset is not None:
             self._reset()
 
-    def reset_episode(self):
-        self.reset_state()
+    reset_episode = reset_state
 
 def check_policy_layout(info, runtime) -> None:
     action_key = info.action_key
@@ -132,17 +134,18 @@ def prepare_deployment(policy, runtime: RealConfig) -> tuple[RealConfig, float, 
             runtime = runtime.updated(execution=execution)
 
     control_hz = 1 / positive_number("control_dt_s", info.control_dt_s)
-    budget_ns = runtime.hand.submission_budget_ns
+    hand_budget_ns = runtime.hand.submission_budget_ns
     period_ns = runtime.control_period_ns(control_hz)
     max_age_ns = round(execution.max_prediction_age_s * 1e9)
     require(period_ns < COMMAND_LEASE_NS, "control_dt_s must fit the arm command lease")
 
     # 异步预测最早在下一拍交接，还需留出手部提交时间。
-    first_step_ns = budget_ns + (0 if mode == "sync" else period_ns)
+    first_step_ns = hand_budget_ns + (0 if mode == "sync" else period_ns)
     require(
         max_age_ns > first_step_ns,
         f"max_prediction_age_s must cover first handoff and hand submission (> {first_step_ns / 1e9:g}s)",
     )
-    if execution.prefetch_steps and max_age_ns <= execution.prefetch_steps * period_ns + budget_ns:
+
+    if execution.prefetch_steps and max_age_ns <= execution.prefetch_steps * period_ns + hand_budget_ns:
         logger.warning("按预取上限等待将耗尽首步提交预算，请核对 prefetch_steps。")
     return runtime, control_hz, period_ns

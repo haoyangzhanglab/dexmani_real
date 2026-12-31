@@ -66,7 +66,9 @@ def export_zarr(
     ) as staging:
         writer = TrainingZarrWriter(staging, ObservationFeatures(spec), action_fields)
         decisions = _write_episodes(
-            writer, selected, excluded, held_out_ids,
+            writer, selected,
+            excluded=excluded,
+            held=held_out_ids,
             supervision=supervision,
             vr_max_age_s=max_age_s["vr"],
             required=include is not None,
@@ -83,6 +85,7 @@ def export_zarr(
             max_sample_age_s=max_age_s,
         )
         write_json(report, report_path)
+
         logger.info(
             "拒绝 %d 轮，跳过 %d 轮，报告 %s",
             len(rejected), len(decisions["skipped_episodes"]), report_path,
@@ -107,7 +110,10 @@ def export_zarr(
         segment_lengths=segment_lengths,
     )
 
-def _write_episodes(writer, selected, excluded, held, *, supervision, vr_max_age_s, required):
+def _write_episodes(
+    writer, selected, excluded, held,
+    *, supervision, vr_max_age_s, required,
+):
     """按发现顺序验收。只有写完的来源才占用 episode_id，显式指定的来源不能跳过。"""
     name_by_id: dict[str, str] = {}
     rejected = []

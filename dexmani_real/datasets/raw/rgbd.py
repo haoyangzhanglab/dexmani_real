@@ -20,7 +20,7 @@ def validate_camera_clocks(rows: np.ndarray) -> None:
         "RGB-D clock",
     )
 
-    # 发布时间已校验为正，用同字节序的无符号视图避免与帧时间比较时升为浮点数。
+    # 发布时间已知为正，统一为 uint64 避免浮点比较丢失纳秒精度。
     published_ns = rows["available_ns"].view("<u8")
     for frame_key, time_key in (
         ("color_frame_number", "rgb_timestamp_ns"),

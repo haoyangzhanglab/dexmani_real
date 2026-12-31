@@ -24,6 +24,56 @@ class ImageReconstruction:
     scaling: dict
     parameters: dict
 
+def prepare_task(task_dir: Path, sampling: TemplateSamplingConfig) -> Path:
+    from cordvip_geometry import mesh, reconstruction
+
+    task = task_dir.expanduser().resolve()
+    objects = task_files.task_objects(task)
+    max_objects = HOI_NUM_POINTS // MIN_POINTS
+    require(
+        len(objects) <= max_objects,
+        f"{HOI_NUM_POINTS} 点、每物体至少 {MIN_POINTS} 点，最多支持 {max_objects} 个物体",
+    )
+
+    jobs = []
+    for obj in objects:
+        directory = task / obj["name"]
+        metric_path = directory / task_files.METRIC_MESH_PATH
+        has_mesh = metric_path.exists()
+        scaling = mesh.scale_parameters(obj, required=not has_mesh)
+        if has_mesh:
+            prepare_tracking_mesh(metric_path, scaling)
+            continue
+
+        reference, instance = _reference_image(directory, obj)
+        job = ImageReconstruction(
+            image=reference,
+            prompt=obj["prompt"],
+            instance=instance,
+            output=directory / "reconstruction",
+            metric_mesh=metric_path,
+            scaling=scaling,
+            parameters=reconstruction.reconstruction_parameters(obj),
+        )
+        jobs.append(job)
+
+    if jobs:
+        reconstruct(jobs)
+    return prepare_template(task, [obj["name"] for obj in objects], sampling)
+
+def _reference_image(directory: Path, obj: dict) -> tuple[Path, int | None]:
+    image_name = obj.get("image", "reference.jpg")
+    instance = obj.get("instance")
+    require(isinstance(image_name, str) and image_name, f"{directory}: image 必须为非空路径字符串")
+
+    reference = directory / image_name
+    require(reference.is_file(), f"参考图不存在或不是文件：{reference}", FileNotFoundError)
+    require(
+        instance is None or (type(instance) is int and instance >= 0),
+        f"{directory}: instance 必须为非负整数",
+    )
+    return reference, instance
+
 def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
     from cordvip_geometry import mesh
 
@@ -44,6 +94,7 @@ def prepare_tracking_mesh(mesh_path: Path, scaling: dict) -> None:
         buffer = BytesIO()
         rgb = reduced.visual.vertex_colors[:, :3] / 255.0
         vertices_rgb = np.column_stack((reduced.vertices, rgb))
+
         # 17 位有效数字保证 float64 坐标可往返读取。
         np.savetxt(buffer, vertices_rgb, fmt="v %.17g %.17g %.17g %.17g %.17g %.17g")
         np.savetxt(buffer, reduced.faces + 1, fmt="f %d %d %d")
@@ -68,6 +119,7 @@ def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingCon
         "num_points": HOI_NUM_POINTS,
         "min_points": MIN_POINTS,
     }
+
     if path.exists():
         with np.load(path, allow_pickle=False) as saved:
             if all(key in saved and np.array_equal(saved[key], value) for key, value in inputs.items()):
@@ -77,59 +129,15 @@ def prepare_template(task: Path, names: list[str], sampling: TemplateSamplingCon
     # 每个物体重置种子，避免前一个物体的采样量影响后续候选点。
     seeds = [sampling.seed] * len(meshes)
     points, offsets = sample_mesh_surfaces(
-        meshes, HOI_NUM_POINTS, seeds, candidates_per_point=sampling.candidates_per_point, minimum=MIN_POINTS,
+        meshes, HOI_NUM_POINTS, seeds,
+        candidates_per_point=sampling.candidates_per_point,
+        minimum=MIN_POINTS,
     )
+
     path.parent.mkdir(parents=True, exist_ok=True)
     with atomic_file(path, "wb", overwrite=True) as stream:
         np.savez(stream, points_local=points, offsets=offsets, **inputs)
     return path
-
-def prepare_task(task_dir: Path, sampling: TemplateSamplingConfig) -> Path:
-    from cordvip_geometry import mesh, reconstruction
-
-    task = task_dir.expanduser().resolve()
-    objects = task_files.task_objects(task)
-    max_objects = HOI_NUM_POINTS // MIN_POINTS
-    require(
-        len(objects) <= max_objects,
-        f"{HOI_NUM_POINTS} 点、每物体至少 {MIN_POINTS} 点，最多支持 {max_objects} 个物体",
-    )
-
-    jobs = []
-    for obj in objects:
-        directory = task / obj["name"]
-        metric_path = directory / task_files.METRIC_MESH_PATH
-        has_mesh = metric_path.exists()
-        scaling = mesh.scale_parameters(obj, required=not has_mesh)
-        if has_mesh:
-            prepare_tracking_mesh(metric_path, scaling)
-            continue
-
-        image_name = obj.get("image", "reference.jpg")
-        instance = obj.get("instance")
-        require(isinstance(image_name, str) and image_name, f"{directory}: image 必须为非空路径字符串")
-        reference = directory / image_name
-        require(reference.is_file(), f"参考图不存在或不是文件：{reference}", FileNotFoundError)
-        require(
-            instance is None or (type(instance) is int and instance >= 0),
-            f"{directory}: instance 必须为非负整数",
-        )
-
-        jobs.append(
-            ImageReconstruction(
-                image=reference,
-                prompt=obj["prompt"],
-                instance=instance,
-                output=directory / "reconstruction",
-                metric_mesh=metric_path,
-                scaling=scaling,
-                parameters=reconstruction.reconstruction_parameters(obj),
-            )
-        )
-
-    if jobs:
-        reconstruct(jobs)
-    return prepare_template(task, [obj["name"] for obj in objects], sampling)
 
 def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
     from cordvip_geometry import segmentation, visualization, weights
@@ -144,7 +152,7 @@ def _segment_images(jobs: list[ImageReconstruction], models_dir: Path) -> None:
         job.output.mkdir(parents=True, exist_ok=True)
         visualization.save_selection(job.output, rgb, candidates, index)
 
-def reconstruct(jobs: list[ImageReconstruction]):
+def reconstruct(jobs: list[ImageReconstruction]) -> None:
     # 已有米制网格的任务无需加载 Torch 和重建模型。
     import torch
     from cordvip_geometry import mesh, reconstruction, weights
@@ -171,5 +179,5 @@ def reconstruct(jobs: list[ImageReconstruction]):
 if __name__ == "__main__":
     parser = ConfigParser("从 task.json 准备物体跟踪网格与点云模板")
     parser.add_argument("task_dir", type=Path, help="含 task.json 的任务目录")
-    cfg, opts = parser.options()
-    print(prepare_task(**opts, sampling=cfg.template_sampling))
+    runtime, options = parser.options()
+    print(prepare_task(**options, sampling=runtime.template_sampling))

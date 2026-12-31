@@ -17,8 +17,12 @@ def camera_request(record: str | None, spec: ObservationSpec | None) -> CameraRe
         return None
     if not spec.camera_clock:
         return CameraRequest("snapshot", depth=False)
+
     # 只读关节的策略也可能需要复现训练时的相机时钟。
-    return CameraRequest("images" if spec.needs_images else "clock", depth=spec.needs_depth)
+    return CameraRequest(
+        output="images" if spec.needs_images else "clock",
+        depth=spec.needs_depth,
+    )
 
 def run_camera(shared, config: CameraConfig, request: CameraRequest, metadata) -> None:
     configure_logging()
@@ -36,6 +40,7 @@ def run_camera(shared, config: CameraConfig, request: CameraRequest, metadata) -
             frame = camera.read(timeout_s=0.3)
             if frame is None:
                 continue
+
             # write 同步复制像素，返回后即可释放 SDK 帧。
             if request.output == "clock":
                 frames.write(**frame.timing)
@@ -54,25 +59,29 @@ class SensorWorkers:
     def start_camera(self, config: CameraConfig, request: CameraRequest, extrinsics) -> CameraSnapshot:
         frames = self.channels.camera
         ready = (lambda: frames.latest_sequence) if frames is not None else None
+
         reader, writer = SPAWN.Pipe(duplex=False)
         with reader:
             with writer:
                 self.start("camera", run_camera, ready, 15, config, request, writer)
-            # 快照查询已退出，连续采集已发布首帧。两条路径均已关闭写端。
+            # 必须先关闭父进程的写端，子进程异常退出时 recv 才能收到 EOF。
             camera = reader.recv()
         return extrinsics(camera) if extrinsics else camera
 
-    def start(self, name, target, ready, timeout, *args):
+    def start(self, name: str, target, ready, timeout: float, *args) -> None:
         """常驻进程等到 ready 成立。ready 为 None 时等待一次性任务正常退出。"""
         self.check_startup()
         process = SPAWN.Process(name=name, target=target, args=(self.channels, *args))
+
         # 启动前即归会话管理，中止时先停止机器人，再回收传感器。
         self.processes[process] = ready is None
         start_worker(process)
+
         deadline_s = time.monotonic() + timeout
         while True:
             self.check_startup()
             reject_if(time.monotonic() >= deadline_s, f"{name} startup timed out", TimeoutError)
+
             if self._check_exit(process):
                 process.join()
                 process.close()
@@ -94,14 +103,14 @@ class SensorWorkers:
         for process in self.processes:
             self._check_exit(process)
 
-    def shutdown(self, motion):
+    def shutdown(self, motion) -> None:
         errors: list[tuple[str, BaseException]] = []
         self.channels.is_running.value = False
 
         # L515 仅采 RGB 时，SDK stop 实测可达 3.2 秒。
         deadline_s = time.monotonic() + 5
 
-        def close(worker):
+        def close(worker: BaseProcess) -> None:
             name = worker.name
             exitcode = join_worker(worker, max(0, deadline_s - time.monotonic()), kill_after=1)
             worker.close()

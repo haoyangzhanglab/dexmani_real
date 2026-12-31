@@ -160,12 +160,16 @@ class XArm7XHand:
         self.targets.period_ns, self.targets.last = period_ns, None
 
     def send_action(
-        self, command,
-        arm_expires_ns, submit_by_ns=None,
-        *, state,
-        failed=None, register=None, origin=None,
+        self, command, arm_expires_ns, submit_by_ns=None,
+        *,
+        state,
+        failed=None, register=None,
+        origin=None,
     ):
-        """在线预算不足且未发布时返回 None。只有臂已发布且手部已确认才推进连续限速参考。"""
+        """在线预算不足且尚未发布时返回 None。
+
+        origin 保留求解时的反馈。提交复核可使用更新的 state，两份反馈都要有效。
+        """
         deadline_ns = self.targets.limit(
             arm_expires_ns if submit_by_ns is None else min(arm_expires_ns, submit_by_ns)
         )
@@ -188,6 +192,7 @@ class XArm7XHand:
                     require(origin is not None, "insufficient joint submission time", CommandExpired)
                     return None
 
+                # 仅完整提交能成为下一拍的限速参考。
                 attempt.stage, self.targets.last = "complete", attempt
         except BaseException as exc:
             if isinstance(exc, KeyboardInterrupt):
@@ -287,6 +292,7 @@ class XArm7XHand:
             require(hand and hand.is_connected, "hand device unavailable", RobotError)
             if origin is not None:
                 attempt.observe_hand(origin.hand)
+
         if not command.arm_hold:
             self._check_position(attempt, state)
 
@@ -301,7 +307,7 @@ class XArm7XHand:
             publish_by_ns = attempt.submit_by_ns - self.hand_config.submission_budget_ns
 
         if attempt.arm_feedback is not None:
-            # 求解与最后复核都依赖实测。时效只约束邮箱发布，不缩短手部回执期限或臂目标租期。
+            # 两次臂反馈在发布时都须有效，但不缩短手部回执期限和目标租期。
             oldest_arm_ns = attempt.arm_feedback[0]
             if origin is not None:
                 origin_arm_ns = int(origin.arm["timestamp_ns"])
@@ -310,7 +316,8 @@ class XArm7XHand:
                     "invalid arm feedback time", FeedbackUnavailable,
                 )
                 oldest_arm_ns = min(oldest_arm_ns, origin_arm_ns)
-            publish_by_ns = min(publish_by_ns, oldest_arm_ns + int(self.arm_config.feedback_max_age_s * 1e9))
+            arm_deadline_ns = oldest_arm_ns + int(self.arm_config.feedback_max_age_s * 1e9)
+            publish_by_ns = min(publish_by_ns, arm_deadline_ns)
 
         attempt.stage = "runtime_precheck"
         self.check_motion_allowed()

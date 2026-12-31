@@ -37,7 +37,7 @@ class XArm7:
     def stop(self) -> None:
         reject_if(self.api is None, "xArm stop unconfirmed: offline", RuntimeError)
         check_sdk_return_code(self.api.set_state(4), "stop set_state(4)")
-        # set_state 内部的查询结果未随返回码上报。显式短查询，避免再占用一个完整 SDK 超时。
+        # set_state 的返回码不含实测状态，短超时复查可避免再次长等待。
         with self._stream_timeout():
             code, state = self.api.get_state()
         check_sdk_return_code(code, "stop get_state")

@@ -1,9 +1,13 @@
-from math import acos, degrees, expm1, pi, radians
-from typing import NamedTuple
+from math import acos, degrees, radians
+from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
-from scipy.spatial.transform import Rotation
+from dexmani_real.configs.real import TeleopConfig
 from dexmani_real.geometry.pose import Pose
+from dexmani_real.teleop.retargeting import smoothing_gain
 from dexmani_real.utils import reject_if
+
+if TYPE_CHECKING:
+    from pinocchio import Quaternion
 
 class StartPoseRejected(ValueError):
     """实测起点无法建立 VR 映射。"""
@@ -18,16 +22,28 @@ def wrist_delta(previous, vr):
     return distance_m, degrees(2 * acos(min(cos_half_angle, 1.0)))
 
 class WristMapping(NamedTuple):
+    """位置偏移在基座系相加，旋转偏移在腕部局部系右乘。"""
+
     source_ns: int
-    wrist_origin: np.ndarray
-    robot_origin: np.ndarray
-    rotation_offset: Rotation
+    position_offset: np.ndarray
+    rotation_offset: "Quaternion"
     filtered: Pose
 
-def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, config) -> WristMapping:
-    stamp_ns, wrist_pos = vr["wrist_recv_ts_ns"], vr["wrist_pos"]
-    wrist_rot = calibration * Rotation.from_quat(vr["wrist_quat_wxyz"], scalar_first=True)
-    command_rot = Rotation.from_quat(command.q, scalar_first=True)
+def map_wrist(
+    previous: WristMapping | None,
+    vr: dict,
+    command: Pose,
+    calibration: "Quaternion",
+    workspace: np.ndarray,
+    config: TeleopConfig,
+) -> WristMapping:
+    # 纯关节策略也会导入本模块中的异常类型。
+    from pinocchio import Quaternion
+
+    stamp_ns = vr["wrist_recv_ts_ns"]
+    wrist_p = config.vr_pos_scale * (calibration * vr["wrist_pos"])
+    wrist_rot = calibration * Quaternion(*vr["wrist_quat_wxyz"])
+    command_rot = Quaternion(*command.q)
     lo, hi = workspace.T
 
     if previous is None:
@@ -35,34 +51,39 @@ def map_wrist(previous, vr, command: Pose, calibration: Rotation, workspace, con
             ((command.p < lo - 1e-9) | (command.p > hi + 1e-9)).any(),
             "实测末端超出允许的起点范围", StartPoseRejected,
         )
-        # 在基座系固定初始偏移 R_wrist⁻¹ R_robot，建锚时无需对齐绝对姿态。
-        return WristMapping(stamp_ns, wrist_pos, command.p.copy(), wrist_rot.inv() * command_rot, command)
+        return WristMapping(
+            stamp_ns,
+            command.p - wrist_p,
+            wrist_rot.inverse() * command_rot,
+            command,
+        )
 
     dt_s = (stamp_ns - previous.source_ns) * 1e-9
     last = previous.filtered
 
-    # 建锚可在内缩范围外，退回边界前不能把原位保持变成移动。
+    # 起点可能在内缩边界外，保持静止时不能把末端拉回边界。
     lo, hi = np.minimum(lo, last.p), np.maximum(hi, last.p)
-    delta_p = config.vr_pos_scale * calibration.apply(wrist_pos - previous.wrist_origin)
-    target_p = np.clip(previous.robot_origin + delta_p, lo, hi)
+    raw_p = wrist_p + previous.position_offset
+    target_p = np.clip(raw_p, lo, hi)
 
-    last_rot = Rotation.from_quat(last.q, scalar_first=True)
-    delta_rotvec = (last_rot.inv() * wrist_rot * previous.rotation_offset).as_rotvec()
+    # 吸收越界位移，手腕回撤时末端可立即跟随。
+    offset = previous.position_offset + (target_p - raw_p)
+    dp = target_p - last.p
+    cutoff_hz = config.wrist_min_cutoff_hz
+    alpha_p = smoothing_gain(np.linalg.norm(dp), dt_s, cutoff_hz, config.wrist_position_beta_hz_per_m)
+    p = last.p + alpha_p * dp
 
-    def smooth(error, beta):
-        cutoff_hz = config.wrist_min_cutoff_hz + beta * np.linalg.norm(error)
-        return -expm1(-2 * pi * cutoff_hz * dt_s) * error
+    last_rot = Quaternion(*last.q)
+    target_rot = wrist_rot * previous.rotation_offset
+    angle_rad = last_rot.angularDistance(target_rot)
+    alpha_r = smoothing_gain(angle_rad, dt_s, cutoff_hz, config.wrist_rotation_beta_hz_per_rad)
+    rot = last_rot.slerp(alpha_r, target_rot)
 
-    p = last.p + smooth(target_p - last.p, config.wrist_position_beta_hz_per_m)
-    rot = last_rot * Rotation.from_rotvec(smooth(delta_rotvec, config.wrist_rotation_beta_hz_per_rad))
-
-    reject_if(
-        np.linalg.norm(p - command.p) > config.max_position_lead_m,
-        "末端位置跟随偏差过大", WristTrackingLost,
-    )
-    lead_rad = (command_rot.inv() * rot).magnitude()
+    # 相对已提交目标限制超前量，避免 IK 滞后时继续积累位姿误差。
+    lead_m = np.linalg.norm(p - command.p)
+    lead_rad = command_rot.angularDistance(rot)
+    reject_if(lead_m > config.max_position_lead_m, "末端位置跟随偏差过大", WristTrackingLost)
     reject_if(lead_rad > radians(config.max_rotation_lead_deg), "末端旋转跟随偏差过大", WristTrackingLost)
 
-    # 用裁剪后的目标更新下一帧的平移起点，触边后回撤立即生效。
-    filtered = Pose(np.clip(p, lo, hi), rot.as_quat(scalar_first=True))
-    return WristMapping(stamp_ns, wrist_pos, target_p, previous.rotation_offset, filtered)
+    filtered = Pose(np.clip(p, lo, hi), rot.coeffs()[[3, 0, 1, 2]])
+    return WristMapping(stamp_ns, offset, previous.rotation_offset, filtered)

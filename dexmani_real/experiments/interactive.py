@@ -1,4 +1,4 @@
-from typing import Any
+from dexmani_real.configs.real import RealConfig
 from dexmani_real.robots.authority import MotionAuthority
 from dexmani_real.robots.errors import FeedbackUnavailable, HomePathRejected, HomeTimeout, OperationCancelled
 from dexmani_real.robots.homing import home_robot
@@ -6,13 +6,14 @@ from dexmani_real.robots.xarm7_xhand import XArm7XHand
 from dexmani_real.ui.audio import play_wav
 from dexmani_real.ui.keyboard import Keyboard
 from dexmani_real.utils import logger, raise_cleanup_errors, require
+from dexmani_real.utils.processes import TerminationCheck
 
 class KeyboardSession:
-    runtime: Any
+    runtime: RealConfig
     operation_keys: frozenset[str]
     stop_key = False
 
-    def setup(self, termination_requested, *, stop_actions=None) -> MotionAuthority:
+    def setup(self, termination_requested: TerminationCheck | None, *, stop_actions=None) -> MotionAuthority:
         require(not hasattr(self, "motion"), "session instances are single-use")
         motion = self.motion = MotionAuthority(termination_requested=termination_requested)
         self.epoch = motion.cancel_epoch
@@ -42,7 +43,7 @@ class KeyboardSession:
             motion.cleanup(errors, "sensor_shutdown", sensors.shutdown, motion)
         return errors
 
-    def run(self, termination_requested=None) -> int:
+    def run(self, termination_requested: TerminationCheck | None = None) -> int:
         motion = self.setup(termination_requested)
         try:
             self.keys.start()
@@ -58,14 +59,15 @@ class KeyboardSession:
             raise_cleanup_errors("keyboard session", self.close_devices())
         return int(motion.estop_request)
 
-    def check_services(self):
+    def check_services(self) -> None:
         self.motion.poll_termination()
         self.keys.check_health()
 
-    def execute(self):
+    def execute(self) -> None:
         raise NotImplementedError
 
-def standby_operation(robot, epoch, *, audio=None) -> None:
+def standby_operation(robot: XArm7XHand, epoch: int, *, audio=None) -> None:
+    """回位被拒或超时后，确认设备健康和手部保护状态才能继续待机。"""
     with robot.motion.lock:
         if not robot.motion.operation_current(epoch):
             return

@@ -1,6 +1,5 @@
 import time
 import numpy as np
-from dexmani_real.actions import ACTION_SPECS
 from dexmani_real.geometry.pose import EEF_POSE_DIM, Pose, rot6d_to_quat_wxyz
 from dexmani_real.kinematics import IKTargetRejected
 from dexmani_real.kinematics.robot_model import ARM_DOF, HAND_DOF
@@ -10,16 +9,6 @@ from dexmani_real.utils import reject_if
 # 反归一化会引入舍入误差，按臂、手各自量程留两个 float32 间距。
 MODEL_HAND_ROUNDOFF_RAD = 2 * np.finfo(np.float32).eps
 MODEL_ARM_ROUNDOFF_RAD = 2 * float(np.spacing(np.float32(2 * np.pi)))
-
-def checked_actions(values, shape: tuple[int, ...]) -> np.ndarray:
-    """在拆分臂手目标前检查完整形状，避免切片掩盖维度错误。"""
-    actions = np.asarray(values)
-    if actions.shape != shape or actions.dtype.kind not in "fiu":
-        raise ValueError(f"expected real actions {shape}, got {actions.shape}")
-
-    actions = actions.astype(np.float64, copy=False)
-    reject_if(not np.isfinite(actions).all(), "nonfinite policy action")
-    return actions
 
 def _correct_roundoff(values, lower, upper, tolerance):
     # 保留超出容差的值，让后续限位检查能拒绝目标。
@@ -49,10 +38,11 @@ def correct_model_step(arm, hand, robot, previous_arm, previous_hand, *, action_
     return RobotCommand(arm, hand)
 
 def decode_action(action, robot, solver, measured, reference, *, action_key: str):
-    action = checked_actions(action, (ACTION_SPECS[action_key].dim,))
+    # predict 已验证完整窗口，拆分后统一使用控制端精度。
+    action = np.asarray(action, dtype=np.float64)
     ik_step = None
 
-    # DAgger 的关节策略也会为接管加载 IK，不能靠 solver 判断动作类型。
+    # DAgger 的关节策略也会加载 IK，动作类型取决于训练字段。
     if action_key == "action":
         arm_qpos = _correct_roundoff(
             action[:ARM_DOF], robot.arm_lower, robot.arm_upper, MODEL_ARM_ROUNDOFF_RAD,

@@ -8,21 +8,22 @@ from dexmani_real.utils import configure_logging, logger, require
 VRSource = Literal["hand", "wrist", "head"]
 
 def _pose_to_flu(pose, hts):
-    position = hts.unity_left_to_flu_position(pose.x, pose.y, pose.z)
+    position_flu = hts.unity_left_to_flu_position(pose.x, pose.y, pose.z)
     try:
-        require(all(map(isfinite, position)), "non-finite VR position")
+        require(all(map(isfinite, position_flu)), "non-finite VR position")
         # 零四元数经基变换可能误转为单位姿态。
         qw, qx, qy, qz = normalize_quat_wxyz((pose.qw, pose.qx, pose.qy, pose.qz))
     except ValueError as exc:
         logger.warning("Invalid VR pose rejected: %s", exc)
         return None
 
+    # SDK 返回 XYZW，控制链统一使用 WXYZ。
     x, y, z, w = hts.unity_left_to_flu_rotation(qx, qy, qz, qw)
-    return position, (w, x, y, z)
+    return position_flu, (w, x, y, z)
 
 def _preprocess_packets(packets, source: VRSource, hts):
     # 关键点按行存储，坐标变换在右侧乘转置。
-    basis_t = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
+    flu_from_unity_t = np.asarray(hts.BASIS_UNITY_LEFT_TO_FLU).T
     wrist = None
 
     # 仅跟踪腕部时仍需匹配共享内存的固定手形布局。
@@ -41,7 +42,7 @@ def _preprocess_packets(packets, source: VRSource, hts):
         if packet.side != hts.HandSide.RIGHT:
             continue
 
-        # 姿态或关键点无效时清除该通道的旧值，避免下一包与失效样本配对。
+        # 无效样本也要覆盖缓存，避免下一包与旧姿态配对。
         if isinstance(packet, hts.WristPacket) and stamp_ns >= wrist_ns:
             wrist = _pose_to_flu(packet.data, hts)
             wrist_ns = stamp_ns
@@ -50,7 +51,7 @@ def _preprocess_packets(packets, source: VRSource, hts):
             landmarks_ns = stamp_ns
             landmarks_id += 1
             points_unity = np.asarray(packet.data.points)
-            points = points_unity @ basis_t if np.isfinite(points_unity).all() else None
+            points = points_unity @ flu_from_unity_t if np.isfinite(points_unity).all() else None
         else:
             continue
 

@@ -1,4 +1,5 @@
 import time
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict
 from functools import partial
@@ -7,6 +8,7 @@ import numpy as np
 from dexmani_real.calibration.hand_eye import ARUCO_DICT_NAME, ArucoSampler, SampleRejected, solve_hand_eye
 from dexmani_real.calibration.io import read_camera_calibrations
 from dexmani_real.cameras.realsense import open_realsense
+from dexmani_real.configs.real import RealConfig
 from dexmani_real.experiments.jog import JOG_MOTION_KEYS, KeyboardTeleoperator
 from dexmani_real.robots.errors import OperationCancelled
 from dexmani_real.robots.standstill import within_standstill_speed
@@ -17,7 +19,7 @@ from dexmani_real.utils.io import write_json
 class CameraCalibrator(KeyboardTeleoperator):
     operation_keys = KeyboardTeleoperator.operation_keys | {"space", "enter", "backspace", "x"}
 
-    def __init__(self, runtime):
+    def __init__(self, runtime: RealConfig):
         super().__init__(runtime.updated(hand=runtime.hand.updated(enabled=False)))
         self.hand_eye = runtime.calibration.hand_eye
         self.output_path = runtime.environment.calibration_root / "cameras.json"
@@ -50,14 +52,16 @@ class CameraCalibrator(KeyboardTeleoperator):
         )
         print("标记固定在末端。拆除 XHand 或固定在 HOME。空格采样，Enter 保存，Backspace 撤销，X 剔除最差。")
 
-        self.camera = self.resources.enter_context(open_realsense(self.runtime.camera, depth=False, prioritize_fps=False))
+        self.camera = self.resources.enter_context(
+            open_realsense(self.runtime.camera, depth=False, prioritize_fps=False)
+        )
         self.sampler = ArucoSampler(self.camera.snapshot.color, self.hand_eye)
         self.viewer = ImageViewer("ArUco Camera Calibration")
         self.resources.callback(self.viewer.close)
         self.show_preview()
         super().start()
 
-    def check_services(self):
+    def check_services(self) -> None:
         super().check_services()
         now_ns = time.monotonic_ns()
         if now_ns >= self.next_window_poll_ns:
@@ -65,7 +69,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             if self.viewer.poll_key() == "closed":
                 self.motion.request_quit()
 
-    def show_preview(self):
+    def show_preview(self) -> None:
         # 点动期间只轮询，不为预览等待相机。
         frame = self.camera.read(timeout_s=0, latest=True)
         if frame is None:
@@ -83,7 +87,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             )
         self.viewer.show(preview_bgr)
 
-    def check_operation(self, epoch):
+    def check_operation(self, epoch: int) -> None:
         self.next_window_poll_ns = 0
         reject_if(self.robot.operation_cancelled(epoch), "camera calibration cancelled", OperationCancelled)
 
@@ -96,25 +100,25 @@ class CameraCalibrator(KeyboardTeleoperator):
         self.check_operation(cancel_epoch)
         super().prepare_jog(cancel_epoch)
 
-    def capture(self, check):
+    def capture(self, check: Callable[[], None]) -> tuple[np.ndarray, np.ndarray]:
         camera = self.camera
-        arm_cfg = self.robot.arm_config
+        arm = self.robot.arm_config
 
-        def stationary_qpos(reference=None):
+        def stationary_qpos(reference=None) -> np.ndarray:
             check()
             state = self.robot.require_feedback(stage="camera calibration")
             qpos, qvel = state.arm["qpos"], state.arm["qvel"]
-            require(within_standstill_speed(arm_cfg, qvel), "arm moving", SampleRejected)
+            require(within_standstill_speed(arm, qvel), "arm moving", SampleRejected)
+
             if reference is not None:
                 drift_rad = np.max(np.abs(qpos - reference))
-                if drift_rad > arm_cfg.standstill_position_tolerance_rad:
+                if drift_rad > arm.standstill_position_tolerance_rad:
                     raise SampleRejected("arm drifted")
             return qpos
 
         initial_qpos = stationary_qpos()
-
         # 以确认静止的时刻为下界，排除相机队列中积压的旧帧。
-        frame_after_ns = time.monotonic_ns()
+        last_rgb_ns = time.monotonic_ns()
         marker_poses = []
         for _ in range(self.hand_eye.capture_frames):
             deadline_s = time.monotonic() + self.hand_eye.frame_timeout_s
@@ -122,23 +126,25 @@ class CameraCalibrator(KeyboardTeleoperator):
                 stationary_qpos(initial_qpos)
                 frame = camera.read(timeout_s=0)
                 if frame is not None:
-                    timestamp_ns = frame.timing["rgb_timestamp_ns"]
-                    if timestamp_ns > frame_after_ns and sample_is_fresh(
-                        timestamp_ns, self.runtime.camera.max_frame_age_s, time.monotonic_ns(),
+                    rgb_ns = frame.timing["rgb_timestamp_ns"]
+                    if rgb_ns > last_rgb_ns and sample_is_fresh(
+                        rgb_ns, self.runtime.camera.max_frame_age_s, time.monotonic_ns(),
                     ):
                         break
                 time.sleep(0.01)
             else:
                 raise SampleRejected("fresh calibration image unavailable")
 
-            frame_after_ns = timestamp_ns
-            _, marker_pose = self.sampler.detect(cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR))
+            last_rgb_ns = rgb_ns
+            image_bgr = cv2.cvtColor(frame.rgb, cv2.COLOR_RGB2BGR)
+            _, marker_pose = self.sampler.detect(image_bgr)
             if marker_pose is not None:
                 marker_poses.append(marker_pose)
 
-        return stationary_qpos(initial_qpos), self.sampler.average_marker_pose(marker_poses)
+        final_qpos = stationary_qpos(initial_qpos)
+        return final_qpos, self.sampler.average_marker_pose(marker_poses)
 
-    def handle_operation(self, events):
+    def handle_operation(self, events: list[str]) -> bool:
         self.show_preview()
         if super().handle_operation(events):
             return True
@@ -167,7 +173,8 @@ class CameraCalibrator(KeyboardTeleoperator):
                 try:
                     qpos, camera_from_marker = self.capture(check)
                     check()
-                    self.samples.append((self.solver.fk.forward(qpos), camera_from_marker))
+                    base_from_eef = self.solver.fk.forward(qpos)
+                    self.samples.append((base_from_eef, camera_from_marker))
                     print(f"已采样 {len(self.samples)} / {self.hand_eye.min_samples}，请变换旋转轴")
                 except SampleRejected as exc:
                     print(f"采样拒绝 {exc}")
@@ -177,7 +184,7 @@ class CameraCalibrator(KeyboardTeleoperator):
             return True
         return False
 
-    def solve_and_save(self, check):
+    def solve_and_save(self, check: Callable[[], None]) -> None:
         base_from_eef = np.asarray([pose for pose, _ in self.samples])
         camera_from_marker = np.asarray([marker for _, marker in self.samples])
         try:

@@ -98,7 +98,7 @@ def farthest_point_indices(xyz: np.ndarray, count: int) -> np.ndarray:
     if np.count_nonzero(used) == count:
         return indices
 
-    # 重合点可能让 QuickFPS 重复选中同一索引。保留首次选中顺序，再按源点序补齐。
+    # 重合点可能导致 QuickFPS 重复选点，按源点序补齐以保持可复现。
     _, first_hits = np.unique(indices, return_index=True)
     unique = indices[np.sort(first_hits)]
     extras = np.flatnonzero(~used)[:count - first_hits.size]

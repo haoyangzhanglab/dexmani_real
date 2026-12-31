@@ -40,15 +40,13 @@ class Observation(RobotState):
         assert self.aligned is not None
         return self.aligned.expiry_reason if time.monotonic_ns() >= self.aligned.expires_ns else None
 
-def read_control_state(robot, tick) -> RobotState:
+def record_control_state(state: RobotState, tick) -> None:
     """记录求解用的实测序号。冻结观测后设备仍可发布更新。"""
-    state = robot.read_state()
     tick["control_arm_sequence"] = state.arm["sequence"]
     tick["control_hand_sequence"] = state.hand["sequence"] if state.hand is not None else 0
-    return state
 
 def read_vr_observation(streams, robot, *, tick) -> Observation:
-    state = read_control_state(robot, tick)
+    state = robot.read_state()
     vr_seq = int(tick["vr_sequence"])
     vr = streams["vr"].read_sequence(vr_seq) if vr_seq else None
     return Observation(state.arm, state.hand, int(tick["control_ns"]), vr=vr)

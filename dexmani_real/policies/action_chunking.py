@@ -1,4 +1,4 @@
-"""基于 LeRobot ActionQueue 的单写者版本。推理线程只读快照，完整提交后再推进游标。"""
+"""沿用 LeRobot ActionQueue 的窗口调度思路。推理线程只读快照，控制线程独占游标。"""
 
 from collections import deque
 from dataclasses import dataclass
@@ -11,12 +11,12 @@ class WindowEnded(RuntimeError):
 
 @dataclass(frozen=True, slots=True, eq=False)
 class PredictionRequest:
-    """slot 是观测拍，handoff_slot 是最早能使用这次预测的控制拍。"""
+    """按请求对象的身份区分控制段，避免接管后误用旧预测。"""
 
-    slot: int
-    handoff_slot: int
-    deadline_ns: int
-    first_by_ns: int
+    slot: int  # 观测拍
+    handoff_slot: int  # 最早可执行拍
+    deadline_ns: int  # 预测窗口结束时间
+    first_by_ns: int  # 观测时效限定的首次提交截止时间
     prefix_start: int
     prefix: np.ndarray | None
     reset_state: bool
@@ -92,7 +92,7 @@ class ActionChunkScheduler:
         self.current = self.actions = None
         self.cursor = self.stop = 0
 
-    def prefetch(self, now_ns, source_ns):
+    def prefetch(self, now_ns: int, source_ns: int) -> PredictionRequest | None:
         clock = self.clock
         if self.pending or now_ns >= clock.next_step_ns:
             return None
@@ -122,7 +122,7 @@ class ActionChunkScheduler:
 
         prefix = None
         if self.mode == "rtc" and self.current is not None:
-            # RTC 引导还需要执行窗口以后的预测动作。
+            # RTC 还要用执行窗口之后的预测，不能截到 self.stop。
             assert self.actions is not None
             prefix = self.actions[prefix_start:].copy()
 
@@ -139,16 +139,16 @@ class ActionChunkScheduler:
         self._reset_state = False
         return self.pending
 
-    def resolve(self, request: PredictionRequest, actions: np.ndarray):
+    def resolve(self, request: PredictionRequest, actions: np.ndarray) -> PredictionRequest | None:
         if request is self.pending and self.ready is None:
             self.ready = actions
             return request
         return None
 
-    def _remaining(self, request, slot):
+    def _remaining(self, request: PredictionRequest, slot: int) -> int:
         return request.slot + self.future_steps - slot - self.handoff_delay_steps
 
-    def _activate_ready(self, slot, request):
+    def _activate_ready(self, slot: int, request: PredictionRequest) -> None:
         if self.ready is None or slot < request.handoff_slot:
             return
 
@@ -173,17 +173,15 @@ class ActionChunkScheduler:
         self.step_deadline_ns = request.first_by_ns
         self.pending = self.ready = None
 
-    def _index(self, slot):
+    def _index(self, slot: int) -> int:
         assert self.current
         return slot - self.current.slot if self.mode == "async" else self.cursor
 
-    def update_window(self, now_ns, *, handoff=False):
+    def update_window(self, now_ns: int, *, handoff: bool = False) -> None:
         """只在选取动作前交接。求解后复核时不得切换到另一份预测。"""
         clock = self.clock
         slot = clock.slot_at(now_ns)
-        expired = self.targets.expired(now_ns) or (
-            self.current and now_ns >= self.current.deadline_ns
-        )
+        expired = self.targets.expired(now_ns) or (self.current and now_ns >= self.current.deadline_ns)
         reject_if(expired, "prediction_expired", WindowEnded)
 
         if pending := self.pending:
@@ -213,7 +211,7 @@ class ActionChunkScheduler:
             )
             reject_if(valid_until_ns < clock.slot_time(slot + 2), "handoff_missed", WindowEnded)
 
-    def select_ready(self, now_ns):
+    def select_ready(self, now_ns: int) -> SelectedAction | None:
         clock = self.clock
         on_time = now_ns < clock.next_step_ns
         self.update_window(now_ns, handoff=on_time)
@@ -241,13 +239,13 @@ class ActionChunkScheduler:
         prediction_by_ns = min(self.step_deadline_ns, window_end_ns)
         return SelectedAction(
             self.actions[index],
-            prediction_by_ns,
-            arm_expires_ns,
-            self.current,
-            index,
+            prediction_by_ns=prediction_by_ns,
+            arm_expires_ns=arm_expires_ns,
+            request=self.current,
+            action_index=index,
         )
 
-    def commit(self, selected: SelectedAction):
+    def commit(self, selected: SelectedAction) -> None:
         index = selected.action_index
         if (
             selected.request is not self.current

@@ -23,12 +23,14 @@ def run_session(
     task_dir: str | Path | None = None,
     output: str | Path | None = None,
     check: bool = False,
+
     control_hz: float | None = None,
     observations: Sequence[str] = ("joint_state",),
     action_key: Literal["action", "action_ee"] = "action",
     n_obs_steps: int = 1,
     future_steps: int = 1,
     reset: Callable[[], None] | None = None,
+
     termination_requested: Callable[[], bool] | None = None,
 ) -> int:
     """启动交互式真机会话。只有 check=True 才是离线策略预检，返回 0 表示成功。
@@ -69,6 +71,7 @@ def run_session(
             or reset is not None
         ):
             raise ValueError("控制频率、观测和动作布局及 reset 参数仅适用于函数策略")
+
         if policy is not None and (not isinstance(policy, (str, Path)) or task_name is not None):
             raise ValueError("请提供检查点路径，任务名由检查点指定")
         session_policy = policy

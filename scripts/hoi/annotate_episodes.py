@@ -9,7 +9,7 @@ from dexmani_real.observations.alignment import rgbd_in_sync
 from dexmani_real.observations.features import object_processing
 from dexmani_real.ui.cli import ConfigParser
 
-def annotate_episodes(runtime, input_root, task_dir, overwrite):
+def annotate_episodes(runtime, input_root: Path, task_dir: Path, overwrite: bool) -> None:
     episodes = discover_episode_dirs(input_root)
     task = HOITrackingTask(task_dir, runtime)
     processing = object_processing(task)
@@ -37,27 +37,29 @@ def annotate_episodes(runtime, input_root, task_dir, overwrite):
                 tracker = task.create_tracker()
 
             print(f"标注 {reader.path}")
-            # 跳过的帧仍占原行，保证标注与 Raw 相机序列一一对应。
-            poses = np.full((len(camera_timing), len(task.prompts), 4, 4), np.nan, np.float32)
-            object_valid = np.zeros(poses.shape[:2], bool)
-            frame_poses = None
-
-            for frame_idx, frame in frames:
-                frame_poses = task.track_frame(
-                    tracker, projector, frame, initialize=frame_poses is None,
-                )
-                for obj_idx, name in enumerate(task.prompts):
-                    if name in frame_poses:
-                        poses[frame_idx, obj_idx] = frame_poses[name]
-                        object_valid[frame_idx, obj_idx] = True
-
+            poses, object_valid = _track_frames(task, tracker, projector, frames, len(camera_timing))
             write_hoi(reader, task, poses, object_valid, overwrite=overwrite)
         print(f"{output} 已写入 {len(camera_timing)} 帧")
+
+def _track_frames(task, tracker, projector, frames, frame_count: int) -> tuple[np.ndarray, np.ndarray]:
+    # 跳过的帧仍占原行，保证标注与 Raw 相机序列一一对应。
+    poses = np.full((frame_count, len(task.prompts), 4, 4), np.nan, np.float32)
+    object_valid = np.zeros(poses.shape[:2], bool)
+    frame_poses = None
+
+    for frame_idx, frame in frames:
+        frame_poses = task.track_frame(tracker, projector, frame, initialize=frame_poses is None)
+        for obj_idx, name in enumerate(task.prompts):
+            if name in frame_poses:
+                poses[frame_idx, obj_idx] = frame_poses[name]
+                object_valid[frame_idx, obj_idx] = True
+
+    return poses, object_valid
 
 if __name__ == "__main__":
     parser = ConfigParser("离线标注录制中的物体轨迹")
     parser.add_argument("input_root", type=Path)
     parser.add_argument("task_dir", type=Path, help="含 task.json 的任务目录")
     parser.add_argument("--overwrite", action="store_true", help="替换已有结果")
-    cfg, opts = parser.options()
-    annotate_episodes(cfg, **opts)
+    runtime, options = parser.options()
+    annotate_episodes(runtime, **options)

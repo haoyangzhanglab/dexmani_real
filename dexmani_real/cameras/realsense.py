@@ -13,7 +13,11 @@ from dexmani_real.utils import logger, reject_if, require
 CHANNEL_NAMES = ("RGB", "depth")
 SOURCE_STALL_TIMEOUT_NS = 2_000_000_000
 
-def _stream_config(rs, context, config: CameraConfig, depth: bool):
+def _stream_config(config: CameraConfig, *, depth: bool):
+    # 查询和采集共用 SDK 上下文，避免 L515 仅采彩色时重置帧号。
+    import pyrealsense2 as rs
+
+    context = rs.context()
     serials = [device.get_info(rs.camera_info.serial_number) for device in context.query_devices()]
     require(serials, "no RealSense connected", RuntimeError)
     require(config.serial is not None or len(serials) == 1, "configure a RealSense serial", RuntimeError)
@@ -25,7 +29,7 @@ def _stream_config(rs, context, config: CameraConfig, depth: bool):
     streams.enable_stream(rs.stream.color, config.width, config.height, rs.format.rgb8, config.fps)
     if depth:
         streams.enable_stream(rs.stream.depth, config.width, config.height, rs.format.z16, config.fps)
-    return streams
+    return rs, context, streams
 
 def _intrinsics(stream, config: CameraConfig) -> CameraIntrinsics:
     intr = stream.as_video_stream_profile().get_intrinsics()
@@ -63,10 +67,7 @@ def _snapshot(rs, profile, config: CameraConfig, depth: DepthCalibration | None)
 
 def resolve_realsense(config: CameraConfig) -> CameraSnapshot:
     """只查询固定参数，不开流或修改设备选项。"""
-    import pyrealsense2 as rs
-
-    context = rs.context()
-    streams = _stream_config(rs, context, config, depth=False)
+    rs, context, streams = _stream_config(config, depth=False)
     profile = streams.resolve(rs.pipeline(context))
     return _snapshot(rs, profile, config, None)
 
@@ -187,14 +188,11 @@ class RealSenseStream:
 @contextmanager
 def open_realsense(config: CameraConfig, *, depth: bool, prioritize_fps: bool = True) -> Iterator[RealSenseStream]:
     """打开一台相机，预热后提供 RGB 和可选的原生 Z16 深度。"""
-    import pyrealsense2 as rs
-
-    # 设备发现与采集共用 SDK 上下文，避免 L515 仅采彩色时重置帧号。
-    context = rs.context()
-    streams = _stream_config(rs, context, config, depth)
+    rs, context, streams = _stream_config(config, depth=depth)
     pipeline = rs.pipeline(context)
     camera = RealSenseStream(config.image_shape, depth)
     completed = False
+
     try:
         profile = pipeline.start(streams, camera._receive)
         calibration = _configure_depth(rs, profile, config) if depth else None
@@ -203,6 +201,7 @@ def open_realsense(config: CameraConfig, *, depth: bool, prioritize_fps: bool = 
             option = rs.option.auto_exposure_priority
             if color.supports(option):
                 color.set_option(option, 0.0)
+
         camera.snapshot = _snapshot(rs, profile, config, calibration)
         for _ in range(config.warmup_frames):
             camera.read()

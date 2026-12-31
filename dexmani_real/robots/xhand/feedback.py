@@ -35,10 +35,10 @@ HAND_STATE_DTYPE = np.dtype([
         (key, "u2", robot_model.HAND_JOINT_SHAPE)
         for key in ("temperature_raw", "commboard_err", "jointboard_err", "tipboard_err")
     ),
-    # SDK 的 fx/fy 有符号，fz 无符号。按指缓存原始计数，时间 0 表示无有效样本。
+    # fx、fy 有符号而 fz 无符号，统一用 int16 保留原始计数。
     ("tactile_aggregate", "i2", (FINGER_COUNT, 3)),
     ("tactile_dense", "i2", (FINGER_COUNT, 120, 3)),
-    *((key, "u8", FINGER_COUNT) for key in TACTILE_TIMESTAMPS),
+    *((key, "u8", FINGER_COUNT) for key in TACTILE_TIMESTAMPS),  # 逐指缓存，时间 0 表示尚无样本。
     # 过流状态与关节共用来源时间。
     ("overcurrent", "?"),
     ("overcurrent_joint_mask", "?", robot_model.HAND_JOINT_SHAPE),

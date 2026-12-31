@@ -191,7 +191,7 @@ class IKConfig(Config):
     max_rate_change_ratio: Annotated[StrictFloat, Field(gt=1, le=2)]
 
     position_scale_m: Positive
-    posture_cost: Positive
+    joint_damping: Positive
     lm_damping: Nonnegative
     joint_margin_rad: Nonnegative
     goal_tolerance: Positive
@@ -215,7 +215,8 @@ class LandmarkConfig(Config):
         reject_if(self.min_bone_m >= self.max_bone_m, "invalid bone length interval")
 
 class HandRetargetingConfig(Config):
-    low_pass_cutoff_hz: Positive
+    min_cutoff_hz: Positive
+    beta_hz_per_rad: Nonnegative
     joint_margin_rad: Nonnegative
     max_evaluations: Annotated[StrictInt, Field(ge=2)]
     max_solve_time_s: Positive
@@ -225,6 +226,7 @@ class HandRetargetingConfig(Config):
     project_dist: Positive
     escape_dist: Positive
     eta1: Positive
+    grip_weight_m_per_rad: Positive
 
     def model_post_init(self, context):
         reject_if(self.project_dist >= self.escape_dist, "DexPilot requires project_dist < escape_dist")

@@ -222,7 +222,6 @@ class XArm7Controller:
             self.pipe.send(None)
 
     def _propose_servo(self, reference: ArmTrajectory, goal) -> np.ndarray:
-        """首拍以最新实测为起点。工作空间约束只作用于运动目标，不能拦截制动。"""
         if self.active is None:
             qpos, qvel = self.status["qpos"], self.status["qvel"]
             require(
@@ -231,6 +230,7 @@ class XArm7Controller:
             )
             reference.set_start(qpos, qvel)
 
+        # 工作区越界不能阻止制动。
         if goal["hold"]:
             return reference.propose(None)
 
@@ -252,17 +252,18 @@ class XArm7Controller:
         if goal is None:
             return None
 
-        def check_goal(now: int) -> int:
-            reject_if(now >= goal["expires_ns"], "command_expired", CommandExpired)
-            self.require_feedback(now, "arm_feedback_expired")
-            return now
+        def check_goal(now_ns: int) -> int:
+            reject_if(now_ns >= goal["expires_ns"], "command_expired", CommandExpired)
+            self.require_feedback(now_ns, "arm_feedback_expired")
+            return now_ns
 
+        # 轨迹生成期间指令或反馈可能过期，进入 SDK 前用准入时刻复核。
         def admit() -> int | None:
             reject_if(self.cancelled(), "cancelled", OperationCancelled)
             admitted_ns = self.io.admit_servo(goal["command_id"])
             return check_goal(admitted_ns) if admitted_ns is not None else None
 
-        # 准入锁忙时可重试，目标生效后不再重复记回执。
+        # 同一目标会持续多个伺服周期，只记录第一次下发。
         receipt = None if new_goal is None else {
             "command_id": goal["command_id"],
             "arm_taken_ns": goal["taken_ns"],
@@ -275,11 +276,13 @@ class XArm7Controller:
             check_goal(time.monotonic_ns())
             reference = require_value(self.reference, "arm streaming has not been prepared", RuntimeError)
             q_ref = self._propose_servo(reference, goal)
+
             sent_ns = self.driver.servo(q_ref, check_submission=admit, receipt=receipt)
             if sent_ns is not None:
                 reference.commit(q_ref)
                 self.active = goal
             return sent_ns
+
         except OperationCancelled as exc:
             logger.warning("arm stopped: %s", exc)
             if isinstance(exc, (CommandExpired, FeedbackUnavailable)):
@@ -287,6 +290,7 @@ class XArm7Controller:
             self.active = self.reference = None
             self.io.stop.set()
             return None
+
         finally:
             # 锁忙只保留首次取走的证据。实际进入 SDK 后即使异常也要补写结果。
             if receipt is not None and (first_take or receipt["servo_started_ns"]):

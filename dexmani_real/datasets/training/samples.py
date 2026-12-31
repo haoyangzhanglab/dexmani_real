@@ -210,11 +210,12 @@ class AlignedRows:
             start = stop
 
     def _validate(self, output, raw_ticks):
-        # 原始列、关节和动作已在读取时校验。电流和触觉来自整数计数，去偏前已核对偏置范围。
+        # 原始列、关节目标和计数偏置已在读取时校验。
         for name, values in output.items():
             if name in self.columns or name in HAND_SAMPLE_FIELDS or name in ("joint_state", "action"):
                 continue
-            # 离线 HOI 变换会检查坐标，录制的点云仍需检查。
+
+            # 离线 HOI 变换已检查坐标，直接录制的点云仍需检查。
             if values.dtype.kind == "f" and not (name == "object_pointcloud" and self.hoi is not None):
                 valid = np.isfinite(values).reshape(len(raw_ticks), -1).all(axis=1)
                 reject_first(~valid, f"nonfinite {name}", name, ticks=raw_ticks)

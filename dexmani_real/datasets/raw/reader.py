@@ -286,33 +286,6 @@ class RawEpisodeReader(ExitStack):
             )
         return reasons
 
-    def policy_latencies_ns(self) -> tuple[np.ndarray, int]:
-        """返回匹配窗口的首次确认延迟和有确认记录的窗口总数。"""
-        ticks, actions = self.ticks, self.actions
-        confirmed_ticks = np.flatnonzero((actions["source"] == b"policy") & (self.rejection == b""))
-        request_slots, first = np.unique(actions["request_slot"][confirmed_ticks], return_index=True)
-        submit_ticks = confirmed_ticks[first]
-
-        # slot 在一轮内单调递增，异步窗口首次提交的 action_index 可以非零。
-        request_ticks = ticks["slot"].searchsorted(request_slots)
-        causal = request_ticks <= submit_ticks
-        request_ticks, submit_ticks = request_ticks[causal], submit_ticks[causal]
-        matched = (
-            (ticks["slot"][request_ticks] == request_slots[causal])
-            & (ticks["reference_ns"][request_ticks] > 0)
-        )
-
-        # HOLD 发起的预测可在 POLICY 提交，请求和提交须属于同一段观测历史。
-        history_starts = self.events["tick"][self.events["name"] == b"policy_history_start"]
-        history = history_starts.searchsorted(request_ticks, "right")
-        matched &= (history > 0) & (history == history_starts.searchsorted(submit_ticks, "right"))
-
-        matched_ticks = submit_ticks[matched]
-        ack_ns = np.maximum(
-            actions["servo_returned_ns"][matched_ticks], actions["hand_confirmed_ns"][matched_ticks],
-        )
-        return ack_ns - ticks["cutoff_ns"][request_ticks[matched]], len(request_slots)
-
     @cached_property
     def replay_issue(self) -> str | None:
         if issue := schema.interruption_reason(self.source_metadata):

@@ -19,7 +19,8 @@ class ReplayTrajectory(NamedTuple):
     raw_start_row: int
 
 def load_replay_trajectory(
-    episode: str | Path, runtime: RealConfig, *, segment=None, rows=None,
+    episode: str | Path, runtime: RealConfig,
+    *, segment=None, rows=None,
 ) -> ReplayTrajectory:
     require(runtime.hand.enabled, "replay requires XHand")
 
@@ -36,26 +37,27 @@ def load_replay_trajectory(
         control_hz = reader.control_hz
         period_ns = runtime.control_period_ns(control_hz)
         segment, start_row, stop_row = _select_replay_range(reader.replay_ranges, segment, rows)
-        ticks = np.arange(start_row, stop_row)
+        row_indices = np.arange(start_row, stop_row)
         targets = reader.checked_targets(
-            ticks,
+            row_indices,
             (runtime.arm.joint_limit_lower, runtime.arm.joint_limit_upper),
             (runtime.hand.qpos_min_rad, runtime.hand.qpos_max_rad),
         )
 
-        measured_arm = checked_joint_positions("arm", reader.latest("arm", ticks), ticks)
-        checked_joint_positions("hand", reader.latest("hand", ticks), ticks)
+        measured_arm = checked_joint_positions("arm", reader.latest("arm", row_indices), row_indices)
+        checked_joint_positions("hand", reader.latest("hand", row_indices), row_indices)
 
     fk = XArm7Kinematics()
     bounds_m = runtime.environment.eef_bounds_m
     for offset, target in enumerate(targets):
+        raw_row = start_row + offset
         require(
             fk.in_workspace(target[:ARM_DOF], bounds_m),
-            f"Raw row {start_row + offset}: arm target outside workspace",
+            f"Raw row {raw_row}: arm target outside workspace",
         )
         require(
             fk.in_workspace(measured_arm[offset], bounds_m),
-            f"Raw row {start_row + offset}: measured arm outside workspace",
+            f"Raw row {raw_row}: measured arm outside workspace",
         )
 
     speeds_rad_s = commands.target_speeds(runtime.arm, runtime.hand)
@@ -71,7 +73,7 @@ def load_replay_trajectory(
     )
     return ReplayTrajectory(period_ns, targets, start_row)
 
-def _select_replay_range(segments, segment, rows):
+def _select_replay_range(segments, segment, rows) -> tuple[int, int, int]:
     if rows is not None:
         require(segment is None, "choose --segment or --rows")
         start, stop = rows
@@ -93,7 +95,7 @@ class ReplaySession(KeyboardSession):
         self.runtime = runtime
         self.trajectory = load_replay_trajectory(episode, runtime, segment=segment, rows=rows)
 
-    def execute(self):
+    def execute(self) -> None:
         self.check_input()
         self.robot.connect()
         self.check_input()
@@ -111,14 +113,15 @@ class ReplaySession(KeyboardSession):
             if "h" in keys.poll(timeout=0.05) and keys.accept_operation() == epoch:
                 return home_robot(self.robot, cancel_epoch=epoch)
 
-    def check_input(self):
+    def check_input(self) -> None:
         self.keys.poll()
         self.motion.poll_termination()
         require(self.motion.operation_current(self.epoch), "replay cancelled", OperationCancelled)
         self.robot.check_motion_allowed()
 
     def wait_for_feedback(
-        self, until_ns: int, *, final: commands.CommandSubmission | None = None,
+        self, until_ns: int,
+        *, final: commands.CommandSubmission | None = None,
     ) -> commands.RobotState:
         """末行没有后续提交来核对首次伺服回执，驻留结束仍须确认。"""
         while True:
@@ -131,12 +134,14 @@ class ReplaySession(KeyboardSession):
                 if final is None:
                     return state
 
+                # 驻留结束后只等末行回执，等待上限是这条指令的到期时刻。
                 accepted = self.robot.arm_servo_accepted(final.command_id)
                 remaining_ns = final.arm_expires_ns - time.monotonic_ns()
                 if remaining_ns <= 0:
                     raise CommandExpired(f"replay final arm command {final.command_id} unconfirmed within lease")
                 if accepted:
                     return state
+
             time.sleep(min(SERVICE_POLL_S, remaining_ns / 1e9))
 
     def play(self) -> None:
@@ -151,7 +156,9 @@ class ReplaySession(KeyboardSession):
 
         for row, target in enumerate(trajectory.targets):
             command = commands.RobotCommand(target[:ARM_DOF], target[ARM_DOF:])
-            state = self.wait_for_feedback(max(next_step_ns, self.robot.earliest_submission_ns(command)))
+            earliest_ns = max(next_step_ns, self.robot.earliest_submission_ns(command))
+            state = self.wait_for_feedback(earliest_ns)
+
             if row == 0:
                 assert state.hand is not None
                 delta_rad = command.joint_delta(state.arm["qpos"], state.hand["qpos"])
@@ -162,11 +169,14 @@ class ReplaySession(KeyboardSession):
                 )
 
             # 反馈新鲜度限制本次提交，臂目标的租期还要覆盖下一拍或末行驻留。
-            last_row = row == len(trajectory.targets) - 1
-            arm_expires_ns = time.monotonic_ns() + (0 if last_row else period_ns) + commands.COMMAND_LEASE_NS
+            is_last = row == len(trajectory.targets) - 1
+            arm_expires_ns = time.monotonic_ns() + (0 if is_last else period_ns) + commands.COMMAND_LEASE_NS
             submit_by_ns = int(state.arm["timestamp_ns"]) + arm_max_age_ns
+
             submission = self.robot.send_action(
-                command, arm_expires_ns, submit_by_ns,
+                command,
+                arm_expires_ns=arm_expires_ns,
+                submit_by_ns=submit_by_ns,
                 state=state,
                 failed=log_failure,
             )

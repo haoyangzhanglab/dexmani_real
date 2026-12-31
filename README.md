@@ -14,4 +14,4 @@ DexMani Real 用于 xArm7 机械臂和 XHand 灵巧右手的 VR 示教与策略�
 
 自定义同步策略可从 [Python 入口](scripts/README.md#python-入口)接入。函数策略、采集、查看和导出均无需安装 `dexmani_policy`。当前策略不使用触觉或手部电流，可单独[查看和分析触觉数据](scripts/README.md#按触点配对导出)。
 
-本版只读写[当前数据格式](scripts/README.md#数据布局与时间对齐)。请重新采集 Raw，按需生成 HOI 标注，重新导出 Zarr 并训练检查点。
+动作标签、观测时间和轮次边界见[数据布局与时间对齐](scripts/README.md#数据布局与时间对齐)。

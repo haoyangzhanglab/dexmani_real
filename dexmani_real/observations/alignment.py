@@ -35,9 +35,9 @@ class AlignedObservation(NamedTuple):
     expires_ns: int
     expiry_reason: str
 
-def _at_or_before(stamps, ref):
+def _at_or_before(stamps_ns, ref_ns):
     # 同一来源时间可能发布多次，取冻结窗口中最后一条。
-    return stamps.searchsorted(np.uint64(ref), "right") - 1
+    return stamps_ns.searchsorted(np.uint64(ref_ns), "right") - 1
 
 def interpolate_joint(rows, ref, name, runtime, check_joint):
     stamps_ns = rows["timestamp_ns"]
@@ -67,50 +67,58 @@ def interpolate_joint(rows, ref, name, runtime, check_joint):
     q_ref = q0 + (q1 - q0) * ((ref - left_ns) / (right_ns - left_ns))
     return q_ref, left_ns
 
-def _nearest(stamps, ref):
-    # 参考时间不晚于候选末帧，因此右端点一定存在。等距时取较新帧。
-    ref = min(ref, int(stamps[-1]))
-    right = stamps.searchsorted(np.uint64(ref))
-    if right and ref - int(stamps[right - 1]) < int(stamps[right]) - ref:
-        return ref, right - 1
-    return ref, _at_or_before(stamps, stamps[right])
+def _nearest(stamps_ns, ref_ns):
+    # 参考时刻受末帧限制，保证右端点存在。等距时优先较新帧。
+    ref_ns = min(ref_ns, int(stamps_ns[-1]))
+    right = stamps_ns.searchsorted(np.uint64(ref_ns))
+    if right and ref_ns - int(stamps_ns[right - 1]) < int(stamps_ns[right]) - ref_ns:
+        return ref_ns, right - 1
+    return ref_ns, _at_or_before(stamps_ns, stamps_ns[right])
 
 def rgbd_in_sync(camera, period_ns):
     latest_ns = np.maximum(camera["rgb_timestamp_ns"], camera["depth_timestamp_ns"])
     return latest_ns - camera["timestamp_ns"] <= period_ns
 
-def _camera_sample(camera, spec, ref, period, floor, anchor):
+def _camera_sample(camera, spec, ref_ns, period_ns, first_seq, hoi_seq):
     stamps_ns = camera[spec.camera_clock]
     if spec.hoi:
         # 跟踪结果必须与生成它的 RGB-D 帧配对。
-        require(anchor, "hoi_unavailable", ObservationUnavailable)
-        reject_if(anchor < floor, "hoi_before_segment", ObservationUnavailable)
-        frame_idx = int(anchor) - int(camera["sequence"][0])
+        require(hoi_seq, "hoi_unavailable", ObservationUnavailable)
+        reject_if(hoi_seq < first_seq, "hoi_before_segment", ObservationUnavailable)
+        frame_idx = int(hoi_seq) - int(camera["sequence"][0])
         require(0 <= frame_idx < len(camera), "hoi_unavailable", ObservationUnavailable)
 
-        ref = min(ref, int(stamps_ns[frame_idx]))
+        ref_ns = min(ref_ns, int(stamps_ns[frame_idx]))
         latest_ns = max(camera["rgb_timestamp_ns"][frame_idx], camera["depth_timestamp_ns"][frame_idx])
-        reject_if(latest_ns > ref + period, "alignment_camera_gap", ObservationUnavailable)
+        reject_if(latest_ns > ref_ns + period_ns, "alignment_camera_gap", ObservationUnavailable)
 
     elif spec.camera_clock == "timestamp_ns":
         # 同一彩色帧可能配到多张深度图，先排除任一通道超前一拍以上的组合。
-        valid = rgbd_in_sync(camera, period)
-        valid &= (camera["rgb_timestamp_ns"] <= ref + period) & (camera["depth_timestamp_ns"] <= ref + period)
+        valid = rgbd_in_sync(camera, period_ns)
+        valid &= (
+            (camera["rgb_timestamp_ns"] <= ref_ns + period_ns)
+            & (camera["depth_timestamp_ns"] <= ref_ns + period_ns)
+        )
         candidates = np.flatnonzero(valid)
         require(len(candidates), "alignment_camera_gap", ObservationUnavailable)
 
-        ref, candidate_idx = _nearest(stamps_ns[candidates], ref)
+        ref_ns, candidate_idx = _nearest(stamps_ns[candidates], ref_ns)
         frame_idx = candidates[candidate_idx]
 
     else:
-        ref, frame_idx = _nearest(stamps_ns, ref)
+        ref_ns, frame_idx = _nearest(stamps_ns, ref_ns)
 
     stamp_ns = int(stamps_ns[frame_idx])
-    reject_if(abs(stamp_ns - ref) > period, "alignment_camera_gap", ObservationUnavailable)
-    return ref, int(camera["sequence"][frame_idx]), stamp_ns
+    reject_if(abs(stamp_ns - ref_ns) > period_ns, "alignment_camera_gap", ObservationUnavailable)
+    return ref_ns, int(camera["sequence"][frame_idx]), stamp_ns
 
 def align_observation(
-    tick, spec, read_range, *, hoi_sequence, check_joint=None, calibration=None, payload=True,
+    tick, spec, read_range,
+    *,
+    hoi_sequence,
+    check_joint=None,
+    calibration=None,
+    payload=True,
 ):
     """按冻结序号读取 [start, stop) 窗口。插值右端可以晚于参考时间，必须已发布。"""
     runtime = spec.runtime
@@ -136,9 +144,10 @@ def align_observation(
     if "camera" in history:
         period_ns = round(1e9 / runtime.camera.fps)
         ref_ns, image_sequence, sample_ns = _camera_sample(
-            history["camera"], spec, ref_ns, period_ns, tick["camera_floor"], hoi_sequence,
+            history["camera"], spec, ref_ns, period_ns,
+            first_seq=tick["camera_floor"],
+            hoi_seq=hoi_sequence,
         )
-
         sources.append((sample_ns, spec.camera_max_age_s, "hoi_stale" if spec.hoi else "camera_source_stale"))
 
     def joint(name, stamp_ns):
@@ -168,7 +177,7 @@ def align_observation(
             sources.append((oldest_ns, runtime.hand.tactile_max_age_s, expiry_reason))
 
         if spec.paired_taxels:
-            # 多指可共用同一来源时刻，逐个时刻插值后按指序展开。
+            # 多指可能共用时间戳，每个时刻只插值一次，再恢复指序。
             finger_stamps_ns = row["tactile_dense_timestamp_ns"].tolist()
             qpos_by_time = {}
             for finger_ns in dict.fromkeys(finger_stamps_ns):
@@ -189,5 +198,7 @@ def align_observation(
     reject_if(cutoff_ns >= expires_ns, expiry_reason, ObservationUnavailable)
     source_ns = min((stamp_ns for stamp_ns, _, _ in sources), default=ref_ns)
     return AlignedObservation(
-        values, ref_ns, source_ns, image_sequence, hand_sample_sequence, expires_ns, expiry_reason,
+        values, ref_ns, source_ns,
+        image_sequence, hand_sample_sequence,
+        expires_ns, expiry_reason,
     )

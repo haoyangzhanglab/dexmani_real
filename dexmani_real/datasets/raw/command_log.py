@@ -175,7 +175,7 @@ def reject_feedback(reasons, ticks, actions, name, stream, max_age_s):
         if stamp is not None:
             reasons[rows[feedback_ns != stamp[rows]]] = f"{name}_feedback_timestamp"
 
-    # 手部以首个反馈为准。臂在提交检查时可读到更新的反馈，两份反馈发布时都必须有效。
+    # 手部沿用首次反馈。臂求解与复核可能跨帧，发布时两帧都须有效。
     check(
         control_seq, ticks[f"{name}_sequence"], actions["attempt_ns"],
         recorded_ns if name == "hand" else None,
